@@ -419,7 +419,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         _ => {}
     }
     // Unenumerated top-level fields (`cache_control`,
-    // `inference_geo`, `speed`, `diagnostics`, `fallbacks`, and
+    // `inference_geo`, `speed`, `diagnostics`, and
     // whatever Anthropic adds next) have no canonical spelling:
     // bag them verbatim for restoration toward an Anthropic
     // upstream and mark the request require-anthropic-format, so

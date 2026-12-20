@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Anthropic `fallbacks` fallback list** (wave 67
+  batch B). The OpenRouter Messages spelling —
+  `model` plus `fallbacks: [{"model": "b/n"}]`, at most
+  three entries carrying only `model` — is now exactly
+  the `models[]` list `[model, ...fallbacks]` on
+  `/v1/messages` and `/v1/messages/count_tokens`: same
+  resolution, gates, cache marker, suffix rules, and
+  the same operator opt-in
+  (`strategy.allow_client_model_lists`, default off —
+  while off a loud `400` naming the switch, nobody
+  contacted). It cannot combine with `models`, requires
+  `model`, and malformed entries are loud `400`s in the
+  Anthropic envelope; `null`/`[]` spell unset. Before,
+  `fallbacks` rode the preserved unknown-fields
+  carrier: Anthropic-format candidates only, forwarded
+  verbatim toward upstreams that define no such field —
+  the client's fallback ask was neither honoured nor
+  refused. The field is now stripped at ingress and
+  never forwarded.
+
 - **Wave 67 audit: discovery trailing-dot / mapped-host
   canonicalization** (batch A). Wave 66 canonicalized
   claimed node bases through URL parsing, but a trailing

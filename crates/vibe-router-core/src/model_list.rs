@@ -1,4 +1,6 @@
-//! Client `models[]` fallback list (wave 48 batch B).
+//! Client `models[]` fallback list (wave 48 batch B) and
+//! the Anthropic-surface `fallbacks` spelling (wave 67
+//! batch B).
 //!
 //! OpenRouter-style ordered fallback across *different*
 //! models: `models: ["a/model", "b/model"]` beside (or
@@ -52,6 +54,30 @@ pub const MAX_MODEL_LIST_ENTRIES: usize = 16;
 /// an entry is a model string like any other.
 pub const MAX_MODEL_LIST_ENTRY_BYTES: usize = 512;
 
+/// Cap on Anthropic-surface `fallbacks` entries (wave 67
+/// batch B): the OpenRouter Messages spelling allows at
+/// most three fallback models behind the primary `model`.
+pub const MAX_FALLBACK_ENTRIES: usize = 3;
+
+/// Validate one fallback-list entry string (trimmed,
+/// non-empty, byte-capped, no control characters), naming
+/// it by `label` (`models[1]`, `fallbacks[0].model`, …).
+fn validate_entry(raw: &str, label: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(format!("`{label}` must be a non-empty string"));
+    }
+    if name.len() > MAX_MODEL_LIST_ENTRY_BYTES {
+        return Err(format!(
+            "`{label}` exceeds {MAX_MODEL_LIST_ENTRY_BYTES} bytes"
+        ));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(format!("`{label}` is not a model string"));
+    }
+    Ok(name.to_string())
+}
+
 /// A parsed, validated client fallback list. Non-empty by
 /// construction; `entries[0]` is the primary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,20 +116,9 @@ impl ModelList {
             let Some(raw) = entry.as_str() else {
                 return Err(format!("`models[{i}]` must be a string"));
             };
-            let name = raw.trim();
-            if name.is_empty() {
-                return Err(format!("`models[{i}]` must be a non-empty string"));
-            }
-            if name.len() > MAX_MODEL_LIST_ENTRY_BYTES {
-                return Err(format!(
-                    "`models[{i}]` exceeds {MAX_MODEL_LIST_ENTRY_BYTES} bytes"
-                ));
-            }
-            if name.chars().any(char::is_control) {
-                return Err(format!("`models[{i}]` is not a model string"));
-            }
-            if !entries.iter().any(|seen| seen == name) {
-                entries.push(name.to_string());
+            let name = validate_entry(raw, &format!("models[{i}]"))?;
+            if !entries.iter().any(|seen| seen == &name) {
+                entries.push(name);
             }
         }
         // Relation to `model`: a present, non-empty `model`
@@ -129,6 +144,112 @@ impl ModelList {
             }
             Some(_) => {
                 return Err("`model` must be a string".to_string());
+            }
+        }
+        Ok(Some(Self { entries }))
+    }
+
+    /// Parse the Anthropic-surface `fallbacks` field (wave
+    /// 67 batch B), the OpenRouter Messages spelling of the
+    /// same client fallback list: `fallbacks: [{"model":
+    /// "b/n"}]` behind the primary `model`. Exactly that
+    /// list — entries are `[model, ...fallbacks]`, resolved,
+    /// gated, cached, and explained as a `models[]` list is,
+    /// including the operator opt-in
+    /// (`strategy.allow_client_model_lists`): the spelling
+    /// widens spend exactly as `models[]` does, so it is
+    /// honoured under exactly the same switch, never by
+    /// default. Before this, `fallbacks` rode the preserved
+    /// unknown-Anthropic-fields carrier: it restricted the
+    /// request to Anthropic-format candidates and was
+    /// forwarded verbatim toward them, where no Anthropic
+    /// upstream defines it — the client's fallback ask was
+    /// neither honoured nor refused.
+    ///
+    /// Semantics (the documented OpenRouter subset):
+    /// - At most [`MAX_FALLBACK_ENTRIES`] entries, each an
+    ///   object carrying only a `model` string; any other
+    ///   key, a non-object entry, or a malformed model
+    ///   string is a loud error naming it, never silently
+    ///   dropped.
+    /// - `model` is required beside a non-empty
+    ///   `fallbacks`: the fallbacks rank behind a primary,
+    ///   they do not name one.
+    /// - A non-empty `fallbacks` cannot combine with a
+    ///   non-null `models`: two rankings is a client bug,
+    ///   not a merge rule (the OpenRouter rule).
+    /// - `null` and `[]` spell unset (they ask for no
+    ///   fallback, so honouring them as absent drops
+    ///   nothing), beside `models` included.
+    /// - Entries trim and duplicates collapse to first
+    ///   occurrence, the primary included, like `models[]`.
+    ///
+    /// `Ok(None)` when unset; the caller then parses
+    /// `models[]` as before.
+    pub fn parse_anthropic_fallbacks(body: &Value) -> Result<Option<Self>, String> {
+        let Some(fallbacks) = body.get("fallbacks") else {
+            return Ok(None);
+        };
+        if fallbacks.is_null() {
+            return Ok(None);
+        }
+        let Some(array) = fallbacks.as_array() else {
+            return Err(
+                "`fallbacks` must be an array of `{\"model\": \"...\"}` objects".to_string(),
+            );
+        };
+        if array.is_empty() {
+            return Ok(None);
+        }
+        if array.len() > MAX_FALLBACK_ENTRIES {
+            return Err(format!(
+                "`fallbacks` lists more than {MAX_FALLBACK_ENTRIES} models"
+            ));
+        }
+        let mut names: Vec<String> = Vec::new();
+        for (i, entry) in array.iter().enumerate() {
+            let Some(obj) = entry.as_object() else {
+                return Err(format!(
+                    "`fallbacks[{i}]` must be an object like `{{\"model\": \"...\"}}`"
+                ));
+            };
+            for key in obj.keys() {
+                if key != "model" {
+                    return Err(format!(
+                        "`fallbacks[{i}]` key `{key}` is not supported: a fallback \
+                         entry carries only `model`"
+                    ));
+                }
+            }
+            let Some(raw) = obj.get("model").and_then(Value::as_str) else {
+                return Err(format!("`fallbacks[{i}].model` must be a string"));
+            };
+            names.push(validate_entry(raw, &format!("fallbacks[{i}].model"))?);
+        }
+        if body.get("models").is_some_and(|models| !models.is_null()) {
+            return Err(
+                "`fallbacks` cannot be combined with `models`: send one fallback \
+                 ranking (`model` + `fallbacks`, or `models`)"
+                    .to_string(),
+            );
+        }
+        let primary = match body.get("model") {
+            Some(Value::String(model)) if !model.trim().is_empty() => {
+                validate_entry(model, "model")?
+            }
+            Some(Value::String(_)) | None | Some(Value::Null) => {
+                return Err(
+                    "`fallbacks` requires `model`: the fallbacks rank behind the \
+                     primary model, they do not name one"
+                        .to_string(),
+                );
+            }
+            Some(_) => return Err("`model` must be a string".to_string()),
+        };
+        let mut entries = vec![primary];
+        for name in names {
+            if !entries.iter().any(|seen| seen == &name) {
+                entries.push(name);
             }
         }
         Ok(Some(Self { entries }))
@@ -274,6 +395,89 @@ mod tests {
         assert!(parse(json!({"models": at_cap})).unwrap().is_some());
         let long = "x".repeat(MAX_MODEL_LIST_ENTRY_BYTES + 1);
         assert!(parse(json!({"models": [long]})).is_err());
+    }
+
+    #[test]
+    fn anthropic_fallbacks_parse_behind_primary() {
+        // Wave 67 batch B: `model` + `fallbacks` is exactly
+        // the `models[]` list [model, ...fallbacks], trimmed
+        // and deduplicated to first occurrence.
+        let list = ModelList::parse_anthropic_fallbacks(&json!({
+            "model": " a/m ",
+            "fallbacks": [{"model": "b/n"}, {"model": " a/m "}, {"model": "c/o"}, {"model": "b/n"}],
+        }));
+        // Four entries exceed the OpenRouter cap of three,
+        // duplicates included: the cap judges what was sent.
+        assert!(list.is_err(), "{list:?}");
+        let list = ModelList::parse_anthropic_fallbacks(&json!({
+            "model": " a/m ",
+            "fallbacks": [{"model": "b/n"}, {"model": " a/m "}, {"model": "c/o"}],
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(list.entries(), ["a/m", "b/n", "c/o"]);
+        assert_eq!(list.primary(), "a/m");
+        // The same ranking spelled `models[]` is the same
+        // list (same canonical cache marker).
+        let spelled = parse(json!({"models": ["a/m", "b/n", "c/o"]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(list.canonical(), spelled.canonical());
+    }
+
+    #[test]
+    fn anthropic_fallbacks_unset_spellings_are_none() {
+        for body in [
+            json!({"model": "a/m"}),
+            json!({"model": "a/m", "fallbacks": null}),
+            json!({"model": "a/m", "fallbacks": []}),
+            // Unset beside `models` is no conflict; the
+            // caller parses `models[]` as before.
+            json!({"models": ["a/m"], "fallbacks": []}),
+            json!({"models": ["a/m"], "fallbacks": null}),
+        ] {
+            assert_eq!(
+                ModelList::parse_anthropic_fallbacks(&body).unwrap(),
+                None,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_fallbacks_malformed_are_loud() {
+        for bad in [
+            json!({"model": "a/m", "fallbacks": "b/n"}),
+            json!({"model": "a/m", "fallbacks": ["b/n"]}),
+            json!({"model": "a/m", "fallbacks": [{}]}),
+            json!({"model": "a/m", "fallbacks": [{"model": 3}]}),
+            json!({"model": "a/m", "fallbacks": [{"model": "  "}]}),
+            json!({"model": "a/m", "fallbacks": [{"model": "b\u{7}/n"}]}),
+            // Only `model` may ride a fallback entry.
+            json!({"model": "a/m", "fallbacks": [{"model": "b/n", "provider": {}}]}),
+            // Two rankings never merge.
+            json!({"model": "a/m", "models": ["a/m"], "fallbacks": [{"model": "b/n"}]}),
+            // Fallbacks rank behind a primary; they do not
+            // name one.
+            json!({"fallbacks": [{"model": "b/n"}]}),
+            json!({"model": "", "fallbacks": [{"model": "b/n"}]}),
+            json!({"model": null, "fallbacks": [{"model": "b/n"}]}),
+            json!({"model": 3, "fallbacks": [{"model": "b/n"}]}),
+        ] {
+            assert!(ModelList::parse_anthropic_fallbacks(&bad).is_err(), "{bad}");
+        }
+        let long = "x".repeat(MAX_MODEL_LIST_ENTRY_BYTES + 1);
+        assert!(ModelList::parse_anthropic_fallbacks(
+            &json!({"model": "a/m", "fallbacks": [{"model": long}]})
+        )
+        .is_err());
+        // At the cap parses.
+        assert!(ModelList::parse_anthropic_fallbacks(&json!({
+            "model": "a/m",
+            "fallbacks": [{"model": "b/n"}, {"model": "c/o"}, {"model": "d/p"}],
+        }))
+        .unwrap()
+        .is_some());
     }
 
     #[test]

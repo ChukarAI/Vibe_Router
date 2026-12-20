@@ -1537,6 +1537,46 @@ fn parse_model_list_ingress(
     Ok((requested, list))
 }
 
+/// Anthropic-surface ingress (wave 67 batch B): the
+/// OpenRouter Messages `fallbacks` spelling beside (never
+/// combined with) `models[]`. A non-empty `fallbacks`
+/// parses to exactly the `models[]` list it ranks —
+/// `[model, ...fallbacks]` — so resolution, the operator
+/// opt-in, the cache marker, suffix rules, and the route
+/// explanation are the list machinery's, unchanged. Unset
+/// (`null`/`[]`/absent) falls through to the `models[]`
+/// parse. Malformed shapes and the two-rankings conflict
+/// are loud errors for the Anthropic envelope, before any
+/// cache lookup or upstream contact: the field is
+/// router-enforced here and stripped from the body by
+/// [`apply_anthropic_model_ingress`], so it never rides
+/// the preserved-fields carrier to an Anthropic upstream
+/// (which defines no such field) and never restricts the
+/// request to Anthropic-format candidates.
+fn parse_anthropic_model_ingress(
+    body: &Value,
+) -> Result<(String, Option<vibe_router_core::ModelList>), String> {
+    match vibe_router_core::ModelList::parse_anthropic_fallbacks(body)? {
+        Some(list) => Ok((list.primary().to_string(), Some(list))),
+        None => parse_model_list_ingress(body),
+    }
+}
+
+/// Apply a parsed Anthropic-surface list to the ingress
+/// body: [`apply_model_list_ingress`], plus removing the
+/// client's `fallbacks` field (router-enforced, like
+/// `models`; forwarding it would let an upstream apply
+/// its own reading, and toward the translator it would
+/// ride the preserved-fields carrier). An unset spelling
+/// (`null`/`[]`) leaves with it: it asked for nothing,
+/// and no upstream defines the field either way.
+fn apply_anthropic_model_ingress(body: &mut Value, list: &Option<vibe_router_core::ModelList>) {
+    apply_model_list_ingress(body, list);
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("fallbacks");
+    }
+}
+
 /// Apply a parsed `models[]` list to the ingress body:
 /// remove the client's `models` field (the router enforces
 /// the list itself; forwarding it would let an upstream
@@ -1677,10 +1717,11 @@ fn apply_model_suffix_ingress(
                 && !state.registry.has_exact_model_name(entry)
             {
                 return Err(RouterError::BadRequest(format!(
-                    "`models[{rank}]` entry `{entry}` carries a `:nitro`/`:floor` \
-                     suffix: a sort suffix may only ride `model`/`models[0]` \
-                     (it then sorts inside each entry's chain, like \
-                     `provider.sort`); drop the suffix from the fallback entry"
+                    "fallback entry `{entry}` (list position {rank}) carries a \
+                     `:nitro`/`:floor` suffix: a sort suffix may only ride \
+                     `model`/`models[0]` (it then sorts inside each entry's \
+                     chain, like `provider.sort`); drop the suffix from the \
+                     fallback entry"
                 )));
             }
         }
@@ -2780,8 +2821,10 @@ pub async fn anthropic_messages(
     // Auth already ran in the AnthropicAuth extractor (Anthropic
     // envelope on failure), before the body was read.
 
-    // `models[]` fallback list (wave 48), as on chat.
-    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+    // `models[]` fallback list (wave 48), as on chat, or
+    // the Anthropic-surface `fallbacks` spelling of the
+    // same list (wave 67 batch B; never both).
+    let (requested_model, model_list) = match parse_anthropic_model_ingress(&body) {
         Ok(pair) => pair,
         Err(message) => {
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
@@ -2833,11 +2876,11 @@ pub async fn anthropic_messages(
     };
     strip_provider_max_price(&mut body);
     // The translator preserves unknown top-level fields as
-    // Anthropic-only features; `models` is router-enforced,
-    // so it leaves the original body here (and `model`
-    // materialises as `models[0]` when only the list was
-    // sent).
-    apply_model_list_ingress(&mut body, &model_list);
+    // Anthropic-only features; `models`/`fallbacks` are
+    // router-enforced, so they leave the original body here
+    // (and `model` materialises as `models[0]` when only
+    // the list was sent).
+    apply_anthropic_model_ingress(&mut body, &model_list);
     // `:nitro` / `:floor` model suffix (wave 66 batch B),
     // before translation so the canonical body carries the
     // base model; errors in the Anthropic envelope.
@@ -3501,9 +3544,10 @@ pub async fn anthropic_count_tokens(
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
-    // `models[]` fallback list (wave 48), as on chat: the
-    // count selects from the concatenated chain.
-    let (requested_model, model_list) = match parse_model_list_ingress(&body) {
+    // `models[]` fallback list (wave 48), as on chat, or
+    // the `fallbacks` spelling (wave 67 batch B): the
+    // count selects from the concatenated chain either way.
+    let (requested_model, model_list) = match parse_anthropic_model_ingress(&body) {
         Ok(pair) => pair,
         Err(message) => {
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
@@ -3571,8 +3615,9 @@ pub async fn anthropic_count_tokens(
     };
     // Router-internal markers and the client price-ceiling
     // carrier are not Anthropic fields: never forward them
-    // verbatim, never count them.
-    apply_model_list_ingress(&mut body, &model_list);
+    // verbatim, never count them. `fallbacks` is
+    // router-enforced and leaves with `models`.
+    apply_anthropic_model_ingress(&mut body, &model_list);
     // `:nitro` / `:floor` model suffix (wave 66 batch B):
     // the count head follows the suffix sort exactly as a
     // generating request's head would.
@@ -14157,6 +14202,48 @@ mod panic_guard_tests {
             false
         ));
         assert!(!model_list_skips_cache(&state, &None, true, false));
+    }
+
+    #[test]
+    fn anthropic_fallbacks_ingress_strips_and_falls_through() {
+        // Wave 67 batch B: `fallbacks` parses to the
+        // `models[]` list it ranks and leaves the body at
+        // ingress, so the translator's preserved-fields
+        // carrier never sees it (no require-anthropic mark,
+        // no verbatim forward). Unset spellings leave too
+        // and fall through to the `models[]` parse.
+        let mut body = json!({
+            "model": "bad/m",
+            "fallbacks": [{"model": "good/m"}],
+            "messages": [],
+        });
+        let (requested, list) = parse_anthropic_model_ingress(&body).unwrap();
+        assert_eq!(requested, "bad/m");
+        assert_eq!(list.as_ref().unwrap().entries(), ["bad/m", "good/m"]);
+        apply_anthropic_model_ingress(&mut body, &list);
+        assert!(body.get("fallbacks").is_none(), "{body}");
+        assert_eq!(body["model"], "bad/m");
+
+        let mut body = json!({
+            "models": ["bad/m", "good/m"],
+            "fallbacks": [],
+            "messages": [],
+        });
+        let (requested, list) = parse_anthropic_model_ingress(&body).unwrap();
+        assert_eq!(requested, "bad/m");
+        assert_eq!(list.as_ref().unwrap().entries(), ["bad/m", "good/m"]);
+        apply_anthropic_model_ingress(&mut body, &list);
+        assert!(body.get("fallbacks").is_none(), "{body}");
+        assert!(body.get("models").is_none(), "{body}");
+
+        // Two rankings: loud, naming both spellings.
+        let err = parse_anthropic_model_ingress(&json!({
+            "model": "bad/m",
+            "models": ["bad/m"],
+            "fallbacks": [{"model": "good/m"}],
+        }))
+        .unwrap_err();
+        assert!(err.contains("fallbacks") && err.contains("models"), "{err}");
     }
 
     #[tokio::test]

@@ -817,7 +817,7 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
 /// `count_tokens`, and (via the same wording) the server's
 /// pre-cache check.
 pub const MODEL_LIST_DISABLED_MESSAGE: &str =
-    "`models` fallback lists are disabled by the operator      (`strategy.allow_client_model_lists` is off); send a single `model`,      or ask the operator to enable client model lists";
+    "`models`/`fallbacks` fallback lists are disabled by the operator      (`strategy.allow_client_model_lists` is off); send a single `model`,      or ask the operator to enable client model lists";
 
 /// Resolve a client `models[]` list (wave 48 batch B): each
 /// entry resolves exactly like a direct `model` request

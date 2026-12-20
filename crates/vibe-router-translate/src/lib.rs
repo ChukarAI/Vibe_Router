@@ -42,7 +42,9 @@
 //!   / `_vibe_context_management` on a request;
 //! * `_vibe_anthropic_fields` bags every unenumerated Anthropic
 //!   top-level request field (`cache_control`, `inference_geo`,
-//!   `speed`, `diagnostics`, `fallbacks`, and future fields)
+//!   `speed`, `diagnostics`, and future fields; the
+//!   Anthropic-surface `fallbacks` list is router-enforced
+//!   and stripped at server ingress, before translation)
 //!   verbatim; it restores only toward an Anthropic upstream and
 //!   marks the request require-anthropic-format when non-empty,
 //!   as do non-standard `thinking` types (`between_tools`,

@@ -3147,9 +3147,11 @@ pub struct StrategyConfig {
     /// but it changes spend shape, falling through to a paid
     /// model an operator-curated combo would never have
     /// included, bounded only by the budget gate and price
-    /// ceiling. While off, a request carrying `models` is a
-    /// loud 400 naming this switch — never forwarded for an
-    /// upstream to reinterpret, never silently dropped.
+    /// ceiling. While off, a request carrying `models` (or
+    /// the Anthropic-surface `fallbacks` spelling of the
+    /// same list, wave 67 batch B) is a loud 400 naming
+    /// this switch — never forwarded for an upstream to
+    /// reinterpret, never silently dropped.
     #[serde(default)]
     pub allow_client_model_lists: bool,
 }

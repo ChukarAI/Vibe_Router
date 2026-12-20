@@ -15855,7 +15855,7 @@ async fn model_sort_suffix_nitro_floor_e2e() {
     }))
     .await;
     assert_eq!(status, 400, "{v}");
-    assert!(v.to_string().contains("models[1]"), "{v}");
+    assert!(v.to_string().contains("fallback entry"), "{v}");
 
     // Anthropic + Responses + count_tokens follow the same
     // suffix; the count head is the floor-sorted head.
@@ -16762,6 +16762,151 @@ async fn client_model_list_opt_in_and_surfaces_e2e() {
     .await;
     assert_eq!(status, 200, "{v}");
     assert!(v["input_tokens"].as_u64().is_some(), "{v}");
+}
+
+#[tokio::test]
+async fn anthropic_fallbacks_spelling_e2e() {
+    // Wave 67 batch B: the OpenRouter Messages `fallbacks`
+    // spelling is exactly the `models[]` list
+    // [model, ...fallbacks] on the Anthropic surfaces —
+    // same operator opt-in (off by default: loud 400 naming
+    // the switch, nobody contacted), same fallthrough.
+    // Before, the field rode the preserved-fields carrier:
+    // Anthropic-format candidates only, forwarded verbatim
+    // to upstreams that define no such field. Malformed
+    // entries, more than three, and combining with
+    // `models` are loud 400s in the Anthropic envelope.
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"down"}}"#,
+    )
+    .await;
+    let good_body = OK_BODY.replace("hello", "from-good");
+    let good = MockUpstream::json(200, "OK", &good_body).await;
+    let c = client();
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+
+    // --- opt-in off (default) ---
+    let (base, _state) = spawn_server(&cfg).await;
+    let post = |path: &str, body: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}{path}");
+        async move {
+            let resp = c.post(url).json(&body).send().await.unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            (status, v)
+        }
+    };
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (status, v) = post(
+            path,
+            serde_json::json!({"model": "bad/m",
+                "fallbacks": [{"model": "good/m"}], "max_tokens": 64,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        )
+        .await;
+        assert_eq!(status, 400, "{path}: {v}");
+        assert!(
+            v.to_string().contains("allow_client_model_lists"),
+            "{path}: {v}"
+        );
+        assert_eq!(v["type"], "error", "{path}: Anthropic envelope: {v}");
+    }
+    assert_eq!(bad.request_count(), 0, "disabled list contacts nobody");
+    assert_eq!(good.request_count(), 0);
+
+    // Malformed / contradictory spellings are loud even
+    // while disabled (shape first, never a silent drop).
+    for body in [
+        serde_json::json!({"model": "bad/m", "fallbacks": ["good/m"],
+            "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": "bad/m",
+            "fallbacks": [{"model": "good/m", "provider": {}}],
+            "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": "bad/m", "models": ["bad/m", "good/m"],
+            "fallbacks": [{"model": "good/m"}],
+            "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"model": "bad/m",
+            "fallbacks": [{"model": "good/m"}, {"model": "good/m"},
+                          {"model": "good/m"}, {"model": "good/m"}],
+            "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+        serde_json::json!({"fallbacks": [{"model": "good/m"}],
+            "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+    ] {
+        let (status, v) = post("/v1/messages", body).await;
+        assert_eq!(status, 400, "{v}");
+        assert_eq!(v["type"], "error", "Anthropic envelope: {v}");
+    }
+    assert_eq!(bad.request_count(), 0);
+    assert_eq!(good.request_count(), 0);
+
+    // Unset spellings ask for nothing and route the single
+    // model even while the opt-in is off.
+    let (status, v) = post(
+        "/v1/messages",
+        serde_json::json!({"model": "good/m", "fallbacks": [],
+            "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v.to_string().contains("from-good"), "{v}");
+
+    // --- opt-in on ---
+    cfg.strategy.allow_client_model_lists = true;
+    cfg.router.strategy.allow_client_model_lists = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let post = |path: &str, body: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}{path}");
+        async move {
+            let resp = c.post(url).json(&body).send().await.unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+            (status, v)
+        }
+    };
+    // Falls through bad -> good (both OpenAI-dialect: the
+    // list no longer restricts to Anthropic candidates).
+    let (status, v) = post(
+        "/v1/messages",
+        serde_json::json!({"model": "bad/m",
+            "fallbacks": [{"model": "good/m"}], "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v.to_string().contains("from-good"), "{v}");
+    assert_eq!(v["model"], "bad/m", "echo is the primary: {v}");
+
+    // count_tokens selects the head of the same chain.
+    let (status, v) = post(
+        "/v1/messages/count_tokens",
+        serde_json::json!({"model": "bad/m",
+            "fallbacks": [{"model": "good/m"}],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["input_tokens"].as_u64().is_some(), "{v}");
+
+    // Unknown fallback entry: loud 400 naming it.
+    let good_before = good.request_count();
+    let (status, v) = post(
+        "/v1/messages",
+        serde_json::json!({"model": "good/m",
+            "fallbacks": [{"model": "nope"}], "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("nope"), "{v}");
+    assert_eq!(
+        good.request_count(),
+        good_before,
+        "unknown entry: no contact"
+    );
 }
 
 #[tokio::test]

@@ -355,7 +355,7 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
     }
     // Unenumerated Anthropic top-level fields preserved by an
     // Anthropic client restore verbatim (`cache_control`,
-    // `inference_geo`, `speed`, `diagnostics`, `fallbacks`, …).
+    // `inference_geo`, `speed`, `diagnostics`, …).
     // They never overwrite a field this converter produced, and
     // router-internal `_vibe_*` keys inside the bag are skipped.
     if let Some(fields) = openai

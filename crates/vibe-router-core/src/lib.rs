@@ -48,7 +48,9 @@ pub use model::{
     MonthlyEstimate, MonthlyEstimateBasis, PriceMicros, QualitySignal, QualityTier, StatedLatency,
     StatedLimits, EFFORT_LADDER, MAX_PRICE_MICROS, MONTHLY_ESTIMATE_DAYS,
 };
-pub use model_list::{ModelList, MAX_MODEL_LIST_ENTRIES, MAX_MODEL_LIST_ENTRY_BYTES};
+pub use model_list::{
+    ModelList, MAX_FALLBACK_ENTRIES, MAX_MODEL_LIST_ENTRIES, MAX_MODEL_LIST_ENTRY_BYTES,
+};
 pub use payload::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
     ollama_body_usable, openai_body_usable, openai_choice_usable,
