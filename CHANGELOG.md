@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 65 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced; optional
+  wave-65 daily-usage-chart demo beat added. Numbers
+  (wave 65, batches A-B): binary 13,601,752 bytes
+  (13.60 MB / 12.97 MiB), 1972 tests (1971 pass / 1
+  sandbox UDP fail), 65 waves, sampler 2446 live
+  samples assignment 200, RSS mean 13.96 MiB, median
+  13.54 MiB, demo 12 beats exit 0 in 1.7 s, live catalog
+  52 entries (17 stated tier, 39 latency), recorded live
+  totals 10 succeeded of 170 requests (daily series sums
+  agree: 170/10/160), TTFT/throughput still null/0
+  samples live (no qualifying streamed sample yet).
+
 - **Daily usage time-series API + dashboard chart** (wave
   65 batch B). `GET /api/usage/daily?days=N` behind the
   `/api/*` admin guard returns one zero-filled entry per
