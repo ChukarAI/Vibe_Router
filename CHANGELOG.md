@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 57 numbers sync** (batch D). README/ARCHITECTURE
+  numbers sync to wave 57; introduction brief/demo numbers
+  updated to match. Numbers (wave 57, batches A–D): binary
+  13,282,872 bytes (13.28 MB / 12.67 MiB), 1898 tests
+  (1897 pass / 1 sandbox UDP fail), 57 waves, sampler 2031
+  assignment-200 one-minute samples (mean RSS 13.89 MiB,
+  median 13.48 MiB, range 7.6–20.6 MiB,
+  2026-12-18T15:05Z–2026-12-20T03:13Z; 2 redeploy-moment
+  000 rows, 17 pid-0 rows), live models 55 entries (17
+  with stated tier, 38 with a latency figure,
+  feed-dependent), assignment 200.
+
 - **Wave 57 cache caller partition** (batch C). New opt-in
   `[cache] partition_by_client_key = true` (default `false`,
   hot-reloadable) partitions prompt/stream cache entries per
