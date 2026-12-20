@@ -15290,6 +15290,28 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
     assert_eq!(status, 400, "{v}");
     assert!(v.to_string().contains("throughput"), "{v}");
 
+    // preferred_max_latency (wave 61): soft stated-p50
+    // ceiling; neither candidate states latency here, so
+    // both are unknown-tier and chain order stands — nobody
+    // excluded, no fabricated fast/slow claim.
+    let (status, v) = ask(serde_json::json!({"preferred_max_latency": 0.5})).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    // Stated p90 cutoff / throughput threshold: loud 400s
+    // naming the missing stated data.
+    let (status, v) = ask(serde_json::json!({"preferred_max_latency": {"p90": 3}})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("preferred_max_latency"), "{v}");
+    let (status, v) = ask(serde_json::json!({"preferred_min_throughput": 100})).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("preferred_min_throughput"), "{v}");
+    // Unset spellings pass.
+    let (status, v) = ask(serde_json::json!({
+        "preferred_max_latency": null, "preferred_min_throughput": {}
+    }))
+    .await;
+    assert_eq!(status, 200, "{v}");
+
     // Unsupported provider key: loud 400, never silently dropped.
     let (status, v) = ask(serde_json::json!({"quantizations": ["fp8"]})).await;
     assert_eq!(status, 400, "{v}");

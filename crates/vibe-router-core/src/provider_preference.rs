@@ -1,10 +1,13 @@
 //! Per-request provider preference (wave 45 batch B; `sort` and
 //! `require_parameters` wave 47 batch B; `data_collection`,
-//! `zdr`, and `quantizations` wave 49 batch B).
+//! `zdr`, and `quantizations` wave 49 batch B;
+//! `preferred_max_latency` / `preferred_min_throughput`
+//! wave 61 batch B).
 //!
 //! OpenRouter-compatible `provider: {order, only, ignore,
 //! allow_fallbacks, sort, require_parameters, data_collection,
-//! zdr, quantizations}`: clients already
+//! zdr, quantizations, preferred_max_latency,
+//! preferred_min_throughput}`: clients already
 //! send this object, and a gateway that silently ignores it
 //! routes where the client explicitly said not to. The
 //! preference can only narrow or reorder the candidate chain
@@ -47,6 +50,27 @@
 //!   loosen the floor or the header. `deny` alone imposes
 //!   no retention cap (that is what `zdr` states), and
 //!   `zdr: true` alone imposes no training rule.
+//! - `preferred_max_latency`: a soft preference, never an
+//!   exclusion or a timeout. A number is a p50 ceiling in
+//!   seconds (the OpenRouter spelling); the object form
+//!   accepts `p50` only — no stated p75/p90/p99 latency
+//!   exists to judge those cutoffs by, so stating one is a
+//!   loud error rather than a silently ignored threshold.
+//!   Judged by catalog-stated `latency_p50` only (the
+//!   `sort: "latency"` figure), at millisecond precision:
+//!   candidates stated at or under the ceiling are tried
+//!   first, then candidates with no stated latency (unknown
+//!   is neither meeting nor missing), then candidates
+//!   stated over it — stable within each tier, applied
+//!   inside the same (demotion-tier, order-rank, list-rank)
+//!   segments as `sort`, so it never defeats an explicit
+//!   `order`, a demotion, or the client's `models[]`
+//!   ranking. Everyone remains reachable as fallback.
+//! - `preferred_min_throughput`: any stated threshold is a
+//!   loud error, like `sort: "throughput"` — no stated
+//!   throughput figure exists, and deprioritising by a
+//!   fabricated one would be worse than a visible refusal.
+//!   `null` and `{}` spell unset.
 //! - `quantizations`: a non-empty list is a loud error, like
 //!   `sort: "throughput"` — no stated quantization data
 //!   exists in the registry/catalog/config vocabulary to
@@ -149,6 +173,9 @@ pub struct ProviderPreference {
     pub require_parameters: Option<bool>,
     pub data_collection: Option<ProviderDataCollection>,
     pub zdr: Option<bool>,
+    /// `provider.preferred_max_latency` p50 ceiling in
+    /// milliseconds (wave 61 batch B), parsed from seconds.
+    pub preferred_max_latency_p50_ms: Option<u64>,
 }
 
 impl ProviderPreference {
@@ -161,6 +188,7 @@ impl ProviderPreference {
             && self.require_parameters.is_none()
             && self.data_collection.is_none()
             && self.zdr.is_none()
+            && self.preferred_max_latency_p50_ms.is_none()
     }
 
     /// The data-policy tightening this preference states
@@ -246,11 +274,16 @@ impl ProviderPreference {
                     }
                 }
                 "quantizations" => parse_quantizations(value)?,
+                "preferred_max_latency" => {
+                    pref.preferred_max_latency_p50_ms = parse_preferred_max_latency(value)?;
+                }
+                "preferred_min_throughput" => parse_preferred_min_throughput(value)?,
                 other => {
                     return Err(format!(
                         "`provider.{other}` is not supported (supported: order, only, \
                          ignore, allow_fallbacks, sort, require_parameters, \
-                         data_collection, zdr, quantizations, max_price)"
+                         data_collection, zdr, quantizations, \
+                         preferred_max_latency, preferred_min_throughput, max_price)"
                     ));
                 }
             }
@@ -297,6 +330,13 @@ impl ProviderPreference {
             "require_parameters": self.require_parameters,
             "data_collection": self.data_collection.map(ProviderDataCollection::as_str),
             "zdr": self.zdr,
+            // Seconds at millisecond precision; the parse
+            // rounds to the nearest millisecond, so the
+            // canonical form round-trips exactly and the
+            // number/object spellings share one identity.
+            "preferred_max_latency": self
+                .preferred_max_latency_p50_ms
+                .map(|ms| serde_json::json!({ "p50": ms as f64 / 1000.0 })),
         })
         .to_string()
     }
@@ -443,6 +483,141 @@ pub fn sort_candidates(sort: ProviderSort, candidates: Vec<Candidate>) -> Vec<Ca
                 .collect()
         }
     }
+}
+
+/// Stable three-tier partition for
+/// `provider.preferred_max_latency` (wave 61 batch B),
+/// judged by stated p50 only: stated at/under the ceiling
+/// first, unknown next (unknown neither meets nor misses),
+/// stated over last. Nobody is excluded — a soft
+/// preference, not a timeout. The driver calls this per
+/// (demotion-tier, order-rank, list-rank) segment after any
+/// `sort`/measured-latency ordering, so that ordering is
+/// preserved inside each tier and explicit `order`,
+/// demotions, and `models[]` rank are never defeated.
+pub fn apply_preferred_max_latency(
+    ceiling_p50_ms: u64,
+    candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
+    let tier = |cand: &Candidate| match cand.stated_latency_p50_ms {
+        Some(p50) if p50 <= ceiling_p50_ms => 0u8,
+        None => 1,
+        Some(_) => 2,
+    };
+    let mut candidates = candidates;
+    candidates.sort_by_key(tier);
+    candidates
+}
+
+/// One stated performance threshold in seconds/tokens-per-
+/// second: a finite, non-negative number within a sane
+/// bound. Returns the value; callers convert.
+fn parse_threshold(field: &str, value: &Value) -> Result<f64, String> {
+    let raw = value
+        .as_f64()
+        .ok_or_else(|| format!("`{field}` must be a number"))?;
+    if !raw.is_finite() || raw < 0.0 || raw > 1_000_000.0 {
+        return Err(format!(
+            "`{field}` must be a finite number between 0 and 1000000"
+        ));
+    }
+    Ok(raw)
+}
+
+/// `provider.preferred_max_latency` (wave 61 batch B):
+/// `null` / `{}` / `{"p50": null}` spell unset; a number is
+/// the p50 ceiling in seconds; the object form judges
+/// `p50` only. A stated p75/p90/p99 cutoff is a loud
+/// refusal — no stated percentile beyond p50 exists to
+/// judge it by (the `quantizations` precedent), and
+/// silently ignoring it would serve under a preference the
+/// client stated and the router never applied. Converted
+/// to milliseconds at millisecond precision (nearest ms).
+fn parse_preferred_max_latency(value: &Value) -> Result<Option<u64>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if value.is_number() {
+        let seconds = parse_threshold("provider.preferred_max_latency", value)?;
+        return Ok(Some((seconds * 1000.0).round() as u64));
+    }
+    let Some(obj) = value.as_object() else {
+        return Err(
+            "`provider.preferred_max_latency` must be a number of seconds or an \
+             object {\"p50\": seconds}"
+                .to_string(),
+        );
+    };
+    let mut ceiling = None;
+    for (key, entry) in obj {
+        match key.as_str() {
+            "p50" if entry.is_null() => {}
+            "p50" => {
+                let seconds = parse_threshold("provider.preferred_max_latency.p50", entry)?;
+                ceiling = Some((seconds * 1000.0).round() as u64);
+            }
+            "p75" | "p90" | "p99" => {
+                return Err(format!(
+                    "`provider.preferred_max_latency.{key}` is not supported: only \
+                     stated p50 latency exists to judge a ceiling by, and the \
+                     router does not fabricate percentiles; use a number or \
+                     {{\"p50\": seconds}}"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "`provider.preferred_max_latency.{other}` is not supported \
+                     (supported: p50)"
+                ));
+            }
+        }
+    }
+    Ok(ceiling)
+}
+
+/// `provider.preferred_min_throughput` (wave 61 batch B):
+/// `null` / `{}` spell unset; malformed shapes are loud; a
+/// stated threshold (number, or any percentile entry) is a
+/// loud refusal — no stated throughput data exists to
+/// deprioritise by (the `sort: "throughput"` precedent).
+fn parse_preferred_min_throughput(value: &Value) -> Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    if value.is_number() {
+        parse_threshold("provider.preferred_min_throughput", value)?;
+    } else if let Some(obj) = value.as_object() {
+        for (key, entry) in obj {
+            match key.as_str() {
+                "p50" | "p75" | "p90" | "p99" if entry.is_null() => {}
+                "p50" | "p75" | "p90" | "p99" => {
+                    parse_threshold(&format!("provider.preferred_min_throughput.{key}"), entry)?;
+                }
+                other => {
+                    return Err(format!(
+                        "`provider.preferred_min_throughput.{other}` is not \
+                         supported (supported: p50, p75, p90, p99)"
+                    ));
+                }
+            }
+        }
+        if obj.values().all(Value::is_null) {
+            return Ok(());
+        }
+    } else {
+        return Err(
+            "`provider.preferred_min_throughput` must be a number of tokens per \
+             second or an object of percentile thresholds"
+                .to_string(),
+        );
+    }
+    Err(
+        "`provider.preferred_min_throughput` is not supported: no stated \
+         throughput data exists to deprioritise by, and the router does not \
+         fabricate one; drop it (null/{} spell unset) or use \
+         `preferred_max_latency` / `sort: \"latency\"`"
+            .to_string(),
+    )
 }
 
 fn parse_sort(value: &Value) -> Result<ProviderSort, String> {
@@ -899,5 +1074,114 @@ mod tests {
         assert!(kept.is_empty() && skipped.is_empty());
         let p = pref(json!({"provider": {"only": ["a"]}}));
         assert!(p.apply(Vec::<String>::new(), slug).is_err());
+    }
+
+    #[test]
+    fn parse_preferred_max_latency_and_reject_unjudgeable() {
+        // Number = p50 ceiling in seconds; object p50 same.
+        let p = pref(json!({"provider": {"preferred_max_latency": 1.5}}));
+        assert_eq!(p.preferred_max_latency_p50_ms, Some(1500));
+        let q = pref(json!({"provider": {"preferred_max_latency": {"p50": 0.25}}}));
+        assert_eq!(q.preferred_max_latency_p50_ms, Some(250));
+        // Zero is a stated ceiling (only a stated 0ms meets).
+        let z = pref(json!({"provider": {"preferred_max_latency": 0}}));
+        assert_eq!(z.preferred_max_latency_p50_ms, Some(0));
+        // Null / {} / p50:null spell unset, both fields.
+        for body in [
+            json!({"provider": {"preferred_max_latency": null}}),
+            json!({"provider": {"preferred_max_latency": {}}}),
+            json!({"provider": {"preferred_max_latency": {"p50": null}}}),
+            json!({"provider": {"preferred_min_throughput": null}}),
+            json!({"provider": {"preferred_min_throughput": {}}}),
+            json!({"provider": {"preferred_min_throughput": {"p90": null}}}),
+        ] {
+            assert!(
+                ProviderPreference::parse_body_field(&body)
+                    .unwrap()
+                    .is_none(),
+                "{body} spells unset"
+            );
+        }
+        for bad in [
+            json!({"provider": {"preferred_max_latency": -1}}),
+            json!({"provider": {"preferred_max_latency": "fast"}}),
+            json!({"provider": {"preferred_max_latency": true}}),
+            json!({"provider": {"preferred_max_latency": 1000001}}),
+            json!({"provider": {"preferred_max_latency": {"p50": -0.5}}}),
+            json!({"provider": {"preferred_max_latency": {"p50": "1"}}}),
+            json!({"provider": {"preferred_max_latency": {"p95": 1}}}),
+            json!({"provider": {"preferred_min_throughput": "fast"}}),
+            json!({"provider": {"preferred_min_throughput": {"p95": 10}}}),
+            json!({"provider": {"preferred_min_throughput": -5}}),
+        ] {
+            assert!(ProviderPreference::parse_body_field(&bad).is_err(), "{bad}");
+        }
+        // Stated p75/p90/p99 and any throughput threshold:
+        // loud refusals naming the missing stated data, never
+        // silently ignored (quantizations precedent).
+        for body in [
+            json!({"provider": {"preferred_max_latency": {"p90": 3}}}),
+            json!({"provider": {"preferred_max_latency": {"p50": 1, "p99": 2}}}),
+        ] {
+            let err = ProviderPreference::parse_body_field(&body).unwrap_err();
+            assert!(err.contains("only"), "{err}");
+            assert!(err.contains("p50"), "{err}");
+        }
+        for body in [
+            json!({"provider": {"preferred_min_throughput": 100}}),
+            json!({"provider": {"preferred_min_throughput": {"p50": 100, "p90": 50}}}),
+        ] {
+            let err = ProviderPreference::parse_body_field(&body).unwrap_err();
+            assert!(err.contains("no stated"), "{err}");
+            assert!(err.contains("throughput"), "{err}");
+        }
+        // Canonical marker: number/object spellings share one
+        // identity, different ceilings never do, round-trip
+        // exact at millisecond precision (incl. values whose
+        // seconds form is not binary-exact).
+        let number = pref(json!({"provider": {"preferred_max_latency": 2.007}}));
+        let object = pref(json!({"provider": {"preferred_max_latency": {"p50": 2.007}}}));
+        assert_eq!(number.preferred_max_latency_p50_ms, Some(2007));
+        assert_eq!(number.canonical(), object.canonical());
+        assert_eq!(
+            ProviderPreference::parse_canonical(&number.canonical()),
+            Some(number.clone())
+        );
+        let other = pref(json!({"provider": {"preferred_max_latency": 2.008}}));
+        assert_ne!(number.canonical(), other.canonical());
+    }
+
+    #[test]
+    fn preferred_max_latency_tiers_meets_unknown_misses() {
+        let cands = vec![
+            Candidate::direct("miss/m").with_stated_latency_p50_ms(Some(900)),
+            Candidate::direct("unknown/m"),
+            Candidate::direct("meet/m").with_stated_latency_p50_ms(Some(500)),
+            Candidate::direct("edge/m").with_stated_latency_p50_ms(Some(501)),
+            Candidate::direct("meet2/m").with_stated_latency_p50_ms(Some(100)),
+            Candidate::direct("unknown2/m"),
+        ];
+        // Ceiling inclusive; unknown between meets and misses
+        // (neither claimed); stable within tiers; nobody
+        // excluded.
+        let ordered = apply_preferred_max_latency(500, cands);
+        assert_eq!(
+            models(&ordered),
+            [
+                "meet/m",
+                "meet2/m",
+                "unknown/m",
+                "unknown2/m",
+                "miss/m",
+                "edge/m"
+            ]
+        );
+        // All-unknown and empty chains keep their order.
+        let cands = vec![Candidate::direct("a/m"), Candidate::direct("b/m")];
+        assert_eq!(
+            models(&apply_preferred_max_latency(1, cands)),
+            ["a/m", "b/m"]
+        );
+        assert!(apply_preferred_max_latency(1, Vec::new()).is_empty());
     }
 }

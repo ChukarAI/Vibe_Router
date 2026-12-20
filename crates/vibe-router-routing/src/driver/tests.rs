@@ -6737,6 +6737,138 @@ async fn sort_latency_stated_only_and_beats_measured_ordering() {
 }
 
 #[tokio::test]
+async fn preferred_max_latency_tiers_and_never_excludes() {
+    // Wave 61 batch B: chain miss -> unknown -> meet ->
+    // meet2 under a 0.5s ceiling tries meet, meet2, unknown,
+    // miss (failovers prove the full order); the stated-miss
+    // head still serves last — a soft preference excludes
+    // nobody. Explicit `order` stays a segment boundary:
+    // ordered miss b serves before unlisted meet a.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "miss/a".to_string(),
+            "unknown/b".to_string(),
+            "meet/c".to_string(),
+            "meet2/d".to_string(),
+        ],
+    );
+    let mut latencies = HashMap::new();
+    latencies.insert("miss/a".to_string(), 900u64);
+    latencies.insert("meet/c".to_string(), 100u64);
+    latencies.insert("meet2/d".to_string(), 400u64);
+    let registry = Arc::new(MapRegistry::new(chains).with_latencies(latencies));
+    let mut scripts = HashMap::new();
+    for m in ["c", "d", "b"] {
+        scripts.insert(m.to_string(), vec![Script::Json(503, err_body("down"))]);
+    }
+    scripts.insert("a".to_string(), vec![Script::Json(200, ok_body("a"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"preferred_max_latency": 0.5}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "miss/a", "miss still serves");
+    assert_eq!(routed.fell_back_past, 3);
+    let tried: Vec<String> = upstream
+        .seen_bodies
+        .lock()
+        .iter()
+        .filter_map(|b| b["model"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(tried, ["c", "d", "b", "a"], "meets, unknown, miss");
+
+    // Order boundary: b stated-miss but explicitly ordered
+    // first; the ceiling tiers only the unlisted segment.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut latencies = HashMap::new();
+    latencies.insert("a/x".to_string(), 100u64);
+    latencies.insert("b/y".to_string(), 900u64);
+    let registry = Arc::new(MapRegistry::new(chains).with_latencies(latencies));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"]))),
+        quick_policy(),
+    );
+    let mut body = chain_body();
+    body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(
+        serde_json::json!({"order": ["b"], "preferred_max_latency": 0.5}),
+    ));
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.candidate.model, "b/y", "order beats ceiling");
+}
+
+#[tokio::test]
+async fn preferred_max_latency_binds_count_tokens_head() {
+    // The count head is the candidate a generating request
+    // would try first: stated-miss Anthropic head yields to
+    // the stated-meet candidate under the ceiling.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut latencies = HashMap::new();
+    latencies.insert("a/x".to_string(), 900u64);
+    latencies.insert("b/y".to_string(), 100u64);
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    formats.insert("b/y".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_latencies(latencies)
+            .with_formats(formats),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["x", "y"])));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let pref = vibe_router_core::ProviderPreference::parse_body_field(
+        &serde_json::json!({"provider": {"preferred_max_latency": {"p50": 0.5}}}),
+    )
+    .unwrap();
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "chain",
+                "messages": [{"role": "user", "content": "hello"}],
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            pref,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        crate::CountTokensOutcome::Counted { candidate, .. } => {
+            assert_eq!(candidate, "b/y", "ceiling binds count head");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn sort_applies_within_order_rank_segment_only() {
     // Explicit order [b] is a segment boundary sort must not
     // defeat: dear b serves before cheap unlisted a/c, and

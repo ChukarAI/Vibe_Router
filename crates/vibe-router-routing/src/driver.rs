@@ -1286,6 +1286,9 @@ where
         // comes from a chain/list, so the generating walk's
         // `is_chain` condition is implied by `len() > 1`.
         let pref_sort = provider_pref.as_ref().and_then(|pref| pref.sort);
+        let pref_latency = provider_pref
+            .as_ref()
+            .and_then(|pref| pref.preferred_max_latency_p50_ms);
         // Round-robin combos are latency-exempt in the walk,
         // so they are here too — the count head must be the
         // candidate the walk would try first.
@@ -1294,7 +1297,9 @@ where
                 .iter()
                 .any(|c| matches!(c.combo.as_deref(), Some("auto/cheap" | "auto/tiered")));
         if eligible.len() > 1
-            && (pref_sort.is_some() || (self.policy.combo_latency_ordering && !latency_exempt))
+            && (pref_sort.is_some()
+                || pref_latency.is_some()
+                || (self.policy.combo_latency_ordering && !latency_exempt))
         {
             // Order within (demotion-tier, explicit
             // order-rank, models[] entry-rank) segments, as
@@ -1328,9 +1333,24 @@ where
                 )
             };
             let stats = |model: &str| self.registry.measured_stats(model);
-            let order_segment = |segment: Vec<Candidate>| match pref_sort {
-                Some(sort) => vibe_router_core::sort_candidates(sort, segment),
-                None => order_by_measured_latency(segment, stats),
+            let order_segment = |segment: Vec<Candidate>| {
+                // As in the generating walk: sort replaces
+                // measured ordering; a stated latency ceiling
+                // then tiers the segment (meets / unknown /
+                // misses) without excluding anyone.
+                let segment = match pref_sort {
+                    Some(sort) => vibe_router_core::sort_candidates(sort, segment),
+                    None if self.policy.combo_latency_ordering && !latency_exempt => {
+                        order_by_measured_latency(segment, stats)
+                    }
+                    None => segment,
+                };
+                match pref_latency {
+                    Some(ceiling) => {
+                        vibe_router_core::apply_preferred_max_latency(ceiling, segment)
+                    }
+                    None => segment,
+                }
             };
             let mut ordered: Vec<Candidate> = Vec::with_capacity(eligible.len());
             let mut segment: Vec<Candidate> = Vec::new();
@@ -1992,6 +2012,7 @@ where
         // (wave 46 audit — they silently defeated it).
         let mut pref_order: Vec<String> = Vec::new();
         let mut pref_sort: Option<vibe_router_core::ProviderSort> = None;
+        let mut pref_latency: Option<u64> = None;
         let mut require_parameters = false;
         if let Some(pref) = &provider_pref {
             match pref.apply(candidates, |cand| {
@@ -2016,6 +2037,7 @@ where
                     pre_skipped.extend(skipped.iter().map(|c| (c.index, c.model.clone())));
                     pref_order = pref.order.clone();
                     pref_sort = pref.sort;
+                    pref_latency = pref.preferred_max_latency_p50_ms;
                     require_parameters = pref.require_parameters == Some(true);
                     candidates = kept;
                 }
@@ -2390,51 +2412,54 @@ where
         // does), and to `auto/cheap`/`auto/tiered`: an
         // explicit client instruction beats the ladder
         // heuristic, exactly as `order` does.
-        if let Some(sort) = pref_sort {
-            if candidates.len() > 1 {
-                let mut ordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
-                let mut segment: Vec<Candidate> = Vec::new();
-                let mut segment_key: Option<(u8, usize, usize)> = None;
-                for cand in candidates {
-                    let key = (tier_rank(&cand), order_rank(&cand), list_rank(&cand));
-                    if segment_key.is_some_and(|k| k != key) {
-                        ordered.extend(vibe_router_core::sort_candidates(
-                            sort,
-                            std::mem::take(&mut segment),
-                        ));
-                    }
-                    segment_key = Some(key);
-                    segment.push(cand);
-                }
-                ordered.extend(vibe_router_core::sort_candidates(sort, segment));
-                candidates = ordered;
-            }
-        } else if self.policy.combo_latency_ordering
+        // `provider.preferred_max_latency` (wave 61 batch B)
+        // shares this stage: a soft stated-p50 ceiling tiers
+        // each segment meets / unknown / misses after any
+        // sort or measured-latency ordering (that ordering
+        // survives inside a tier), never excluding anyone.
+        // Like `sort` it is an explicit client instruction,
+        // so it applies on the latency-exempt ladders and
+        // round-robin combos too — but only the tiering:
+        // measured ordering stays exempt there.
+        let measured_ordering = pref_sort.is_none()
+            && self.policy.combo_latency_ordering
             && is_chain
-            && candidates.len() > 1
-            && !latency_exempt
+            && !latency_exempt;
+        if candidates.len() > 1
+            && (pref_sort.is_some() || pref_latency.is_some() || measured_ordering)
         {
             let stats = |model: &str| self.registry.measured_stats(model);
-            // Consecutive (tier, order-rank) segments: the
-            // chain is monotonic in both here (stable
-            // partitions over the preference-sorted list), and
-            // segment-local ordering can never move a
-            // candidate across an intervening one regardless.
+            // Consecutive (tier, order-rank, list-rank)
+            // segments: the chain is monotonic in all three
+            // here (stable partitions over the
+            // preference-sorted list), and segment-local
+            // ordering can never move a candidate across an
+            // intervening one regardless.
+            let order_segment = |segment: Vec<Candidate>| {
+                let segment = match pref_sort {
+                    Some(sort) => vibe_router_core::sort_candidates(sort, segment),
+                    None if measured_ordering => order_by_measured_latency(segment, stats),
+                    None => segment,
+                };
+                match pref_latency {
+                    Some(ceiling) => {
+                        vibe_router_core::apply_preferred_max_latency(ceiling, segment)
+                    }
+                    None => segment,
+                }
+            };
             let mut ordered: Vec<Candidate> = Vec::with_capacity(candidates.len());
             let mut segment: Vec<Candidate> = Vec::new();
             let mut segment_key: Option<(u8, usize, usize)> = None;
             for cand in candidates {
                 let key = (tier_rank(&cand), order_rank(&cand), list_rank(&cand));
                 if segment_key.is_some_and(|k| k != key) {
-                    ordered.extend(order_by_measured_latency(
-                        std::mem::take(&mut segment),
-                        stats,
-                    ));
+                    ordered.extend(order_segment(std::mem::take(&mut segment)));
                 }
                 segment_key = Some(key);
                 segment.push(cand);
             }
-            ordered.extend(order_by_measured_latency(segment, stats));
+            ordered.extend(order_segment(segment));
             candidates = ordered;
         }
 
@@ -2458,15 +2483,16 @@ where
         if let Some(plan) = &mut affinity {
             if let Some(pin) = &plan.prior {
                 if let Some(pos) = candidates.iter().position(|c| &c.model == pin) {
-                    // An explicit client `provider.sort` is a
-                    // segment boundary of the same kind as
-                    // `order`: affinity promotion (and spill)
-                    // must not move the pin ahead of a
-                    // candidate the sort ranked first. A pin
-                    // the sort left behind the head is merely
+                    // An explicit client `provider.sort` (or
+                    // stated `preferred_max_latency` ceiling)
+                    // is a segment boundary of the same kind
+                    // as `order`: affinity promotion (and
+                    // spill) must not move the pin ahead of a
+                    // candidate the sort/ceiling ranked first.
+                    // A pin left behind the head is merely
                     // blocked and kept, never overwritten by
-                    // whoever the sort put first.
-                    if pref_sort.is_some() {
+                    // whoever was put first.
+                    if pref_sort.is_some() || pref_latency.is_some() {
                         if pos > 0 {
                             plan.prior_blocked = true;
                         }

@@ -6,6 +6,25 @@ such change is called out below.
 
 ## Unreleased
 
+- **Soft latency preference** (wave 61 batch B).
+  `provider.preferred_max_latency` (OpenRouter spelling: a
+  number of seconds, or `{"p50": seconds}`) tiers each
+  routing segment by catalog-stated p50 latency —
+  stated at/under the ceiling first, unknown next
+  (unknown neither meets nor misses), stated over last —
+  stable within tiers, after any `sort`/measured-latency
+  ordering, never excluding anyone and never defeating
+  explicit `order`, demotion tiers, or `models[]` rank;
+  affinity promotion and the `count_tokens` head follow
+  it. A stated `p75`/`p90`/`p99` cutoff and any
+  `provider.preferred_min_throughput` threshold are loud
+  `400`s naming the missing stated data (no percentile
+  beyond p50 and no throughput figure exist to judge by;
+  `null`/`{}` spell unset), replacing the generic
+  unsupported-key error. Both keys ride the canonical
+  preference marker in the prompt-cache key and are
+  stripped before any upstream send.
+
 - **Wave 61 audit fixes** (batch A). The stream finish
   lock now follows the choice identity (explicit `index`,
   else chunk position) instead of the array position

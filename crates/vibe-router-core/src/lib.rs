@@ -63,8 +63,8 @@ pub use provider::{
 };
 pub use provider_event::{ProviderEvent, ProviderEventKind, ProviderEventSink};
 pub use provider_preference::{
-    sort_candidates, ProviderDataCollection, ProviderPreference, ProviderSort, ProviderSortBy,
-    ProviderSortPartition,
+    apply_preferred_max_latency, sort_candidates, ProviderDataCollection, ProviderPreference,
+    ProviderSort, ProviderSortBy, ProviderSortPartition,
 };
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{

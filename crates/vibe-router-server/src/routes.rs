@@ -1461,6 +1461,12 @@ fn strip_provider_max_price(body: &mut Value) {
             "data_collection",
             "zdr",
             "quantizations",
+            // Wave 61 batch B performance preferences, same
+            // discipline (`preferred_min_throughput` only
+            // reaches here as null/{}, the unset spellings; a
+            // stated threshold 400s at parse).
+            "preferred_max_latency",
+            "preferred_min_throughput",
         ] {
             provider.remove(key);
         }
