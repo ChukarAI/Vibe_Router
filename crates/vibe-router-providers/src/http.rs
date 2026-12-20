@@ -698,6 +698,36 @@ impl HttpUpstream {
             }
             WireFormat::OpenAi | WireFormat::Gemini | WireFormat::Ollama => {}
         }
+        // W3C trace-context propagation (wave 71 batch B):
+        // the client's validated trace rides every attempt
+        // and every wire format (OpenAI/Anthropic/Gemini/
+        // Ollama, multipart included) as ordinary headers,
+        // so proxy/relay hops carry them too. A
+        // provider-configured static `traceparent` /
+        // `tracestate` header wins over propagation (the
+        // anthropic-beta precedent): the operator pinned
+        // that hop's identity deliberately. Tracing is
+        // never on the failure path: a value the header
+        // layer rejects is dropped and the attempt
+        // proceeds untraced rather than failing inference.
+        for (name, value) in [
+            ("traceparent", &req.traceparent),
+            ("tracestate", &req.tracestate),
+        ] {
+            if let Some(value) = value {
+                let configured = t.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+                if !configured {
+                    // Pre-validate, then set: a rejected
+                    // value drops the header and the attempt
+                    // proceeds (set_header consumes the
+                    // builder, so rejection must be decided
+                    // before handing it over).
+                    if let Ok(parsed) = reqwest::header::HeaderValue::from_str(value) {
+                        builder = builder.header(name, parsed);
+                    }
+                }
+            }
+        }
         for (name, value) in &t.headers {
             if req.multipart.is_some() && name.eq_ignore_ascii_case("content-type") {
                 continue;

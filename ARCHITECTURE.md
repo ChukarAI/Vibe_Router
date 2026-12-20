@@ -690,6 +690,66 @@ duplicate parameters are loud `400`s), the appended
 `request_id` export column (CSV/JSONL), and the dashboard
 Recent log's id line with copy affordance (fa/en); both
 header spellings are in the CORS expose list.
+W3C trace-context propagation (wave 71 batch B,
+`crates/vibe-router-core/src/trace_context.rs`): the same
+ingress middleware, on the same twelve inference paths,
+strictly validates a single inbound `traceparent` (lowercase
+hex only, nonzero trace/parent ids, version `ff` forbidden,
+v00 exactly 55 chars, future versions tolerated with extra
+fields ignored and normalized to `00` outbound, sampled bit
+forwarded faithfully, reserved flag bits cleared). Any
+failure ignores the header entirely, never a `400`; a
+`baggage` header is stripped at ingress and never forwarded
+or stored (deliberate non-goal: it routinely carries
+user/session identifiers), and a `tracestate` forwards
+verbatim only as a single value of at most 1024
+visible-ASCII/tab characters, dropped alone when bad, never
+stored or echoed. A valid trace derives one gateway span id
+per client request (first 8 bytes of SHA-256 over a domain
+string and the minted request id, nonzero-checked) and is
+inserted as a request extension while the raw inbound headers
+are stripped; the middleware stamps `x-vibe-trace-id` and
+`traceparent: 00-<trace-id>-<gateway-span>-<01|00>` on every
+inference outcome, overwriting handler/upstream values, and
+removes both when no valid trace was presented (a trace id is
+never fabricated; CORS preflights and non-inference paths are
+untouched). Handlers thread the `TraceContext` explicitly
+through the routing driver (`route_operation_traced` /
+`count_tokens_traced`; the untraced wrappers pass `None`) into
+`UpstreamRequest.traceparent`/`tracestate` beside
+`anthropic_beta`, never into the body, prompt-cache key, or
+prompt log; `build_request` sets both headers on every
+attempt and wire format (OpenAI/Anthropic/Gemini/Ollama,
+multipart included), so key rotation, same-candidate retry,
+and failover all present the same gateway parent, proxy/relay
+hops carry them as ordinary headers, a provider-configured
+static header wins per header, and a header the transport
+rejects is dropped without failing the request. The trace id
+is booked beside `request_id` on success, cache-hit,
+routed-error, and 499 disconnect rows into the nullable
+`usage.trace_id` column (schema v9 additive migration plus a
+partial index; pre-v9 and untraced rows read `null`, storage
+refuses a malformed value at the boundary; `count_tokens`
+books no row) and surfaced as `trace_id` on
+`GET /api/usage/recent` rows, an exact-match `?trace_id=`
+filter there (malformed, duplicate, or combined with
+`request_id` are loud `400`s, well-formed unknown is empty),
+the appended `trace_id` export column, and the dashboard
+Recent log's trace line with copy affordance (fa/en);
+`traceparent`/`tracestate` join the CORS allow list and
+`x-vibe-trace-id`/`traceparent` the expose list.
+`[trace_context] enabled` defaults on (the client explicitly
+sent a standard propagation header), is hot-reloadable, and
+when off the three headers are stripped at ingress unread
+with nothing forwarded, echoed, or stored; `/api/status`
+reports `trace_context.{enabled,valid,invalid}` cumulative
+counters and no Prometheus metric ever carries a trace-id
+label. The trace id never influences auth, rate limiting,
+affinity, or routing. Honestly scoped: this propagates trace
+context and records the trace id; it does not create, store,
+or export spans, the gateway span id is a hop identity, and
+no span appears in any backend until OpenTelemetry export
+exists.
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 Usage aggregates carry the prompt-cache subsets under the same names
 everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`
@@ -989,6 +1049,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Structured logging (tracing) to stderr; usage in SQLite (no request-log file)
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
 - End-to-end request-id correlation (wave 60): server-minted `vr_…` id on every inference outcome (`x-vibe-request-id` + `x-request-id` alias, CORS-exposed), stored on the usage row (schema v7), exact-match `?request_id=` lookup, export column, dashboard copy affordance; inbound ids never adopted/forwarded, never in the cache key
+- W3C trace-context propagation (wave 71): a valid inbound `traceparent` propagates to every upstream attempt (one gateway span per client request, sampled flag faithful, `tracestate` verbatim when valid, `baggage` never forwarded/stored) and echoes as `x-vibe-trace-id` + `traceparent` on every inference outcome (CORS allow/expose updated), stored on the usage row (schema v9), exact-match `?trace_id=` lookup, export column, dashboard copy affordance, `/api/status` counters; invalid/absent/disabled is silent with no fabricated id, default on with `[trace_context] enabled = false` opt-out, no spans created/stored/exported
 - Operator-declared data-policy routing (default off; declarations not verified, never inferred; unknown ineligible under a requirement; empty eligible set is a loud 403)
 - Hard price ceiling (default off; operator floor and/or per-request `provider.max_price` / `x-vibe-max-price`, tighten-only; judged price includes any persisted operator rate — per side the higher of declared and persisted; over-ceiling and unknown-price candidates ineligible on every failover hop, known-free/subscription pass unless a nonzero persisted rate prices them; empty eligible set is a loud 403)
 - Context-window eligibility (stated-too-small candidates demoted, never dropped; unknown window never demoted; latency ordering and affinity stay inside the context tier) and context-overflow retry (a clearly-worded upstream 400/413 overflow fails over to larger stated windows, no cooldown; no larger/unknown window left → the upstream's own 400 terminally)

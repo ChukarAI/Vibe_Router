@@ -61,6 +61,15 @@ pub struct RouterConfig {
     /// JSON answers / tool arguments (`[response_healing]`).
     #[serde(default)]
     pub response_healing: ResponseHealingConfig,
+    /// W3C trace-context propagation (`[trace_context]`):
+    /// honor a client-sent `traceparent`/`tracestate` by
+    /// forwarding it upstream and recording the trace id.
+    /// On by default (the client explicitly sent a standard
+    /// propagation header); `enabled = false` strips the
+    /// headers at ingress and forwards/echoes/stores
+    /// nothing.
+    #[serde(default)]
+    pub trace_context: TraceContextConfig,
     /// Operator webhook alerts (`[alerts]`): opt-in, off by
     /// default (no `webhook_url` = no alerts, no worker).
     #[serde(default)]
@@ -90,6 +99,7 @@ impl Default for RouterConfig {
             rtk: RtkConfig::default(),
             guardrails: GuardrailsConfig::default(),
             response_healing: ResponseHealingConfig::default(),
+            trace_context: TraceContextConfig::default(),
             alerts: AlertsConfig::default(),
             replace_default_error_rules: false,
         }
@@ -253,6 +263,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("rtk", &self.rtk)
             .field("guardrails", &self.guardrails)
             .field("response_healing", &self.response_healing)
+            .field("trace_context", &self.trace_context)
             .field("alerts", &self.alerts)
             .field(
                 "replace_default_error_rules",
@@ -2453,6 +2464,42 @@ pub struct ResponseHealingConfig {
     /// Hot-reloadable like the other opt-in sections.
     #[serde(default)]
     pub enabled: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Trace context: W3C traceparent/tracestate propagation (wave 71 batch B)
+// ---------------------------------------------------------------------------
+
+/// `[trace_context]` — W3C trace-context propagation. On
+/// by default: a client that sends a valid `traceparent`
+/// explicitly asked for propagation, and honoring it (with
+/// an operator opt-out) is what LiteLLM/Portkey do. While
+/// on, a valid inbound header is forwarded to every
+/// upstream attempt (gateway span id as the parent,
+/// sampled flag faithful, `tracestate` verbatim when it
+/// validates), echoed on the response
+/// (`x-vibe-trace-id` + `traceparent`), and the trace id
+/// is stored on the usage row. While off, `traceparent` /
+/// `tracestate` / `baggage` are stripped at ingress and
+/// nothing is forwarded, echoed, or stored. `baggage` is
+/// never forwarded or stored either way (deliberate
+/// non-goal: it routinely carries user/session ids). This
+/// propagates context and records the trace id; it does
+/// not create, store, or export spans.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceContextConfig {
+    /// Honor client-sent trace context. Default `true`.
+    /// Hot-reloadable: toggling applies to the next
+    /// request.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for TraceContextConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -5119,6 +5166,18 @@ id = "gpt-x"
         assert!(cfg.response_healing.enabled);
         // Unknown keys are parse errors, never silent.
         assert!(RouterConfig::parse_str("[response_healing]\nstrict = true\n").is_err());
+    }
+
+    #[test]
+    fn trace_context_config_defaults_on_and_parse() {
+        let cfg = RouterConfig::parse_str("").unwrap();
+        assert!(cfg.trace_context.enabled, "on by default");
+        let cfg = RouterConfig::parse_str("[trace_context]\nenabled = false\n").unwrap();
+        assert!(!cfg.trace_context.enabled);
+        let cfg = RouterConfig::parse_str("[trace_context]\n").unwrap();
+        assert!(cfg.trace_context.enabled, "bare section keeps the default");
+        // Unknown keys are parse errors, never silent.
+        assert!(RouterConfig::parse_str("[trace_context]\nstrict = true\n").is_err());
     }
 
     #[test]

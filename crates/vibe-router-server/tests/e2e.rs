@@ -19312,8 +19312,8 @@ async fn request_id_lookup_filter_and_export_round_trip_e2e() {
         .unwrap();
     let header = text.lines().next().unwrap();
     assert!(
-        header.ends_with(",request_id,ttft_ms"),
-        "csv appends request_id then ttft_ms columns: {header}"
+        header.ends_with(",request_id,ttft_ms,trace_id"),
+        "csv appends request_id, ttft_ms, then trace_id columns: {header}"
     );
     for id in &ids {
         assert!(text.contains(id), "csv export carries {id}: {text}");
@@ -19905,4 +19905,811 @@ async fn response_healing_plugins_enforced_on_every_surface_e2e() {
         "{v}"
     );
     assert_eq!(mock.request_count(), 0, "rejection contacted no upstream");
+}
+
+// ------------------------------------------------- trace context (wave 71 batch B)
+// W3C traceparent/tracestate propagation: validated at
+// ingress, forwarded to every upstream attempt with one
+// gateway span, echoed on every inference outcome, trace
+// id stored on the usage row. Invalid/absent/disabled =
+// no headers, never fabricated, never a 400.
+
+const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const TRACE_PARENT_IN: &str = "00f067aa0ba902b7";
+
+fn traceparent_in(flags: &str) -> String {
+    format!("00-{TRACE_ID}-{TRACE_PARENT_IN}-{flags}")
+}
+
+/// Assert the echo pair and return the gateway span id.
+fn header_trace_span(resp: &reqwest::Response, flags: &str) -> String {
+    assert_eq!(
+        resp.headers()["x-vibe-trace-id"].to_str().unwrap(),
+        TRACE_ID,
+        "x-vibe-trace-id echoes the client trace"
+    );
+    let outbound = resp.headers()["traceparent"].to_str().unwrap().to_string();
+    let parts: Vec<&str> = outbound.split('-').collect();
+    assert_eq!(parts.len(), 4, "{outbound}");
+    assert_eq!(parts[0], "00", "version normalized: {outbound}");
+    assert_eq!(parts[1], TRACE_ID, "{outbound}");
+    assert_eq!(parts[3], flags, "sampled flag faithful: {outbound}");
+    let span = parts[2];
+    assert_eq!(span.len(), 16, "{outbound}");
+    assert!(
+        span.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "gateway span lowercase hex: {outbound}"
+    );
+    assert!(span.bytes().any(|b| b != b'0'), "gateway span nonzero");
+    assert_ne!(span, TRACE_PARENT_IN, "gateway span is this hop's own");
+    span.to_string()
+}
+
+fn assert_no_trace_headers(resp: &reqwest::Response) {
+    assert!(
+        resp.headers().get("x-vibe-trace-id").is_none(),
+        "no fabricated trace id"
+    );
+    assert!(
+        resp.headers().get("traceparent").is_none(),
+        "no fabricated traceparent"
+    );
+}
+
+#[tokio::test]
+async fn trace_context_success_forward_echo_store_and_baggage_stripped_e2e() {
+    // Upstream answers with its own traceparent: the echo
+    // must be this hop's, never a relayed upstream span.
+    let mut mock = MockUpstream::json_with_headers(
+        200,
+        OK_BODY,
+        vec![(
+            "traceparent".into(),
+            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01".into(),
+        )],
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .header("tracestate", "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE")
+        .header("baggage", "userId=alice,session=secret-session")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let span = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    // Forwarded value is exactly the echoed outbound value.
+    let sent = mock.request_text(0).await;
+    let lower = sent.to_ascii_lowercase();
+    assert!(
+        lower.contains(&format!("traceparent: 00-{TRACE_ID}-{span}-01")),
+        "forwarded == echoed: {sent}"
+    );
+    assert!(
+        lower.contains("tracestate: rojo=00f067aa0ba902b7,congo=t61rcwkgmze"),
+        "tracestate verbatim: {sent}"
+    );
+    assert!(
+        !lower.contains("baggage"),
+        "baggage never forwarded: {sent}"
+    );
+    assert!(!lower.contains("secret-session"), "{sent}");
+    let body = sent.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(!body.contains(TRACE_ID), "trace never in body: {body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+
+    // Unsampled stays unsampled; reserved bits clear.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("fe"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "00");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 2).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+
+    // Status counters: two valid, none invalid.
+    let status: serde_json::Value = client()
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["trace_context"]["enabled"], true, "{status}");
+    assert_eq!(status["trace_context"]["valid"], 2, "{status}");
+    assert_eq!(status["trace_context"]["invalid"], 0, "{status}");
+}
+
+#[tokio::test]
+async fn trace_context_cache_hit_echoes_and_stores_without_forwarding_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+
+    // Same body, different trace: HIT proves the trace is
+    // not in the cache key; echo + row carry the hit's own
+    // trace, and nothing is forwarded (no second send).
+    let other_trace = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header(
+            "traceparent",
+            format!("00-{other_trace}-{TRACE_PARENT_IN}-01"),
+        )
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    assert_eq!(resp.headers()["x-vibe-trace-id"], other_trace);
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 2).await;
+    assert!(rows[0].record.cached);
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(other_trace));
+    assert_eq!(mock.request_count(), 1, "cache hit forwards nothing");
+}
+
+#[tokio::test]
+async fn trace_context_invalid_absent_disabled_and_preflight_e2e() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.cors_allowed_origins = vec!["https://app.example.com".into()];
+    cfg.router.server.cors_allowed_origins = cfg.server.cors_allowed_origins.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Absent: no headers, row trace null.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_trace_headers(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // Invalid variants: ignored entirely, never a 400,
+    // nothing forwarded.
+    for bad in [
+        format!("ff-{TRACE_ID}-{TRACE_PARENT_IN}-01"),
+        format!("00-{}-{TRACE_PARENT_IN}-01", "0".repeat(32)),
+        format!("00-{}-{TRACE_PARENT_IN}-01", TRACE_ID.to_uppercase()),
+        "garbage".to_string(),
+    ] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("traceparent", &bad)
+            .header("tracestate", "rojo=abc")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "invalid trace never fails: {bad}");
+        assert_no_trace_headers(&resp);
+        let _ = resp.text().await.unwrap();
+    }
+    // Multiple traceparent values: invalid, ignored.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .header("traceparent", traceparent_in("01"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_trace_headers(&resp);
+    let _ = resp.text().await.unwrap();
+    // Bad tracestate drops alone; valid traceparent kept.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .header("tracestate", "x".repeat(2000))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+
+    let rows = wait_rows(&state, 7).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+    assert!(
+        rows[1..].iter().all(|r| r.record.trace_id.is_none()),
+        "invalid/absent rows store null"
+    );
+    // Nothing invalid reached the upstream: only the last
+    // (valid) send carries a traceparent, and no send
+    // carries the dropped oversized tracestate.
+    for i in 0..mock.request_count() {
+        let sent = mock.request_text(i).await.to_ascii_lowercase();
+        assert!(!sent.contains(&"x".repeat(100)), "send {i}: {sent}");
+        if i + 1 < mock.request_count() {
+            assert!(!sent.contains("traceparent"), "send {i}: {sent}");
+            assert!(!sent.contains("tracestate"), "send {i}: {sent}");
+        }
+    }
+
+    // Non-inference path: untouched, no echo.
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .header("traceparent", traceparent_in("01"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_trace_headers(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // CORS preflight: allowlisted (answered by CORS) and
+    // refused (falls through) both echo nothing; allow
+    // headers bless traceparent/tracestate, expose list
+    // carries the echo pair.
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://app.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .header("traceparent", traceparent_in("01"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_no_trace_headers(&resp);
+    let allow = resp.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(allow.contains("traceparent"), "{allow}");
+    assert!(allow.contains("tracestate"), "{allow}");
+    assert!(!allow.contains("baggage"), "{allow}");
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://evil.example")
+        .header("Access-Control-Request-Method", "POST")
+        .header("traceparent", traceparent_in("01"))
+        .send()
+        .await
+        .unwrap();
+    assert_no_trace_headers(&resp);
+    let _ = resp.text().await.unwrap();
+    // Actual cross-origin request: expose list readable.
+    let resp = c
+        .get(format!("{base}/v1/models"))
+        .header("Origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    let expose = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(expose.contains("x-vibe-trace-id"), "{expose}");
+    assert!(expose.contains("traceparent"), "{expose}");
+    let _ = resp.text().await.unwrap();
+
+    // Counters: 1 valid (bad-tracestate request), 5 invalid
+    // (4 malformed + 1 multiple). Absent/non-inference/
+    // preflight count neither.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["trace_context"]["valid"], 1, "{status}");
+    assert_eq!(status["trace_context"]["invalid"], 5, "{status}");
+
+    // Hot reload off: next request strips and echoes/stores
+    // nothing; counters do not move while disabled. Back
+    // on: propagation resumes on the next request.
+    let mut off = cfg.clone();
+    off.trace_context.enabled = false;
+    off.router.trace_context.enabled = false;
+    state.swap_config(&off).expect("reload off applies");
+    let before = mock.request_count();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .header("tracestate", "rojo=abc")
+        .header("baggage", "userId=alice")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_trace_headers(&resp);
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(before).await.to_ascii_lowercase();
+    assert!(
+        !sent.contains("traceparent"),
+        "disabled forwards nothing: {sent}"
+    );
+    assert!(!sent.contains("tracestate"), "{sent}");
+    assert!(!sent.contains("baggage"), "{sent}");
+    let rows = wait_rows(&state, 8).await;
+    assert_eq!(rows[0].record.trace_id, None, "disabled stores null");
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["trace_context"]["enabled"], false, "{status}");
+    assert_eq!(
+        status["trace_context"]["valid"], 1,
+        "counters frozen: {status}"
+    );
+    state.swap_config(&cfg).expect("reload on applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn trace_context_every_outcome_and_surface_e2e() {
+    let bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"overloaded"}}"#,
+    )
+    .await;
+    let mut cfg = combo_cfg(&bad.url(), &bad.url());
+    cfg.server.api_keys = vec!["sk-secret".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let tp = traceparent_in("01");
+
+    // 401 pre-routing rejection echoes.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", &tp)
+        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    // 400 shape rejection echoes.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-secret")
+        .header("traceparent", &tp)
+        .json(&serde_json::json!({"model": "", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    // Wrong method echoes.
+    let resp = c
+        .get(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-secret")
+        .header("traceparent", &tp)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    // Routed error echoes and stores.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth("sk-secret")
+        .header("traceparent", &tp)
+        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 503);
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+    // count_tokens echoes, books no row.
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", "sk-secret")
+        .header("traceparent", &tp)
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    state.sqlite.flush().await.unwrap();
+    assert_eq!(
+        state.store.recent(10).unwrap().len(),
+        1,
+        "count books no row"
+    );
+
+    // Stream + Anthropic + Responses + side + multipart on
+    // a healthy mock: echo and stored trace on each.
+    let mock = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", &tp)
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert!(rows[0].record.streamed);
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    for (path, payload) in [
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "good/m", "input": "hi"}),
+        ),
+    ] {
+        let resp = c
+            .post(format!("{base}{path}"))
+            .header("traceparent", &tp)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        let span = header_trace_span(&resp, "01");
+        let _ = resp.text().await.unwrap();
+        let sent = mock
+            .request_text(mock.request_count() - 1)
+            .await
+            .to_ascii_lowercase();
+        assert!(
+            sent.contains(&format!("traceparent: 00-{TRACE_ID}-{span}-01")),
+            "{path} forwards: {sent}"
+        );
+    }
+    let rows = wait_rows(&state, 2).await;
+    assert!(rows
+        .iter()
+        .all(|r| r.record.trace_id.as_deref() == Some(TRACE_ID)));
+
+    // Side JSON (embeddings) and multipart (transcriptions).
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .header("traceparent", &tp)
+        .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let span = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        sent.contains(&format!("traceparent: 00-{TRACE_ID}-{span}-01")),
+        "{sent}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"text":"hello","usage":{"type":"tokens","input_tokens":10,"output_tokens":2,"total_tokens":12}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let boundary = "----trace-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nFAKEWAV\r\n--{boundary}--\r\n"
+    );
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("traceparent", &tp)
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let span = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        sent.contains(&format!("traceparent: 00-{TRACE_ID}-{span}-01")),
+        "{sent}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+}
+
+#[tokio::test]
+async fn trace_context_failover_early_commit_and_disconnect_e2e() {
+    // Failover: bad 503s, good serves; both attempts carry
+    // the identical outbound traceparent (one gateway span).
+    let mut bad = MockUpstream::json(
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"overloaded"}}"#,
+    )
+    .await;
+    let mut good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let span = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    for mock in [&mut bad, &mut good] {
+        assert_eq!(mock.request_count(), 1);
+        let sent = mock.request_text(0).await.to_ascii_lowercase();
+        assert!(
+            sent.contains(&format!("traceparent: 00-{TRACE_ID}-{span}-01")),
+            "same parent on failover: {sent}"
+        );
+    }
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+
+    // Early-commit: echo on the committed 200 headers,
+    // trace on the terminal row.
+    let good = MockUpstream::sse_delayed(sse_chunks(), Duration::from_millis(600)).await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+
+    // Disconnect during committed silence: 499 row joins
+    // the trace.
+    let good = MockUpstream::blackhole().await;
+    let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let mut resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = header_trace_span(&resp, "01");
+    let _first = resp.chunk().await.unwrap().expect("keep-alive chunk");
+    drop(resp);
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 499);
+    assert_eq!(rows[0].record.trace_id.as_deref(), Some(TRACE_ID));
+}
+
+#[tokio::test]
+async fn trace_context_lookup_filter_and_export_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    // Two rows on TRACE_ID, one untraced, one other trace.
+    for header in [
+        Some(traceparent_in("01")),
+        Some(traceparent_in("01")),
+        None,
+        Some(format!(
+            "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{TRACE_PARENT_IN}-01"
+        )),
+    ] {
+        let mut req = c.post(format!("{base}/v1/chat/completions")).json(&payload);
+        if let Some(header) = header {
+            req = req.header("traceparent", header);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+    }
+    let _ = wait_rows(&state, 4).await;
+
+    // Recent rows carry trace_id (null untraced).
+    let v: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let traces: Vec<Option<&str>> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["trace_id"].as_str())
+        .collect();
+    assert_eq!(
+        traces.iter().filter(|t| **t == Some(TRACE_ID)).count(),
+        2,
+        "{v}"
+    );
+    assert_eq!(traces.iter().filter(|t| t.is_none()).count(), 1, "{v}");
+
+    // Exact-match filter returns ALL rows of the trace.
+    let v: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?trace_id={TRACE_ID}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = v.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{v}");
+    assert!(rows.iter().all(|r| r["trace_id"] == TRACE_ID), "{v}");
+
+    // Well-formed unknown: empty list.
+    let resp = c
+        .get(format!(
+            "{base}/api/usage/recent?trace_id=ffffffffffffffffffffffffffffffff"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 0, "{v}");
+
+    // Malformed / duplicate / both-filters: loud 400s.
+    for query in [
+        "trace_id=xyz".to_string(),
+        format!("trace_id={}", "0".repeat(32)),
+        format!("trace_id={}", TRACE_ID.to_uppercase()),
+        format!("trace_id={TRACE_ID}&trace_id={TRACE_ID}"),
+        format!("trace_id={TRACE_ID}&request_id=vr_0123456789abcdef0123456789abcdef"),
+    ] {
+        let resp = c
+            .get(format!("{base}/api/usage/recent?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{query}");
+        let _ = resp.text().await.unwrap();
+    }
+
+    // Export appends the trace_id column (JSONL + CSV).
+    let text = c
+        .get(format!("{base}/api/usage/export?format=jsonl"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        text.contains(&format!("\"trace_id\":\"{TRACE_ID}\"")),
+        "{text}"
+    );
+    assert!(text.contains("\"trace_id\":null"), "untraced null: {text}");
+    let text = c
+        .get(format!("{base}/api/usage/export?format=csv"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let header = text.lines().next().unwrap();
+    assert!(
+        header.ends_with(",request_id,ttft_ms,trace_id"),
+        "csv appends trace_id last: {header}"
+    );
+    assert!(text.contains(TRACE_ID), "{text}");
 }

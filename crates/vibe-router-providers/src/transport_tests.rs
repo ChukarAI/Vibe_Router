@@ -114,6 +114,8 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         data_policy_requirement: Default::default(),
         price_ceiling: Default::default(),
         anthropic_beta: None,
+        traceparent: None,
+        tracestate: None,
         require_anthropic_format: false,
         prewarm: false,
         contact: ContactSignal::new(),
@@ -4035,4 +4037,228 @@ fn count_tokens_url_derivation_is_stated_shape_only() {
     );
     assert_eq!(count_tokens_url("https://x.test/custom/generate"), None);
     assert_eq!(count_tokens_url("not a url"), None);
+}
+
+// ------------------------------------- wave 71 batch B: trace context
+
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-0123456789abcdef-01";
+const TRACESTATE: &str = "rojo=00f067aa0ba902b7,congo=t61rcWkgMzE";
+
+fn traced_req() -> UpstreamRequest {
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.traceparent = Some(TRACEPARENT.into());
+    r.tracestate = Some(TRACESTATE.into());
+    r
+}
+
+#[tokio::test]
+async fn trace_context_forwarded_on_every_wire_format() {
+    // OpenAI shape.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(traced_req())
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains(&format!("traceparent: {TRACEPARENT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+        "{text}"
+    );
+    // Never in the body.
+    let body = text.split("\r\n\r\n").nth(1).unwrap_or_default();
+    assert!(
+        !body.contains("traceparent"),
+        "body carries no trace: {body}"
+    );
+
+    // Anthropic shape.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+    )
+    .await;
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(traced_req())
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains(&format!("traceparent: {TRACEPARENT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+        "{text}"
+    );
+
+    // Gemini shape.
+    let mut mock = MockUpstream::json(200, "OK", GEMINI_OK).await;
+    let prefix = format!("{}/v1beta", mock_origin(&mock));
+    let resp = HttpUpstream::new(registry_for(gemini_provider(&prefix)))
+        .execute(traced_req())
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains(&format!("traceparent: {TRACEPARENT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+        "{text}"
+    );
+
+    // Ollama shape.
+    let mut mock = MockUpstream::json(200, "OK", OLLAMA_OK).await;
+    let url = format!("{}/api/chat", mock_origin(&mock));
+    let resp = HttpUpstream::new(registry_for(ollama_provider(&url)))
+        .execute(traced_req())
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains(&format!("traceparent: {TRACEPARENT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn trace_context_absent_sends_nothing_and_pin_wins() {
+    // Absent: no header is invented.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(!text.contains("traceparent"), "{text}");
+    assert!(!text.contains("tracestate"), "{text}");
+
+    // Provider-configured static headers win over
+    // propagation (anthropic-beta precedent), each
+    // independently: pin traceparent only, tracestate
+    // still propagates.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.headers = vec![(
+        "Traceparent".into(),
+        "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00".into(),
+    )];
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(traced_req())
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains("traceparent: 00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-00"),
+        "pinned value wins: {text}"
+    );
+    assert!(
+        !text.contains(TRACEPARENT),
+        "propagated value suppressed: {text}"
+    );
+    assert!(
+        text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn trace_context_same_parent_across_key_rotation() {
+    // First key 429s, rotation retries with the second:
+    // both sends carry the identical traceparent (one
+    // gateway span per client request).
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"rate limit"}}"#.into()),
+        crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
+    ])
+    .await;
+    let p = pooled_provider("mock", &mock.url(), vec!["sk-cooling", "sk-healthy"]);
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(traced_req())
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    mock.wait_for_requests(2).await;
+    for i in 0..2 {
+        let text = mock.request_text(i).await.to_ascii_lowercase();
+        assert!(
+            text.contains(&format!("traceparent: {TRACEPARENT}")),
+            "send {i}: {text}"
+        );
+        assert!(
+            text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+            "send {i}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn trace_context_forwarded_on_multipart() {
+    let mut mock = MockUpstream::json(200, "OK", r#"{"text":"hello"}"#).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.models[0].capabilities = vec!["audio_transcriptions".into()];
+    let mut r = traced_req();
+    r.operation = vibe_router_core::UpstreamOperation::AudioTranscriptions;
+    r.body = serde_json::json!({"model": "m1"});
+    r.multipart = Some(vec![
+        vibe_router_core::MultipartPart {
+            name: "model".into(),
+            filename: None,
+            content_type: None,
+            data: b"m1".to_vec(),
+        },
+        vibe_router_core::MultipartPart {
+            name: "file".into(),
+            filename: Some("a.wav".into()),
+            content_type: Some("audio/wav".into()),
+            data: b"RIFF".to_vec(),
+        },
+    ]);
+    let resp = HttpUpstream::new(registry_for(p)).execute(r).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains(&format!("traceparent: {TRACEPARENT}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
+        "{text}"
+    );
 }

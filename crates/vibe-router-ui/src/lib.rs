@@ -189,6 +189,12 @@ mod tests {
             // row's correlation id with a copy affordance.
             "r.request_id",
             "copy_request_id",
+            // Wave 71 batch B: the Recent log shows each
+            // traced row's client trace id with a copy
+            // affordance, like the request id.
+            "r.trace_id",
+            "copy_trace_id",
+            "trace_id_label",
             // Wave 64 batch B: measured TTFT / decode-speed
             // display. Null averages render n/a with the
             // sample count always shown; per-model speed

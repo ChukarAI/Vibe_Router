@@ -381,6 +381,16 @@ pub struct UsageRecord {
     /// Additive: old payloads read `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_ms: Option<u64>,
+    /// The client's W3C trace id (32 lowercase hex, wave
+    /// 71 batch B) when the request carried a valid
+    /// `traceparent` and propagation was enabled: the same
+    /// value echoed on `x-vibe-trace-id`, so every row of
+    /// one client trace can be listed together. `None`
+    /// when no valid header arrived, propagation was off,
+    /// or the row predates schema v9 — never empty, never
+    /// fabricated. Additive: old payloads read `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
 }
 
 /// Decode-window floor for a throughput sample: below
@@ -465,6 +475,27 @@ pub fn is_valid_request_id(value: &str) -> bool {
 /// NULL rather than minting an unbounded lookup key.
 pub fn capped_request_id(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| is_valid_request_id(v))
+}
+
+/// True when `value` is a well-formed W3C trace id:
+/// exactly 32 lowercase hex characters, not all zero.
+/// Deliberately duplicated from core's
+/// `trace_context::is_valid_trace_id` — this crate depends
+/// on no workspace crate, and the grammar is small and
+/// stable. Keep the two in step.
+pub fn is_valid_trace_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && value.bytes().any(|b| b != b'0')
+}
+
+/// The trace id as stored: itself when well-formed, `None`
+/// otherwise — a corrupt or foreign value stores NULL
+/// rather than minting an unbounded lookup key.
+pub fn capped_trace_id(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| is_valid_trace_id(v))
 }
 
 /// One stated/known unit-billing quantity on a side-operation
@@ -606,6 +637,7 @@ impl Default for UsageRecord {
             search_units_micro: None,
             request_id: None,
             ttft_ms: None,
+            trace_id: None,
         }
     }
 }

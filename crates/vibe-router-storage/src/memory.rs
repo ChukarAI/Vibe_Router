@@ -68,6 +68,10 @@ impl UsageStore for MemoryStore {
         if crate::types::capped_request_id(&record.request_id).is_none() {
             record.request_id = None;
         }
+        // Same trace-id validation as the SQLite boundary.
+        if crate::types::capped_trace_id(&record.trace_id).is_none() {
+            record.trace_id = None;
+        }
         let row = self.next_row(record);
         let mut g = self.rows.lock();
         g.push_front(row);
@@ -102,6 +106,17 @@ impl UsageStore for MemoryStore {
             .lock()
             .iter()
             .filter(|row| row.record.request_id.as_deref() == Some(request_id))
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    fn recent_by_trace_id(&self, trace_id: &str, limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        Ok(self
+            .rows
+            .lock()
+            .iter()
+            .filter(|row| row.record.trace_id.as_deref() == Some(trace_id))
             .take(limit as usize)
             .cloned()
             .collect())
@@ -418,6 +433,32 @@ mod tests {
             .is_empty());
         // Malformed id refused at the boundary, like SQLite.
         assert_eq!(s.recent(1).unwrap()[0].record.request_id, None);
+    }
+
+    #[test]
+    fn recent_by_trace_id_returns_every_row_of_the_trace() {
+        let s = MemoryStore::default();
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        for name in ["a", "b"] {
+            let mut r = record(name);
+            r.trace_id = Some(trace.into());
+            s.append(r);
+        }
+        s.append(record("c")); // no trace: never matches
+        let mut bad = record("d");
+        bad.trace_id = Some("not-a-trace".into());
+        s.append(bad);
+        let found = s.recent_by_trace_id(trace, 10).unwrap();
+        assert_eq!(found.len(), 2, "all rows of the trace");
+        assert!(found
+            .iter()
+            .all(|r| r.record.trace_id.as_deref() == Some(trace)));
+        assert!(s
+            .recent_by_trace_id("ffffffffffffffffffffffffffffffff", 10)
+            .unwrap()
+            .is_empty());
+        // Malformed trace id refused at the boundary.
+        assert_eq!(s.recent(1).unwrap()[0].record.trace_id, None);
     }
 
     #[test]

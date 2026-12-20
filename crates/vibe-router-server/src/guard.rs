@@ -161,18 +161,23 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     x-api-key, anthropic-version, anthropic-beta, openai-beta, \
     openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
     x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
-    x-vibe-data-policy, x-vibe-max-price, x-vibe-response-healing";
+    x-vibe-data-policy, x-vibe-max-price, x-vibe-response-healing, \
+    traceparent, tracestate";
 
 /// Response headers browser JS may read cross-origin: the
 /// request correlation id (both spellings, wave 60 batch
 /// B — a browser client must be able to read the id it
-/// would quote back for lookup), the
+/// would quote back for lookup), the trace echo
+/// (`x-vibe-trace-id` + outbound `traceparent`, wave 71
+/// batch B — a browser tracer must read its hop identity;
+/// `tracestate` is never echoed, so it is not exposed),
+/// the
 /// router's own transparency headers (long names, the short
 /// `x-vr-` aliases, and the guardrails trio) plus
 /// `Retry-After` (wave 37 audit: the aliases and guardrails
 /// headers were set but unreadable cross-origin).
 const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-request-id, \
-    x-request-id, x-vibe-router-provider, \
+    x-request-id, x-vibe-trace-id, traceparent, x-vibe-router-provider, \
     x-vibe-router-served-model, x-vibe-router-failovers, \
     x-vibe-router-latency-ms, x-vibe-router-cache, \
     x-vibe-router-cost-micros, x-vibe-router-affinity, \
@@ -667,6 +672,12 @@ mod tests {
             "x-vibe-retry",
             "x-vibe-data-policy",
             "x-vibe-max-price",
+            // W3C trace context (wave 71 batch B): a
+            // browser tracer's propagation headers must
+            // survive preflight or tracing silently stops
+            // at the browser boundary.
+            "traceparent",
+            "tracestate",
         ];
         let allowed: Vec<&str> = CORS_ALLOW_HEADERS.split(',').map(|h| h.trim()).collect();
         for header in supported {
@@ -675,6 +686,21 @@ mod tests {
                 "{header} is read by the server but missing from CORS_ALLOW_HEADERS"
             );
         }
+        let exposed: Vec<&str> = CORS_EXPOSE_HEADERS.split(',').map(|h| h.trim()).collect();
+        for header in ["x-vibe-trace-id", "traceparent"] {
+            assert!(
+                exposed.contains(&header),
+                "{header} must be readable cross-origin"
+            );
+        }
+        assert!(
+            !exposed.contains(&"tracestate"),
+            "tracestate is never echoed, so never exposed"
+        );
+        assert!(
+            !allowed.contains(&"baggage"),
+            "baggage is a deliberate non-goal, never blessed"
+        );
     }
 
     #[test]

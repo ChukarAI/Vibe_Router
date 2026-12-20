@@ -383,6 +383,21 @@ pub struct UpstreamRequest {
     /// disables the feature the client asked for. `None` when the
     /// client sent none. Never forwarded to OpenAI-shaped upstreams.
     pub anthropic_beta: Option<String>,
+    /// W3C trace-context propagation (wave 71 batch B): the
+    /// outbound `traceparent` for this attempt
+    /// (`00-<trace-id>-<gateway-span-id>-<01|00>`), present
+    /// only when the client sent a valid inbound header and
+    /// `[trace_context]` is enabled. The same value rides
+    /// every attempt of one client request (key rotation,
+    /// same-candidate retry, failover), so all upstream hops
+    /// share one parent. `None` = no header is sent; a trace
+    /// id is never fabricated. Never part of the body or
+    /// the prompt-cache key.
+    pub traceparent: Option<String>,
+    /// The client's verbatim `tracestate`, forwarded only
+    /// beside a valid `traceparent` when it passed the
+    /// length/character gate. Never stored or echoed.
+    pub tracestate: Option<String>,
     /// The request carries Anthropic-only features (server tools,
     /// `mcp_servers`/`container`/`context_management`, assistant
     /// server-tool history, Files-API `file_id` blocks, url-sourced

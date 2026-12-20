@@ -6,6 +6,48 @@ such change is called out below.
 
 ## Unreleased
 
+- **W3C trace-context propagation** (wave 71 batch B).
+  A valid inbound `traceparent` on any inference surface
+  (chat, Anthropic messages, `count_tokens`, Responses,
+  side endpoints incl. multipart) now propagates: every
+  upstream attempt (key rotation, retry, failover; all
+  wire formats) carries `00-<trace-id>-<gateway-span>-<01|00>`
+  with one gateway span id per client request, the sampled
+  flag forwarded faithfully, reserved bits cleared, future
+  versions normalized to `00`, and `tracestate` verbatim
+  when it validates (single value, at most 1024
+  visible-ASCII/tab characters; a bad one drops alone,
+  never stored or echoed). Every inference outcome echoes
+  `x-vibe-trace-id` plus that outbound `traceparent`
+  (success, stream, early-commit, cache hit, routed error,
+  pre-routing rejection, wrong method, caught panic `500`),
+  overwriting handler/upstream values; both join the CORS
+  expose list, `traceparent`/`tracestate` the allow list.
+  Strict W3C validation, fail-silent: absent, invalid, or
+  multiple headers are ignored, never a `400`, and no
+  trace id is ever fabricated. The trace id is stored on
+  the usage row (schema v9 nullable `usage.trace_id`,
+  additive migration, partial index; cache-hit,
+  routed-error, and 499 rows included, `count_tokens`
+  books none), returned as `trace_id` on
+  `GET /api/usage/recent` rows with an exact-match
+  `?trace_id=` filter (malformed/duplicate/combined loud
+  `400`s, well-formed unknown empty), appended to the usage
+  export, and shown with a copy button in the dashboard
+  Recent Request Log (en/fa). Default on
+  (`[trace_context] enabled = true`, hot-reloadable;
+  `false` strips `traceparent`/`tracestate`/`baggage` at
+  ingress and forwards/echoes/stores nothing); `baggage`
+  is never forwarded or stored either way (deliberate
+  non-goal), the trace never enters the body, cache key,
+  prompt log, auth, rate limiting, affinity, or routing,
+  and a provider-pinned static header wins per header.
+  `/api/status` gains `trace_context.{enabled,valid,invalid}`
+  counters; no Prometheus trace-id label. This propagates
+  trace context and records the trace id; it does not
+  create, store, or export spans, so no span appears in
+  any backend until OpenTelemetry export exists.
+
 - **Wave 71 audit fixes** (batch A). `plugins` is now
   enforced on every surface: only chat/Responses
   consumed it, so on Anthropic it rode the unknown-field

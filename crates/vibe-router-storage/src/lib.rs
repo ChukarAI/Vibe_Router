@@ -35,10 +35,11 @@ pub use sqlite::{
     UsagePruneReport, DEFAULT_USAGE_RETENTION_DAYS,
 };
 pub use types::{
-    capped_request_id, capped_route_explanation, is_valid_request_id, CatalogSnapshot, Combo,
-    CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider, ProxyRecord,
-    Rates, UnitQuantity, UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES,
-    MAX_RATE_MICROS, MAX_ROUTE_EXPLANATION_BYTES, THROUGHPUT_MAX_COMPLETION_TOKENS,
+    capped_request_id, capped_route_explanation, capped_trace_id, is_valid_request_id,
+    is_valid_trace_id, CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelRecord,
+    ModelUsageAggregate, PriceMicros, Provider, ProxyRecord, Rates, UnitQuantity,
+    UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
+    MAX_ROUTE_EXPLANATION_BYTES, THROUGHPUT_MAX_COMPLETION_TOKENS,
     THROUGHPUT_MIN_COMPLETION_TOKENS, THROUGHPUT_MIN_DECODE_MS,
 };
 
@@ -418,6 +419,16 @@ pub trait UsageStore: Send + Sync {
     /// never match.
     fn recent_by_request_id(&self, request_id: &str, limit: u32)
         -> StorageResult<Vec<StoredUsage>>;
+    /// Newest-first rows whose stored trace id equals
+    /// `trace_id` exactly (wave 71 batch B), at most
+    /// `limit` — every recorded request of one client
+    /// trace, behind `GET /api/usage/recent?trace_id=`.
+    /// The caller validates the id's format first; a
+    /// well-formed id with no rows is an empty result,
+    /// never an error. Rows written before schema v9 (and
+    /// requests with no valid inbound `traceparent`)
+    /// carry no trace id and never match.
+    fn recent_by_trace_id(&self, trace_id: &str, limit: u32) -> StorageResult<Vec<StoredUsage>>;
     /// Chronological (oldest first) rows whose `ts_ms`
     /// lies in the inclusive `[from_ms, to_ms]` range
     /// (either bound open when `None`), at most `limit`

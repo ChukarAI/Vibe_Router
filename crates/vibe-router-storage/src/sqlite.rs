@@ -179,7 +179,8 @@ CREATE TABLE IF NOT EXISTS usage (
     transcription_millis INTEGER,
     search_units_micro INTEGER,
     request_id         TEXT,
-    ttft_ms            INTEGER
+    ttft_ms            INTEGER,
+    trace_id           TEXT
 );
 CREATE TABLE IF NOT EXISTS usage_rollup (
     day                INTEGER NOT NULL,
@@ -249,6 +250,8 @@ CREATE TABLE IF NOT EXISTS catalog_snapshot (
 /// The partial `request_id` index (schema v7) serves exactly
 /// one query — the exact-match header-to-row lookup — and
 /// stays small because pre-v7 rows (NULL) never enter it.
+/// The partial `trace_id` index (schema v9) is the same
+/// shape for the exact-match trace lookup.
 /// One index serves every raw-window query: `ts` for the budget
 /// spend, trailing-window aggregates, and retention prune, with
 /// `cost_micros` riding along so the spend sum is a covering-index
@@ -260,6 +263,8 @@ const SCHEMA_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 CREATE INDEX IF NOT EXISTS idx_usage_request_id ON usage (request_id)
     WHERE request_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_usage_trace_id ON usage (trace_id)
+    WHERE trace_id IS NOT NULL;
 "#;
 
 /// Schema version stamped into `PRAGMA user_version` once the
@@ -311,7 +316,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_request_id ON usage (request_id)
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -3109,7 +3114,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -3132,13 +3137,35 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
                  FROM usage WHERE request_id = ?1
                  ORDER BY id DESC LIMIT ?2",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
             .query_map(rusqlite::params![request_id, limit], row_to_stored)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    fn recent_by_trace_id(&self, trace_id: &str, limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        let conn = self.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, ts, requested_model, served_model, provider, combo,
+                        status, streamed, prompt_tokens, completion_tokens,
+                        usage_estimated, latency_ms, failovers, cost_micros, role, cached,
+                        error_code, unpriced, cache_read_input_tokens,
+                        cache_creation_input_tokens, route_explanation, operation,
+                        images_returned, speech_input_chars,
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
+                 FROM usage WHERE trace_id = ?1
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(sqlite_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params![trace_id, limit], row_to_stored)
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
@@ -3165,7 +3192,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
                  FROM usage
                  WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts <= ?2)
                  ORDER BY id ASC LIMIT ?3",
@@ -4984,6 +5011,10 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
             // NULL = unknown (non-streaming / cache / side /
             // pre-v8 row), never a stated zero.
             ("ttft_ms", "INTEGER", "INTEGER"),
+            // W3C trace id (wave 71 batch B): nullable,
+            // NULL = no valid inbound traceparent /
+            // propagation off / pre-v9 row.
+            ("trace_id", "TEXT", "TEXT"),
         ],
     ),
     (
@@ -5355,8 +5386,9 @@ fn write_usage(
                             cache_read_input_tokens, cache_creation_input_tokens,
                             route_explanation, operation,
                             images_returned, speech_input_chars,
-                            transcription_millis, search_units_micro, request_id, ttft_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)",
+                            transcription_millis, search_units_micro, request_id, ttft_ms,
+                            trace_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -5398,6 +5430,9 @@ fn write_usage(
             crate::types::capped_request_id(&record.request_id),
             // NULL = TTFT unknown, never zero.
             record.ttft_ms.map(saturating_i64),
+            // Only a well-formed trace id is stored; anything
+            // else is NULL, never an unbounded lookup key.
+            crate::types::capped_trace_id(&record.trace_id),
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -5484,6 +5519,14 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
             .ok()
             .flatten()
             .and_then(|v| u64::try_from(v).ok()),
+        // NULL (pre-v9 rows, untraced requests) and a
+        // corrupt/foreign stored value both read as no
+        // trace id.
+        trace_id: r
+            .get::<_, Option<String>>(28)
+            .ok()
+            .flatten()
+            .filter(|v| crate::types::is_valid_trace_id(v)),
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -6790,7 +6833,6 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 8);
         assert_eq!(version, SCHEMA_VERSION);
         let old = &store.recent(1).unwrap()[0].record;
         assert_eq!(old.ttft_ms, None, "pre-v8 row reads null, never zero");
@@ -6804,6 +6846,82 @@ mod tests {
         store.append(record("paid/m"));
         store.flush().await.unwrap();
         assert_eq!(store.recent(1).unwrap()[0].record.ttft_ms, None);
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn v8_database_migrates_trace_id_additively() {
+        // Wave 71 batch B: schema v9 adds nullable
+        // `usage.trace_id` + its partial index. A v8 file
+        // (column and index dropped back off a current
+        // database, version restamped 8, one old row) opens,
+        // migrates, and the old row reads NULL — no trace
+        // context was propagated for it — while new rows'
+        // trace ids round-trip and the exact-match lookup
+        // returns every row of the trace.
+        let (path, dir) = temp_db("v8-to-v9");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.flush().await.unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_usage_trace_id;
+                 ALTER TABLE usage DROP COLUMN trace_id;
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 VALUES (1700000001, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 500);
+                 PRAGMA user_version = 8;",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 9);
+        assert_eq!(version, SCHEMA_VERSION);
+        let index: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_usage_trace_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "partial trace_id index created");
+        let old = &store.recent(1).unwrap()[0].record;
+        assert_eq!(old.trace_id, None, "pre-v9 row reads null");
+        let trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+        assert!(
+            store.recent_by_trace_id(trace, 10).unwrap().is_empty(),
+            "old rows never match a lookup"
+        );
+        for _ in 0..2 {
+            let mut rec = priced_record("paid", "paid/m");
+            rec.trace_id = Some(trace.into());
+            store.record_usage(&rec).await.unwrap();
+        }
+        store.flush().await.unwrap();
+        let found = store.recent_by_trace_id(trace, 10).unwrap();
+        assert_eq!(found.len(), 2, "every row of the trace");
+        assert!(found
+            .iter()
+            .all(|r| r.record.trace_id.as_deref() == Some(trace)));
+        // A malformed stored value is refused at the
+        // boundary (stored NULL, reads None).
+        let mut bad = priced_record("paid", "paid/m");
+        bad.trace_id = Some("not-a-trace".into());
+        store.record_usage(&bad).await.unwrap();
+        store.flush().await.unwrap();
+        assert_eq!(store.recent(1).unwrap()[0].record.trace_id, None);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -8223,12 +8341,14 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         // The covering ts/cost index plus the partial
-        // request_id lookup index (schema v7); the old
-        // per-dimension indexes stay dropped.
+        // request_id (schema v7) and trace_id (schema v9)
+        // lookup indexes; the old per-dimension indexes
+        // stay dropped.
         assert_eq!(
             indexes,
             vec![
                 "idx_usage_request_id".to_string(),
+                "idx_usage_trace_id".to_string(),
                 "idx_usage_ts_cost".to_string()
             ]
         );
@@ -10304,7 +10424,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 8);
+        assert_eq!(SCHEMA_VERSION, 9);
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].record.operation, "chat", "pre-v5 row reads chat");

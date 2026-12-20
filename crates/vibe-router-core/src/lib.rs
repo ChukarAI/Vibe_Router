@@ -29,6 +29,7 @@ pub mod provider_event;
 pub mod provider_preference;
 pub mod registry;
 pub mod runtime;
+pub mod trace_context;
 pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
@@ -73,6 +74,10 @@ pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
 pub use runtime::{
     expand_portable_path, normalize_to_portable, setup_portable_temp, HardwareProfile,
     RuntimeProfile,
+};
+pub use trace_context::{
+    is_valid_trace_id, parse_traceparent, valid_tracestate, ParsedTraceparent, TraceContext,
+    MAX_TRACESTATE_CHARS,
 };
 pub use upstream::{
     BinaryResponse, ContactSignal, FinishLockedChoice, MultipartPart, StreamEvent, TransportError,

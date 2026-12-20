@@ -551,6 +551,8 @@ const I18N_EN = {
   could_not_free_tiers: "Could not load free tiers (unavailable): {msg}",
   copy: "Copy",
   copy_request_id: "Copy request ID",
+  copy_trace_id: "Copy trace ID",
+  trace_id_label: "trace",
   copied: "✓ Copied",
   copy_failed_manual: "Copy failed — select manually",
   no_snippets: "No snippets returned by the server.",
@@ -1034,6 +1036,8 @@ const I18N_FA = {
   could_not_free_tiers: "سهمیه‌های رایگان بارگذاری نشدند (در دسترس نیست): {msg}",
   copy: "کپی",
   copy_request_id: "کپی شناسه درخواست",
+  copy_trace_id: "کپی شناسه ردیابی",
+  trace_id_label: "ردیابی",
   copied: "✓ کپی شد",
   copy_failed_manual: "کپی نشد — دستی انتخاب کنید",
   no_snippets: "سرور قطعه‌کدی برنگرداند.",
@@ -3477,6 +3481,33 @@ async function loadUsage() {
         });
         idLine.appendChild(copyBtn);
         servedCell.appendChild(idLine);
+      }
+      // Client W3C trace id (wave 71 batch B): the same
+      // value the client saw on x-vibe-trace-id, with a
+      // copy affordance for quoting it back in a lookup.
+      // Untraced / pre-v9 rows carry null and show nothing.
+      if (r.trace_id) {
+        const traceLine = el("div", "request-id-line");
+        const traceText = el(
+          "span",
+          "mono muted font-xs",
+          `${t("trace_id_label")} ${r.trace_id}`
+        );
+        traceText.dir = "ltr";
+        traceLine.appendChild(traceText);
+        const traceCopyBtn = el("button", "route-toggle", t("copy_trace_id"));
+        traceCopyBtn.type = "button";
+        traceCopyBtn.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(r.trace_id);
+            traceCopyBtn.textContent = t("copied");
+          } catch {
+            traceCopyBtn.textContent = t("copy_failed_manual");
+          }
+          setTimeout(() => { traceCopyBtn.textContent = t("copy_trace_id"); }, 2500);
+        });
+        traceLine.appendChild(traceCopyBtn);
+        servedCell.appendChild(traceLine);
       }
       tr.appendChild(servedCell);
       const statusCell = td("", badge(r.status, r.status < 300 ? "ok" : "err"));

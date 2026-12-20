@@ -21,8 +21,8 @@ use tokio::time::sleep;
 use vibe_router_core::{
     Candidate, ComboStrategy, ContactSignal, DataPolicyExclusion, ErrorClassifier, ModelRegistry,
     MultipartPart, Outcome, PriceCeilingExclusion, Resolution, RouterError, RouterResult,
-    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
-    UpstreamResponse, Usage,
+    TraceContext, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -1126,6 +1126,34 @@ where
         provider_pref: Option<vibe_router_core::ProviderPreference>,
         model_list: Option<vibe_router_core::ModelList>,
     ) -> RouterResult<CountTokensOutcome> {
+        self.count_tokens_traced(
+            body,
+            anthropic_beta,
+            data_policy_requirement,
+            allow_native,
+            provider_pref,
+            model_list,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::count_tokens`] with the client's validated
+    /// W3C trace context (wave 71 batch B): a native count
+    /// forward carries the same outbound `traceparent` /
+    /// `tracestate` a generating request would. Still books
+    /// nothing — the trace id is propagated, not recorded.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn count_tokens_traced(
+        &self,
+        body: serde_json::Value,
+        anthropic_beta: Option<String>,
+        data_policy_requirement: vibe_router_core::DataPolicyRequirement,
+        allow_native: bool,
+        provider_pref: Option<vibe_router_core::ProviderPreference>,
+        model_list: Option<vibe_router_core::ModelList>,
+        trace: Option<TraceContext>,
+    ) -> RouterResult<CountTokensOutcome> {
         let requested = body
             .get("model")
             .and_then(|v| v.as_str())
@@ -1481,6 +1509,10 @@ where
                 data_policy_requirement: requirement,
                 price_ceiling: vibe_router_core::PriceCeiling::default(),
                 anthropic_beta,
+                traceparent: trace.as_ref().map(|t| t.outbound_traceparent()),
+                tracestate: trace
+                    .as_ref()
+                    .and_then(|t| t.tracestate().map(str::to_string)),
                 require_anthropic_format: true,
                 prewarm: false,
                 contact: ContactSignal::new(),
@@ -1556,8 +1588,29 @@ where
         multipart: Option<Vec<MultipartPart>>,
         explain: &mut Option<RouteExplanation>,
     ) -> RouterResult<Routed> {
+        self.route_operation_traced(body, operation, multipart, explain, None)
+            .await
+    }
+
+    /// [`Self::route_operation`] with the client's
+    /// validated W3C trace context (wave 71 batch B),
+    /// threaded explicitly — never through the body, so it
+    /// cannot enter the prompt-cache key or an upstream
+    /// payload. Every attempt of the walk (same-candidate
+    /// retries, failover) carries the same outbound
+    /// `traceparent` (one gateway span per client request)
+    /// and verbatim `tracestate`. The trace context never
+    /// influences candidate selection, ordering, or gates.
+    pub async fn route_operation_traced(
+        &self,
+        body: serde_json::Value,
+        operation: UpstreamOperation,
+        multipart: Option<Vec<MultipartPart>>,
+        explain: &mut Option<RouteExplanation>,
+        trace: Option<TraceContext>,
+    ) -> RouterResult<Routed> {
         let result = self
-            .route_operation_inner(body, operation, multipart, explain)
+            .route_operation_inner(body, operation, multipart, explain, trace.as_ref())
             .await;
         // One aggregate counter per affinity-active request,
         // booked from the finalized explanation so every exit
@@ -1577,6 +1630,7 @@ where
         operation: UpstreamOperation,
         multipart: Option<Vec<MultipartPart>>,
         explain: &mut Option<RouteExplanation>,
+        trace: Option<&TraceContext>,
     ) -> RouterResult<Routed> {
         *explain = Some(RouteExplanation::new());
         let requested = body
@@ -3083,6 +3137,7 @@ where
                             price_ceiling,
                         },
                         &mut attempts_used,
+                        trace,
                     )
                     .await
                 {
@@ -3733,6 +3788,7 @@ where
         has_alternative: bool,
         mut gate: AttemptGate,
         attempts_used: &mut u32,
+        trace: Option<&TraceContext>,
     ) -> Result<(Routed, AttemptExplanation), AttemptFailure> {
         // Opt-in per-member wall-clock cap (wave 50 batch
         // B): bounded by the global deadline and by
@@ -3913,6 +3969,10 @@ where
             data_policy_requirement: gate.data_policy_requirement.clone(),
             price_ceiling: gate.price_ceiling,
             anthropic_beta,
+            // W3C trace context: the same outbound value on
+            // every attempt of this client request.
+            traceparent: trace.map(|t| t.outbound_traceparent()),
+            tracestate: trace.and_then(|t| t.tracestate().map(str::to_string)),
             require_anthropic_format: require_anthropic_format || prewarm,
             prewarm,
             // Replaced with a fresh signal per send below; the

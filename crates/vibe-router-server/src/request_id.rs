@@ -25,6 +25,25 @@
 //! caller only — so two identical requests mint two ids
 //! and the second still hits the first's cache entry.
 //!
+//! The same ingress also owns W3C trace-context
+//! propagation (wave 71 batch B, `[trace_context]`, on by
+//! default): a valid inbound `traceparent` is validated
+//! strictly (any failure ignores the header — tracing never
+//! breaks inference, never a 400), stripped from the
+//! request head with `tracestate`/`baggage`, and carried as
+//! a [`TraceContext`] extension the handlers thread to the
+//! transport and the usage row. Every inference outcome
+//! then echoes `x-vibe-trace-id` and the outbound
+//! `traceparent` (`00-<trace-id>-<gateway-span>-<01|00>`),
+//! overwriting any handler/upstream value; absent, invalid,
+//! or disabled means neither header — a trace id is never
+//! fabricated. `baggage` is never forwarded or stored
+//! (deliberate non-goal). This propagates context and
+//! records the trace id; it does not create, store, or
+//! export spans, and the gateway span id is a hop identity
+//! only — no span appears in any backend until an exporter
+//! exists.
+//!
 //! Generation is zero-dependency: a per-process seed
 //! (32 bytes from `/dev/urandom` where available, mixed
 //! with the process start time and pid) hashed once with
@@ -40,11 +59,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::Request;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use sha2::{Digest, Sha256};
+use vibe_router_core::TraceContext;
+
+use crate::state::AppState;
 
 /// The correlation id minted for one inference request,
 /// inserted as a request extension by [`request_id_layer`]
@@ -131,6 +155,45 @@ pub fn generate() -> String {
     id
 }
 
+/// The validated trace context for one inference request,
+/// inserted as a request extension by
+/// [`request_id_layer`] when the client sent a valid
+/// `traceparent` and propagation is enabled. Absent
+/// otherwise — handlers read `Option<TraceContext>` and an
+/// absent extension means no forwarding, no echo, and a
+/// NULL `usage.trace_id`.
+#[derive(Debug, Clone)]
+pub struct InferenceTrace(pub TraceContext);
+
+/// Derive this hop's gateway span id from the minted
+/// request id: first 8 bytes of SHA-256(domain || request
+/// id), hex. One span per client request, reused on every
+/// upstream attempt (rotation/retry/failover share one
+/// parent), stable for the request and distinct across
+/// requests because request ids are. The all-zero span id
+/// is invalid in W3C, so a zero derivation rehashes with a
+/// counter until nonzero (a 2^-64 event, handled anyway).
+pub fn derive_gateway_span_id(request_id: &str) -> String {
+    let mut counter = 0u64;
+    loop {
+        let mut hasher = Sha256::new();
+        hasher.update(b"vibe-router/trace-context/gateway-span/v1");
+        hasher.update(request_id.as_bytes());
+        if counter > 0 {
+            hasher.update(counter.to_le_bytes());
+        }
+        let digest = hasher.finalize();
+        if digest[..8].iter().any(|b| *b != 0) {
+            let mut span = String::with_capacity(16);
+            for byte in &digest[..8] {
+                span.push_str(&format!("{byte:02x}"));
+            }
+            return span;
+        }
+        counter += 1;
+    }
+}
+
 /// Ingress middleware: mint, strip any inbound id headers,
 /// expose the id to handlers as an extension, and stamp
 /// both response headers on whatever comes back — handler
@@ -150,7 +213,11 @@ pub fn generate() -> String {
 /// inference. Plain `OPTIONS` without the preflight
 /// header is an ordinary wrong-method verdict and still
 /// mints.
-pub async fn request_id_layer(mut req: Request, next: Next) -> Response {
+pub async fn request_id_layer(
+    State(state): State<Arc<AppState>>,
+    mut req: Request,
+    next: Next,
+) -> Response {
     if !is_inference_path(req.uri().path()) {
         return next.run(req).await;
     }
@@ -159,9 +226,11 @@ pub async fn request_id_layer(mut req: Request, next: Next) -> Response {
             .headers()
             .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
     {
-        // Still never adopt or forward a client-minted id.
+        // Still never adopt or forward a client-minted id,
+        // and a preflight propagates no trace context.
         req.headers_mut().remove("x-request-id");
         req.headers_mut().remove("x-vibe-request-id");
+        strip_trace_headers(&mut req);
         return next.run(req).await;
     }
     let id = generate();
@@ -169,13 +238,92 @@ pub async fn request_id_layer(mut req: Request, next: Next) -> Response {
     req.headers_mut().remove("x-request-id");
     req.headers_mut().remove("x-vibe-request-id");
     req.extensions_mut().insert(RequestId(id.clone()));
+    // W3C trace context (wave 71 batch B): read the raw
+    // headers exactly once, then strip them from the head
+    // either way — downstream code only ever sees the
+    // validated extension, never a client string it could
+    // relay by accident. Exactly one `traceparent` value
+    // is required (multiple values are invalid, never
+    // first-wins); a non-UTF8 value is invalid. While
+    // disabled the headers are stripped unread: nothing is
+    // forwarded, echoed, stored, or counted.
+    let trace = if state.trace_context_enabled() {
+        let presented: Vec<&str> = req
+            .headers()
+            .get_all("traceparent")
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .collect();
+        let presented_count = req.headers().get_all("traceparent").iter().count();
+        let parsed = if presented_count == 1 && presented.len() == 1 {
+            vibe_router_core::parse_traceparent(presented[0])
+        } else {
+            None
+        };
+        if presented_count > 0 {
+            state.record_trace_context(parsed.is_some());
+        }
+        parsed.map(|parsed| {
+            // `tracestate` forwards verbatim only as a
+            // single value; multiple values drop it alone.
+            let tracestate_values: Vec<&str> = req
+                .headers()
+                .get_all("tracestate")
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            let tracestate_count = req.headers().get_all("tracestate").iter().count();
+            let tracestate = if tracestate_count == 1 && tracestate_values.len() == 1 {
+                Some(tracestate_values[0])
+            } else {
+                None
+            };
+            TraceContext::new(parsed, tracestate, derive_gateway_span_id(&id))
+        })
+    } else {
+        None
+    };
+    strip_trace_headers(&mut req);
+    if let Some(trace) = &trace {
+        req.extensions_mut().insert(InferenceTrace(trace.clone()));
+    }
     let mut resp = next.run(req).await;
     if let Ok(value) = HeaderValue::from_str(&id) {
         resp.headers_mut()
             .insert("x-vibe-request-id", value.clone());
         resp.headers_mut().insert("x-request-id", value);
     }
+    // Trace echo on every inference outcome, overwriting
+    // any handler/upstream value: the headers the client
+    // reads are always this hop's, never a relayed
+    // upstream span. Absent/invalid/disabled strips both
+    // names instead, so a handler cannot invent one.
+    match &trace {
+        Some(trace) => {
+            if let Ok(value) = HeaderValue::from_str(trace.trace_id()) {
+                resp.headers_mut().insert("x-vibe-trace-id", value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&trace.outbound_traceparent()) {
+                resp.headers_mut().insert("traceparent", value);
+            }
+        }
+        None => {
+            resp.headers_mut().remove("x-vibe-trace-id");
+            resp.headers_mut().remove("traceparent");
+        }
+    }
     resp
+}
+
+/// Remove the raw trace headers from the request head:
+/// `traceparent`/`tracestate` are consumed into the
+/// validated extension (or ignored), and `baggage` is a
+/// deliberate non-goal — stripped here, never forwarded,
+/// never stored (it routinely carries user/session ids).
+fn strip_trace_headers(req: &mut Request) {
+    req.headers_mut().remove("traceparent");
+    req.headers_mut().remove("tracestate");
+    req.headers_mut().remove("baggage");
 }
 
 #[cfg(test)]
@@ -204,6 +352,29 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 4000);
+    }
+
+    #[test]
+    fn gateway_span_derivation_is_stable_distinct_nonzero() {
+        let a = derive_gateway_span_id("vr_0123456789abcdef0123456789abcdef");
+        let again = derive_gateway_span_id("vr_0123456789abcdef0123456789abcdef");
+        let b = derive_gateway_span_id("vr_fedcba9876543210fedcba9876543210");
+        assert_eq!(a, again, "same request id, same span");
+        assert_ne!(a, b, "distinct requests, distinct spans");
+        for span in [&a, &b] {
+            assert_eq!(span.len(), 16);
+            assert!(
+                span.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+                "lowercase hex: {span}"
+            );
+            assert!(span.bytes().any(|c| c != b'0'), "nonzero: {span}");
+        }
+        // Every minted id derives a nonzero span.
+        for _ in 0..100 {
+            let span = derive_gateway_span_id(&generate());
+            assert!(span.bytes().any(|c| c != b'0'), "{span}");
+        }
     }
 
     #[test]

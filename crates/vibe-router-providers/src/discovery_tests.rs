@@ -685,6 +685,8 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         data_policy_requirement: Default::default(),
         price_ceiling: Default::default(),
         anthropic_beta: None,
+        traceparent: None,
+        tracestate: None,
         require_anthropic_format: false,
         prewarm: false,
         contact: vibe_router_core::ContactSignal::new(),

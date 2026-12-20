@@ -152,6 +152,18 @@ pub struct AppState {
     /// start (per eligible string; counts only — healed
     /// content is never recorded anywhere).
     response_healing_counters: HealingCounterAtomics,
+    /// W3C trace-context propagation (`[trace_context]
+    /// enabled`, default on), reload-updated. Read once at
+    /// ingress per inference request, so a toggle applies
+    /// to the next request.
+    trace_context_enabled: AtomicBool,
+    /// Cumulative trace-context counters since process
+    /// start: inference requests that presented a valid
+    /// `traceparent` (propagated) vs an invalid one
+    /// (ignored). Counted only while enabled — while off,
+    /// headers are stripped unread and neither counter
+    /// moves. Counts only; a trace id is never a label.
+    trace_context_counters: TraceCounterAtomics,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -1842,6 +1854,34 @@ impl HealingCounterAtomics {
     }
 }
 
+/// Cumulative trace-context counters since process start,
+/// as reported on `GET /api/status`. `valid` counts
+/// inference requests whose inbound `traceparent`
+/// validated and propagated; `invalid` counts presented
+/// but malformed headers (ignored, never a 400). Absent
+/// headers count neither. Counts only — no trace id ever
+/// becomes a metric label.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TraceCounters {
+    pub valid: u64,
+    pub invalid: u64,
+}
+
+#[derive(Default)]
+struct TraceCounterAtomics {
+    valid: AtomicU64,
+    invalid: AtomicU64,
+}
+
+impl TraceCounterAtomics {
+    fn snapshot(&self) -> TraceCounters {
+        TraceCounters {
+            valid: self.valid.load(Ordering::Relaxed),
+            invalid: self.invalid.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Publish a routing-identity change bracketed by cache
 /// purges: purge, publish, purge (wave 40 audit A2).
 ///
@@ -1994,6 +2034,8 @@ impl AppState {
             guardrails_counters: GuardrailsCounterAtomics::default(),
             response_healing_enabled: AtomicBool::new(cfg.response_healing.enabled),
             response_healing_counters: HealingCounterAtomics::default(),
+            trace_context_enabled: AtomicBool::new(cfg.trace_context.enabled),
+            trace_context_counters: TraceCounterAtomics::default(),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -2328,6 +2370,31 @@ impl AppState {
     /// start.
     pub fn response_healing_counters(&self) -> HealingCounters {
         self.response_healing_counters.snapshot()
+    }
+
+    /// Whether W3C trace-context propagation is on
+    /// (`[trace_context] enabled`, reload-updated).
+    pub fn trace_context_enabled(&self) -> bool {
+        self.trace_context_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Book one presented `traceparent` verdict into the
+    /// cumulative counters reported on `GET /api/status`.
+    /// Called once per inference request that presented
+    /// the header while propagation is enabled.
+    pub fn record_trace_context(&self, valid: bool) {
+        let counter = if valid {
+            &self.trace_context_counters.valid
+        } else {
+            &self.trace_context_counters.invalid
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative trace-context counters since process
+    /// start.
+    pub fn trace_context_counters(&self) -> TraceCounters {
+        self.trace_context_counters.snapshot()
     }
 
     /// How connection snippets refer to the inference key: the
@@ -2968,6 +3035,10 @@ impl AppState {
         // survive reloads like the guardrails counters.
         self.response_healing_enabled
             .store(cfg.response_healing.enabled, Ordering::Relaxed);
+        // Trace context likewise; the cumulative counters
+        // survive reloads like the healing counters.
+        self.trace_context_enabled
+            .store(cfg.trace_context.enabled, Ordering::Relaxed);
         *self.cors_allowed_origins.write() = cfg.server.cors_allowed_origins.clone();
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
@@ -3386,6 +3457,14 @@ mod tests {
                 Err(StorageError::Backend("down".into()))
             }
             fn recent_by_request_id(
+                &self,
+                _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn recent_by_trace_id(
                 &self,
                 _id: &str,
                 _l: u32,
@@ -3995,6 +4074,39 @@ mod tests {
         );
         state.swap_config(&c).unwrap();
         assert!(!state.response_healing_enabled());
+    }
+
+    #[tokio::test]
+    async fn trace_context_reload_and_counters() {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert!(state.trace_context_enabled(), "on by default");
+        assert_eq!(state.trace_context_counters(), TraceCounters::default());
+        state.record_trace_context(true);
+        state.record_trace_context(false);
+        state.record_trace_context(true);
+        // Hot reload toggles propagation live; the
+        // cumulative counters are traffic facts and survive.
+        let mut c2 = c.clone();
+        c2.trace_context.enabled = false;
+        c2.router.trace_context.enabled = false;
+        state.swap_config(&c2).unwrap();
+        assert!(!state.trace_context_enabled());
+        assert_eq!(
+            state.trace_context_counters(),
+            TraceCounters {
+                valid: 2,
+                invalid: 1
+            }
+        );
+        state.swap_config(&c).unwrap();
+        assert!(state.trace_context_enabled(), "toggle back on live");
     }
 
     #[tokio::test]
