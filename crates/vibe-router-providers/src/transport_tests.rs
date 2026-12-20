@@ -1204,12 +1204,14 @@ async fn rate_limit_marks_emit_exhausted_when_pool_empties() {
     assert!(events[0].reopen_after.is_some());
 }
 
-/// Wave 56 batch B: paths that record no pool mark emit no
-/// provider events — a pool-less (no-credential) provider
-/// answering 401 retired no key, and a missing-secret key
-/// rotating to a healthy one observed no auth fault.
+/// Wave 56 batch B: a pool-less (no-credential) provider
+/// answering 401 retired no key and emits nothing. Wave 59:
+/// a missing-secret key rotating to a healthy one emits
+/// exactly one `provider.secret_unresolvable` (no upstream
+/// status, counts as-is) — the dead env reference is no
+/// longer invisible while a 401-retired key alerts.
 #[tokio::test]
-async fn pool_less_and_missing_secret_paths_emit_nothing() {
+async fn pool_less_emits_nothing_missing_secret_emits_secret_unresolvable() {
     // Pool-less: Auth::None, upstream 401.
     let mock = MockUpstream::json(
         401,
@@ -1239,7 +1241,46 @@ async fn pool_less_and_missing_secret_paths_emit_nothing() {
         .execute(req("mock", false, Duration::from_secs(5)))
         .await;
     assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
-    assert!(sink.events().is_empty(), "{:?}", sink.events());
+    let events = sink.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0].kind,
+        vibe_router_core::ProviderEventKind::SecretUnresolvable
+    );
+    assert_eq!(events[0].kind.name(), "provider.secret_unresolvable");
+    assert_eq!(events[0].upstream_status, None);
+    assert_eq!(events[0].total_keys, 2);
+    // The unresolvable key counts healthy in the snapshot;
+    // no fabricated exhaustion rides along.
+    assert_eq!(events[0].healthy_keys, 2);
+
+    // Every key unresolvable: one emit per attempt (the
+    // sink paces repeats), terminal error still surfaces.
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let p = pooled_provider(
+        "mock",
+        &mock.url(),
+        vec![
+            "env:VIBE_ROUTER_TEST_UNSET_PROVIDER_EVENT_KEY",
+            "env:VIBE_ROUTER_TEST_UNSET_PROVIDER_EVENT_KEY_2",
+        ],
+    );
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(_)),
+        "terminal no-credential error: {resp:?}"
+    );
+    let events = sink.events();
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(events.iter().all(|e| {
+        e.kind == vibe_router_core::ProviderEventKind::SecretUnresolvable
+            && e.upstream_status.is_none()
+            && e.total_keys == 2
+    }));
 }
 
 /// Request-scoped errors (400/422) fail fast without rotating keys.

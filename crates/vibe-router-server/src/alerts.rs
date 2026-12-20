@@ -6,13 +6,15 @@
 //! batch B: key-pool transitions the transport observes
 //! where the mark happens, reported through core's
 //! `ProviderEventSink` trait — this sink is the
-//! implementation), plus `test.ping`
-//! (`POST /api/alerts/test`). Provider events are
-//! transitions, never per-request: a key retired on a
-//! 401/403 auth fault, and a pool mark that leaves zero
-//! healthy keys (429 cooldown marks included). Pool-less
-//! attempts and missing-secret rotations record no mark and
-//! emit nothing.
+//! implementation), `provider.secret_unresolvable`
+//! (wave 59: a configured secret that cannot be resolved
+//! for one pooled attempt; no mark, paced like auth
+//! failures), plus `test.ping` (`POST /api/alerts/test`).
+//! Provider events are transitions, never per-request: a
+//! key retired on a 401/403 auth fault, a pool mark that
+//! leaves zero healthy keys (429 cooldown marks included),
+//! and an unresolvable-secret rotation. Pool-less attempts
+//! record no mark and emit nothing.
 //!
 //! Semantics, stated plainly: delivery is at-least-once
 //! *within this process*. Events go through a bounded
@@ -78,12 +80,14 @@ const TEST_PING_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// stays unconsumed, and a config change (the operator
 /// fixing the secret) clears the window at once.
 const DROP_NEGATIVE_COOLDOWN: Duration = Duration::from_secs(60);
-/// `provider.auth_failed` pacing: at most one queued alert
-/// per provider per 30 minutes (the default auth-retirement
-/// window). A pool of dead keys retiring one by one is one
-/// operator fact, not one alert per key; repeats inside the
-/// window are suppressed and counted.
-const AUTH_FAILED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
+/// Credential-fault pacing (`provider.auth_failed` and
+/// `provider.secret_unresolvable`): at most one queued
+/// alert per (event, provider) per 30 minutes (the default
+/// auth-retirement window). A pool of dead keys retiring —
+/// or failing to resolve — one by one is one operator
+/// fact, not one alert per key; repeats inside the window
+/// are suppressed and counted.
+const CREDENTIAL_FAULT_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 /// `provider.exhausted` pacing bounds: the cooldown runs
 /// until the pool's earliest reopen (the next exhaustion
 /// after a key returns is a new transition and fires),
@@ -601,7 +605,16 @@ impl AlertSink {
                         event.provider_id
                     ),
                 },
-                AUTH_FAILED_COOLDOWN,
+                CREDENTIAL_FAULT_COOLDOWN,
+            ),
+            ProviderEventKind::SecretUnresolvable => (
+                "warning",
+                format!(
+                    "Provider `{}` has a configured secret that cannot be resolved: \
+                     attempt rotated to the next key",
+                    event.provider_id
+                ),
+                CREDENTIAL_FAULT_COOLDOWN,
             ),
             ProviderEventKind::Exhausted => (
                 "critical",
@@ -1281,7 +1294,7 @@ mod tests {
             .cooldown_reserve_at(
                 "provider.auth_failed",
                 "provider:p",
-                AUTH_FAILED_COOLDOWN,
+                CREDENTIAL_FAULT_COOLDOWN,
                 t0
             )
             .is_some());
@@ -1289,7 +1302,7 @@ mod tests {
             .cooldown_reserve_at(
                 "provider.auth_failed",
                 "provider:p",
-                AUTH_FAILED_COOLDOWN,
+                CREDENTIAL_FAULT_COOLDOWN,
                 t0 + Duration::from_secs(1799)
             )
             .is_none());
@@ -1297,8 +1310,8 @@ mod tests {
             .cooldown_reserve_at(
                 "provider.auth_failed",
                 "provider:p",
-                AUTH_FAILED_COOLDOWN,
-                t0 + AUTH_FAILED_COOLDOWN
+                CREDENTIAL_FAULT_COOLDOWN,
+                t0 + CREDENTIAL_FAULT_COOLDOWN
             )
             .is_some());
         // Rollback removes exactly the reservation made, so
@@ -1960,6 +1973,33 @@ mod tests {
             reopen,
         ));
         assert_eq!(sink.counters().queued_total, 1);
+    }
+
+    /// Wave 59: `provider.secret_unresolvable` delivers
+    /// once at warning severity, repeats inside the
+    /// credential-fault cooldown are suppressed, and the
+    /// payload names no env var, file path, or secret.
+    #[tokio::test]
+    async fn secret_unresolvable_delivers_once_without_credential_identity() {
+        let (url, receiver) = mock_receiver(200).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        for _ in 0..3 {
+            sink.provider_event(provider_event(
+                ProviderEventKind::SecretUnresolvable,
+                None,
+                2,
+                None,
+            ));
+        }
+        assert_eq!(sink.counters().queued_total, 1);
+        assert_eq!(sink.counters().suppressed_total, 2);
+        let raw = receiver.await.expect("receiver task");
+        assert!(raw.contains("provider.secret_unresolvable"), "{raw}");
+        assert!(raw.contains("\"severity\":\"warning\""), "{raw}");
+        assert!(raw.contains("\"upstream_status\":null"), "{raw}");
+        for forbidden in ["env:", "file:/", "test-secret", "key_index"] {
+            assert!(!raw.contains(forbidden), "{forbidden} leaked: {raw}");
+        }
     }
 
     /// Wave 56 batch B: a provider alert dropped at enqueue

@@ -250,9 +250,11 @@ impl HttpUpstream {
     /// and any mark (auth, 429 cooldown, proactive pacing)
     /// that leaves zero healthy keys also reports
     /// `provider.exhausted`. Called only after a mark was
-    /// actually recorded — pool-less attempts and
-    /// missing-secret rotations record no mark and emit
-    /// nothing, and `count_tokens` records nothing at all.
+    /// actually recorded — pool-less attempts record no mark
+    /// and emit nothing, and `count_tokens` records nothing
+    /// at all. (Missing-secret rotations emit
+    /// `provider.secret_unresolvable` instead; see
+    /// `emit_secret_unresolvable`.)
     /// The payload carries counts and the earliest reopen
     /// only: never a key index, identity, or secret.
     fn emit_after_mark(
@@ -271,6 +273,32 @@ impl HttpUpstream {
             upstream_status,
             auth_failed,
         );
+    }
+
+    /// Report one unresolvable-secret pooled attempt
+    /// (wave 59): no mark was recorded, so this is its own
+    /// emit path — reusing the mark transition would
+    /// fabricate an exhaustion when healthy keys read zero
+    /// for unrelated cooldowns. Counts snapshot as-is (the
+    /// unresolvable key counts healthy; other keys'
+    /// resolvability is unknown). Gated by the caller on
+    /// `record_key_state`, so `count_tokens` emits nothing.
+    fn emit_secret_unresolvable(&self, provider: &ConfigProvider) {
+        let Some(sink) = &self.provider_events else {
+            return;
+        };
+        let total_keys = provider.key_pool.total_keys();
+        if total_keys == 0 {
+            return;
+        }
+        sink.provider_event(ProviderEvent {
+            kind: ProviderEventKind::SecretUnresolvable,
+            provider_id: provider.id.clone(),
+            upstream_status: None,
+            healthy_keys: provider.key_pool.healthy_keys(),
+            total_keys,
+            reopen_after: provider.key_pool.earliest_cooldown(),
+        });
     }
 
     /// Allow runtime-authored providers to target loopback/link-local/
@@ -2136,6 +2164,9 @@ impl UpstreamClient for HttpUpstream {
                 // the variable heals the key immediately, and a
                 // cooldown would mask the specific missing-secret
                 // message behind a generic "all keys cooling".
+                if record_key_state {
+                    self.emit_secret_unresolvable(&provider);
+                }
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,

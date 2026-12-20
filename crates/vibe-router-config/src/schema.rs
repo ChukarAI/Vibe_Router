@@ -2479,8 +2479,9 @@ pub struct AlertsConfig {
     #[serde(default = "default_true")]
     pub budget_events: bool,
     /// Emit the provider transition events
-    /// (`provider.auth_failed`, `provider.exhausted`) the
-    /// transport observes in the key pools. Default `true`
+    /// (`provider.auth_failed`, `provider.exhausted`,
+    /// `provider.secret_unresolvable`) the transport
+    /// observes in the key pools. Default `true`
     /// (they still need a webhook URL to fire; with no URL
     /// nothing spawns and nothing is emitted).
     /// `test.ping` via `POST /api/alerts/test` is unaffected.

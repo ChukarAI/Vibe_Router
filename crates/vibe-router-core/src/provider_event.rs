@@ -16,7 +16,12 @@
 //! (when there was one), pool counts, and the earliest
 //! reopen. Never a key index, key identity, secret, model,
 //! or prompt: nothing here can name which credential failed,
-//! only that one did.
+//! only that one did. One kind is not a mark: a configured
+//! secret that cannot be resolved at attempt time
+//! (`provider.secret_unresolvable`, wave 59) records no pool
+//! mark — the key stays nominally healthy — but is the same
+//! class of operator fact as an auth retirement, so it rides
+//! the same channel with no upstream status.
 
 use std::time::Duration;
 
@@ -32,6 +37,16 @@ pub enum ProviderEventKind {
     /// proactive pacing, stream-failure pacing) left the
     /// pool with zero healthy keys.
     Exhausted,
+    /// A configured secret could not be resolved for one
+    /// pooled attempt (missing env var, unreadable/over-cap
+    /// secret file, invalid header bytes) and rotation moved
+    /// to the next key (wave 59). No mark is recorded and
+    /// `upstream_status` is `None`; pool counts are the
+    /// snapshot as-is, so the unresolvable key still counts
+    /// healthy. Emitted per unresolvable attempt; pacing
+    /// repeats is the sink's job. The payload never names
+    /// the env var or file path.
+    SecretUnresolvable,
 }
 
 impl ProviderEventKind {
@@ -40,12 +55,14 @@ impl ProviderEventKind {
         match self {
             ProviderEventKind::AuthFailed => "provider.auth_failed",
             ProviderEventKind::Exhausted => "provider.exhausted",
+            ProviderEventKind::SecretUnresolvable => "provider.secret_unresolvable",
         }
     }
 }
 
 /// One provider transition, as observed by the transport
-/// immediately after the mark that caused it.
+/// immediately after the mark (or unresolvable-secret
+/// attempt) that caused it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderEvent {
     pub kind: ProviderEventKind,

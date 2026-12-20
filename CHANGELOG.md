@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 59 audit + `provider.secret_unresolvable`**
+  (batches A-B). Finish-promotion allowlists now hold
+  through the composed pipeline: translators lock a
+  non-allowlisted terminal label mapped to `stop`
+  (Gemini `OTHER`, Ollama `load`, unknown Anthropic stop
+  reason) so the generic normalizer cannot re-promote a
+  blocked/failed turn to callable `tool_calls` (marker
+  stripped before client/cache). Side usable gate:
+  embeddings/rerank/moderations junk entries (`[{}]`,
+  `[null]`) fail over like images/translations. A nonzero
+  unit-side persisted rate fails closed under any stated
+  per-token price ceiling instead of judging 0/0.
+  Multipart singular+array spellings of
+  `timestamp_granularities`/`include` no longer mix.
+  `config validate` enforces the runtime 64 KiB
+  secret-file cap with a bounded read. New webhook event
+  `provider.secret_unresolvable`: a configured secret
+  that cannot be resolved for one pooled attempt emits a
+  warning (paced 30 minutes per provider like
+  `provider.auth_failed`, rides `alerts.provider_events`),
+  counts as-is, no upstream status, never the env var
+  name or file path; pool-less attempts still emit
+  nothing.
+
 - **Wave 58 numbers sync** (batch C). README/ARCHITECTURE
   and introduction brief/demo synced. Numbers (wave 58,
   batches A-B): binary 13,323,064 bytes (13.32 MB /

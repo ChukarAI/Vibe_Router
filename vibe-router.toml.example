@@ -281,10 +281,13 @@ allow_header_override = false
 # provider.auth_failed (a pooled key retired on an upstream
 # 401/403; at most once per provider per 30 minutes),
 # provider.exhausted (a key-pool mark left zero healthy keys;
-# paced until the earliest reopen, clamped to 60s-24h), and
-# test.ping via POST /api/alerts/test (admin). Provider events
-# are transitions, never per-request; pool-less attempts and
-# missing-secret rotations emit nothing. Payloads carry
+# paced until the earliest reopen, clamped to 60s-24h),
+# provider.secret_unresolvable (a configured secret could not
+# be resolved for one pooled attempt; warning, at most once
+# per provider per 30 minutes, never the env var/file path),
+# and test.ping via POST /api/alerts/test (admin). Provider
+# events are transitions, never per-request; pool-less
+# attempts emit nothing. Payloads carry
 # operator facts only (event/severity/budget figures; provider
 # id, upstream status, healthy/total key counts, reopen
 # seconds, timestamp) — never prompts, keys or key indices,
