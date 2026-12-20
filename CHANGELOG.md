@@ -6,6 +6,38 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 76 audit fixes + release rehearsal** (batches A-C).
+  Proof-and-launch focus continues: no new features. Typed
+  mid-stream upstream errors now classify for health, key
+  retirement, and the usage row (a key dying mid-stream is
+  retired, not booked a generic 502); Anthropic/Responses
+  held-terminal heartbeat parity; error-after-finish and the
+  committed Anthropic error type are honest. Garbage query
+  parameters on no-parameter GETs are loud `400`s; the server
+  binds before opening/mutating the database (a failed bind
+  creates no DB file); `count_tokens` resolves caveman/RTK
+  like the messages surface; nested wrong-typed fields on the
+  Anthropic/Responses/chat surfaces are loud instead of
+  defaulted; known dashboard assets answer wrong-method with
+  `405`; CLI minors fixed (including install.sh/install.ps1
+  HOME-unset handling). Batch C rehearsed the 1.0.0 release
+  locally without bumping, tagging, or publishing: release
+  build, workflow-shaped artifact + checksums, `install.sh`
+  install and tampered-checksum refusal, version guard over
+  all 12 manifests (empty/0.1.0 pass, 1.0.0-before-bump and
+  single-manifest drift fail), zero-key demo 12 beats exit 0,
+  `scripts/proof.sh` 9/9 PASS against the demo instance, and a
+  README-only stranger pass (see `docs/release-1.0.0.md`).
+  Numbers (wave 76): binary 14,064,536 bytes (14.06 MB /
+  13.41 MiB), 2153 tests (2152 pass / 1 sandbox UDP fail),
+  76 waves, sampler 2969 live samples assignment 200
+  (27 further non-200 rows, VM reaps recovered by watchdog;
+  2026-12-18T15:05Z to 2026-12-20T19:27Z), RSS mean
+  14.24 MiB, median 13.80 MiB, range 7.6-22.5 MiB, live
+  catalog 50 entries (15 stated tier strong 4/standard 8/
+  weak 3, 42 latency, all 50 free), recorded live totals
+  10 succeeded of 183 requests.
+
 - **Wave 75 hostile bug hunt** (batch A). Proof-and-launch focus:
   no new features, first-touch surfaces audited hostilely.
   Clean SIGTERM shutdown no longer intermittently exits 1; a

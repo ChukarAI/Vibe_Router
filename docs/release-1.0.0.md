@@ -78,7 +78,7 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (~13.3 MB, ~14 MiB RAM) that sits
+Vibe Router 1.0.0 — one small binary (~14.1 MB, ~14 MiB RAM) that sits
 between your AI tools and every model you can reach:
 
 - OpenAI + Anthropic + Responses client surfaces on one port, with
@@ -179,3 +179,75 @@ caps are designed, not shipped).
    plan: previous binary kept in the deploy dir; the tag is
    additive, no force-push ever, and the pre-existing remote
    `v0.1.0` tag is left exactly as found.
+
+## Rehearsal record — wave 76 batch C (2026-12-20)
+
+Everything locally possible was dry-run on main `5f75e5f`
+(batches A+B landed) with **no version bump, no tag, no
+publish**. Results, with the exact commands:
+
+- Release build from the clean tree:
+  `cargo build --release --locked` — clean; binary
+  14,064,536 bytes (14.06 MB / 13.41 MiB), `--version` prints
+  `vibe-router 0.1.0`. Full gates: `cargo test --workspace
+  --all-features --no-fail-fast` = 2153 tests, 2152 pass,
+  sole failure the known sandbox UDP-loopback test
+  (`discovery_tests::udp_probe_discovers_node_and_ingests_models`).
+- Artifact + installer, workflow-shaped: packaged
+  `vibe-router-0.1.0-x86_64-unknown-linux-gnu.tar.gz` exactly
+  as the workflow's unix package step does (binary, README,
+  LICENSE, CHANGELOG, example config) with its own
+  `checksums.txt` (`sha256sum -c` OK), then
+  `VIBE_ROUTER_VERSION=0.1.0 VIBE_ROUTER_BASE_URL=file://<dist>
+  VIBE_ROUTER_INSTALL_DIR=<tmp>/bin sh install.sh` installed
+  and printed `vibe-router 0.1.0`, exit 0. The same run
+  against a one-byte-appended archive was **refused**:
+  `checksum mismatch ... refusing to install`, exit 1, no
+  install directory created.
+- Version guard, simulated with the workflow's own logic over
+  all 12 manifests (all still `0.1.0`): empty input (dry run)
+  passes packaging 0.1.0; explicit `0.1.0` passes; explicit
+  `1.0.0` before the bump fails; a single manifest drifted to
+  1.0.0 in a temp copy fails naming that manifest. The guard
+  catches drift as designed.
+- Zero-key demo: `examples/demo/demo.sh` — 12 beats, exit 0.
+  `DEMO_KEEP_RUNNING=1 examples/demo/demo.sh` plus
+  `VIBE_ROUTER_URL=http://127.0.0.1:20150 scripts/proof.sh demo`
+  — **9/9 PASS**, exit 0; dashboard 200.
+- Stranger test from README only, in a temp dir: Quick Start
+  config verbatim; `config validate` without the key
+  hard-fails exit 1 naming `GROQ_API_KEY` (as documented),
+  passes with it set; `env claude-code` names the combo;
+  `serve` banner matches the README example (Providers: 1);
+  dashboard 200; one bounded request with a dummy key failed
+  honestly (`503`, `x-vibe-router-failovers: 0`, named
+  upstream connect failure — no empty success). A bind
+  failure on an occupied port created no database file
+  (batch B fix, verified live). No forced guesses found;
+  README numbers were the only stale part and are synced.
+  Not tested here: `install.ps1` (no PowerShell/Windows in
+  this VM) and the Docker image (no Docker in this VM) —
+  both remain launch-day checks on a suitable machine.
+- Numbers re-frozen (checklist item 6): 76 waves, 2153 tests
+  (2152 pass / 1 sandbox UDP fail), binary 14,064,536 bytes,
+  live catalog 50 entries all free (tier 15: strong 4 /
+  standard 8 / weak 3; 42 latency), recorded totals
+  10 succeeded of 183, sampler 2969 assignment-200 samples
+  (27 non-200 rows; 2026-12-18T15:05Z to
+  2026-12-20T19:27Z; RSS mean 14.24 MiB, median 13.80 MiB,
+  range 7.6-22.5 MiB, rss_kb/1024 over assignment=200 rows).
+  README/ARCHITECTURE/CHANGELOG and the intro brief/demo
+  script carry these; the release-notes draft above now says
+  ~14.1 MB. The CHANGELOG `## Unreleased` section is the
+  1.0.0 section in waiting — not dated as released; the
+  rename above stays a release-wave step.
+
+Still owner-gated, in order: (1) live proof with owner keys
+(`scripts/proof.sh` against the live instance + Codex
+smoke); (2) GitHub `workflow_dispatch` cross-target dry run
+(all 5 targets, download + verify one artifact per OS,
+`install.ps1` over local HTTP on Windows, Docker build from
+clone); (3) the bump commit (12 manifests 0.1.0 → 1.0.0,
+CHANGELOG rename + date, pre-1.0 wording flips listed
+above); (4) tag `v1.0.0`, review the draft release assets +
+combined `checksums.txt`, publish manually.
