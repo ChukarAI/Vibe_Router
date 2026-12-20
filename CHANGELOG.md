@@ -6,6 +6,25 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 63 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced; measured TTFT +
+  decode throughput and throughput sort/preference stated,
+  stale wave-47/61 throughput-refusal beats corrected.
+  Numbers (wave 63, batches A-B): binary 13,551,608 bytes
+  (13.55 MB / 12.92 MiB), 1963 tests (1962 pass / 1 sandbox
+  UDP fail), 63 waves, sampler 2372 live samples
+  assignment 200, RSS mean 13.92 MiB, median 13.50 MiB,
+  demo 12 beats exit 0 in 2.1 s, live catalog 52 entries
+  (17 stated tier, 39 latency), TTFT/throughput fields
+  null/0 samples (rows predate schema v8).
+
+- **Wave 63 audit fixes** (batch A). `models[]` candidate
+  indices and side-gate restamp corrected; loopback bind
+  spellings `localhost.` and `::ffff:127.0.0.1` keep the
+  Host guard; persisted-rate listing honesty for
+  `free`/`effective_input`; readiness storage ping fails
+  fast.
+
 - **Measured TTFT + decode throughput, throughput
   sort/preference** (wave 63 batch B). Usage rows gain a
   nullable `ttft_ms` (schema v8, additive migration):
