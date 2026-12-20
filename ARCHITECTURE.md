@@ -823,12 +823,15 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
   `/v1/audio/transcriptions`, `/v1/audio/translations`,
   `/v1/images/generations`, `/v1/images/edits` — capability is
   stated in config/catalog, never inferred from the model id. Side
-  pricing is token-count-only through the chat rate table: embeddings/
-  moderations from stated `usage` tokens, rerank also from Cohere
-  `meta.billed_units`/`meta.tokens` input/output tokens, transcriptions
-  and images only when token usage is stated; speech (binary, no
-  usage), duration-billed transcription, per-image billing, and
-  search-units-only rerank book unpriced, never a fabricated `0`.
+  pricing runs through the persisted rate table: token components
+  (embeddings/moderations from stated `usage` tokens, rerank also
+  from Cohere `meta.billed_units`/`meta.tokens`, transcriptions and
+  images when token usage is stated) plus optional unit sides
+  (wave 58: per returned image, per 1M speech input characters,
+  per stated transcription second, per stated rerank search unit).
+  A component that is stated but unrated — or a stated unit rate
+  with no stated quantity — books unpriced, never a fabricated
+  `0`; an explicit `0` unit rate states that side free.
   Every usage row records `operation` (`chat` default, else the side
   operation's name; schema v5 additive `usage.operation` column,
   pre-existing rows read `chat`), surfaced on `GET /api/usage/recent`
@@ -874,7 +877,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
 - Webhook alerts (opt-in `[alerts]`): operator webhook for `budget.threshold_crossed` / `budget.exhausted` (once per UTC day each), `provider.auth_failed` / `provider.exhausted` / `provider.secret_unresolvable` (key-pool transitions and unresolvable-secret attempts emitted by the transport where they happen, through core's non-blocking `ProviderEventSink` trait — the server alert sink implements it, wired in `build_router` beside `with_health`; credential faults (auth failure, unresolvable secret) pace at one per provider per 30 minutes, exhaustion until the earliest reopen clamped to 60s–24h, a dropped alert rolls its cooldown back under the 60s negative cooldown; `alerts.provider_events` default `true`, hot-reload toggle, no URL = nothing spawns; payloads carry provider id / upstream status / healthy+total counts / reopen seconds / timestamp, never key index, identity, secret, model, or prompt; pool-less paths record no mark and emit nothing; an unresolvable secret records no mark either but emits its own warning event with counts as-is) and `test.ping` (`POST /api/alerts/test`); HMAC-SHA256 signed, bounded queue (64, drop+count), 4 attempts, no redirects, at-least-once in-process; SSRF policy — public `https` by default, private/loopback only with `allow_private_targets`, metadata/link-local/credentialed/fragment URLs always rejected, DNS answers checked and pinned at delivery; `GET /api/status` reports delivery counters (never URL/secret); the webhook secret resolves at construction/reload and is cached for enqueue, so the provider-event path does no synchronous secret-file read, and budget cooldowns scope by day plus cap (plus threshold percent for the threshold event)
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.32 MB / 12.71 MiB (13,323,064 bytes) stripped x86_64 as measured 2026-12-20 (wave 58), ~14 MiB typical live RSS — mean 13.86 MiB, median 13.46 MiB, range 7.6–20.6 MiB over 2117 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T03:13Z (2 redeploy-moment 000 rows, 17 further pid-0 rows))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.33 MB / 12.72 MiB (13,333,720 bytes) stripped x86_64 as measured 2026-12-20 (wave 59), ~14 MiB typical live RSS — mean 13.85 MiB, median 13.45 MiB, range 7.6–20.6 MiB over 2162 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T05:30Z (20 further non-200 redeploy/VM-restart rows, 18 of them pid 0))
 
 ### Explicitly postponed (and why)
 

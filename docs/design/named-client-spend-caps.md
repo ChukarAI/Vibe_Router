@@ -102,16 +102,16 @@ identity travels with the request context through routing into the
 usage-recording path; it is never re-derived from headers downstream.
 Admin keys remain a separate axis and never attribute spend.
 
-## Storage: `UsageRecord.client`, schema v5
+## Storage: `UsageRecord.client`, next free schema version
 
 - `UsageRecord` gains an additive `client: Option<String>` field
   (the client name; `None` for anonymous/open traffic).
-- SQLite schema bumps v4 → v5 with an additive nullable `client`
+- SQLite schema bumps to the next free version (v5 is `usage.operation`, v6 unit pricing) with an additive nullable `client`
   column on the usage table plus an index supporting the daily
   rollup below. Additive only: existing rows read back with
   `client = NULL` (pre-client history stays honestly unattributed —
   never backfilled by guesswork). The existing newer-schema refusal
-  protects older binaries from a v5 database.
+  protects older binaries from a newer-schema database.
 - **Attribution is always on** for named clients, capped or not:
   recording who spent is what makes a later cap meaningful from day
   one instead of starting blind. (Anonymous traffic stays
@@ -205,8 +205,9 @@ status shape says so instead of implying otherwise:
 2. Auth/identity: client key resolves to `Client(name)`; anonymous
    key still resolves to its slot; rotation (same name, new key
    value) keeps prior spend attributed; reorder changes nothing.
-3. Storage: v4 database migrates additively (old rows `client NULL`);
-   v5 rows round-trip the client name; newer-schema refusal intact.
+3. Storage: a pre-bump database migrates additively (old rows
+   `client NULL`); new rows round-trip the client name;
+   newer-schema refusal intact.
 4. Gate: under cap serves; crossing request completes, next request
    restricted to known-free, then 429 `client_daily_budget_exceeded`
    with `Retry-After` to UTC midnight; other clients and anonymous

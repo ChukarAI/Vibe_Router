@@ -85,7 +85,8 @@ key_env = "GROQ_KEY_B"
 
 - `UsageRecord` gains additive `credential: Option<String>`
   (`provider/name`; `None` for anonymous/keyless traffic),
-  SQLite schema v5 → v6 additive nullable column + index,
+  SQLite schema bump to the next free version (v6 is unit
+  pricing) — additive nullable column + index,
   old rows honestly unattributed. Attribution is always on
   for named credentials, capped or not.
 - Charge = reported prompt + completion tokens, streaming

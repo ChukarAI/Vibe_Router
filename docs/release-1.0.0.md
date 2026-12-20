@@ -71,7 +71,7 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (~12 MB, ~14 MB RAM) that sits
+Vibe Router 1.0.0 — one small binary (~13.3 MB, ~14 MiB RAM) that sits
 between your AI tools and every model you can reach:
 
 - OpenAI + Anthropic + Responses client surfaces on one port, with
@@ -100,6 +100,13 @@ between your AI tools and every model you can reach:
   degrading; side endpoints (embeddings, rerank, moderations,
   speech, transcriptions, images) route only to models whose
   declaration states the capability.
+- Side operations price honestly too: optional persisted unit
+  rates (per image, per speech character, per transcription
+  second, per rerank search unit) beside token rates; a stated
+  quantity with no stated rate books "unknown", never $0.
+  Webhook alerts cover budget thresholds and provider
+  transitions, including a configured secret that cannot be
+  resolved (`provider.secret_unresolvable`).
 - Guardrails (opt-in PII/injection), RTK tool-output compression
   with reported savings, Caveman mode, per-API-key fairness caps,
   daily budget cap, Prometheus metrics, MCP server, TUI, fa/en

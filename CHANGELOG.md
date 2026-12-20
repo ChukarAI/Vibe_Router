@@ -6,6 +6,15 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 59 numbers sync** (batch C). README/ARCHITECTURE,
+  release draft, design-doc schema-version wording, and the
+  introduction brief/demo synced (wave 57/58 history
+  corrected, unit pricing stated, demo beat 11 narrated).
+  Numbers (wave 59, batches A-B): binary 13,333,720 bytes
+  (13.33 MB / 12.72 MiB), 1909 tests (1908 pass / 1 sandbox
+  UDP fail), 59 waves, sampler 2162 live samples assignment
+  200, RSS mean 13.85 MiB, median 13.45 MiB.
+
 - **Wave 59 audit + `provider.secret_unresolvable`**
   (batches A-B). Finish-promotion allowlists now hold
   through the composed pipeline: translators lock a
