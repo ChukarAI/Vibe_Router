@@ -6,6 +6,20 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 66 audit: discovery base canonicalization**
+  (batch A). Claimed node bases were validated as parsed
+  URLs but registered under the raw claim string, so one
+  Vibe Local node answering under two spellings (`127.1`
+  beside `127.0.0.1`, `LOCALHOST` beside `localhost`)
+  registered twice under two provider ids with its models
+  duplicated, and the canonical-loopback dedupe never saw
+  them as the same node. Discovered bases are now stored
+  in the parsed URL's canonical serialization (scheme/host
+  lowercased, IPv4 shorthand/hex and IPv6 spellings
+  normalized, stated default port dropped), the provider
+  id derives from that normalized form, and identical
+  canonical bases dedupe to one registration.
+
 - **Wave 65 numbers sync** (batch C). README/ARCHITECTURE
   and the introduction brief/demo synced; optional
   wave-65 daily-usage-chart demo beat added. Numbers

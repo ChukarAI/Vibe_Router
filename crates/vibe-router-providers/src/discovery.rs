@@ -342,22 +342,30 @@ pub async fn discover(cfg: &DiscoveryConfig, client: &reqwest::Client) -> Vec<Di
         }
     }
     // Deterministic id assignment: sort by base so collision
-    // resolution does not depend on UDP reply order. The
-    // canonical loopback spellings (127.0.0.1 / localhost) are
-    // the same node answering twice — keep one. Any other id
-    // collision (sanitized hosts that differ only in
-    // punctuation) gets a stable hash suffix from its base URL
-    // instead of silently overwriting the first node in
-    // reconcile.
-    // Tiebreak on provider_id so equal base URLs (same node
-    // answering under two spellings) still order deterministically.
+    // resolution does not depend on UDP reply order. Base
+    // URLs are canonical by then (see `fetch_node`), so the
+    // same node answering under two spellings (`127.1` and
+    // `127.0.0.1`, `LOCALHOST` and `localhost` — wave 66
+    // audit) carries one identical base and dedupes here;
+    // the canonical loopback spellings (127.0.0.1 /
+    // localhost) are likewise the same node answering twice
+    // — keep one. Any other id collision (sanitized hosts
+    // that differ only in punctuation) gets a stable hash
+    // suffix from its base URL instead of silently
+    // overwriting the first node in reconcile.
+    // Tiebreak on provider_id so equal base URLs still
+    // order deterministically.
     nodes.sort_by(|a, b| {
         a.base_url
             .cmp(&b.base_url)
             .then_with(|| a.provider_id.cmp(&b.provider_id))
     });
+    let mut seen_bases: HashSet<String> = HashSet::new();
     let mut seen_canonical = false;
     nodes.retain(|node| {
+        if !seen_bases.insert(node.base_url.clone()) {
+            return false;
+        }
         if node.provider_id == "vibe-local" {
             if seen_canonical {
                 return false;
@@ -397,7 +405,17 @@ async fn fetch_node(
     token: Option<&str>,
     http_timeout: Duration,
 ) -> Option<DiscoveredNode> {
-    let models_url = parse_claimed_base(base)?.join("/v1/models").ok()?;
+    let claimed = parse_claimed_base(base)?;
+    // Canonical base (wave 66 audit): the parsed URL's own
+    // serialization — scheme/host lowercased, IPv4
+    // shorthand/hex and IPv6 spellings normalized, a
+    // stated default port dropped. The raw claim string
+    // let one node register twice under two spellings
+    // (`127.1` beside `127.0.0.1`); everything downstream
+    // (provider id, display name, claim mark, transport
+    // URL) now names the one canonical endpoint.
+    let canonical_base = claimed.as_str().trim_end_matches('/').to_string();
+    let models_url = claimed.join("/v1/models").ok()?;
     let mut req = client.get(models_url).timeout(http_timeout);
     // The shared token only ever goes to a loopback base
     // (wave 37 audit): a UDP-discovered LAN claim is
@@ -455,8 +473,8 @@ async fn fetch_node(
         return None;
     }
     Some(DiscoveredNode {
-        provider_id: provider_id_for(base),
-        base_url: base.to_string(),
+        provider_id: provider_id_for(&canonical_base),
+        base_url: canonical_base,
         models,
     })
 }
@@ -795,33 +813,38 @@ pub async fn scan_and_reconcile(registry: &Registry, tracked: &mut HashSet<Strin
 /// `vibe-local-<sanitized-host>`, with `-<port>` appended when
 /// the effective port is non-default so two nodes on one host
 /// at different ports never collide.
+///
+/// Derived from the parsed URL, never the raw claim string
+/// (wave 66 audit): parsing normalizes scheme/host case and
+/// IPv4 shorthand/hex spellings, so every spelling of one
+/// endpoint names the same id. An unparseable base never
+/// reaches here from `fetch_node`; it still gets a
+/// deterministic sanitized id rather than a panic.
 fn provider_id_for(base: &str) -> String {
-    let (scheme, rest) = base.split_once("://").unwrap_or(("http", base));
-    let authority = rest.split('/').next().unwrap_or(rest);
-    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
-        match after_bracket.split_once(']') {
-            Some((host, tail)) => (
-                host,
-                tail.strip_prefix(':').and_then(|p| p.parse::<u16>().ok()),
-            ),
-            None => (authority, None),
-        }
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
-                (host, p.parse::<u16>().ok())
-            }
-            _ => (authority, None),
-        }
+    let Some(url) = parse_claimed_base(base) else {
+        let sanitized: String = base
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        return format!("vibe-local-{sanitized}");
     };
-    if (host == "127.0.0.1" || host == "localhost") && port == Some(DEFAULT_HTTP_PORT) {
+    let host = claimed_host(&url);
+    let effective_port = url
+        .port_or_known_default()
+        .unwrap_or(if url.scheme() == "https" { 443 } else { 80 });
+    if (host == "127.0.0.1" || host == "localhost") && effective_port == DEFAULT_HTTP_PORT {
         return "vibe-local".to_string();
     }
     let sanitized: String = host
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let effective_port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
     if effective_port == DEFAULT_HTTP_PORT {
         format!("vibe-local-{sanitized}")
     } else {
@@ -874,6 +897,36 @@ mod tests {
     fn canonical_loopback_node_is_vibe_local() {
         assert_eq!(provider_id_for("http://127.0.0.1:20129"), "vibe-local");
         assert_eq!(provider_id_for("http://localhost:20129"), "vibe-local");
+    }
+
+    #[test]
+    fn provider_id_uses_normalized_base_spelling() {
+        // Wave 66 audit: validation parses the claimed base
+        // as a URL (host lowercased, IPv4 shorthand/hex
+        // normalized), but the id was derived from the raw
+        // string, so one node answering under two spellings
+        // registered twice under two ids and the canonical
+        // dedupe never saw them as the same node.
+        for base in [
+            "http://LOCALHOST:20129",
+            "http://127.1:20129",
+            "http://0x7f.0.0.1:20129",
+        ] {
+            assert_eq!(provider_id_for(base), "vibe-local", "{base}");
+        }
+        assert_eq!(
+            provider_id_for("http://POCKET.Worker.LAN:20129"),
+            "vibe-local-pocket-worker-lan"
+        );
+        // Scheme case decides the effective default port.
+        assert_eq!(
+            provider_id_for("HTTPS://192.168.1.50"),
+            provider_id_for("https://192.168.1.50:443")
+        );
+        assert_eq!(
+            provider_id_for("https://192.168.1.50"),
+            "vibe-local-192-168-1-50-443"
+        );
     }
 
     #[test]

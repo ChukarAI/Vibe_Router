@@ -89,6 +89,23 @@ async fn http_fallback_discovers_when_udp_is_silent() {
 }
 
 #[tokio::test]
+async fn same_node_two_base_spellings_registers_once() {
+    // Wave 66 audit: `127.1` and `127.0.0.1` are the same
+    // node; string dedupe fetched both spellings and the
+    // raw-string provider id differed, so one node
+    // registered twice with its models duplicated.
+    let mock = MockUpstream::json(200, "OK", MODELS_JSON).await;
+    let base = base_of(&mock);
+    let port = base.rsplit(':').next().unwrap();
+    let shorthand = format!("http://127.1:{port}");
+    let cfg = cfg_with(vec![], vec![base.clone(), shorthand]);
+    let nodes = discover(&cfg, &reqwest::Client::new()).await;
+    assert_eq!(nodes.len(), 1, "one node, one registration: {nodes:?}");
+    assert_eq!(nodes[0].base_url, base);
+    assert_eq!(nodes[0].provider_id, format!("vibe-local-127-0-0-1-{port}"));
+}
+
+#[tokio::test]
 async fn offline_fallback_is_skipped() {
     // Nothing is listening on this ephemeral port: bind then drop to reserve a
     // dead address, so the HTTP probe must fail and yield no node.
