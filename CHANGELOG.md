@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 62 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced; unauthenticated
+  health probes (`/health/live`+`/healthz`,
+  `/health/ready`+`/readyz`, readiness never claiming
+  upstream health) and `GET /v1/models/{id}` retrieve
+  under the same read-only auth stated, wave 62 audit
+  fixes stated (empty rerank `billed_units` no longer
+  shadowing a stated bill, guardrails routing-field
+  exemption, speaker multipart mixing, `count_tokens`
+  malformed-ceiling carrier loud, null
+  `preferred_max_latency` percentiles spell unset,
+  refused preflight mints no request-id, filename
+  singletons rejected). Numbers (wave 62, batches A-B):
+  binary 13,424,952 bytes (13.42 MB / 12.80 MiB), 1943
+  tests (1942 pass / 1 sandbox UDP fail), 62 waves,
+  sampler 2310 live samples assignment 200, RSS mean
+  13.91 MiB, median 13.50 MiB, demo 12 beats exit 0 in
+  3.7 s, live catalog 52 entries (17 stated tier, 39
+  latency).
+
 - **Unauthenticated health probes, models retrieve**
   (wave 62 batch B). `GET /health/live` (alias
   `/healthz`) answers `200 {"status":"ok"}` while the
