@@ -367,6 +367,12 @@ const I18N_EN = {
   per_key_body: "{n} MB body in flight",
   per_key_rpm: "{n} req/min",
   per_key_rejected: "{n} rejected",
+  client_deadline: "Client deadline",
+  deadline_on: "x-vibe-deadline-ms accepted (tighten-only)",
+  deadline_off: "x-vibe-deadline-ms refused (strategy.allow_client_deadline off)",
+  deadline_set: "{n} set",
+  deadline_clamped: "{n} clamped to operator budget",
+  deadline_exhausted: "{n} exhausted",
   disabled: "disabled",
   disabled_title: "Stored but not serving",
   circuit_open: "circuit open",
@@ -852,6 +858,12 @@ const I18N_FA = {
   per_key_body: "{n} مگابایت بدنه در حال پردازش",
   per_key_rpm: "{n} درخواست/دقیقه",
   per_key_rejected: "{n} رد شده",
+  client_deadline: "مهلت مشتری",
+  deadline_on: "x-vibe-deadline-ms پذیرفته می‌شود (فقط محدودکننده)",
+  deadline_off: "x-vibe-deadline-ms رد می‌شود (strategy.allow_client_deadline خاموش است)",
+  deadline_set: "{n} تنظیم شده",
+  deadline_clamped: "{n} به بودجه اپراتور محدود شده",
+  deadline_exhausted: "{n} تمام شده",
   disabled: "غیرفعال",
   disabled_title: "ذخیره شده ولی سرویس نمی‌دهد",
   circuit_open: "مدار باز",
@@ -1907,6 +1919,34 @@ function renderPerApiKey(caps) {
   strip.appendChild(line);
 }
 
+// Client deadline from /api/status `deadline` (wave 72
+// batch B): the operator switch plus cumulative
+// accepted/clamped/exhausted counters since start. The
+// header only ever tightens the operator budget; the
+// strip states the switch honestly either way. Absent
+// (older server) hides the strip.
+function renderDeadline(deadline) {
+  const strip = $("deadline-strip");
+  if (!strip) return;
+  if (!deadline) {
+    strip.hidden = true;
+    strip.replaceChildren();
+    return;
+  }
+  strip.hidden = false;
+  strip.replaceChildren();
+  const line = el("div", "quota-line");
+  line.appendChild(el("b", "", t("client_deadline")));
+  const parts = [
+    deadline.allow_client ? t("deadline_on") : t("deadline_off"),
+    t("deadline_set", { n: deadline.client_set_total || 0 }),
+    t("deadline_clamped", { n: deadline.client_clamped_total || 0 }),
+    t("deadline_exhausted", { n: deadline.client_deadline_exhausted_total || 0 }),
+  ];
+  line.appendChild(document.createTextNode(" · " + parts.join(" · ")));
+  strip.appendChild(line);
+}
+
 // Worst-state badge: disabled/open/no-keys outrank cooling and
 // degraded, which outrank unknown; green only when every model
 // in view is healthy (unknown is not healthy).
@@ -2172,6 +2212,7 @@ function renderQuota(healthData, statusData, fetchedAt) {
   // when /api/health failed.
   renderDailyBudget(statusData ? statusData.daily_budget : null, fetchedAt);
   renderPerApiKey(statusData ? statusData.per_api_key : null);
+  renderDeadline(statusData ? statusData.deadline : null);
   const grid = $("quota-grid");
   const note = $("quota-note");
   if (!grid || !note) return;
@@ -2201,7 +2242,7 @@ function renderQuota(healthData, statusData, fetchedAt) {
 }
 
 function renderQuotaUnavailable() {
-  for (const id of ["daily-budget-strip", "per-api-key-strip"]) {
+  for (const id of ["daily-budget-strip", "per-api-key-strip", "deadline-strip"]) {
     const strip = $(id);
     if (strip) {
       strip.hidden = true;

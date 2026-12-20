@@ -162,7 +162,7 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
     x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
     x-vibe-data-policy, x-vibe-max-price, x-vibe-response-healing, \
-    traceparent, tracestate";
+    x-vibe-deadline-ms, traceparent, tracestate";
 
 /// Response headers browser JS may read cross-origin: the
 /// request correlation id (both spellings, wave 60 batch
@@ -171,13 +171,16 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
 /// (`x-vibe-trace-id` + outbound `traceparent`, wave 71
 /// batch B — a browser tracer must read its hop identity;
 /// `tracestate` is never echoed, so it is not exposed),
-/// the
+/// the client-deadline echo (`x-vibe-deadline-ms`, wave
+/// 72 batch B — a browser client must read the effective
+/// cap it was clamped to), the
 /// router's own transparency headers (long names, the short
 /// `x-vr-` aliases, and the guardrails trio) plus
 /// `Retry-After` (wave 37 audit: the aliases and guardrails
 /// headers were set but unreadable cross-origin).
 const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-request-id, \
-    x-request-id, x-vibe-trace-id, traceparent, x-vibe-router-provider, \
+    x-request-id, x-vibe-trace-id, traceparent, x-vibe-deadline-ms, \
+    x-vibe-router-provider, \
     x-vibe-router-served-model, x-vibe-router-failovers, \
     x-vibe-router-latency-ms, x-vibe-router-cache, \
     x-vibe-router-cost-micros, x-vibe-router-affinity, \
@@ -672,6 +675,10 @@ mod tests {
             "x-vibe-retry",
             "x-vibe-data-policy",
             "x-vibe-max-price",
+            // Client deadline (wave 72 batch B): a browser
+            // client stating its wait bound must survive
+            // preflight, and read the effective echo back.
+            "x-vibe-deadline-ms",
             // W3C trace context (wave 71 batch B): a
             // browser tracer's propagation headers must
             // survive preflight or tracing silently stops
@@ -687,7 +694,7 @@ mod tests {
             );
         }
         let exposed: Vec<&str> = CORS_EXPOSE_HEADERS.split(',').map(|h| h.trim()).collect();
-        for header in ["x-vibe-trace-id", "traceparent"] {
+        for header in ["x-vibe-trace-id", "traceparent", "x-vibe-deadline-ms"] {
             assert!(
                 exposed.contains(&header),
                 "{header} must be readable cross-origin"

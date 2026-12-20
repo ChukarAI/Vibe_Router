@@ -467,6 +467,16 @@ mod tests {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
         assert!(html.contains("id=\"per-api-key-strip\""));
+        // Wave 72 batch B: the client-deadline status strip
+        // renders the switch + counters from /api/status.
+        assert!(html.contains("id=\"deadline-strip\""));
+        for needle in [
+            "renderDeadline",
+            "statusData.deadline",
+            "client_deadline_exhausted_total",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
         // Wave 65 batch B: daily chart mount + axis.
         assert!(html.contains("id=\"daily-chart\""));
         assert!(html.contains("data-i18n=\"daily_usage_title\""));

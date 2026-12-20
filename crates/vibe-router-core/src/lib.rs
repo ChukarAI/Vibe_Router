@@ -15,6 +15,7 @@
 
 pub mod candidate;
 pub mod classify;
+pub mod client_deadline;
 pub mod combo;
 pub mod data_policy;
 pub mod error;
@@ -34,6 +35,9 @@ pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
 pub use classify::{ErrorClassifier, RetryHint};
+pub use client_deadline::{
+    parse_client_deadline_ms, ClientDeadline, DeadlineSource, CLIENT_DEADLINE_DISABLED_MESSAGE,
+};
 pub use combo::{
     is_auto_model, is_reserved_provider_id, Combo, ComboStrategy, AUTO_MODEL, AUTO_MODELS,
     DEFAULT_STICKY_LIMIT, RESERVED_PROVIDER_IDS,

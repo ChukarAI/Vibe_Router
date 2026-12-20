@@ -9338,3 +9338,310 @@ async fn modality_and_capability_demotions_have_distinct_codes() {
     assert_eq!(e.attempts[1].candidate, "a/x");
     assert_eq!(e.attempts[2].candidate, "b/y");
 }
+
+// -- client deadline (wave 72 batch B) --------------------------------------
+
+async fn explained_deadline<C: ErrorClassifier>(
+    r: &Router<MapRegistry, NoopHealth, C, ScriptedUpstream>,
+    body: serde_json::Value,
+    deadline: Option<vibe_router_core::ClientDeadline>,
+) -> (Result<Routed, RouterError>, RouteExplanation) {
+    let mut explain = None;
+    let routed = r
+        .route_operation_traced(
+            body,
+            vibe_router_core::UpstreamOperation::Chat,
+            None,
+            &mut explain,
+            None,
+            deadline,
+        )
+        .await;
+    (routed, explain.expect("sink filled on every return"))
+}
+
+fn client_deadline(requested_ms: u64) -> Option<vibe_router_core::ClientDeadline> {
+    // Operator budget in these tests is quick_policy's 5s
+    // unless stated; resolve against it like ingress does.
+    Some(vibe_router_core::ClientDeadline::resolve(
+        requested_ms,
+        5_000,
+    ))
+}
+
+#[tokio::test]
+async fn client_deadline_slow_primary_fast_backup_serves_inside_deadline() {
+    // The per-member cap cuts the slow primary at 100ms;
+    // the backup serves well inside the 2s client
+    // deadline. min(member cap, client deadline) composes:
+    // the member bound is the one that bound the primary.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_secs(2),
+            200,
+            ok_body("x"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(100)),
+            ..quick_policy()
+        },
+    );
+    let started = std::time::Instant::now();
+    let (routed, e) = explained_deadline(&r, chain_body(), client_deadline(2_000)).await;
+    assert_eq!(routed.expect("backup serves").provider, "b");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        e.deadline_source,
+        Some(vibe_router_core::DeadlineSource::Client)
+    );
+    assert_eq!(e.deadline_ms, Some(2_000));
+    assert!(!e.deadline_exhausted, "served inside the deadline");
+    assert!(e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn client_deadline_shorter_than_both_terminates_naming_the_deadline() {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    for model in ["x", "y"] {
+        scripts.insert(
+            model.to_string(),
+            vec![Script::DelayedJson(
+                Duration::from_secs(2),
+                200,
+                ok_body(model),
+            )],
+        );
+    }
+    let r = router_with(chains, scripts, quick_policy());
+    let started = std::time::Instant::now();
+    let (routed, e) = explained_deadline(&r, chain_body(), client_deadline(200)).await;
+    let err = routed.expect_err("deadline shorter than both is terminal");
+    assert_eq!(err.status(), 504, "{}", err.message());
+    assert!(
+        err.message().contains("client deadline exhausted"),
+        "terminal detail names the client deadline: {}",
+        err.message()
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(e.deadline_exhausted);
+    assert_eq!(
+        outcomes(&e),
+        ["failed", "not_tried_deadline"],
+        "the backup was never contacted past the deadline"
+    );
+}
+
+#[tokio::test]
+async fn client_deadline_truncates_retry_sleep() {
+    // A 500ms retry sleep that fits the 5s operator budget
+    // but not the 200ms client deadline is not slept; the
+    // contacted 503 stands (not misreported as a timeout).
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::Json(503, err_body("overloaded"))],
+    );
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(SlowRetryClassifier),
+        upstream,
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let started = std::time::Instant::now();
+    let (routed, e) = explained_deadline(&r, body, client_deadline(200)).await;
+    let err = routed.expect_err("retry sleep past the deadline is terminal here");
+    assert_eq!(err.status(), 503, "{}", err.message());
+    assert!(
+        started.elapsed() < Duration::from_millis(400),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(e.attempts[0].sends, 1, "no retry send past the deadline");
+    assert!(e.deadline_exhausted);
+}
+
+#[tokio::test]
+async fn client_deadline_refuses_blocked_wait_crossing_it() {
+    // Every candidate cooling for 5s: the wait fits the
+    // 10s blocked-wait cap but crosses the 300ms client
+    // deadline, so the walk fails fast instead of sleeping
+    // past the bound the client stated.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    for model in ["x", "y"] {
+        scripts.insert(
+            model.to_string(),
+            vec![Script::LocalCooling(Duration::from_secs(5))],
+        );
+    }
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_blocked_wait: Duration::from_secs(10),
+            ..quick_policy()
+        },
+    );
+    let started = std::time::Instant::now();
+    let (routed, e) = explained_deadline(&r, chain_body(), client_deadline(300)).await;
+    routed.expect_err("blocked past the deadline is terminal");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "did not sleep toward the reopen: {:?}",
+        started.elapsed()
+    );
+    assert!(e.deadline_exhausted);
+}
+
+#[tokio::test]
+async fn client_deadline_blocked_wait_inside_it_still_serves() {
+    // A reopen inside both the blocked-wait cap and the
+    // client deadline still waits and retries.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![
+            Script::LocalCooling(Duration::from_millis(150)),
+            Script::Json(200, ok_body("m")),
+        ],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let started = std::time::Instant::now();
+    let (routed, e) = explained_deadline(&r, body, client_deadline(2_000)).await;
+    routed.expect("wait inside the deadline serves");
+    assert!(
+        started.elapsed() >= Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!e.deadline_exhausted);
+}
+
+#[tokio::test]
+async fn client_deadline_binds_below_a_larger_member_cap() {
+    // min() the other way: member cap 5s, client deadline
+    // 200ms — the deadline cuts the slow primary, the
+    // backup is not tried, and the member flag does not
+    // claim a bound that never bound.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_secs(2),
+            200,
+            ok_body("x"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(
+        chains,
+        scripts,
+        Policy {
+            max_member_elapsed: Some(Duration::from_secs(5)),
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained_deadline(&r, chain_body(), client_deadline(200)).await;
+    let err = routed.expect_err("deadline cuts the walk");
+    assert!(
+        err.message().contains("client deadline"),
+        "{}",
+        err.message()
+    );
+    assert!(e.deadline_exhausted);
+    assert!(
+        !e.attempts[0].member_budget_exhausted,
+        "the member cap never bound"
+    );
+    assert_eq!(outcomes(&e), ["failed", "not_tried_deadline"]);
+}
+
+#[tokio::test]
+async fn client_deadline_never_kills_an_opened_stream() {
+    // The stream opens immediately, inside a 50ms client
+    // deadline; routing returns it and the deadline
+    // passing afterwards does not retroactively exhaust.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Stream]);
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": [], "stream": true});
+    let (routed, e) = explained_deadline(&r, body, client_deadline(50)).await;
+    let routed = routed.expect("stream opened inside the deadline");
+    assert!(matches!(routed.response, UpstreamResponse::Stream { .. }));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!e.deadline_exhausted);
+    assert_eq!(e.deadline_ms, Some(50));
+}
+
+#[tokio::test]
+async fn explanation_deadline_fields_only_when_client_set() {
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::Json(200, ok_body("m"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    let (routed, e) = explained_deadline(&r, body.clone(), None).await;
+    routed.expect("serves");
+    assert_eq!(e.deadline_source, None);
+    assert_eq!(e.deadline_ms, None);
+    assert!(!e.deadline_exhausted);
+
+    // Clamped: asked past the operator budget, the
+    // explanation states the operator source and the
+    // effective (operator) bound.
+    let clamped = Some(vibe_router_core::ClientDeadline::resolve(999_999, 5_000));
+    let (routed, e) = explained_deadline(&r, body, clamped).await;
+    routed.expect("serves");
+    assert_eq!(
+        e.deadline_source,
+        Some(vibe_router_core::DeadlineSource::Operator)
+    );
+    assert_eq!(e.deadline_ms, Some(5_000));
+    assert!(!e.deadline_exhausted);
+}

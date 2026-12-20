@@ -164,6 +164,15 @@ pub struct AppState {
     /// headers are stripped unread and neither counter
     /// moves. Counts only; a trace id is never a label.
     trace_context_counters: TraceCounterAtomics,
+    /// Cumulative client-deadline counters since process
+    /// start (`x-vibe-deadline-ms`, wave 72 batch B):
+    /// accepted headers, headers clamped to the operator
+    /// budget, and walks the client deadline terminally
+    /// exhausted. Counts only — a deadline value is never
+    /// a label. Survives config reloads like the trace
+    /// counters; the allow switch itself rides the router
+    /// snapshot's policy (`strategy.allow_client_deadline`).
+    deadline_counters: DeadlineCounterAtomics,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -1882,6 +1891,41 @@ impl TraceCounterAtomics {
     }
 }
 
+/// Cumulative client-deadline counters since process start
+/// (wave 72 batch B). `client_set_total` counts accepted
+/// `x-vibe-deadline-ms` headers (valid syntax, operator
+/// allows them) at ingress; `client_clamped_total` the
+/// subset clamped to the operator budget;
+/// `client_deadline_exhausted_total` walks that ended
+/// terminally because the client bound ran out. Rejected
+/// headers (malformed, or the operator switch off) count
+/// none of them — they were never accepted deadlines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeadlineCounters {
+    pub client_set_total: u64,
+    pub client_clamped_total: u64,
+    pub client_deadline_exhausted_total: u64,
+}
+
+#[derive(Default)]
+struct DeadlineCounterAtomics {
+    client_set_total: AtomicU64,
+    client_clamped_total: AtomicU64,
+    client_deadline_exhausted_total: AtomicU64,
+}
+
+impl DeadlineCounterAtomics {
+    fn snapshot(&self) -> DeadlineCounters {
+        DeadlineCounters {
+            client_set_total: self.client_set_total.load(Ordering::Relaxed),
+            client_clamped_total: self.client_clamped_total.load(Ordering::Relaxed),
+            client_deadline_exhausted_total: self
+                .client_deadline_exhausted_total
+                .load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Publish a routing-identity change bracketed by cache
 /// purges: purge, publish, purge (wave 40 audit A2).
 ///
@@ -2036,6 +2080,7 @@ impl AppState {
             response_healing_counters: HealingCounterAtomics::default(),
             trace_context_enabled: AtomicBool::new(cfg.trace_context.enabled),
             trace_context_counters: TraceCounterAtomics::default(),
+            deadline_counters: DeadlineCounterAtomics::default(),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -2395,6 +2440,40 @@ impl AppState {
     /// start.
     pub fn trace_context_counters(&self) -> TraceCounters {
         self.trace_context_counters.snapshot()
+    }
+
+    /// Book one accepted `x-vibe-deadline-ms` header at
+    /// ingress (valid syntax, operator allows client
+    /// deadlines), noting whether it clamped to the
+    /// operator budget. Called once per inference request
+    /// that presented an accepted header.
+    pub fn record_client_deadline(&self, clamped: bool) {
+        self.deadline_counters
+            .client_set_total
+            .fetch_add(1, Ordering::Relaxed);
+        if clamped {
+            self.deadline_counters
+                .client_clamped_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Book one walk the client deadline terminally
+    /// exhausted (the route explanation's
+    /// `deadline_exhausted` on a terminal error). Called
+    /// once per such request, by the handler that owns
+    /// the terminal booking (the early-commit route task
+    /// books its own).
+    pub fn record_client_deadline_exhausted(&self) {
+        self.deadline_counters
+            .client_deadline_exhausted_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative client-deadline counters since process
+    /// start.
+    pub fn deadline_counters(&self) -> DeadlineCounters {
+        self.deadline_counters.snapshot()
     }
 
     /// How connection snippets refer to the inference key: the
@@ -3223,6 +3302,7 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
         data_policy_requirement: cfg.strategy.data_policy.clone().unwrap_or_default(),
         price_ceiling: cfg.strategy.price_ceiling(),
         allow_client_model_lists: cfg.strategy.allow_client_model_lists,
+        allow_client_deadline: cfg.strategy.allow_client_deadline,
     }
 }
 

@@ -44,6 +44,33 @@
 //! only — no span appears in any backend until an exporter
 //! exists.
 //!
+//! The same ingress also owns the client deadline header
+//! (`x-vibe-deadline-ms`, wave 72 batch B,
+//! `strategy.allow_client_deadline`, on by default): one
+//! positive-integer millisecond value, resolved once
+//! against the ingress router snapshot's operator budget
+//! (`min(request_budget_ms, header)`, tighten-only — a
+//! larger value clamps, never extends) and carried as a
+//! typed [`ClientDeadline`] extension the handlers thread
+//! to the routing driver. The raw header is stripped from
+//! the request head, so it is never forwarded upstream
+//! and never enters the prompt-cache key. Every inference
+//! outcome echoes `x-vibe-deadline-ms: <effective>` —
+//! success, stream, early-commit, cache hit, routed
+//! error, pre-routing rejection — overwriting any
+//! handler/upstream value; the echo is the effective cap,
+//! not remaining time. A malformed value (zero, negative,
+//! non-integer, duplicate/multiple values) or a header
+//! while the operator switch is off is a loud 400 in the
+//! surface envelope, answered by the handler from the
+//! extension's `Err` (auth and body parsing keep their
+//! existing precedence, like every other `x-vibe-*`
+//! header) with zero upstream contact and no echo — a
+//! rejected deadline was never accepted, so echoing one
+//! would claim a bound that does not apply. Accepted
+//! headers book the status counters here, once, at
+//! ingress.
+//!
 //! Generation is zero-dependency: a per-process seed
 //! (32 bytes from `/dev/urandom` where available, mixed
 //! with the process start time and pid) hashed once with
@@ -66,7 +93,7 @@ use axum::http::{header, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use sha2::{Digest, Sha256};
-use vibe_router_core::TraceContext;
+use vibe_router_core::{ClientDeadline, TraceContext};
 
 use crate::state::AppState;
 
@@ -165,6 +192,23 @@ pub fn generate() -> String {
 #[derive(Debug, Clone)]
 pub struct InferenceTrace(pub TraceContext);
 
+/// The resolved client deadline for one inference
+/// request, inserted as a request extension by
+/// [`request_id_layer`] whenever the client presented
+/// `x-vibe-deadline-ms`: `Ok(Some(deadline))` for an
+/// accepted header (already clamped to the operator
+/// budget, already counted, already echoed by the
+/// middleware), `Err(message)` for a loud surface 400
+/// (malformed value, duplicate/multiple values, or the
+/// operator switch off). Absent extension = no header =
+/// the operator budget alone. Handlers read it through
+/// the `InferenceDeadline` extractor in `routes` and
+/// thread the `Some` value to the routing driver; the
+/// raw header was stripped at ingress, so this extension
+/// is the only deadline state a handler can see.
+#[derive(Debug, Clone)]
+pub struct InferenceDeadline(pub Result<Option<ClientDeadline>, String>);
+
 /// Derive this hop's gateway span id from the minted
 /// request id: first 8 bytes of SHA-256(domain || request
 /// id), hex. One span per client request, reused on every
@@ -231,6 +275,7 @@ pub async fn request_id_layer(
         req.headers_mut().remove("x-request-id");
         req.headers_mut().remove("x-vibe-request-id");
         strip_trace_headers(&mut req);
+        req.headers_mut().remove("x-vibe-deadline-ms");
         return next.run(req).await;
     }
     let id = generate();
@@ -287,6 +332,57 @@ pub async fn request_id_layer(
     if let Some(trace) = &trace {
         req.extensions_mut().insert(InferenceTrace(trace.clone()));
     }
+    // Client deadline (wave 72 batch B): read the raw
+    // header exactly once, then strip it from the head
+    // either way — downstream code only ever sees the
+    // resolved extension, never a client string it could
+    // relay upstream or key a cache entry by. Exactly one
+    // value is required: duplicates/multiple values are a
+    // loud 400, never first-wins or min-of-many (two
+    // stated bounds are a client bug, and silently picking
+    // one would apply a bound nobody stated). Resolution
+    // is against the ingress snapshot's policy, so the
+    // echo, the counters, and the bound routing applies
+    // all describe the same snapshot even if a reload
+    // lands mid-request.
+    let deadline_values: Vec<Option<String>> = req
+        .headers()
+        .get_all("x-vibe-deadline-ms")
+        .iter()
+        .map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
+    req.headers_mut().remove("x-vibe-deadline-ms");
+    let deadline: Option<Result<Option<ClientDeadline>, String>> =
+        match deadline_values.as_slice() {
+            [] => None,
+            [Some(raw)] => Some(
+                vibe_router_core::parse_client_deadline_ms(raw).and_then(|requested| {
+                    let router = state.router();
+                    let policy = router.policy();
+                    if !policy.allow_client_deadline {
+                        return Err(
+                            vibe_router_core::CLIENT_DEADLINE_DISABLED_MESSAGE.to_string()
+                        );
+                    }
+                    let operator_ms =
+                        u64::try_from(policy.request_budget.as_millis()).unwrap_or(u64::MAX);
+                    let resolved = ClientDeadline::resolve(requested, operator_ms);
+                    state.record_client_deadline(resolved.clamped());
+                    Ok(Some(resolved))
+                }),
+            ),
+            [_] => Some(Err(
+                "`x-vibe-deadline-ms` header must be valid UTF-8".to_string(),
+            )),
+            _ => Some(Err(
+                "`x-vibe-deadline-ms` header must appear exactly once;                  duplicate or multiple values are not merged"
+                    .to_string(),
+            )),
+        };
+    if let Some(deadline) = &deadline {
+        req.extensions_mut()
+            .insert(InferenceDeadline(deadline.clone()));
+    }
     let mut resp = next.run(req).await;
     if let Ok(value) = HeaderValue::from_str(&id) {
         resp.headers_mut()
@@ -310,6 +406,23 @@ pub async fn request_id_layer(
         None => {
             resp.headers_mut().remove("x-vibe-trace-id");
             resp.headers_mut().remove("traceparent");
+        }
+    }
+    // Deadline echo on every inference outcome,
+    // overwriting any handler/upstream value: the header
+    // the client reads is the effective cap routing
+    // applied (or would have, on a pre-routing rejection
+    // or cache hit). Absent or rejected strips the name
+    // instead, so a handler/upstream cannot invent one
+    // and a refused deadline never echoes as if accepted.
+    match &deadline {
+        Some(Ok(Some(resolved))) => {
+            if let Ok(value) = HeaderValue::from_str(&resolved.effective_ms().to_string()) {
+                resp.headers_mut().insert("x-vibe-deadline-ms", value);
+            }
+        }
+        _ => {
+            resp.headers_mut().remove("x-vibe-deadline-ms");
         }
     }
     resp

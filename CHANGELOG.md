@@ -6,6 +6,42 @@ such change is called out below.
 
 ## Unreleased
 
+- **Client deadline header** (wave 72 batch B).
+  `x-vibe-deadline-ms: <integer>` on every inference
+  surface (chat, Anthropic messages, `count_tokens`,
+  Responses, JSON + multipart side endpoints) tightens
+  the routing bound to
+  `min(strategy.request_budget_ms, header)` — same clock
+  origin and scope as the operator budget (attempts,
+  retry sleeps, blocked-candidate waits, per-member caps
+  by `min()`), never killing an opened stream
+  (`stream_total_timeout_ms` stays operator-only). A
+  value above the operator budget clamps, and every
+  inference outcome echoes `x-vibe-deadline-ms:
+  <effective>` (success, stream, early-commit, cache
+  hit, routed error, pre-routing rejection; CORS allow +
+  expose). Zero/negative/non-integer/duplicate/multiple
+  values are a loud `400` in the surface envelope with
+  zero upstream contact and no echo. No body-field
+  spelling; the header never enters the prompt-cache key
+  (deadline/no-deadline requests share entries) and is
+  never forwarded upstream. Honestly scoped: a routing
+  bound, not a completion guarantee — an opened stream
+  may outlive it, an attempt contacted before it may
+  still bill upstream (it caps waiting, not spend), and
+  the echo is the effective cap, not remaining time.
+  Terminal errors keep their fidelity; when the client
+  bound is binding and no better upstream error exists,
+  the detail names the client deadline in the existing
+  budget-exhaustion shape, and the route explanation
+  gains additive `deadline_source`/`deadline_ms` (only
+  when the client set it) and `deadline_exhausted`.
+  `strategy.allow_client_deadline` defaults on and is
+  hot-reloadable; off makes the header a loud `400`
+  naming the switch. `GET /api/status` gains
+  `deadline.{allow_client,client_set_total,client_clamped_total,client_deadline_exhausted_total}`,
+  with a dashboard status line (fa/en).
+
 - **Wave 72 audit fixes** (batch A). Padded finish labels
   are now trimmed at every non-streaming consumer, as the
   streaming consumers already did (wave 71): a

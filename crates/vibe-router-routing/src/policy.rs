@@ -123,6 +123,18 @@ pub struct Policy {
     /// heuristics (latency ordering, affinity promotion,
     /// spill, provider sort) must not cross.
     pub allow_client_model_lists: bool,
+    /// Honour a per-request `x-vibe-deadline-ms` header
+    /// (`strategy.allow_client_deadline`, default on): the
+    /// server resolves the header against
+    /// `request_budget` at ingress
+    /// (`min(request_budget, header)`, tighten-only) and
+    /// threads the typed bound to the driver; while off, a
+    /// request carrying the header is a loud 400 naming
+    /// the switch. The driver itself trusts the resolved
+    /// bound it is handed (the ingress snapshot governs
+    /// the whole request); this flag is what ingress and
+    /// the status surface read.
+    pub allow_client_deadline: bool,
 }
 
 impl Default for Policy {
@@ -145,6 +157,7 @@ impl Default for Policy {
             data_policy_requirement: DataPolicyRequirement::default(),
             price_ceiling: PriceCeiling::default(),
             allow_client_model_lists: false,
+            allow_client_deadline: true,
         }
     }
 }

@@ -20877,3 +20877,677 @@ async fn trace_context_lookup_filter_and_export_e2e() {
     );
     assert!(text.contains(TRACE_ID), "{text}");
 }
+
+// ------------------------------------------------- client deadline (wave 72 batch B)
+// `x-vibe-deadline-ms`: tighten-only routing bound,
+// resolved at ingress, echoed effective on every
+// inference outcome, loud 400 on malformed/duplicate/
+// disabled, never forwarded, never in the cache key.
+
+fn assert_deadline_echo(resp: &reqwest::Response, effective_ms: &str) {
+    assert_eq!(
+        resp.headers()["x-vibe-deadline-ms"].to_str().unwrap(),
+        effective_ms,
+        "echo states the effective cap"
+    );
+}
+
+fn assert_no_deadline_echo(resp: &reqwest::Response) {
+    assert!(
+        resp.headers().get("x-vibe-deadline-ms").is_none(),
+        "no echo for absent/rejected deadline"
+    );
+}
+
+#[tokio::test]
+async fn client_deadline_parse_matrix_clamp_echo_and_counters_e2e() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.strategy.request_budget_ms = 5_000;
+    cfg.router.strategy.request_budget_ms = 5_000;
+    cfg.server.cors_allowed_origins = vec!["https://app.example.com".into()];
+    cfg.router.server.cors_allowed_origins = cfg.server.cors_allowed_origins.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Valid: echo effective, header never forwarded.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        !sent.contains("x-vibe-deadline-ms"),
+        "deadline header never forwarded upstream: {sent}"
+    );
+
+    // Above the operator budget: clamped, not rejected;
+    // the echo states the effective (operator) bound.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "999999")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "5000");
+    let _ = resp.text().await.unwrap();
+
+    // Absent: no echo, operator budget alone.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // Malformed matrix: loud 400, no echo, zero upstream.
+    let before = mock.request_count();
+    for bad in ["0", "-1", "+5", "1.5", "abc", "5s", "5 ms", ""] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-deadline-ms", bad)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "value {bad:?}");
+        assert_no_deadline_echo(&resp);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("x-vibe-deadline-ms"),
+            "{bad:?}: {v}"
+        );
+    }
+    // Duplicate/multiple values: loud 400, never merged.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .header("x-vibe-deadline-ms", "3000")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(
+        mock.request_count(),
+        before,
+        "rejections contact no upstream"
+    );
+
+    // Anthropic + Responses + count_tokens: valid echoes,
+    // invalid is the surface envelope's 400.
+    for (path, body) in [
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "good/m", "input": "hi"}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            serde_json::json!({"model": "good/m",
+                "messages": [{"role": "user", "content": "hello"}]}),
+        ),
+    ] {
+        let resp = c
+            .post(format!("{base}{path}"))
+            .header("x-vibe-deadline-ms", "2000")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+        assert_deadline_echo(&resp, "2000");
+        let _ = resp.text().await.unwrap();
+        let before = mock.request_count();
+        let resp = c
+            .post(format!("{base}{path}"))
+            .header("x-vibe-deadline-ms", "0")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path}");
+        assert_no_deadline_echo(&resp);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        if path.starts_with("/v1/messages") {
+            assert_eq!(v["type"], "error", "{path}: {v}");
+            assert_eq!(v["error"]["type"], "invalid_request_error", "{path}: {v}");
+        }
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("x-vibe-deadline-ms"),
+            "{path}: {v}"
+        );
+        assert_eq!(mock.request_count(), before, "{path} rejection is local");
+    }
+
+    // Pre-routing rejection and wrong method still echo
+    // the accepted bound.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&serde_json::json!({"model": "", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .get(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+
+    // CORS: preflight blesses the request header and
+    // echoes nothing; the actual response exposes it.
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://app.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .header("x-vibe-deadline-ms", "2000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204);
+    assert_no_deadline_echo(&resp);
+    let allow = resp.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(allow.contains("x-vibe-deadline-ms"), "{allow}");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Origin", "https://app.example.com")
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let expose = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(expose.contains("x-vibe-deadline-ms"), "{expose}");
+    let _ = resp.text().await.unwrap();
+
+    // Counters: accepted headers only — chat valid,
+    // clamped, messages, responses, count_tokens,
+    // shape-rejected, wrong-method, cross-origin = 8 set,
+    // 1 clamped, none exhausted. Malformed/duplicate/
+    // preflight counted none.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["deadline"]["allow_client"], true, "{status}");
+    assert_eq!(status["deadline"]["client_set_total"], 8, "{status}");
+    assert_eq!(status["deadline"]["client_clamped_total"], 1, "{status}");
+    assert_eq!(
+        status["deadline"]["client_deadline_exhausted_total"], 0,
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn client_deadline_side_and_multipart_surfaces_e2e() {
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .header("x-vibe-deadline-ms", "soon")
+        .json(&serde_json::json!({"model": "emb/m", "input": "hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1, "side rejection is local");
+
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"text":"hello","usage":{"type":"tokens","input_tokens":10,"output_tokens":2,"total_tokens":12}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let boundary = "----deadline-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nFAKEWAV\r\n--{boundary}--\r\n"
+    );
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("x-vibe-deadline-ms", "-5")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1, "multipart rejection is local");
+}
+
+#[tokio::test]
+async fn client_deadline_cache_hit_shares_entry_and_echoes_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    // No deadline first, then two different deadlines:
+    // one entry, each hit echoes its own bound.
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    for ms in ["2000", "3000"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-deadline-ms", ms)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+        assert_deadline_echo(&resp, ms);
+        let _ = resp.text().await.unwrap();
+    }
+    // Deadline first, then none: same sharing, no echo
+    // invented for the headerless hit.
+    let payload2 = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "again"}]
+    });
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&payload2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 2, "deadline never splits the cache");
+}
+
+#[tokio::test]
+async fn client_deadline_slow_primary_backup_and_exhaustion_e2e() {
+    // Slow primary cut by the member cap, fast backup
+    // serves inside the client deadline.
+    let bad = MockUpstream::sequence(vec![Reply::DelayedJson {
+        status: 200,
+        body: OK_BODY.to_string(),
+        header_delay: Duration::from_secs(2),
+        body_delay: Duration::ZERO,
+    }])
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    cfg.strategy.max_member_elapsed_ms = Some(100);
+    cfg.router.strategy.max_member_elapsed_ms = Some(100);
+    let (base, _state) = spawn_server(&cfg).await;
+    let started = std::time::Instant::now();
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // Deadline shorter than both: terminal 504 naming the
+    // client deadline, exhausted counter, explanation
+    // trail with the not-tried remainder.
+    let slow = || Reply::DelayedJson {
+        status: 200,
+        body: OK_BODY.to_string(),
+        header_delay: Duration::from_secs(2),
+        body_delay: Duration::ZERO,
+    };
+    let bad = MockUpstream::sequence(vec![slow()]).await;
+    let good = MockUpstream::sequence(vec![slow()]).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let started = std::time::Instant::now();
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "200")
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 504);
+    assert_deadline_echo(&resp, "200");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("client deadline exhausted"),
+        "{v}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    let rows = wait_rows(&state, 1).await;
+    let explanation = rows[0]
+        .record
+        .route_explanation
+        .clone()
+        .expect("terminal row carries the trail");
+    let explanation: serde_json::Value = serde_json::from_str(&explanation).unwrap();
+    assert_eq!(explanation["deadline_source"], "client", "{explanation}");
+    assert_eq!(explanation["deadline_ms"], 200, "{explanation}");
+    assert_eq!(explanation["deadline_exhausted"], true, "{explanation}");
+    let outcomes: Vec<&str> = explanation["attempts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["outcome"].as_str().unwrap())
+        .collect();
+    assert!(outcomes.contains(&"not_tried_deadline"), "{outcomes:?}");
+    let status: serde_json::Value = client()
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["deadline"]["client_set_total"], 1, "{status}");
+    assert_eq!(status["deadline"]["client_clamped_total"], 0, "{status}");
+    assert_eq!(
+        status["deadline"]["client_deadline_exhausted_total"], 1,
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn client_deadline_stream_outlives_and_early_commit_echoes_e2e() {
+    // Opened before the deadline, the stream keeps
+    // delivering after it: routing bound, not a
+    // completion guarantee.
+    let mock = MockUpstream::sse_trickle(sse_chunks(), Duration::from_millis(150)).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let started = std::time::Instant::now();
+    let mut resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "100")
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "100");
+    let mut received = String::new();
+    while !received.contains("[DONE]") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), resp.chunk())
+            .await
+            .expect("stream keeps delivering past the deadline")
+            .unwrap()
+            .expect("chunk");
+        received.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(
+        started.elapsed() > Duration::from_millis(300),
+        "stream outlived the 100ms deadline: {:?}",
+        started.elapsed()
+    );
+    drop(resp);
+
+    // Early-commit: echo on the committed 200 headers.
+    let good = MockUpstream::sse_delayed(sse_chunks(), Duration::from_millis(600)).await;
+    let (base, _state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "5000")
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "5000");
+    let _ = resp.text().await.unwrap();
+
+    // Early-commit exhaustion: the route task books the
+    // counter even though the handler already committed.
+    let blackhole = MockUpstream::blackhole().await;
+    let (base, _state) = spawn_server(&early_cfg(&blackhole.url(), &blackhole.url(), 50)).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "300")
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "committed before routing resolved");
+    assert_deadline_echo(&resp, "300");
+    let _ = resp.text().await.unwrap();
+    let status: serde_json::Value = client()
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["deadline"]["client_deadline_exhausted_total"], 1,
+        "{status}"
+    );
+}
+
+#[tokio::test]
+async fn client_deadline_opt_out_and_hot_reload_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.strategy.allow_client_deadline = false;
+    cfg.router.strategy.allow_client_deadline = false;
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    // Off: the header is a loud 400 naming the switch,
+    // never silently ignored; no echo, no upstream.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_deadline_echo(&resp);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("strategy.allow_client_deadline"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 0);
+    // Headerless requests serve normally while off.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["deadline"]["allow_client"], false, "{status}");
+    assert_eq!(status["deadline"]["client_set_total"], 0, "{status}");
+
+    // Hot reload on: the next request honours the header.
+    let mut on = cfg.clone();
+    on.strategy.allow_client_deadline = true;
+    on.router.strategy.allow_client_deadline = true;
+    state.swap_config(&on).expect("reload on applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_deadline_echo(&resp, "2000");
+    let _ = resp.text().await.unwrap();
+
+    // Hot reload back off: loud again, counters keep the
+    // one accepted header.
+    state.swap_config(&cfg).expect("reload off applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_deadline_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["deadline"]["allow_client"], false, "{status}");
+    assert_eq!(status["deadline"]["client_set_total"], 1, "{status}");
+}

@@ -750,6 +750,64 @@ context and records the trace id; it does not create, store,
 or export spans, the gateway span id is a hop identity, and
 no span appears in any backend until OpenTelemetry export
 exists.
+Client deadline header (wave 72 batch B,
+`crates/vibe-router-core/src/client_deadline.rs`): the same
+ingress middleware, on the same twelve inference paths,
+parses a single `x-vibe-deadline-ms` value (positive integer
+milliseconds, digits only; zero/negative/non-integer and
+duplicate/multiple values resolve to a loud surface `400`
+answered by the handler from the extension, auth/body
+precedence unchanged, zero upstream contact, no echo) and
+resolves it once against the ingress router snapshot:
+`effective = min(strategy.request_budget_ms, header)`,
+tighten-only, a larger value clamping rather than
+rejecting. The raw header is stripped at ingress (never
+forwarded, never in the prompt-cache key — deadline and
+no-deadline requests share entries and a hit inside any
+deadline serves), the typed `ClientDeadline` rides a
+request extension, and handlers thread it explicitly
+through `route_operation_traced` / `count_tokens_traced`
+(never through the body; no body-field spelling exists).
+The driver applies the effective bound verbatim as the
+walk's wall-clock budget — same origin and scope as the
+operator budget: attempts, retry sleeps, blocked-candidate
+waits, and per-member caps composing by `min()` — so the
+echo, the counters, and the bound routing used all
+describe the ingress snapshot even if a reload lands
+mid-request. It never kills an opened stream
+(`stream_total_timeout_ms` stays operator-only) and caps
+waiting, not spend: an attempt contacted before the
+deadline may still bill upstream. The middleware stamps
+`x-vibe-deadline-ms: <effective>` on every inference
+outcome (success, stream, early-commit, cache hit, routed
+error, pre-routing rejection, wrong method), overwriting
+handler/upstream values, and removes it when the header
+was absent or rejected; the echo is the effective cap, not
+remaining time. The header joins the CORS allow list and
+the echo the expose list; preflights and non-inference
+paths are untouched. Terminal fidelity is unchanged: a
+better upstream verdict still wins, and only when the
+client bound was binding and no better error exists does
+the terminal detail name the client deadline in the
+existing request-budget-exhaustion shape, with the
+existing `not_tried_deadline` trail for the remainder. The
+route explanation gains additive `deadline_source`
+(`client`/`operator`) and `deadline_ms`, present only when
+the client set the header, plus `deadline_exhausted: true`
+only when the client bound ended the walk (kept through
+the usage-recent pick-list); the exhausted counter is
+booked exactly once, by the handler on direct paths and by
+the early-commit route task on race paths. A native
+`count_tokens` forward is bounded by the same effective
+deadline and a cut count falls back to the local estimate
+like any native-count failure. `strategy.allow_client_deadline`
+defaults on (tightening only), is hot-reloadable, and when
+off a presented header is a loud `400` naming the switch;
+`/api/status` reports
+`deadline.{allow_client,client_set_total,client_clamped_total,client_deadline_exhausted_total}`
+cumulative counters (accepted headers counted once at
+ingress; rejected ones count nothing), rendered as a
+dashboard status strip (fa/en).
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 Usage aggregates carry the prompt-cache subsets under the same names
 everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`

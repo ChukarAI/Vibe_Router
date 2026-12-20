@@ -632,6 +632,57 @@ where
     }
 }
 
+/// The resolved client deadline for this inference
+/// request (`x-vibe-deadline-ms`, wave 72 batch B), read
+/// from the extension the ingress middleware inserted
+/// when the client presented the header: `Ok(Some(_))`
+/// is an accepted, already-clamped bound to thread to
+/// the routing driver; `Err(message)` is a loud 400 in
+/// the caller's surface envelope (malformed, duplicate,
+/// or the operator switch off) with zero upstream
+/// contact; `Ok(None)` — header absent — routes under
+/// the operator budget alone. The raw header was
+/// stripped at ingress and the effective echo is the
+/// middleware's, on every outcome; handlers only enforce
+/// the `Err` and thread the `Some`.
+pub struct InferenceDeadline(pub Result<Option<vibe_router_core::ClientDeadline>, String>);
+
+#[async_trait]
+impl<S> FromRequestParts<S> for InferenceDeadline
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(InferenceDeadline(
+            parts
+                .extensions
+                .get::<crate::request_id::InferenceDeadline>()
+                .map(|deadline| deadline.0.clone())
+                .unwrap_or(Ok(None)),
+        ))
+    }
+}
+
+/// Book the client-deadline-exhausted counter when a
+/// routed walk ended terminally because the client bound
+/// ran out (the explanation's `deadline_exhausted`).
+/// Called once per request by whoever owns the terminal
+/// booking: the handler on the direct paths, the
+/// early-commit route task on the race paths (the handler
+/// then skips its own booking via `deadline_counted`, so
+/// an in-grace resolution is never counted twice).
+fn note_deadline_exhausted(
+    state: &Arc<AppState>,
+    routed: &vibe_router_core::RouterResult<vibe_router_routing::Routed>,
+    explain: &Option<vibe_router_routing::RouteExplanation>,
+) {
+    if routed.is_err() && explain.as_ref().is_some_and(|e| e.deadline_exhausted) {
+        state.record_client_deadline_exhausted();
+    }
+}
+
 /// Unix seconds, for synthesizing the `created` field OpenAI clients expect
 /// on chat completions, chunks, and model-list entries when the upstream
 /// omitted it. Never overwrites an upstream-provided value.
@@ -2324,17 +2375,27 @@ fn responses_error(err: &vibe_router_translate::ResponsesError) -> Response {
 }
 
 /// `POST /v1/chat/completions` — the entire product, one endpoint.
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
+    // Client deadline (wave 72 batch B): resolved at
+    // ingress; a malformed/duplicate header or the
+    // operator switch off is a loud 400 here, before any
+    // cache lookup or upstream contact.
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
     // `models[]` fallback list (wave 48): parsed loud at
     // ingress; `models[0]` is the requested model when
     // `model` is absent.
@@ -2751,6 +2812,10 @@ pub async fn chat_completions(
     // while failover continues (see openai_committed_stream).
     // Absent the config, this is exactly the old await.
     let mut explain = None;
+    // The early-commit race task books the
+    // deadline-exhausted counter itself; the direct paths
+    // book it below. Exactly one of them, per request.
+    let mut deadline_counted = false;
     let routed = if streaming {
         match state.stream_early_commit() {
             Some(grace) => {
@@ -2770,10 +2835,12 @@ pub async fn chat_completions(
                         trace_id: trace_id.clone(),
                     },
                     trace.clone(),
+                    deadline,
                 )
                 .await
                 {
                     Ok((routed, filled)) => {
+                        deadline_counted = true;
                         disconnect_guard.rearm(DisconnectBooking {
                             state: state.clone(),
                             requested_model: requested_model.clone(),
@@ -2815,6 +2882,7 @@ pub async fn chat_completions(
                         None,
                         &mut explain,
                         trace.clone(),
+                        deadline,
                     )
                     .await
             }
@@ -2827,9 +2895,13 @@ pub async fn chat_completions(
                 None,
                 &mut explain,
                 trace.clone(),
+                deadline,
             )
             .await
     };
+    if !deadline_counted {
+        note_deadline_exhausted(&state, &routed, &explain);
+    }
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
     let combo_strategy_header = explain
@@ -3149,17 +3221,27 @@ pub async fn chat_completions(
 }
 
 /// `POST /v1/messages` — Anthropic Claude Code compatible messages endpoint.
+#[allow(clippy::too_many_arguments)]
 pub async fn anthropic_messages(
     State(state): State<Arc<AppState>>,
     auth: AnthropicAuth,
     AnthropicPermit(permit): AnthropicPermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
+    // Client deadline (wave 72 batch B): loud 400 in the
+    // Anthropic envelope, before translation/cache/upstream.
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
 
     // Auth already ran in the AnthropicAuth extractor (Anthropic
     // envelope on failure), before the body was read.
@@ -3565,6 +3647,10 @@ pub async fn anthropic_messages(
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
     let mut explain = None;
+    // The early-commit race task books the
+    // deadline-exhausted counter itself; the direct paths
+    // book it below. Exactly one of them, per request.
+    let mut deadline_counted = false;
     let routed = if streaming {
         match state.stream_early_commit() {
             Some(grace) => {
@@ -3584,10 +3670,12 @@ pub async fn anthropic_messages(
                         trace_id: trace_id.clone(),
                     },
                     trace.clone(),
+                    deadline,
                 )
                 .await
                 {
                     Ok((routed, filled)) => {
+                        deadline_counted = true;
                         disconnect_guard.rearm(DisconnectBooking {
                             state: state.clone(),
                             requested_model: requested_model.clone(),
@@ -3627,6 +3715,7 @@ pub async fn anthropic_messages(
                         None,
                         &mut explain,
                         trace.clone(),
+                        deadline,
                     )
                     .await
             }
@@ -3639,9 +3728,13 @@ pub async fn anthropic_messages(
                 None,
                 &mut explain,
                 trace.clone(),
+                deadline,
             )
             .await
     };
+    if !deadline_counted {
+        note_deadline_exhausted(&state, &routed, &explain);
+    }
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
     let combo_strategy_header = explain
@@ -3951,9 +4044,19 @@ pub async fn anthropic_count_tokens(
     _auth: AnthropicAuth,
     AnthropicPermit(_permit): AnthropicPermit,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
+    // Client deadline (wave 72 batch B): loud 400 in the
+    // Anthropic envelope; an accepted bound caps the
+    // native count forward (a cut count estimates locally).
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     // `models[]` fallback list (wave 48), as on chat, or
     // the `fallbacks` spelling (wave 67 batch B): the
     // count selects from the concatenated chain either way.
@@ -4105,6 +4208,7 @@ pub async fn anthropic_count_tokens(
             provider_pref,
             model_list,
             trace,
+            deadline,
         )
         .await
     {
@@ -4157,17 +4261,25 @@ pub async fn anthropic_count_tokens(
 /// Non-streaming answers cache on the canonical key (shared with
 /// the chat surface — same canonical request, same answer);
 /// streaming responses are not cached on this surface in v1.
+#[allow(clippy::too_many_arguments)]
 pub async fn responses(
     State(state): State<Arc<AppState>>,
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(mut body): OpenAiJson,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
+    // Client deadline (wave 72 batch B): loud 400 before
+    // translation/cache/upstream.
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
 
     // Auth already ran in the InferenceAuth extractor, before the
     // body was read. Supports Bearer and X-API-Key.
@@ -4498,6 +4610,10 @@ pub async fn responses(
     // budget gate answers from current recorded spend.
     state.refresh_budget().await;
     let mut explain = None;
+    // The early-commit race task books the
+    // deadline-exhausted counter itself; the direct paths
+    // book it below. Exactly one of them, per request.
+    let mut deadline_counted = false;
     let routed = if streaming {
         match state.stream_early_commit() {
             Some(grace) => {
@@ -4517,10 +4633,12 @@ pub async fn responses(
                         trace_id: trace_id.clone(),
                     },
                     trace.clone(),
+                    deadline,
                 )
                 .await
                 {
                     Ok((routed, filled)) => {
+                        deadline_counted = true;
                         disconnect_guard.rearm(DisconnectBooking {
                             state: state.clone(),
                             requested_model: requested_model.clone(),
@@ -4560,6 +4678,7 @@ pub async fn responses(
                         None,
                         &mut explain,
                         trace.clone(),
+                        deadline,
                     )
                     .await
             }
@@ -4572,9 +4691,13 @@ pub async fn responses(
                 None,
                 &mut explain,
                 trace.clone(),
+                deadline,
             )
             .await
     };
+    if !deadline_counted {
+        note_deadline_exhausted(&state, &routed, &explain);
+    }
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
     let combo_strategy_header = explain
@@ -5087,6 +5210,7 @@ async fn side_route(
     model_list: Option<vibe_router_core::ModelList>,
     request_id: String,
     trace: Option<vibe_router_core::TraceContext>,
+    deadline: Option<vibe_router_core::ClientDeadline>,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     // Held until the response is built, exactly like chat.
@@ -5246,8 +5370,16 @@ async fn side_route(
     state.refresh_budget().await;
     let mut explain = None;
     let routed = router
-        .route_operation_traced(body, operation, multipart, &mut explain, trace.clone())
+        .route_operation_traced(
+            body,
+            operation,
+            multipart,
+            &mut explain,
+            trace.clone(),
+            deadline,
+        )
         .await;
+    note_deadline_exhausted(&state, &routed, &explain);
     let route_failovers = explanation_failovers(&explain);
     let served_model_header = explain.as_ref().and_then(|e| e.served.clone());
     let combo_strategy_header = explain
@@ -5383,6 +5515,7 @@ async fn side_route(
 
 /// JSON side endpoints share one handler shape; each public
 /// handler below pins its operation.
+#[allow(clippy::too_many_arguments)]
 async fn side_json(
     state: Arc<AppState>,
     permit: RequestPermit,
@@ -5391,7 +5524,14 @@ async fn side_json(
     operation: UpstreamOperation,
     request_id: String,
     trace: Option<vibe_router_core::TraceContext>,
+    deadline: Result<Option<vibe_router_core::ClientDeadline>, String>,
 ) -> Response {
+    // Client deadline (wave 72 batch B): loud 400 before
+    // shape checks, like the guardrails header below.
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
+        Err(message) => return side_bad_request(message),
+    };
     // An invalid guardrails header is a 400 on side surfaces
     // exactly as on chat (resolved before shape checks so the
     // verdict never depends on which error came first).
@@ -5427,16 +5567,19 @@ async fn side_json(
         model_list,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5448,16 +5591,19 @@ pub async fn embeddings(
         UpstreamOperation::Embeddings,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn rerank(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5469,16 +5615,19 @@ pub async fn rerank(
         UpstreamOperation::Rerank,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn moderations(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5490,16 +5639,19 @@ pub async fn moderations(
         UpstreamOperation::Moderations,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn audio_speech(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5511,16 +5663,19 @@ pub async fn audio_speech(
         UpstreamOperation::AudioSpeech,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn images_generations(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5532,6 +5687,7 @@ pub async fn images_generations(
         UpstreamOperation::ImagesGenerations,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
@@ -5549,6 +5705,7 @@ pub async fn images_generations(
 /// `model` part can be rewritten per candidate during
 /// failover; parts re-encode at the transport under a fresh
 /// boundary, every `image[]` part preserved.
+#[allow(clippy::too_many_arguments)]
 async fn side_multipart(
     state: Arc<AppState>,
     permit: RequestPermit,
@@ -5557,7 +5714,14 @@ async fn side_multipart(
     operation: UpstreamOperation,
     request_id: String,
     trace: Option<vibe_router_core::TraceContext>,
+    deadline: Result<Option<vibe_router_core::ClientDeadline>, String>,
 ) -> Response {
+    // Client deadline (wave 72 batch B): loud 400 before
+    // the form is read, zero upstream contact.
+    let deadline = match deadline {
+        Ok(deadline) => deadline,
+        Err(message) => return side_bad_request(message),
+    };
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
         Err(()) => {
@@ -5574,9 +5738,9 @@ async fn side_multipart(
             );
         }
     };
-    let deadline = state.body_read_timeout();
+    let body_deadline = state.body_read_timeout();
     let bytes = match tokio::time::timeout(
-        deadline,
+        body_deadline,
         axum::body::to_bytes(req.into_body(), MAX_MULTIPART_UPLOAD_BYTES),
     )
     .await
@@ -5586,7 +5750,7 @@ async fn side_multipart(
                 StatusCode::REQUEST_TIMEOUT,
                 &format!(
                     "request body was not fully received within {} ms",
-                    deadline.as_millis()
+                    body_deadline.as_millis()
                 ),
                 "request_timeout",
             );
@@ -5666,6 +5830,7 @@ async fn side_multipart(
         None,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
@@ -6005,12 +6170,14 @@ fn validate_multipart_shape(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn audio_transcriptions(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -6022,16 +6189,19 @@ pub async fn audio_transcriptions(
         UpstreamOperation::AudioTranscriptions,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn audio_translations(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -6043,16 +6213,19 @@ pub async fn audio_translations(
         UpstreamOperation::AudioTranslations,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn images_edits(
     State(state): State<Arc<AppState>>,
     _auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceDeadline(deadline): InferenceDeadline,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -6064,6 +6237,7 @@ pub async fn images_edits(
         UpstreamOperation::ImagesEdits,
         request_id,
         trace,
+        deadline,
     )
     .await
 }
@@ -7006,6 +7180,7 @@ async fn race_route(
     grace: std::time::Duration,
     booking: DisconnectBooking,
     trace: Option<vibe_router_core::TraceContext>,
+    deadline: Option<vibe_router_core::ClientDeadline>,
 ) -> Result<
     (
         vibe_router_core::RouterResult<vibe_router_routing::Routed>,
@@ -7013,6 +7188,14 @@ async fn race_route(
     ),
     RouteTask,
 > {
+    // The route task books the deadline-exhausted counter
+    // itself (wave 72 batch B): on the committed path the
+    // handler has already returned the stream when routing
+    // resolves, and on the in-grace path the handler knows
+    // the task counted (`deadline_counted`) and does not
+    // book it twice. A disconnect abort books nothing —
+    // routing never reached a terminal verdict.
+    let task_state = booking.state.clone();
     let mut guard = RouteTaskGuard {
         task: Some(tokio::spawn(async move {
             let mut explain = None;
@@ -7023,8 +7206,10 @@ async fn race_route(
                     None,
                     &mut explain,
                     trace,
+                    deadline,
                 )
                 .await;
+            note_deadline_exhausted(&task_state, &routed, &explain);
             (routed, explain)
         })),
         booking: Some(booking),
@@ -8280,6 +8465,19 @@ fn explanation_json(explain: &Option<vibe_router_routing::RouteExplanation>) -> 
                 value["sticky_limit"] = json!(limit);
             }
         }
+        // Additive in v1 (wave 72 batch B): present only
+        // when the client set `x-vibe-deadline-ms` — which
+        // bound produced the effective deadline and that
+        // bound in ms — so existing trails serialize
+        // byte-identically. `deadline_exhausted` only when
+        // the client bound ended the walk.
+        if let (Some(source), Some(ms)) = (e.deadline_source, e.deadline_ms) {
+            value["deadline_source"] = json!(source.as_str());
+            value["deadline_ms"] = json!(ms);
+        }
+        if e.deadline_exhausted {
+            value["deadline_exhausted"] = json!(true);
+        }
         let text = value.to_string();
         if text.len() <= vibe_router_storage::MAX_ROUTE_EXPLANATION_BYTES {
             return Some(text);
@@ -8353,6 +8551,9 @@ mod explanation_truncation_tests {
             failovers: 21,
             attempts,
             affinity: None,
+            deadline_source: None,
+            deadline_ms: None,
+            deadline_exhausted: false,
             truncated: false,
         });
         let text = explanation_json(&explain).expect("explanation fits after truncation");
@@ -8389,6 +8590,9 @@ mod explanation_truncation_tests {
             failovers: 1,
             attempts: vec![bound, attempt("b/y".into(), AttemptOutcomeCode::Served)],
             affinity: None,
+            deadline_source: None,
+            deadline_ms: None,
+            deadline_exhausted: false,
             truncated: false,
         });
         let text = explanation_json(&explain).expect("explanation serializes");
@@ -8415,6 +8619,50 @@ mod explanation_truncation_tests {
         let attempts = value["attempts"].as_array().unwrap();
         assert_eq!(attempts[0]["member_budget_exhausted"], true);
         assert!(attempts[0].get("foreign").is_none(), "{attempts:?}");
+    }
+
+    #[test]
+    fn deadline_fields_serialize_only_when_client_set() {
+        // Wave 72 batch B: additive in v1 — present only
+        // when the client set `x-vibe-deadline-ms`, so
+        // existing trails serialize byte-identically; the
+        // /api/usage/recent pick-list keeps them.
+        let mut explain = Some(RouteExplanation {
+            combo: Some("chain".into()),
+            combo_strategy: None,
+            chain_len: 2,
+            served: None,
+            fell_back_past: None,
+            failovers: 1,
+            attempts: vec![
+                attempt("a/x".into(), AttemptOutcomeCode::Failed),
+                attempt("b/y".into(), AttemptOutcomeCode::NotTriedDeadline),
+            ],
+            affinity: None,
+            deadline_source: None,
+            deadline_ms: None,
+            deadline_exhausted: false,
+            truncated: false,
+        });
+        let text = explanation_json(&explain).expect("explanation serializes");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("deadline_source").is_none(), "{value}");
+        assert!(value.get("deadline_ms").is_none(), "{value}");
+        assert!(value.get("deadline_exhausted").is_none(), "{value}");
+
+        let e = explain.as_mut().unwrap();
+        e.deadline_source = Some(vibe_router_core::DeadlineSource::Client);
+        e.deadline_ms = Some(200);
+        e.deadline_exhausted = true;
+        let text = explanation_json(&explain).expect("explanation serializes");
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["deadline_source"], "client");
+        assert_eq!(value["deadline_ms"], 200);
+        assert_eq!(value["deadline_exhausted"], true);
+        let picked = route_explanation_value(Some(&text));
+        assert_eq!(picked["deadline_source"], "client");
+        assert_eq!(picked["deadline_ms"], 200);
+        assert_eq!(picked["deadline_exhausted"], true);
     }
 
     #[test]
@@ -8446,6 +8694,9 @@ mod explanation_truncation_tests {
             failovers: 21,
             attempts,
             affinity: None,
+            deadline_source: None,
+            deadline_ms: None,
+            deadline_exhausted: false,
             truncated: false,
         });
         let text = explanation_json(&explain).expect("explanation fits after truncation");
@@ -10786,6 +11037,19 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         },
     });
     status["alerts"] = alerts_status;
+    // Client deadline (`strategy.allow_client_deadline`,
+    // wave 72 batch B): the switch state plus cumulative
+    // accepted/clamped/exhausted counters since process
+    // start. Counts only — a deadline value is never a
+    // label. Added after the macro
+    // like `alerts` (recursion limit).
+    let deadline_counters = state.deadline_counters();
+    status["deadline"] = json!({
+        "allow_client": state.router().policy().allow_client_deadline,
+        "client_set_total": deadline_counters.client_set_total,
+        "client_clamped_total": deadline_counters.client_clamped_total,
+        "client_deadline_exhausted_total": deadline_counters.client_deadline_exhausted_total,
+    });
     Json(status).into_response()
 }
 
@@ -12184,6 +12448,13 @@ fn route_explanation_value(stored: Option<&str>) -> Value {
             // fallback/direct rows.
             "combo_strategy",
             "sticky_limit",
+            // Additive in v1 (wave 72): the client-deadline
+            // disposition, so the usage log can name the
+            // bound a walk ran under. Null on rows where
+            // the client set no deadline.
+            "deadline_source",
+            "deadline_ms",
+            "deadline_exhausted",
         ],
     );
     if let Value::Object(map) = &mut out {

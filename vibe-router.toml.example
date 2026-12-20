@@ -405,6 +405,14 @@ safety_margin_pct = 90
 # (bounds getting to first byte; never kills an opened stream).
 # Alias: max_elapsed_ms (set one, not both).
 request_budget_ms = 180000
+# Client deadline header (x-vibe-deadline-ms): a client may
+# tighten its own routing bound to
+# min(request_budget_ms, header) per request — same scope as
+# request_budget_ms, never kills an opened stream, echo
+# states the effective cap. On by default; false refuses the
+# header with a loud 400 naming this switch (never silently
+# ignored). Hot-reloadable.
+# allow_client_deadline = true
 # Cap on contacted upstream sends per client request across the whole
 # combo chain, same-candidate retries included (blocked/malformed
 # candidates never contacted do not count). Default 16; 0 is a config

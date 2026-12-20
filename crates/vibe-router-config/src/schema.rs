@@ -3235,6 +3235,28 @@ pub struct StrategyConfig {
     /// reinterpret, never silently dropped.
     #[serde(default)]
     pub allow_client_model_lists: bool,
+    /// Honour a per-request client deadline header
+    /// (`strategy.allow_client_deadline`, wave 72 batch B,
+    /// default `true`): `x-vibe-deadline-ms: <integer>` on
+    /// any inference surface tightens the routing bound to
+    /// `min(request_budget_ms, header)` — attempts, retry
+    /// sleeps, and blocked-candidate waits share the same
+    /// clock and scope as the operator budget, an opened
+    /// stream is never killed by it, and the response
+    /// echoes the effective bound on
+    /// `x-vibe-deadline-ms`. A header above the operator
+    /// budget clamps (the echo states the effective value);
+    /// a malformed one is a loud 400. Tightening only: the
+    /// header can never extend a request past
+    /// `request_budget_ms`, so it needs no opt-in — but an
+    /// operator who wants one uniform bound for every
+    /// client can set this `false`, and a request carrying
+    /// the header is then a loud 400 naming this switch,
+    /// never silently served under a bound the client did
+    /// not ask for. Hot-reloadable like the rest of
+    /// `[strategy]`.
+    #[serde(default = "default_allow_client_deadline")]
+    pub allow_client_deadline: bool,
 }
 
 impl StrategyConfig {
@@ -3334,6 +3356,9 @@ impl Default for AffinityConfig {
     }
 }
 
+fn default_allow_client_deadline() -> bool {
+    true
+}
 fn default_request_budget_ms() -> u64 {
     180_000
 }
@@ -3372,6 +3397,7 @@ impl Default for StrategyConfig {
             max_price_input_per_mtok: None,
             max_price_output_per_mtok: None,
             allow_client_model_lists: false,
+            allow_client_deadline: true,
         }
     }
 }
@@ -4341,6 +4367,25 @@ id = "gpt-plain:free"
         let toml = format!("[strategy]\nallow_client_model_lists = true\n{MINIMAL_PROVIDER}");
         let cfg = RouterConfig::parse_str(&toml).expect("valid config");
         assert!(cfg.strategy.allow_client_model_lists);
+    }
+
+    #[test]
+    fn client_deadline_defaults_on_and_opt_out_parses() {
+        // Wave 72 batch B: `x-vibe-deadline-ms` only ever
+        // tightens the operator budget, so it is honoured
+        // by default; the operator can refuse it outright.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(
+            cfg.strategy.allow_client_deadline,
+            "client deadlines are on by default"
+        );
+        let toml = format!("[strategy]\nallow_client_deadline = false\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("valid config");
+        assert!(!cfg.strategy.allow_client_deadline);
+        // A non-boolean is a config error, never a silent
+        // truthy reading of the switch.
+        let toml = format!("[strategy]\nallow_client_deadline = \"yes\"\n{MINIMAL_PROVIDER}");
+        assert!(RouterConfig::parse_str(&toml).is_err());
     }
 
     #[test]

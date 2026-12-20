@@ -19,10 +19,10 @@ use std::time::Instant;
 
 use tokio::time::sleep;
 use vibe_router_core::{
-    Candidate, ComboStrategy, ContactSignal, DataPolicyExclusion, ErrorClassifier, ModelRegistry,
-    MultipartPart, Outcome, PriceCeilingExclusion, Resolution, RouterError, RouterResult,
-    TraceContext, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage,
+    Candidate, ClientDeadline, ComboStrategy, ContactSignal, DataPolicyExclusion, DeadlineSource,
+    ErrorClassifier, ModelRegistry, MultipartPart, Outcome, PriceCeilingExclusion, Resolution,
+    RouterError, RouterResult, TraceContext, TransportErrorKind, TtftSignal, UpstreamClient,
+    UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -301,6 +301,26 @@ pub struct RouteExplanation {
     /// Codes and a count only — never the session identity or
     /// its hash. `None` when affinity did not engage.
     pub affinity: Option<AffinityExplanation>,
+    /// Client deadline disposition (wave 72 batch B):
+    /// present only when the client set
+    /// `x-vibe-deadline-ms` — which bound produced the
+    /// effective deadline (`client` / `operator` after
+    /// clamping) and that effective bound in ms. Additive
+    /// in the explanation JSON, so trails without a client
+    /// deadline serialize byte-identically.
+    pub deadline_source: Option<DeadlineSource>,
+    pub deadline_ms: Option<u64>,
+    /// The client deadline was the binding constraint that
+    /// ended this walk without a serve: the deadline was
+    /// reached mid-walk, an attempt was cut at it, or a
+    /// retry sleep / blocked-candidate wait was refused
+    /// because it would cross it. Only ever `true` when
+    /// the client bound (not a clamped operator bound)
+    /// applied, and cleared on a serve. The server books
+    /// the `client_deadline_exhausted_total` counter from
+    /// it on terminal errors; additive in the explanation
+    /// JSON, serialized only when `true`.
+    pub deadline_exhausted: bool,
     /// Entries were dropped at the cap; counts stay exact.
     pub truncated: bool,
 }
@@ -316,6 +336,9 @@ impl RouteExplanation {
             failovers: 0,
             attempts: Vec::new(),
             affinity: None,
+            deadline_source: None,
+            deadline_ms: None,
+            deadline_exhausted: false,
             truncated: false,
         }
     }
@@ -407,6 +430,14 @@ struct AttemptFailure {
     /// on a contacted error response, when it sent one.
     /// Terminal selection preserves it for the client.
     retry_after: Option<std::time::Duration>,
+    /// The client deadline (`x-vibe-deadline-ms`, wave 72
+    /// batch B) bound this attempt's end: it was cut at
+    /// the deadline, never contacted because the deadline
+    /// had passed, or its retry sleep was refused because
+    /// the sleep would cross the deadline. Only when the
+    /// client bound (not a clamped operator bound, not a
+    /// per-member cap) is what bound it.
+    deadline_exhausted: bool,
     /// This attempt's explanation entry, built where the
     /// verdict/status/sends are known; the driver pushes it
     /// into the sink verbatim.
@@ -1134,6 +1165,7 @@ where
             provider_pref,
             model_list,
             None,
+            None,
         )
         .await
     }
@@ -1153,6 +1185,7 @@ where
         provider_pref: Option<vibe_router_core::ProviderPreference>,
         model_list: Option<vibe_router_core::ModelList>,
         trace: Option<TraceContext>,
+        deadline: Option<ClientDeadline>,
     ) -> RouterResult<CountTokensOutcome> {
         let requested = body
             .get("model")
@@ -1484,7 +1517,17 @@ where
             split_model(&selected.model).expect("selected candidate is concrete");
         let mut forward = body.clone();
         forward["model"] = serde_json::Value::String(upstream_model.to_string());
-        let deadline = instant_plus(Instant::now(), self.policy.request_budget);
+        // Client deadline (wave 72 batch B): the native
+        // count forward is bounded by the same effective
+        // bound a generating request would route under —
+        // tighten-only, resolved at ingress. A count cut
+        // at the deadline falls back to the local estimate
+        // like any other native-count failure (the count
+        // is advisory; it never terminally exhausts).
+        let budget = deadline.map_or(self.policy.request_budget, |d| {
+            std::time::Duration::from_millis(d.effective_ms())
+        });
+        let deadline = instant_plus(Instant::now(), budget);
         let response = self
             .upstream
             .execute(UpstreamRequest {
@@ -1588,7 +1631,7 @@ where
         multipart: Option<Vec<MultipartPart>>,
         explain: &mut Option<RouteExplanation>,
     ) -> RouterResult<Routed> {
-        self.route_operation_traced(body, operation, multipart, explain, None)
+        self.route_operation_traced(body, operation, multipart, explain, None, None)
             .await
     }
 
@@ -1601,6 +1644,17 @@ where
     /// `traceparent` (one gateway span per client request)
     /// and verbatim `tracestate`. The trace context never
     /// influences candidate selection, ordering, or gates.
+    /// `deadline` is the client's resolved
+    /// `x-vibe-deadline-ms` bound (wave 72 batch B),
+    /// likewise threaded explicitly — never through the
+    /// body, so it cannot enter the prompt-cache key or an
+    /// upstream payload. It replaces `request_budget` as
+    /// the walk's wall-clock bound (it is already
+    /// `min(operator budget, header)`, resolved at ingress
+    /// against the ingress snapshot): same clock origin,
+    /// same scope — attempts, retry sleeps, blocked waits,
+    /// per-member caps composing by `min()` — and it never
+    /// kills an opened stream.
     pub async fn route_operation_traced(
         &self,
         body: serde_json::Value,
@@ -1608,9 +1662,17 @@ where
         multipart: Option<Vec<MultipartPart>>,
         explain: &mut Option<RouteExplanation>,
         trace: Option<TraceContext>,
+        deadline: Option<ClientDeadline>,
     ) -> RouterResult<Routed> {
         let result = self
-            .route_operation_inner(body, operation, multipart, explain, trace.as_ref())
+            .route_operation_inner(
+                body,
+                operation,
+                multipart,
+                explain,
+                trace.as_ref(),
+                deadline,
+            )
             .await;
         // One aggregate counter per affinity-active request,
         // booked from the finalized explanation so every exit
@@ -1631,8 +1693,13 @@ where
         multipart: Option<Vec<MultipartPart>>,
         explain: &mut Option<RouteExplanation>,
         trace: Option<&TraceContext>,
+        client_deadline: Option<ClientDeadline>,
     ) -> RouterResult<Routed> {
         *explain = Some(RouteExplanation::new());
+        if let (Some(e), Some(d)) = (explain.as_mut(), client_deadline) {
+            e.deadline_source = Some(d.source());
+            e.deadline_ms = Some(d.effective_ms());
+        }
         let requested = body
             .get("model")
             .and_then(|v| v.as_str())
@@ -2833,7 +2900,21 @@ where
             candidates.rotate_left(shift);
         }
 
-        let deadline = instant_plus(Instant::now(), self.policy.request_budget);
+        // The walk's wall-clock bound: the operator budget,
+        // tightened by the client's resolved deadline when
+        // one arrived (already `min(operator, header)` from
+        // ingress). Same origin and scope either way.
+        let budget = client_deadline.map_or(self.policy.request_budget, |d| {
+            std::time::Duration::from_millis(d.effective_ms())
+        });
+        let deadline = instant_plus(Instant::now(), budget);
+        // The client deadline bound this walk's end (see
+        // `RouteExplanation::deadline_exhausted`): set where
+        // the deadline is reached mid-walk, an attempt ends
+        // because of it, or a blocked wait is refused for
+        // crossing it. Booked into the explanation only on
+        // a terminal (non-served) exit.
+        let mut deadline_bound_walk = false;
         // Terminal-status honesty. Two different ways a chain can
         // end without an attempt succeeding, and they must not be
         // conflated:
@@ -2951,6 +3032,9 @@ where
             while pos < candidates.len() {
                 let cand = candidates[pos].clone();
                 if Instant::now() >= deadline {
+                    if client_deadline.is_some_and(|d| d.client_binding()) {
+                        deadline_bound_walk = true;
+                    }
                     explain_remainder!(
                         pos,
                         AttemptOutcomeCode::NotTriedDeadline,
@@ -2969,7 +3053,10 @@ where
                             &mut all_format_mismatch,
                             TerminalFailure {
                                 status: 504,
-                                detail: "request budget exhausted".to_string(),
+                                detail: match client_deadline {
+                                    Some(d) if d.client_binding() => d.exhausted_detail(),
+                                    _ => "request budget exhausted".to_string(),
+                                },
                                 malformed: false,
                                 budget: false,
                                 format_mismatch: false,
@@ -2987,6 +3074,27 @@ where
                         }
                         if blocked_cooldown.is_none() {
                             blocked_cooldown = prev_blocked.1;
+                        }
+                    }
+                    // A client deadline that ended the walk
+                    // names itself in the terminal detail
+                    // when the best failure so far is only a
+                    // timeout it caused (equal rank keeps the
+                    // earlier detail under `record_failure`):
+                    // the client set this bound, so "upstream
+                    // timed out" alone would misattribute
+                    // it. A better upstream verdict (429,
+                    // 401/403, 402, an explicit 4xx) still
+                    // wins untouched.
+                    if let Some(d) = client_deadline.filter(|d| d.client_binding()) {
+                        if let Some(best) = &mut best_failure {
+                            if matches!(best.status, 504 | 408)
+                                && !best.budget
+                                && !best.format_mismatch
+                                && !best.malformed
+                            {
+                                best.detail = d.exhausted_detail();
+                            }
                         }
                     }
                     break;
@@ -3138,6 +3246,7 @@ where
                         },
                         &mut attempts_used,
                         trace,
+                        client_deadline,
                     )
                     .await
                 {
@@ -3204,6 +3313,9 @@ where
                         return Ok(routed);
                     }
                     Err(f) => {
+                        if f.deadline_exhausted {
+                            deadline_bound_walk = true;
+                        }
                         // A client error stops the chain: the next
                         // provider would see the same bad request,
                         // so do not punish them for it. Context
@@ -3280,6 +3392,11 @@ where
                             }
                             affinity_finalize!(None);
                             affinity_refresh_blocked!(None);
+                            if deadline_bound_walk {
+                                if let Some(e) = explain.as_mut() {
+                                    e.deadline_exhausted = true;
+                                }
+                            }
                             // Wave 49 audit: an earlier
                             // candidate's stated wait (or a
                             // blocked reopen) is still when a
@@ -3536,6 +3653,15 @@ where
                         waited_total = waited_total.saturating_add(wait);
                         continue;
                     }
+                    // A wait that fits the blocked-wait cap
+                    // but crosses the client deadline was
+                    // refused by the deadline, not the cap.
+                    if client_deadline.is_some_and(|d| d.client_binding())
+                        && waited_total.saturating_add(wait) <= self.policy.max_blocked_wait
+                        && wait >= remaining
+                    {
+                        deadline_bound_walk = true;
+                    }
                     tracing::info!(
                         "all candidates blocked; reopen in {wait:?} exceeds \
                          max_blocked_wait {:?} or the remaining budget; \
@@ -3547,6 +3673,11 @@ where
             break;
         }
 
+        if deadline_bound_walk {
+            if let Some(e) = explain.as_mut() {
+                e.deadline_exhausted = true;
+            }
+        }
         // Nothing served: finalize the affinity outcome
         // (blocked when the pin was merely blocked or never
         // reached, miss with no usable pin, failed when the
@@ -3789,6 +3920,7 @@ where
         mut gate: AttemptGate,
         attempts_used: &mut u32,
         trace: Option<&TraceContext>,
+        client_deadline: Option<ClientDeadline>,
     ) -> Result<(Routed, AttemptExplanation), AttemptFailure> {
         // Opt-in per-member wall-clock cap (wave 50 batch
         // B): bounded by the global deadline and by
@@ -3813,6 +3945,11 @@ where
         // that learns the verdict, and the attempt future
         // must stay `Send` across its awaits.
         let member_budget_exhausted = std::sync::atomic::AtomicBool::new(false);
+        // The client deadline bound this attempt's end
+        // (retry sleep refused for crossing it; the cut /
+        // pre-contact paths state it on their own returns).
+        let mut deadline_exhausted = false;
+        let client_binding = client_deadline.is_some_and(|d| d.client_binding());
         // Explanation entry builder for this candidate: codes,
         // statuses, and counts only, built where each return
         // path knows them.
@@ -3871,6 +4008,7 @@ where
                     contacted: false,
                     blocked_until: None,
                     retry_after: None,
+                    deadline_exhausted: false,
                     explanation: entry(
                         AttemptOutcomeCode::Malformed,
                         Some(404),
@@ -4028,6 +4166,8 @@ where
                             requested: cand.model.clone(),
                             detail: if member_capped {
                                 "per-member budget exhausted".into()
+                            } else if let Some(d) = client_deadline.filter(|d| d.client_binding()) {
+                                d.exhausted_detail()
                             } else {
                                 "request budget exhausted".into()
                             },
@@ -4039,6 +4179,7 @@ where
                         contacted: false,
                         blocked_until: None,
                         retry_after: None,
+                        deadline_exhausted: client_binding && !member_capped,
                         explanation: entry(
                             AttemptOutcomeCode::NotTriedDeadline,
                             None,
@@ -4085,6 +4226,7 @@ where
                             contacted: false,
                             blocked_until: None,
                             retry_after: None,
+                            deadline_exhausted: false,
                             explanation: entry(
                                 AttemptOutcomeCode::BudgetBlocked,
                                 Some(429),
@@ -4348,6 +4490,7 @@ where
                             retry_after: None,
                             format_mismatch,
                             context_overflow: false,
+                            deadline_exhausted: false,
                             explanation,
                         });
                     }
@@ -4432,6 +4575,9 @@ where
                             member_budget_exhausted
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
                         }
+                        if client_binding && !member_capped {
+                            deadline_exhausted = true;
+                        }
                         break;
                     }
                     tracing::debug!(
@@ -4498,6 +4644,7 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted,
                 explanation: entry(
                     AttemptOutcomeCode::BudgetBlocked,
                     Some(429),
@@ -4527,6 +4674,7 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted,
                 explanation: entry(
                     AttemptOutcomeCode::ClientError,
                     Some(status),
@@ -4560,6 +4708,7 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted,
                 explanation: entry(
                     AttemptOutcomeCode::ContextOverflow,
                     Some(status),
@@ -4574,7 +4723,17 @@ where
                 status: 504,
                 err: RouterError::Timeout {
                     requested: cand.model.clone(),
-                    detail: truncate(&detail),
+                    // Cut at the client deadline (not a
+                    // member cap, not an upstream that
+                    // merely timed out on its own clock
+                    // before the deadline): name the bound
+                    // the client set.
+                    detail: match client_deadline.filter(|d| {
+                        d.client_binding() && !member_capped && Instant::now() >= deadline
+                    }) {
+                        Some(d) => d.exhausted_detail(),
+                        None => truncate(&detail),
+                    },
                     retry_after_secs: upstream_retry_after.map(|d| {
                         u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
                             .unwrap_or(u32::MAX)
@@ -4586,6 +4745,8 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted: deadline_exhausted
+                    || (client_binding && !member_capped && Instant::now() >= deadline),
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(504),
@@ -4617,6 +4778,7 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(f.status),
@@ -4648,6 +4810,7 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(status),
@@ -4672,6 +4835,7 @@ where
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
+                deadline_exhausted,
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(status),
