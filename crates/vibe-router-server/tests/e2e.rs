@@ -8563,6 +8563,23 @@ async fn malformed_edges_are_local_400s_never_upstream() {
     .await;
     assert_eq!(status, 400, "{v}");
     assert_eq!(v["type"], "error", "{v}");
+    // Duplicate keys at any level (wave 77 batch C): serde
+    // last-wins used to erase a stated restriction.
+    for body in [
+        r#"{"model":"good/m","messages":[{"role":"user","content":"hi"}],"provider":{"only":["a"]},"provider":{}}"#,
+        r#"{"model":"good/m","messages":[{"role":"user","role":"assistant","content":"hi"}]}"#,
+        "{\"model\":\"good/m\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"provid\\u0065r\":{},\"provider\":{}}",
+    ] {
+        let (status, v) = post_raw("/v1/chat/completions", body.into()).await;
+        assert_eq!(status, 400, "{body} -> {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("duplicate key"),
+            "{v}"
+        );
+    }
     let (status, v) = post_raw("/api/aliases", r#"{"alias":"","target":""} garbage"#.into()).await;
     assert_eq!(status, 400, "{v}");
     assert!(

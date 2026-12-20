@@ -130,23 +130,49 @@ pub(crate) fn normalize_host_value(host: &str) -> String {
     host.to_string()
 }
 
-/// True when a bind host is a valid IP or plausible hostname:
-/// no surrounding whitespace, all-numeric dotted strings must
-/// be real IPv4, bracketed IPv6 must already be normalized to
-/// the bare form. Shared by config validation and the CLI
-/// `--host` override, which used to bypass it entirely.
+/// True when a bind host is a valid IP or a valid DNS
+/// hostname: no surrounding whitespace, all-numeric dotted
+/// strings must be real IPv4, bracketed IPv6 must already be
+/// normalized to the bare form, and a hostname is dot-joined
+/// labels of 1..=63 ASCII alphanumerics/hyphens with no
+/// leading/trailing hyphen or dot, no empty label, and no
+/// underscore (wave 77 batch C: `-bad-.example_`, `a..b`,
+/// and `.localhost.` passed validation and only failed at
+/// listen time, if at all). Shared by config validation and
+/// the CLI `--host` override, which used to bypass it
+/// entirely.
 pub fn valid_bind_host(host: &str) -> bool {
-    let numeric_dotted = !host.is_empty() && host.chars().all(|c| c.is_ascii_digit() || c == '.');
-    host == host.trim()
-        && if numeric_dotted {
-            host.parse::<std::net::Ipv4Addr>().is_ok()
-        } else {
-            host.parse::<std::net::IpAddr>().is_ok()
-                || (!host.is_empty()
-                    && host
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')))
-        }
+    if host.is_empty() || host != host.trim() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    let numeric_dotted = host.chars().all(|c| c.is_ascii_digit() || c == '.');
+    if numeric_dotted {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+/// True when a server key can actually be presented in an
+/// `Authorization: Bearer` / `x-api-key` header and match:
+/// visible ASCII only, no spaces, controls, or non-ASCII
+/// (wave 77 batch C: such a key configured cleanly, then
+/// could never authenticate — the presented header value is
+/// trimmed and read as ASCII, so the server looked keyed
+/// while every client was locked out, or an admin surface
+/// silently fell back). Surrounding whitespace is trimmed
+/// by both sides before this check, as before.
+pub fn presentable_server_key(key: &str) -> bool {
+    let key = key.trim();
+    !key.is_empty() && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
 /// Canonical form of one CORS origin, or `None` when the value
@@ -655,6 +681,24 @@ impl RouterConfig {
                 return Err(ConfigError::invalid(format!(
                     "{field} contains an empty entry (remove it, or empty the list \
                      entirely for the documented no-auth spelling)"
+                )));
+            }
+        }
+        // A server key that can never be presented in a
+        // header (non-visible-ASCII, controls, inner spaces)
+        // is a config error naming the field, never echoing
+        // the key: it would lock every client out while the
+        // config read as keyed. Env-resolved keys get the
+        // same check where they resolve (Auth build and
+        // `config validate`).
+        for (field, keys) in [
+            ("server.api_keys", &self.server.api_keys),
+            ("server.admin_keys", &self.server.admin_keys),
+        ] {
+            if keys.iter().any(|k| !presentable_server_key(k)) {
+                return Err(ConfigError::invalid(format!(
+                    "{field} contains a key that cannot be presented in an HTTP \
+                     header (visible ASCII only, no spaces or control characters)"
                 )));
             }
         }
@@ -6137,5 +6181,63 @@ id = "gpt-x"
         let err = RouterConfig::parse_str("[server]\nhost = \"[127.0.0.1]\"\n")
             .expect_err("bracketed IPv4 is not a host");
         assert!(err.to_string().contains("server.host"), "{err}");
+        // Wave 77 batch C: invalid DNS labels reject at
+        // validate time naming server.host; valid hostnames,
+        // IPs, and localhost are unchanged.
+        for host in [
+            "-bad.example.com",
+            "bad-.example.com",
+            ".example.com",
+            "example.com.",
+            "a..b",
+            "my_host",
+            "host_name.example.com",
+            "-",
+            ".",
+        ] {
+            let toml = format!("[server]\nhost = \"{host}\"\n");
+            let err = RouterConfig::parse_str(&toml).expect_err("invalid label must reject");
+            assert!(err.to_string().contains("server.host"), "{host:?}: {err}");
+        }
+        for host in [
+            "localhost",
+            "example.com",
+            "a-b.c-d.example",
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+        ] {
+            let toml = format!("[server]\nhost = \"{host}\"\n");
+            RouterConfig::parse_str(&toml).unwrap_or_else(|e| panic!("{host} must parse: {e}"));
+        }
+    }
+
+    #[test]
+    fn unpresentable_server_keys_are_rejected() {
+        // Wave 77 batch C: a key with non-ASCII, a control
+        // character, or an inner space can never be presented
+        // in a header; it used to configure cleanly and lock
+        // every client out. The error names the field and
+        // never echoes the key.
+        for (field, toml) in [
+            ("server.api_keys", "[server]\napi_keys = [\"sk-é\"]\n"),
+            ("server.api_keys", "[server]\napi_keys = [\"sk two\"]\n"),
+            (
+                "server.admin_keys",
+                "[server]\nadmin_keys = [\"sk\\ttwo\"]\n",
+            ),
+            (
+                "server.admin_keys",
+                "[server]\nadmin_keys = [\"sk\\u0001two\"]\n",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("unpresentable key must reject");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+            assert!(!err.to_string().contains("sk"), "key must not echo: {err}");
+        }
+        // Visible-ASCII keys, including surrounding whitespace
+        // both sides trim, stay valid.
+        RouterConfig::parse_str("[server]\napi_keys = [\"  sk-good_123!  \"]\n")
+            .expect("presentable key parses");
     }
 }

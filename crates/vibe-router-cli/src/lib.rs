@@ -2031,6 +2031,24 @@ fn env_secret_problems(
             ));
         } else {
             match env_lookup(name) {
+                // A server key resolved from the environment
+                // that can never be presented in a header
+                // fails validate like serve (wave 77 batch C),
+                // naming the field/variable, never the value.
+                Some(v)
+                    if !v.trim().is_empty()
+                        && matches!(
+                            where_.as_str(),
+                            "server.api_key_env" | "server.admin_key_env"
+                        )
+                        && !vibe_router_config::presentable_server_key(&v) =>
+                {
+                    problems.push(format!(
+                        "{where_} names `{name_shown}`, whose value cannot be \
+                         presented in an HTTP header (visible ASCII only, no \
+                         spaces or control characters)"
+                    ))
+                }
                 Some(v) if !v.trim().is_empty() => {}
                 Some(_) => problems.push(format!(
                     "{where_} names `{name_shown}`, which is set but empty"
@@ -2173,6 +2191,107 @@ fn unresolvable_provider_secret_warnings(
     warnings
 }
 
+/// True when a bind host is loopback-only for the open-auth
+/// warning: `localhost` (and `*.localhost`, trailing dot
+/// allowed), a loopback IP, or its IPv4-mapped form. The
+/// unspecified addresses (`0.0.0.0`, `::`) bind every
+/// interface, so they are network-exposed here even though
+/// connecting to them reaches the local stack.
+fn bind_host_is_loopback(host: &str) -> bool {
+    let host = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+/// `config validate` warnings mirroring serve (wave 77
+/// batch C): states serve warns about at startup — open
+/// auth on a non-loopback bind, zero providers — plus key
+/// hygiene serve accepts silently (duplicate inference
+/// keys, an admin key identical to an inference key, a very
+/// short key) used to validate clean with no hint. Warning
+/// only: the caller prints them and still exits 0. Key
+/// values are never printed.
+fn config_validate_warnings(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let resolved = |literal: &[String], env_names: &[String]| -> Vec<String> {
+        let mut keys: Vec<String> = literal
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        for name in env_names {
+            if let Some(value) = env_lookup(name) {
+                let value = value.trim().to_string();
+                if !value.is_empty() {
+                    keys.push(value);
+                }
+            }
+        }
+        keys
+    };
+    let inference = resolved(&cfg.server.api_keys, &cfg.server.api_key_env);
+    let admin = resolved(&cfg.server.admin_keys, &cfg.server.admin_key_env);
+    let mut warnings = Vec::new();
+    if inference.is_empty() && !bind_host_is_loopback(&cfg.server.host) {
+        warnings.push(format!(
+            "server is open (no server.api_keys) on non-loopback host `{}`: \\
+             anyone on the network can use it — set server.api_keys",
+            sanitize_terminal(&cfg.server.host)
+        ));
+    }
+    if cfg.providers.is_empty() {
+        warnings.push("no providers configured — every model request will fail".to_string());
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        if inference.iter().any(|k| !seen.insert(k.as_str())) {
+            warnings.push(
+                "server.api_keys contains a duplicate key (duplicates share one \\
+                 identity and per-key limits)"
+                    .to_string(),
+            );
+        }
+    }
+    if admin.iter().any(|k| inference.contains(k)) {
+        warnings.push(
+            "a server.admin_keys entry is identical to a server.api_keys entry: \\
+             the inference key also grants admin access — use distinct keys"
+                .to_string(),
+        );
+    }
+    if inference
+        .iter()
+        .chain(admin.iter())
+        .any(|k| k.chars().count() < 16)
+    {
+        warnings.push(
+            "a server key is very short (under 16 characters): use a long \\
+             random key"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     reject_json(&args, "config validate")?;
     let mut cfg = AppConfig::load(config_path_str(&args.config)?)
@@ -2181,10 +2300,10 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     // reported storage path is the one that will be opened.
     let hardware = vibe_router_core::HardwareProfile::detect(None);
     cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
-    let resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?
-        + validate_file_secrets(&cfg)
-            .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+    let env_resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
+        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+    let file_resolved = validate_file_secrets(&cfg)
+        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
     // Names/paths are config-supplied: sanitize before they hit
     // the terminal, and build one string so a closed pipe is a
@@ -2228,7 +2347,13 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
         "  Storage SQLite:       {}\n",
         sanitize_terminal(&cfg.storage.sqlite_path)
     ));
-    out.push_str(&format!("  Env secrets resolved: {resolved}\n"));
+    // Env and file secrets counted separately: the old sum
+    // labelled file secrets as env secrets.
+    out.push_str(&format!("  Env secrets resolved: {env_resolved}\n"));
+    out.push_str(&format!("  File secrets resolved: {file_resolved}\n"));
+    for warning in config_validate_warnings(&cfg, |name| std::env::var(name).ok()) {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
     emit(&out)
 }
 
@@ -6701,6 +6826,71 @@ id = "m"
         let err = validate_env_secrets(&cfg3, |_| None).unwrap_err();
         assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
         assert!(err.to_string().contains("VR_TEST_WEBHOOK"), "{err}");
+    }
+
+    #[test]
+    fn config_validate_warnings_mirror_serve() {
+        // Wave 77 batch C: warning-only states validate
+        // printed nothing for. Each warning names the state,
+        // never a key value; a clean config warns about none.
+        let none = |_: &str| None;
+        // Open auth on a non-loopback bind + zero providers.
+        let cfg = AppConfig::parse_str("[server]\nhost = \"0.0.0.0\"\n").unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("open") && w.contains("0.0.0.0")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("no providers")),
+            "{warnings:?}"
+        );
+        // Loopback open with a provider: no open warning.
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"127.0.0.1\"\n[[providers]]\nid = \"p\"\n\
+             base_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        assert!(config_validate_warnings(&cfg, none).is_empty());
+        // Duplicate + short + admin-identical keys.
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"127.0.0.1\"\napi_keys = [\"sk-dup\", \"sk-dup\"]\n\
+             admin_keys = [\"sk-dup\"]\n[[providers]]\nid = \"p\"\n\
+             base_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings.iter().any(|w| w.contains("duplicate")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("identical")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("very short")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("sk-dup")),
+            "key values never print: {warnings:?}"
+        );
+        // Long distinct keys: clean.
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"0.0.0.0\"\napi_keys = [\"sk-inference-123456\"]\n\
+             admin_keys = [\"sk-admin-123456789\"]\n[[providers]]\nid = \"p\"\n\
+             base_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        assert!(config_validate_warnings(&cfg, none).is_empty());
+        // Env-resolved unpresentable server key fails validate.
+        let cfg = AppConfig::parse_str("[server]\napi_key_env = [\"VR_TEST_KEY\"]\n").unwrap();
+        let err = validate_env_secrets(&cfg, |_| Some("sk two".to_string())).unwrap_err();
+        assert!(err.to_string().contains("server.api_key_env"), "{err}");
+        assert!(!err.to_string().contains("sk two"), "{err}");
     }
 
     #[test]

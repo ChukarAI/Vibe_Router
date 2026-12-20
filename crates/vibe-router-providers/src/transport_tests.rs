@@ -1588,11 +1588,15 @@ async fn oversized_success_body_is_rejected() {
 }
 
 #[tokio::test]
-async fn mid_stream_failure_cools_the_key() {
-    // One key, one chunk, then silence: the pump stalls, and the key must
-    // cool for the default window. Before the fix the stream was booked as
-    // a success at open, so the key stayed healthy and the next request
-    // sailed through.
+async fn mid_stream_stall_cools_health_not_the_key() {
+    // One key, one chunk, then silence: the pump stalls and
+    // books TimedOut into health. Wave 77 batch C parity: a
+    // pre-stream timeout never paces the key, so a mid-stream
+    // stall must not either (it used to cool the key for the
+    // default window, and a single-key provider then refused
+    // every request as NoCredential). The model cooldown is
+    // health's, checked via the wired tracker.
+    use vibe_router_health::HealthState;
     let mock = MockUpstream::sequence(vec![
         crate::mock::Reply::Sse {
             chunks: vec!["data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into()],
@@ -1601,8 +1605,12 @@ async fn mid_stream_failure_cools_the_key() {
         crate::mock::Reply::Json(200, r#"{"choices":[{"message":{"content":"hi"}}]}"#.into()),
     ])
     .await;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
     let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1"]));
-    let upstream = HttpUpstream::new(registry.clone());
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
     let resp = upstream
         .execute(req("mock", true, Duration::from_millis(300)))
         .await;
@@ -1616,28 +1624,29 @@ async fn mid_stream_failure_cools_the_key() {
             other => panic!("expected Error, got {other:?}"),
         }
     }
-    // The pump reports the outcome on its own task after sending the
-    // error; poll briefly for the cooldown to land.
-    let mut healthy = 99;
+    // The pump reports the outcome on its own task after
+    // sending the error; poll briefly for the verdict.
+    let mut cooling = false;
     for _ in 0..200 {
-        healthy = registry
-            .provider("mock")
-            .expect("provider")
-            .key_pool
-            .healthy_keys();
-        if healthy == 0 {
+        cooling = health
+            .snapshot()
+            .iter()
+            .any(|m| m.model == "mock/m1" && m.is_cooling());
+        if cooling {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert_eq!(healthy, 0, "key must be cooling after a mid-stream failure");
-    let second = upstream
-        .execute(req("mock", false, Duration::from_secs(5)))
-        .await;
-    match second {
-        UpstreamResponse::Transport(e) => assert_eq!(e.kind, TransportErrorKind::NoCredential),
-        other => panic!("expected NoCredential transport, got {other:?}"),
-    }
+    assert!(cooling, "stall must book a health cooldown");
+    assert_eq!(
+        registry
+            .provider("mock")
+            .expect("provider")
+            .key_pool
+            .healthy_keys(),
+        1,
+        "a stall must not pace the key (pre-stream parity)"
+    );
 }
 
 #[tokio::test]
@@ -1722,6 +1731,184 @@ async fn typed_mid_stream_error_classifies_health_and_key() {
             "typed {status} key cooldown {cooldown:?} must reach {min_cooldown_secs}s"
         );
     }
+}
+
+#[tokio::test]
+async fn typed_mid_stream_error_uses_classifier_verdict_parity() {
+    // Wave 77 batch C: the same typed error after first
+    // content must book the classifier verdict it would
+    // pre-stream: 503 cools the rule's 5s (not the transient
+    // 30s) and does not pace the key; a 400 naming an invalid
+    // model cools the candidate (not ClientError); a 429
+    // raises the exponential backoff level; a stated wait
+    // floors the rule cooldown instead of replacing it.
+    use vibe_router_health::HealthState;
+    for (error_chunk, status, min_secs, max_secs, backoff) in [
+        (
+            r#"data: {"error":{"message":"upstream went away","code":503}}"#,
+            503u16,
+            3u64,
+            10u64,
+            0u32,
+        ),
+        (
+            r#"data: {"error":{"message":"Invalid model or alias: mock/m1","code":400}}"#,
+            400,
+            20,
+            40,
+            0,
+        ),
+        (
+            r#"data: {"error":{"message":"slow down","type":"rate_limit_error"}}"#,
+            429,
+            1,
+            10,
+            1,
+        ),
+        (
+            // Stated 1s must not under-cool below the 503 rule.
+            r#"data: {"error":{"message":"upstream went away","code":503,"retry_after":1}}"#,
+            503,
+            3,
+            10,
+            0,
+        ),
+        (
+            // Stated 120s floors above the 503 rule.
+            r#"data: {"error":{"message":"upstream went away","code":503,"retry_after":120}}"#,
+            503,
+            100,
+            140,
+            0,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30 * 60),
+        ));
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            format!("{error_chunk}\n\n"),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(_)) => {}
+                Some(StreamEvent::Done) => break,
+                other => panic!("expected Done after error chunk, got {other:?}"),
+            }
+        }
+        let mut entry = None;
+        for _ in 0..200 {
+            entry = health
+                .snapshot()
+                .into_iter()
+                .find(|m| m.model == "mock/m1" && m.last_error.is_some());
+            if entry.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let entry = entry.expect("health entry");
+        assert_eq!(
+            entry.last_error.as_ref().map(|e| e.status),
+            Some(status),
+            "{error_chunk}"
+        );
+        let remaining = entry
+            .cooling_until
+            .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+            .unwrap_or_default();
+        assert!(
+            remaining >= Duration::from_secs(min_secs)
+                && remaining <= Duration::from_secs(max_secs),
+            "typed {status} cooldown {remaining:?} outside {min_secs}..={max_secs}s ({error_chunk})"
+        );
+        assert_eq!(entry.backoff_level, backoff, "typed {status} backoff");
+        let pool = &registry.provider("mock").expect("provider").key_pool;
+        if status == 429 {
+            assert_eq!(pool.healthy_keys(), 1, "429 cools exactly the serving key");
+        } else {
+            assert_eq!(
+                pool.healthy_keys(),
+                2,
+                "typed {status} must not pace the key (pre-stream parity)"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_error_rule_applies_mid_stream() {
+    // Wave 77 batch C: a custom [[error_rules]] entry (here
+    // a text rule, impossible when the pump discarded the
+    // message) governs a typed error after first content
+    // exactly as pre-stream, instead of the hardcoded match
+    // silently overriding the operator's stated policy.
+    use vibe_router_config::{ConfigClassifier, RouterConfig};
+    use vibe_router_health::HealthState;
+    let cfg = RouterConfig::parse_str(
+        "[[error_rules]]\nmatch = { Text = \"meltdown\" }\nfallback = true\ncooldown_ms = 123000\n",
+    )
+    .expect("config parses");
+    let classifier = Arc::new(ConfigClassifier::new(
+        &cfg.limits,
+        &cfg.strategy,
+        cfg.error_rules.clone(),
+    ));
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        "data: {\"error\":{\"message\":\"total meltdown upstream\",\"code\":503}}\n\n".into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1"]));
+    let upstream = HttpUpstream::new(registry)
+        .with_health(health.clone())
+        .with_classifier(classifier);
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Done) => break,
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+    let mut remaining = Duration::ZERO;
+    for _ in 0..200 {
+        if let Some(entry) = health
+            .snapshot()
+            .into_iter()
+            .find(|m| m.model == "mock/m1" && m.last_error.is_some())
+        {
+            remaining = entry
+                .cooling_until
+                .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_default();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        remaining > Duration::from_secs(100) && remaining <= Duration::from_secs(123),
+        "custom text rule cooldown must apply mid-stream, got {remaining:?}"
+    );
 }
 
 #[tokio::test]

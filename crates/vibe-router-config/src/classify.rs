@@ -36,7 +36,7 @@
 
 use std::time::Duration;
 
-use vibe_router_core::{ErrorClassifier, Fallback, Outcome, RetryHint};
+use vibe_router_core::{floor_fallback_cooldown, ErrorClassifier, Fallback, Outcome, RetryHint};
 
 use crate::schema::{ErrorRule, ErrorRuleMatch, LimitsConfig, RetryConfig, StrategyConfig};
 
@@ -394,6 +394,23 @@ impl ErrorClassifier for ConfigClassifier {
         self.builtin(status, &lower)
     }
 
+    fn classify_with_retry_after(
+        &self,
+        status: u16,
+        body_text: &str,
+        prev_level: u32,
+        retry_after: Option<Duration>,
+    ) -> Outcome {
+        // The stated wait floors the rule cooldown, capped at
+        // the configured `limits.cooldown.max_ms` ceiling —
+        // the same cap every rule verdict already carries.
+        floor_fallback_cooldown(
+            self.classify(status, body_text, prev_level),
+            retry_after,
+            Some(Duration::from_millis(self.max_ms)),
+        )
+    }
+
     fn retry_for(&self, status: u16) -> Option<RetryHint> {
         let entry = self.retry.by_status.get(&status.to_string())?;
         if entry.attempts == 0 {
@@ -484,6 +501,44 @@ mod tests {
         assert_eq!(
             f.backoff_level, None,
             "fixed-cooldown fallback leaves the backoff level untouched"
+        );
+    }
+
+    #[test]
+    fn stated_wait_floors_rule_cooldown_capped_at_max() {
+        // Wave 77 batch C: a stated Retry-After floors the
+        // health cooldown for every fallback status, not only
+        // via the 429 key pool; a short stated wait never
+        // under-cools below the rule, a long one is capped at
+        // limits.cooldown.max_ms (30min in `limits()`), and a
+        // non-fallback verdict stands unchanged.
+        let c = classifier(rules());
+        let floored = |status: u16, body: &str, wait: u64| {
+            fb(&c.classify_with_retry_after(status, body, 0, Some(Duration::from_secs(wait))))
+                .cooldown
+        };
+        assert_eq!(
+            floored(503, "upstream went away", 120),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            floored(503, "upstream went away", 1),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            floored(503, "upstream went away", 86_400),
+            Some(Duration::from_millis(30 * 60_000)),
+            "capped at max_ms"
+        );
+        assert_eq!(
+            c.classify_with_retry_after(
+                400,
+                "invalid parameter",
+                0,
+                Some(Duration::from_secs(120))
+            ),
+            Outcome::ClientError { status: 400 },
+            "operator/client verdict is not floored into a cooldown"
         );
     }
 

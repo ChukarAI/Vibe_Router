@@ -24,8 +24,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex, RwLock};
 use vibe_router_config::connect::KeyRef;
 use vibe_router_config::{
-    AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier, GuardrailsConfig, PerApiKeyConfig,
-    ProviderBilling, RtkConfig,
+    presentable_server_key, AppConfig, CavemanConfig, CavemanLevel, ConfigClassifier,
+    GuardrailsConfig, PerApiKeyConfig, ProviderBilling, RtkConfig,
 };
 use vibe_router_core::{HardwareProfile, ModelRegistry, RouterError, RuntimeProfile};
 use vibe_router_health::{FixedWindowRpm, HealthState, RateLimiter, Usability};
@@ -64,6 +64,13 @@ pub struct AppState {
     /// this one lock, so a verdict always comes from a single
     /// config's pair.
     auth_pair: Mutex<AuthPair>,
+    /// Content fingerprint of the last auth-downgrade reload
+    /// refused (and logged) on a non-loopback bind: the
+    /// watcher retries a refused stamp every poll, and the
+    /// ERROR must fire once per file content, not every 2s
+    /// forever (wave 77 batch C). Cleared by any successful
+    /// swap, so a later identical refusal logs again.
+    refused_downgrade_logged: Mutex<Option<u64>>,
     /// Serializes [`AppState::refresh_declared_rates`] across
     /// list + build + set. Without it, concurrent refreshers
     /// (config reload, admin provider create/delete, catalog
@@ -1607,8 +1614,27 @@ impl Auth {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
+        // A key that can never be presented in a header
+        // (non-visible-ASCII, controls, inner spaces) fails
+        // the build naming the field: config validation
+        // catches the file spelling, this catches env/file
+        // resolution and code-built configs (wave 77 batch C).
+        if keys.iter().any(|k| !presentable_server_key(k)) {
+            return Err(
+                "`server.api_keys` contains a key that cannot be presented in an \
+                 HTTP header (visible ASCII only, no spaces or control characters)"
+                    .to_string(),
+            );
+        }
         for name in &cfg.server.api_key_env {
             match std::env::var(name) {
+                Ok(v) if !v.trim().is_empty() && !presentable_server_key(&v) => {
+                    return Err(format!(
+                        "`server.api_key_env` names `{name}`, whose value cannot be \
+                         presented in an HTTP header (visible ASCII only, no spaces \
+                         or control characters)"
+                    ))
+                }
                 // Trimmed, matching the CLI's admin-key
                 // resolution: a key with surrounding whitespace
                 // in config/env must authenticate the same way
@@ -1642,8 +1668,22 @@ impl Auth {
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
+        if keys.iter().any(|k| !presentable_server_key(k)) {
+            return Err(
+                "`server.admin_keys` contains a key that cannot be presented in an \
+                 HTTP header (visible ASCII only, no spaces or control characters)"
+                    .to_string(),
+            );
+        }
         for name in &cfg.server.admin_key_env {
             match std::env::var(name) {
+                Ok(v) if !v.trim().is_empty() && !presentable_server_key(&v) => {
+                    return Err(format!(
+                        "`server.admin_key_env` names `{name}`, whose value cannot be \
+                         presented in an HTTP header (visible ASCII only, no spaces \
+                         or control characters)"
+                    ))
+                }
                 // Trimmed, matching the CLI's admin-key
                 // resolution: a key with surrounding whitespace
                 // in config/env must authenticate the same way
@@ -2006,6 +2046,38 @@ pub(crate) fn purge_around_publish(mut purge: impl FnMut(), publish: impl FnOnce
     purge();
 }
 
+/// Content fingerprint of a refused auth-downgrade config:
+/// hash of the serialized router config (in memory only,
+/// never stored or logged), so the refusal ERROR fires once
+/// per file content — the watcher retries the same stamp
+/// every poll — and again when the operator edits the file.
+fn refused_downgrade_fingerprint(cfg: &AppConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    match serde_json::to_string(&(&cfg.router, &cfg.server)) {
+        Ok(text) => text.hash(&mut hasher),
+        Err(_) => {
+            cfg.server.api_keys.len().hash(&mut hasher);
+            cfg.server.admin_keys.len().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+/// The admin-keys-removed reload warning, distinguishing
+/// fallback onto still-keyed inference from a fully open
+/// admin surface (wave 77 batch C: the old wording claimed
+/// fallback even when no inference keys remained).
+fn admin_keys_removed_warning(inference_keyed: bool) -> &'static str {
+    if inference_keyed {
+        "config reload removed all admin keys: /api/* admin routes now \
+         fall back to the inference keys"
+    } else {
+        "config reload removed all admin keys and no inference keys \
+         remain: /api/* admin routes are now OPEN (loopback bind only)"
+    }
+}
+
 impl AppState {
     /// Build the whole stack from a loaded config, honoring an optional runtime
     /// profile override (the CLI `--profile` flag). Storage is constructed here
@@ -2115,6 +2187,7 @@ impl AppState {
                 per_key,
             }),
             declared_rates_refresh: Mutex::new(()),
+            refused_downgrade_logged: Mutex::new(None),
             bind_addr: cfg.bind_addr(),
             endpoint_url: cfg.endpoint_url(),
             config_path: None,
@@ -3078,13 +3151,22 @@ impl AppState {
             let admin_falls_back = old_admin_keyed && admin_auth.is_none();
             let admin_opens = admin_falls_back && !auth.enabled();
             if (inference_opens || admin_opens) && !bind_is_loopback(&self.bind_addr) {
-                tracing::error!(
-                    bind = %self.bind_addr,
-                    "config reload refused: it would remove all {} keys and leave the \
-                     server open on a non-loopback bind; keeping the previous config \
-                     (restart to open the server deliberately)",
-                    if inference_opens { "inference" } else { "admin" }
-                );
+                // Once per file content: the watcher retries
+                // this stamp every poll, and an ERROR every 2s
+                // forever buries every other log line.
+                let fingerprint = refused_downgrade_fingerprint(cfg);
+                let mut logged = self.refused_downgrade_logged.lock();
+                if *logged != Some(fingerprint) {
+                    *logged = Some(fingerprint);
+                    tracing::error!(
+                        bind = %self.bind_addr,
+                        "config reload refused: it would remove all {} keys and leave the \
+                         server open on a non-loopback bind; keeping the previous config \
+                         (restart to open the server deliberately)",
+                        if inference_opens { "inference" } else { "admin" }
+                    );
+                }
+                drop(logged);
                 return Err(
                     "config reload refused: removing all keys would leave the server \
                      open on a non-loopback bind; previous config kept"
@@ -3099,10 +3181,7 @@ impl AppState {
                 );
             }
             if admin_falls_back {
-                tracing::warn!(
-                    "config reload removed all admin keys: /api/* admin routes now \
-                     fall back to the inference keys"
-                );
+                tracing::warn!("{}", admin_keys_removed_warning(auth.enabled()));
             }
         }
         let router = Arc::new(build_router(
@@ -3273,6 +3352,7 @@ impl AppState {
                 *self.router.write() = router;
             },
         );
+        *self.refused_downgrade_logged.lock() = None;
         Ok(())
     }
 }
@@ -3345,6 +3425,10 @@ fn build_router(
     // through it.
     let upstream = Arc::new(
         HttpUpstream::new(registry.clone())
+            // The same classifier the driver books pre-stream
+            // verdicts with, so a typed error after first
+            // content books the identical verdict in the pump.
+            .with_classifier(classifier.clone())
             .with_health(health.clone())
             .with_provider_event_sink(alerts)
             .with_allow_local_upstreams_shared(allow_local_upstreams),
@@ -4756,6 +4840,27 @@ mod tests {
     }
 
     #[test]
+    fn unpresentable_server_keys_fail_the_build() {
+        // Wave 77 batch C: literal and env-resolved keys that
+        // can never be presented in a header fail naming the
+        // field/variable, never the value.
+        let mut c = cfg();
+        c.server.api_keys = vec!["sk-é".into()];
+        let err = Auth::from_config(&c).unwrap_err();
+        assert!(err.contains("server.api_keys"), "{err}");
+        assert!(!err.contains("sk-"), "value must not echo: {err}");
+
+        std::env::set_var("VIBE_ROUTER_TEST_UNPRESENTABLE_KEY", "sk two");
+        let mut c = cfg();
+        c.server.admin_key_env = vec!["VIBE_ROUTER_TEST_UNPRESENTABLE_KEY".into()];
+        let err = Auth::from_admin_config(&c).unwrap_err();
+        std::env::remove_var("VIBE_ROUTER_TEST_UNPRESENTABLE_KEY");
+        assert!(err.contains("server.admin_key_env"), "{err}");
+        assert!(err.contains("VIBE_ROUTER_TEST_UNPRESENTABLE_KEY"), "{err}");
+        assert!(!err.contains("sk two"), "value must not echo: {err}");
+    }
+
+    #[test]
     fn empty_configured_keys_fall_through_to_open() {
         let mut c = cfg();
         c.server.api_keys = vec!["".into(), "   ".into()];
@@ -5812,6 +5917,46 @@ mod tests {
         assert!(err.contains("open"), "{err}");
         assert!(state.inference_auth_enabled(), "old keys still live");
         assert!(state.verify_inference_auth(Some("sk-live")));
+    }
+
+    #[tokio::test]
+    async fn refused_downgrade_logs_once_per_file_content() {
+        // Wave 77 batch C: the watcher retries a refused
+        // stamp every 2s; the ERROR must fire once per file
+        // content, not forever. The logged fingerprint is
+        // the observable: first refusal records it, an
+        // identical retry keeps it, an edited file changes
+        // it, and a successful swap clears it.
+        let mut c = keyed_cfg("0.0.0.0");
+        c.server.api_keys = vec!["sk-live".into()];
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        let open = keyed_cfg("0.0.0.0");
+        assert!(state.swap_config(&open).is_err());
+        let first = *state.refused_downgrade_logged.lock();
+        assert!(first.is_some(), "first refusal logs");
+        assert!(state.swap_config(&open).is_err());
+        assert_eq!(
+            *state.refused_downgrade_logged.lock(),
+            first,
+            "identical retry does not re-log"
+        );
+        let mut edited = keyed_cfg("0.0.0.0");
+        edited.server.port = 20129;
+        edited.router.server.port = 20129;
+        assert!(state.swap_config(&edited).is_err());
+        assert_ne!(
+            *state.refused_downgrade_logged.lock(),
+            first,
+            "edited file logs again"
+        );
+        state.swap_config(&c).expect("keyed config applies");
+        assert_eq!(*state.refused_downgrade_logged.lock(), None);
+        // Wording distinguishes fallback from fully open.
+        assert!(admin_keys_removed_warning(true).contains("fall back"));
+        assert!(admin_keys_removed_warning(false).contains("OPEN"));
+        assert!(!admin_keys_removed_warning(false).contains("fall back"));
     }
 
     #[tokio::test]

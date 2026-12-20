@@ -808,7 +808,10 @@ class = "fast"
 # failover_without_cooldown = true; do not add fallback = true
 # rules for them (that would cool the whole candidate).
 # Rule keys: match ({ Text = "..." } or { Status = 503 }), fallback,
-# backoff, cooldown_ms, failover_without_cooldown.
+# backoff, cooldown_ms, failover_without_cooldown. The same rules
+# judge a typed in-stream error after first content exactly as a
+# pre-stream error, and a stated Retry-After floors the health
+# cooldown (capped at limits.cooldown.max_ms).
 # (The replace_default_error_rules switch itself lives at the very
 # top of this file: it is a top-level key and cannot sit here.)
 # ============================================================================

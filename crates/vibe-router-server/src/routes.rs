@@ -225,6 +225,11 @@ enum StrictJsonError {
     /// (slow-loris trickle / unfinished Content-Length).
     Timeout(std::time::Duration),
     Parse(serde_json::Error),
+    /// A duplicate object key at some nesting level: serde
+    /// keeps the last value silently, so
+    /// `{"provider":{"only":["a"]},"provider":{}}` erased the
+    /// restriction it stated (wave 77 batch C).
+    DuplicateKey(String),
 }
 
 impl StrictJsonError {
@@ -265,6 +270,14 @@ impl StrictJsonError {
             StrictJsonError::Parse(e) => (
                 StatusCode::BAD_REQUEST,
                 format!("invalid JSON body: Failed to parse the request body as JSON: {e}"),
+                "invalid_request",
+            ),
+            StrictJsonError::DuplicateKey(key) => (
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "invalid JSON body: duplicate key {} (send each key once)",
+                    serde_json::to_string(&key).unwrap_or_else(|_| "\"\"".to_string())
+                ),
                 "invalid_request",
             ),
         }
@@ -331,7 +344,217 @@ where
         .await
         .map_err(|_| StrictJsonError::Timeout(deadline))?
         .map_err(|_| StrictJsonError::TooLarge)?;
-    serde_json::from_slice(&bytes).map_err(StrictJsonError::Parse)
+    // Parse first: syntax errors and trailing garbage keep
+    // serde's exact verdict. Only a body serde accepted is
+    // scanned for duplicate keys, so the scanner may assume
+    // well-formed JSON and every other Value semantic is
+    // unchanged.
+    let value: T = serde_json::from_slice(&bytes).map_err(StrictJsonError::Parse)?;
+    if let Some(key) = duplicate_json_key(&bytes) {
+        return Err(StrictJsonError::DuplicateKey(key));
+    }
+    Ok(value)
+}
+
+/// The first duplicate object key in a well-formed JSON
+/// document, at any nesting level, or `None`. Keys compare
+/// after string decoding, so `"provider"` and
+/// `"provid\u0065r"` collide as they should. The scan is a
+/// plain recursive descent over bytes serde already
+/// accepted (its recursion limit bounds the depth); any
+/// unexpected byte simply ends the scan with `None` rather
+/// than inventing a verdict serde did not give.
+fn duplicate_json_key(bytes: &[u8]) -> Option<String> {
+    struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+    impl Scanner<'_> {
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+        fn skip_ws(&mut self) {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                self.pos += 1;
+            }
+        }
+        /// Decode one JSON string (cursor on the opening
+        /// quote), returning its value.
+        fn string(&mut self) -> Option<String> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            loop {
+                let byte = self.peek()?;
+                self.pos += 1;
+                match byte {
+                    b'"' => return Some(out),
+                    b'\\' => {
+                        let esc = self.peek()?;
+                        self.pos += 1;
+                        match esc {
+                            b'"' => out.push('"'),
+                            b'\\' => out.push('\\'),
+                            b'/' => out.push('/'),
+                            b'b' => out.push('\u{0008}'),
+                            b'f' => out.push('\u{000c}'),
+                            b'n' => out.push('\n'),
+                            b'r' => out.push('\r'),
+                            b't' => out.push('\t'),
+                            b'u' => {
+                                let first = self.hex4()?;
+                                if (0xd800..0xdc00).contains(&first) {
+                                    // High surrogate: a low
+                                    // surrogate escape follows in
+                                    // well-formed input.
+                                    if self.peek() == Some(b'\\') {
+                                        self.pos += 1;
+                                        if self.peek() == Some(b'u') {
+                                            self.pos += 1;
+                                            let second = self.hex4()?;
+                                            let combined = 0x10000
+                                                + ((first - 0xd800) << 10)
+                                                + second.wrapping_sub(0xdc00);
+                                            out.push(char::from_u32(combined)?);
+                                            continue;
+                                        }
+                                        return None;
+                                    }
+                                    return None;
+                                }
+                                out.push(char::from_u32(first)?);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    _ if byte.is_ascii() => out.push(byte as char),
+                    _ => {
+                        // Copy the whole UTF-8 scalar: the
+                        // input parsed as JSON, so it is valid
+                        // UTF-8. Bounded by the scalar length
+                        // from the leading byte — validating the
+                        // whole remaining body per char would be
+                        // quadratic on a long prompt string.
+                        let start = self.pos - 1;
+                        let len = if byte >= 0xf0 {
+                            4
+                        } else if byte >= 0xe0 {
+                            3
+                        } else {
+                            2
+                        };
+                        let slice = self.bytes.get(start..start + len)?;
+                        let ch = std::str::from_utf8(slice).ok()?.chars().next()?;
+                        out.push(ch);
+                        self.pos = start + ch.len_utf8();
+                    }
+                }
+            }
+        }
+        /// Skip one JSON string without decoding it (values
+        /// need no allocation; only keys compare).
+        fn skip_string(&mut self) -> Option<()> {
+            if self.peek() != Some(b'"') {
+                return None;
+            }
+            self.pos += 1;
+            loop {
+                match self.peek()? {
+                    b'"' => {
+                        self.pos += 1;
+                        return Some(());
+                    }
+                    b'\\' => self.pos += 2,
+                    _ => self.pos += 1,
+                }
+            }
+        }
+        fn hex4(&mut self) -> Option<u32> {
+            let mut value = 0u32;
+            for _ in 0..4 {
+                let byte = self.peek()?;
+                self.pos += 1;
+                value = value * 16 + (byte as char).to_digit(16)?;
+            }
+            Some(value)
+        }
+        /// Scan one value; `Some(key)` on the first duplicate.
+        fn value(&mut self) -> Option<String> {
+            self.skip_ws();
+            match self.peek()? {
+                b'{' => {
+                    self.pos += 1;
+                    let mut seen = std::collections::HashSet::new();
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        return None;
+                    }
+                    loop {
+                        self.skip_ws();
+                        let key = self.string()?;
+                        if !seen.insert(key.clone()) {
+                            return Some(key);
+                        }
+                        self.skip_ws();
+                        if self.peek() == Some(b':') {
+                            self.pos += 1;
+                        }
+                        if let Some(dup) = self.value() {
+                            return Some(dup);
+                        }
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b'}') => {
+                                self.pos += 1;
+                                return None;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return None;
+                    }
+                    loop {
+                        if let Some(dup) = self.value() {
+                            return Some(dup);
+                        }
+                        self.skip_ws();
+                        match self.peek() {
+                            Some(b',') => self.pos += 1,
+                            Some(b']') => {
+                                self.pos += 1;
+                                return None;
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'"' => {
+                    self.skip_string()?;
+                    None
+                }
+                _ => {
+                    // Number / true / false / null: run to the
+                    // next structural delimiter.
+                    while matches!(self.peek(), Some(b) if !matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r'))
+                    {
+                        self.pos += 1;
+                    }
+                    None
+                }
+            }
+        }
+    }
+    Scanner { bytes, pos: 0 }.value()
 }
 
 /// Map a strict-JSON rejection onto the client's envelope: a body
@@ -3107,6 +3330,20 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
         if present(thinking.get("display")).is_some_and(|v| !v.is_string()) {
             return Some("`thinking.display` must be a string".into());
         }
+        // Anthropic requires the budget for enabled thinking
+        // (wave 77 batch C); absent, it degraded silently.
+        if thinking.get("type").and_then(Value::as_str) == Some("enabled")
+            && present(thinking.get("budget_tokens")).is_none()
+        {
+            return Some(
+                "`thinking.budget_tokens` is required when `thinking.type` is `enabled`".into(),
+            );
+        }
+    }
+    if let Some(tier) = present(body.get("service_tier")) {
+        if tier.as_str().is_none_or(|t| t.trim().is_empty()) {
+            return Some("`service_tier` must be a non-empty string".into());
+        }
     }
     if let Some(output_config) = present(body.get("output_config")) {
         if !output_config.is_object() {
@@ -3156,11 +3393,38 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
             if present(tool.get("cache_control")).is_some_and(|v| !v.is_object()) {
                 return Some(format!("`tools[{i}].cache_control` must be an object"));
             }
+            if present(tool.get("defer_loading")).is_some_and(|v| !v.is_boolean()) {
+                return Some(format!("`tools[{i}].defer_loading` must be a boolean"));
+            }
+            if present(tool.get("allowed_callers")).is_some_and(|v| {
+                v.as_array()
+                    .is_none_or(|items| !items.iter().all(Value::is_string))
+            }) {
+                return Some(format!(
+                    "`tools[{i}].allowed_callers` must be an array of strings"
+                ));
+            }
         }
     }
     if let Some(choice) = present(body.get("tool_choice")) {
         if present(choice.get("disable_parallel_tool_use")).is_some_and(|v| !v.is_boolean()) {
             return Some("`tool_choice.disable_parallel_tool_use` must be a boolean".into());
+        }
+        // Unknown keys vanish toward every upstream; loud
+        // instead (wave 77 batch C).
+        if let Some(obj) = choice.as_object() {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "type" | "name" | "disable_parallel_tool_use") {
+                    return Some(format!("unknown `tool_choice` field `{key}`"));
+                }
+            }
+            if present(obj.get("name")).is_some()
+                && obj.get("type").and_then(Value::as_str) != Some("tool")
+            {
+                return Some(
+                    "`tool_choice.name` is only valid when `tool_choice.type` is `tool`".into(),
+                );
+            }
         }
     }
     None
@@ -17634,6 +17898,26 @@ mod wave76_batch_b_tests {
             }
             let message = validate_anthropic_shape(&body)
                 .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+        // Wave 77 batch C known-field losses.
+        for (mut body, needle) in [
+            (base.clone(), "thinking.budget_tokens"),
+            (base.clone(), "service_tier"),
+            (base.clone(), "bogus"),
+            (base.clone(), "tools[0].defer_loading"),
+            (base.clone(), "tools[0].allowed_callers"),
+        ] {
+            match needle {
+                "thinking.budget_tokens" => body["thinking"] = json!({"type": "enabled"}),
+                "service_tier" => body["service_tier"] = json!(42),
+                "bogus" => body["tool_choice"] = json!({"type": "auto", "bogus": 1}),
+                "tools[0].defer_loading" => body["tools"][0]["defer_loading"] = json!("yes"),
+                "tools[0].allowed_callers" => body["tools"][0]["allowed_callers"] = json!("direct"),
+                _ => unreachable!(),
+            }
+            let message = validate_anthropic_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} accepted: {body}"));
             assert!(message.contains(needle), "{needle} not named: {message}");
         }
     }

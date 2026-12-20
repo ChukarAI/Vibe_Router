@@ -442,6 +442,14 @@ fallback = false                    # client's fault; don't punish the provider
 ```
 
 Evaluated top to bottom, first match wins, text rules before status rules.
+The same classifier judges an error wherever it lands: pre-stream, at the
+commit gate, and as a typed in-stream error after first content (status,
+message text, and stated wait all carried into the verdict), so cooldown,
+backoff escalation, and custom rules are identical pre/post content. A stated
+`Retry-After` floors a fallback verdict's health cooldown (capped at
+`limits.cooldown.max_ms`); it never under-cools below the rule and never
+converts a non-fallback verdict. Key marks mirror the rotation loop in both
+places: only 401/403 retire a key and only 429 cools one.
 Unclassified 4xx (except the account-scoped 401/402/403/429, which keep their
 configured rules / fallback verdict) does **not** fall back — a request-scoped
 error says nothing about the provider.

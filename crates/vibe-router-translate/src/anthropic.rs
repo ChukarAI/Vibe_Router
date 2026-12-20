@@ -488,6 +488,15 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
 
     // Anthropic-only request fields with no OpenAI shape ride the
     // canonical body verbatim; stripped toward OpenAI upstreams.
+    // `service_tier` included (wave 77 batch C): it used to be
+    // exempt from the require-anthropic mark, so a stated tier
+    // silently vanished toward an OpenAI-shaped upstream; a
+    // wrong-typed tier is a loud error, not a dropped field.
+    if let Some(tier) = anthropic.get("service_tier").filter(|v| !v.is_null()) {
+        if tier.as_str().is_none_or(|t| t.trim().is_empty()) {
+            return Err("`service_tier` must be a non-empty string".to_string());
+        }
+    }
     for field in [
         "service_tier",
         "container",
@@ -498,9 +507,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             if !value.is_null() {
                 openai_req[format!("_vibe_{field}")] = value.clone();
                 // An empty array carries no feature to degrade.
-                if field != "service_tier"
-                    && !value.as_array().is_some_and(|items| items.is_empty())
-                {
+                if !value.as_array().is_some_and(|items| items.is_empty()) {
                     require_anthropic_format = true;
                 }
             }
@@ -527,6 +534,21 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                 Some("enabled" | "disabled" | "adaptive")
             ) {
                 require_anthropic_format = true;
+            }
+            // Anthropic requires `budget_tokens` for enabled
+            // thinking; without it the request used to route
+            // with no effort mapping and degrade silently
+            // toward OpenAI-shaped upstreams (wave 77 batch C).
+            if thinking.get("type").and_then(Value::as_str) == Some("enabled")
+                && thinking
+                    .get("budget_tokens")
+                    .filter(|v| !v.is_null())
+                    .is_none()
+            {
+                return Err(
+                    "`thinking.budget_tokens` is required when `thinking.type` is `enabled`"
+                        .to_string(),
+                );
             }
             openai_req["_vibe_thinking"] = thinking.clone();
             match thinking.get("type").and_then(Value::as_str) {
@@ -665,6 +687,36 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             {
                 require_anthropic_format = true;
             }
+            // Custom-tool `allowed_callers` / `defer_loading`
+            // (wave 77 batch C): preserved verbatim above, but
+            // toward an OpenAI-shaped upstream they vanished
+            // with no mark, silently widening who may call the
+            // tool / un-deferring its schema. Require Anthropic
+            // format when either states a real restriction;
+            // wrong types are loud, never dropped.
+            if let Some(defer) = t.get("defer_loading").filter(|v| !v.is_null()) {
+                match defer.as_bool() {
+                    Some(true) => require_anthropic_format = true,
+                    Some(false) => {}
+                    None => {
+                        return Err(format!("tool `{name}`: `defer_loading` must be a boolean"))
+                    }
+                }
+            }
+            if let Some(callers) = t.get("allowed_callers").filter(|v| !v.is_null()) {
+                match callers.as_array() {
+                    Some(items) if items.iter().all(Value::is_string) => {
+                        if !items.is_empty() {
+                            require_anthropic_format = true;
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "tool `{name}`: `allowed_callers` must be an array of strings"
+                        ))
+                    }
+                }
+            }
             openai_tools.push(tool);
         }
         if !openai_tools.is_empty() {
@@ -685,6 +737,26 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     }
 
     if let Some(choice) = anthropic.get("tool_choice").filter(|v| !v.is_null()) {
+        // Unknown `tool_choice` keys are loud (wave 77 batch
+        // C): they used to vanish toward every upstream,
+        // Anthropic included, so a misspelled constraint
+        // silently became unconstrained. `name` on a
+        // non-`tool` choice is the same silent loss.
+        if let Some(obj) = choice.as_object() {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "type" | "name" | "disable_parallel_tool_use") {
+                    return Err(format!("unknown `tool_choice` field `{key}`"));
+                }
+            }
+            if obj.get("name").is_some_and(|v| !v.is_null())
+                && obj.get("type").and_then(Value::as_str) != Some("tool")
+            {
+                return Err(
+                    "`tool_choice.name` is only valid when `tool_choice.type` is `tool`"
+                        .to_string(),
+                );
+            }
+        }
         // Shared validation: `any`/named with no declared tools,
         // a named choice for an undeclared tool, and unknown
         // choice types are loud errors, never a silent `auto`.
@@ -3045,6 +3117,80 @@ mod tests {
         assert_eq!(out["tool_choice"], "required");
         assert_eq!(out["messages"][0]["role"], "system");
         assert_eq!(out["max_tokens"], 512);
+    }
+
+    #[test]
+    fn known_field_losses_are_loud_or_require_anthropic() {
+        // Wave 77 batch C: thinking enabled without a budget,
+        // unknown tool_choice keys, and a wrong-typed
+        // service_tier are loud; a valid service_tier and a
+        // custom tool's allowed_callers/defer_loading require
+        // Anthropic format instead of vanishing toward
+        // OpenAI-shaped upstreams (verbatim preservation for
+        // Anthropic upstreams unchanged).
+        let base = |extra: Value| {
+            let mut body = json!({
+                "model": "m", "max_tokens": 512,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            body
+        };
+        for (extra, needle) in [
+            (json!({"thinking": {"type": "enabled"}}), "budget_tokens"),
+            (
+                json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                       "tool_choice": {"type": "auto", "bogus": 1}}),
+                "bogus",
+            ),
+            (json!({"service_tier": 42}), "service_tier"),
+            (json!({"service_tier": ""}), "service_tier"),
+            (
+                json!({"tools": [{"name": "f", "input_schema": {"type": "object"},
+                                  "defer_loading": "yes"}]}),
+                "defer_loading",
+            ),
+            (
+                json!({"tools": [{"name": "f", "input_schema": {"type": "object"},
+                                  "allowed_callers": "direct"}]}),
+                "allowed_callers",
+            ),
+        ] {
+            let err = anthropic_to_openai_request(&base(extra.clone()))
+                .expect_err(&format!("{extra} must refuse"));
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+        // Valid service_tier: preserved + require-anthropic.
+        let out =
+            anthropic_to_openai_request(&base(json!({"service_tier": "standard_only"}))).unwrap();
+        assert_eq!(out["_vibe_service_tier"], "standard_only", "{out}");
+        assert_eq!(out["_vibe_require_anthropic_format"], true, "{out}");
+        // Custom tool restrictions: preserved + marked.
+        for tool in [
+            json!({"name": "f", "type": "custom",
+                   "input_schema": {"type": "object"}, "defer_loading": true}),
+            json!({"name": "f", "type": "custom",
+                   "input_schema": {"type": "object"},
+                   "allowed_callers": ["direct"]}),
+        ] {
+            let out = anthropic_to_openai_request(&base(json!({"tools": [tool.clone()]}))).unwrap();
+            assert_eq!(out["_vibe_require_anthropic_format"], true, "{tool}: {out}");
+            assert_eq!(out["tools"][0]["_vibe_anthropic_tool"], tool, "{out}");
+        }
+        // No restriction stated: no mark.
+        let out = anthropic_to_openai_request(&base(json!({
+            "tools": [{"name": "f", "type": "custom",
+                       "input_schema": {"type": "object"},
+                       "defer_loading": false, "allowed_callers": []}]
+        })))
+        .unwrap();
+        assert!(out.get("_vibe_require_anthropic_format").is_none(), "{out}");
     }
 
     #[test]

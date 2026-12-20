@@ -481,6 +481,51 @@ async fn combo_walks_to_second_candidate_on_503() {
 }
 
 #[tokio::test]
+async fn stated_retry_after_floors_health_cooldown_pre_stream() {
+    // Wave 77 batch C: a 503 naming Retry-After: 120 used to
+    // cool only the rule/transient window unless a 429 key
+    // pool applied the wait; the candidate reopened and was
+    // hammered inside the stated wait.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::JsonRetryAfter(
+            503,
+            err_body("upstream went away"),
+            Duration::from_secs(120),
+        )],
+    );
+    let r = Router::new(
+        Arc::new(MapRegistry::new(chains)),
+        health.clone(),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(scripts)),
+        quick_policy(),
+    );
+    let body = serde_json::json!({"model": "p/m", "messages": []});
+    assert!(r.route(body).await.is_err());
+    let entry = health
+        .snapshot()
+        .into_iter()
+        .find(|m| m.model == "p/m")
+        .expect("health entry");
+    let remaining = entry
+        .cooling_until
+        .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_default();
+    assert!(
+        remaining > Duration::from_secs(100),
+        "stated wait must floor the cooldown, got {remaining:?}"
+    );
+}
+
+#[tokio::test]
 async fn same_candidate_retries_before_falling_over() {
     let mut chains = HashMap::new();
     chains.insert("p/m".to_string(), vec!["p/m".to_string()]);

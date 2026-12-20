@@ -33,6 +33,55 @@ pub trait ErrorClassifier: Send + Sync {
 
     /// Same-candidate retry policy for a status, if any.
     fn retry_for(&self, status: u16) -> Option<RetryHint>;
+
+    /// [`Self::classify`] with the upstream's stated wait
+    /// (`Retry-After` / in-stream `retry_after`) applied as a
+    /// floor on a fallback verdict's cooldown: the candidate
+    /// must not reopen before the wait the upstream stated,
+    /// and a short stated wait must not under-cool below the
+    /// rule verdict either (floor, never replacement). A
+    /// non-fallback verdict (client error, failover without
+    /// cooldown, context overflow) is the operator's stated
+    /// policy and stands unchanged. Implementations with a
+    /// configured cooldown ceiling override this to cap the
+    /// floored cooldown at that ceiling; the default floors
+    /// uncapped (health recording caps at its own bound).
+    fn classify_with_retry_after(
+        &self,
+        status: u16,
+        body_text: &str,
+        prev_level: u32,
+        retry_after: Option<Duration>,
+    ) -> Outcome {
+        floor_fallback_cooldown(
+            self.classify(status, body_text, prev_level),
+            retry_after,
+            None,
+        )
+    }
+}
+
+/// Apply a stated wait as a floor on a fallback cooldown,
+/// capped at `max_cooldown` when the classifier states one.
+/// Shared by the trait default and the config classifier so
+/// pre-stream (driver) and mid-stream (pump) verdicts floor
+/// identically.
+pub fn floor_fallback_cooldown(
+    outcome: Outcome,
+    retry_after: Option<Duration>,
+    max_cooldown: Option<Duration>,
+) -> Outcome {
+    match (outcome, retry_after) {
+        (Outcome::Fallback(mut fallback), Some(stated)) => {
+            let floored = fallback.cooldown.unwrap_or(Duration::ZERO).max(stated);
+            fallback.cooldown = Some(match max_cooldown {
+                Some(cap) => floored.min(cap.max(Duration::from_millis(1))),
+                None => floored,
+            });
+            Outcome::Fallback(fallback)
+        }
+        (other, _) => other,
+    }
 }
 
 /// The HTTP status an in-stream error payload stands for, so
@@ -127,6 +176,61 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         502
     };
     (status, retry_after)
+}
+
+/// The classifier-facing detail text for an in-stream error
+/// payload: the same string the driver extracts from the
+/// same error returned pre-stream (`error.message`, plus a
+/// short machine `code` — or the `type` standing in for it,
+/// as the commit gate fills — appended when the message does
+/// not already carry it), so text rules and the narrow
+/// invalid-model / context-overflow wording judge a
+/// mid-stream error exactly like a pre-stream one. A string
+/// error is its own message; an error with no message
+/// renders compactly, capped like the driver's extraction.
+pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String {
+    fn truncate(s: &str) -> String {
+        const MAX: usize = 300;
+        if s.chars().count() <= MAX {
+            s.to_string()
+        } else {
+            let mut out: String = s.chars().take(MAX).collect();
+            out.push('…');
+            out
+        }
+    }
+    let clean = |s: &str| -> String {
+        if s.trim_start().starts_with('<') {
+            format!("upstream returned a non-JSON error response (HTTP {status})")
+        } else {
+            truncate(s)
+        }
+    };
+    if let Some(message) = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| error.as_str())
+    {
+        let message = clean(message);
+        let code = error
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| error.get("type").and_then(serde_json::Value::as_str));
+        if let Some(code) = code {
+            let code = code.trim();
+            if !code.is_empty()
+                && code.chars().count() <= 64
+                && code
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+                && !message.contains(code)
+            {
+                return format!("{message} (code: {code})");
+            }
+        }
+        return message;
+    }
+    truncate(&error.to_string())
 }
 
 #[cfg(test)]

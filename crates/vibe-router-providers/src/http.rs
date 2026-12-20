@@ -44,12 +44,13 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
+use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
-    anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_status,
-    ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme,
-    MultipartPart, Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
-    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_detail,
+    in_stream_error_status, ollama_body_usable, openai_body_usable, Auth, ContactSignal,
+    ErrorClassifier, HeaderScheme, MultipartPart, Outcome, ProviderEvent, ProviderEventKind,
+    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -211,6 +212,14 @@ pub struct HttpUpstream {
     /// a config reload is observed here and at admin validation
     /// at the same instant, not one router generation apart.
     allow_local_upstreams: Arc<AtomicBool>,
+    /// The operator's error classifier (the same instance the
+    /// driver books pre-stream verdicts with): a typed error
+    /// landing after first content is judged by it in the
+    /// stream pump, so verdict, cooldown, backoff escalation,
+    /// and custom `[[error_rules]]` are identical pre/post
+    /// content (wave 77 batch C). Defaults to the built-in
+    /// rule table for standalone transport use.
+    classifier: Arc<dyn ErrorClassifier>,
 }
 
 impl HttpUpstream {
@@ -226,7 +235,20 @@ impl HttpUpstream {
             health: None,
             provider_events: None,
             allow_local_upstreams: Arc::new(AtomicBool::new(false)),
+            classifier: Arc::new({
+                let cfg = vibe_router_config::RouterConfig::default();
+                ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone())
+            }),
         }
+    }
+
+    /// Wire the operator's error classifier: the server
+    /// passes the same `Arc` the routing driver holds, so a
+    /// mid-stream typed error books exactly the verdict the
+    /// same error would pre-stream (custom rules included).
+    pub fn with_classifier(mut self, classifier: Arc<dyn ErrorClassifier>) -> Self {
+        self.classifier = classifier;
+        self
     }
 
     /// Wire the shared health tracker: upstream rate-limit headers are
@@ -2200,7 +2222,7 @@ impl UpstreamClient for HttpUpstream {
                     model: format!("{}/{}", req.provider_id, req.model),
                     provider_id: req.provider_id.clone(),
                     provider_events: self.provider_events.clone(),
-                    failure_cooldown: Duration::from_secs(60),
+                    classifier: self.classifier.clone(),
                     suppress_neutral: AtomicBool::new(false),
                 }))
             } else {
@@ -2412,7 +2434,7 @@ impl UpstreamClient for HttpUpstream {
                         model: format!("{}/{}", req.provider_id, req.model),
                         provider_id: req.provider_id.clone(),
                         provider_events: self.provider_events.clone(),
-                        failure_cooldown: provider.key_pool.default_cooldown(),
+                        classifier: self.classifier.clone(),
                         suppress_neutral: AtomicBool::new(false),
                     })),
                     None,
@@ -2745,7 +2767,7 @@ struct StreamVerdict {
     /// a mid-stream 429/401 as itself instead of a generic
     /// 502. `None` when no error payload stated one (stall,
     /// truncation, error finish, empty stream).
-    error_status: Option<(u16, Option<Duration>)>,
+    error_status: Option<TypedStreamError>,
 }
 
 impl StreamVerdict {
@@ -2759,11 +2781,22 @@ impl StreamVerdict {
     /// spelling lacked.
     fn note_error(&mut self, error: &serde_json::Value) {
         self.saw_error = true;
-        let candidate = in_stream_error_status(error);
-        match self.error_status {
+        let (status, retry_after) = in_stream_error_status(error);
+        let candidate = TypedStreamError {
+            status,
+            retry_after,
+            detail: in_stream_error_detail(error, status),
+        };
+        match &self.error_status {
             None => self.error_status = Some(candidate),
-            Some((502, _)) if candidate.0 != 502 => self.error_status = Some(candidate),
-            Some((status, None)) if status == candidate.0 && candidate.1.is_some() => {
+            Some(prev) if prev.status == 502 && candidate.status != 502 => {
+                self.error_status = Some(candidate)
+            }
+            Some(prev)
+                if prev.status == candidate.status
+                    && prev.retry_after.is_none()
+                    && candidate.retry_after.is_some() =>
+            {
                 self.error_status = Some(candidate)
             }
             Some(_) => {}
@@ -4197,6 +4230,18 @@ fn extract_token_usage_for(
     )))
 }
 
+/// A typed in-stream error payload's classification: the
+/// derived status, any stated wait, and the classifier
+/// detail text (message plus machine code) — everything the
+/// operator classifier needs to judge it exactly like the
+/// same error returned pre-stream.
+#[derive(Clone)]
+struct TypedStreamError {
+    status: u16,
+    retry_after: Option<Duration>,
+    detail: String,
+}
+
 /// What a stream's pump reports when it terminates.
 enum PumpOutcome {
     /// Upstream closed cleanly (EOF or a terminal `[DONE]` / `message_stop`).
@@ -4215,7 +4260,7 @@ enum PumpOutcome {
     Failed {
         timeout: bool,
         gated: bool,
-        typed: Option<(u16, Option<Duration>)>,
+        typed: Option<TypedStreamError>,
     },
     /// The client went away mid-stream (a send failed). Not the upstream's
     /// fault: no health verdict is recorded.
@@ -4230,35 +4275,25 @@ enum PumpOutcome {
 /// a single byte arrived — so a provider that died mid-stream never cooled
 /// down, never tripped the breaker, and looked healthy while storage
 /// recorded a 502. The pump now owns the verdict instead: `Done` reports
-/// success, `Failed` reports a transient failure (timeout, or a 502
-/// fallback), and `Abandoned` reports no verdict (it only releases a
+/// success, `Failed` reports the operator classifier's verdict
+/// for the failure (timeout, typed in-stream error, or a generic
+/// 502), and `Abandoned` reports no verdict (it only releases a
 /// half-open canary claim neutrally). The in-flight slot is owned by
 /// an RAII guard inside the completion, so it is released on every
 /// exit path — including pre-stream failures that never spawn the
 /// pump — and LeastLoaded sees live streams.
-/// What a mid-stream failure does to the serving key
-/// (wave 76 audit): the same marks the rotation loop
-/// applies to the same status pre-stream.
+/// What a mid-stream failure does to the serving key: the
+/// same marks the rotation loop applies to the same status
+/// pre-stream, and no others (wave 77 batch C: a 402/404/5xx
+/// or a stall used to pace the key here while the same
+/// failure pre-stream left it healthy).
 enum KeyAction {
     /// 401/403: retire for the long auth cooldown.
     Auth,
     /// 429: short backoff, stated wait honoured.
     RateLimited(Option<Duration>),
-    /// Generic stream death: default-window pacing.
-    Pace,
-    /// Request-scoped 4xx: the key is not at fault.
+    /// Everything else: the key is not at fault.
     None,
-}
-
-/// A fallback verdict carrying a stated wait as its
-/// cooldown when the error named one; otherwise the
-/// health store's transient default applies.
-fn fallback_with_wait(status: u16, retry_after: Option<Duration>) -> Outcome {
-    let fallback = Fallback::new(status);
-    Outcome::Fallback(match retry_after {
-        Some(wait) => fallback.with_cooldown(wait),
-        None => fallback,
-    })
 }
 
 struct StreamCompletion {
@@ -4284,7 +4319,9 @@ struct StreamCompletion {
     /// nothing (no mark was recorded).
     provider_id: String,
     provider_events: Option<Arc<dyn ProviderEventSink>>,
-    failure_cooldown: Duration,
+    /// The operator classifier for the mid-stream verdict
+    /// (see `HttpUpstream::classifier`).
+    classifier: Arc<dyn ErrorClassifier>,
     /// The commit gate cut this stream itself (envelope
     /// flood / gate deadline) and returns the failure to the
     /// driver, whose verdict record owns the in-flight/claim
@@ -4313,38 +4350,59 @@ impl StreamCompletion {
         }
     }
 
-    fn failure(&self, timeout: bool, typed: Option<(u16, Option<Duration>)>) {
+    fn failure(&self, timeout: bool, typed: Option<TypedStreamError>) {
         // A typed in-stream error after first content books
-        // its own classification (wave 76 audit), mirroring
-        // the classifier's built-in verdict for the same
-        // status pre-stream: auth fails over without cooling
-        // the model (the key below is what retires), 429 and
-        // candidate-scoped statuses fall back with any stated
-        // wait as the cooldown floor, a request-scoped 4xx is
-        // a client error. The pump holds no operator rule
-        // table, so custom rules still apply only where the
-        // driver books the verdict (pre-stream and gate
-        // failures); the built-in shape is the honest floor.
-        let (outcome, key_action) = if timeout {
-            (Outcome::TimedOut, KeyAction::Pace)
-        } else if let Some((status, retry_after)) = typed {
-            match status {
-                401 | 403 => (Outcome::FailoverNoCooldown { status }, KeyAction::Auth),
-                429 => (
-                    fallback_with_wait(status, retry_after),
-                    KeyAction::RateLimited(retry_after),
-                ),
-                402 | 404 | 500..=599 => (fallback_with_wait(status, retry_after), KeyAction::Pace),
-                _ => (Outcome::ClientError { status }, KeyAction::None),
-            }
+        // the operator classifier's verdict (wave 77 batch
+        // C), exactly as the driver books the same error
+        // pre-stream: same status, same detail text for text
+        // rules and invalid-model wording, same stated-wait
+        // floor, same backoff escalation from the stored
+        // level, custom `[[error_rules]]` included. An
+        // untyped stream death is the generic 502 the commit
+        // gate returns pre-content, judged the same way. A
+        // stall with no typed error is `TimedOut`, like a
+        // pre-stream timeout. Key marks mirror the rotation
+        // loop: only 401/403 retire and only 429 cools.
+        let upstream_status = typed.as_ref().map(|t| t.status);
+        let prev_level = self
+            .health
+            .as_ref()
+            .map_or(0, |health| health.backoff_level(&self.model));
+        let (outcome, key_action) = if let Some(typed) = typed {
+            let outcome = match self.classifier.classify_with_retry_after(
+                typed.status,
+                &typed.detail,
+                prev_level,
+                typed.retry_after,
+            ) {
+                // A classifier claiming Success for a contacted
+                // failure is broken; the driver guards the same
+                // way pre-stream.
+                Outcome::Success => Outcome::fallback(typed.status),
+                other => other,
+            };
+            let key_action = match typed.status {
+                401 | 403 => KeyAction::Auth,
+                429 => KeyAction::RateLimited(typed.retry_after),
+                _ => KeyAction::None,
+            };
+            (outcome, key_action)
+        } else if timeout {
+            (Outcome::TimedOut, KeyAction::None)
         } else {
-            (Outcome::Fallback(Fallback::new(502)), KeyAction::Pace)
+            let outcome = match self
+                .classifier
+                .classify_with_retry_after(502, "", prev_level, None)
+            {
+                Outcome::Success => Outcome::fallback(502),
+                other => other,
+            };
+            (outcome, KeyAction::None)
         };
         if let Some(health) = &self.health {
             health.record_since_claim(&self.model, outcome, Some(self.started), self.probe_claim);
         }
         if let Some(guard) = &self.guard {
-            let upstream_status = typed.map(|(status, _)| status);
             let auth_failed = matches!(key_action, KeyAction::Auth);
             match key_action {
                 KeyAction::Auth => {
@@ -4358,17 +4416,6 @@ impl StreamCompletion {
                     // The 429 key path, stated wait honoured,
                     // exactly as a pre-stream 429 rotation.
                     guard.pool().mark_cooldown_hinted(guard.idx(), hint);
-                }
-                KeyAction::Pace => {
-                    // Pace, don't punish: the key cools for the default window
-                    // without counting as a 429. No escalation counter here
-                    // (unlike 429 backoff): repeated mid-stream deaths pace
-                    // the same default window each time, and the circuit
-                    // breaker is the escalation mechanism for a provider
-                    // that keeps dying. Left as-is deliberately.
-                    guard
-                        .pool()
-                        .mark_proactive_cooldown(guard.idx(), self.failure_cooldown);
                 }
                 KeyAction::None => {}
             }

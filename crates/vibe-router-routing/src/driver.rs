@@ -4598,7 +4598,16 @@ where
             Outcome::TimedOut
         } else {
             let prev_level = self.health.backoff_level(&cand.model);
-            match self.classifier.classify(status, &detail, prev_level) {
+            // The stated wait floors the health cooldown
+            // (wave 77 batch C): a 503/529/502/402 or pool-less
+            // 429 naming Retry-After must not reopen before it
+            // merely because no key pool applied the wait.
+            match self.classifier.classify_with_retry_after(
+                status,
+                &detail,
+                prev_level,
+                upstream_retry_after,
+            ) {
                 // A classifier claiming Success for a contacted
                 // failure is broken; never book a success verdict
                 // (it would clear cooldowns) and never panic —
