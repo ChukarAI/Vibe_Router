@@ -6,6 +6,13 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 58 numbers sync** (batch C). README/ARCHITECTURE
+  and introduction brief/demo synced. Numbers (wave 58,
+  batches A-B): binary 13,323,064 bytes (13.32 MB /
+  12.71 MiB), 1908 tests (1907 pass / 1 sandbox UDP fail),
+  58 waves, sampler 2117 samples assignment 200, RSS mean
+  13.86 MiB.
+
 - **Unit-side pricing for side operations** (wave 58
   batch B). Persisted operator rates gain four optional
   unit sides — `image_micros` (per returned image),
