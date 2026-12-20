@@ -6,6 +6,39 @@ such change is called out below.
 
 ## Unreleased
 
+- **Unit-side pricing for side operations** (wave 58
+  batch B). Persisted operator rates gain four optional
+  unit sides — `image_micros` (per returned image),
+  `speech_char_micros` (per 1M speech input characters),
+  `transcription_second_micros` (per transcription second;
+  stated `usage.seconds`, millis internally),
+  `search_unit_micros` (per rerank search unit, fractional
+  included) — via `POST /api/rates` / `GET /api/rates` and
+  `vibe-router rates set --image-micros /
+  --speech-char-micros / --transcription-second-micros /
+  --search-unit-micros` (also shown by `rates list`).
+  Additive SQLite columns (schema v6: nullable unit rates
+  on `rates`, nullable stated quantities on `usage`,
+  surfaced on `/api/usage/recent` and the usage export);
+  old rows read unstated/absent. Only stated/known
+  quantities price: returned `data[]` length (not
+  requested `n`), speech input Unicode scalars sent
+  upstream, stated `usage.seconds`, stated `search_units`
+  (Cohere `meta.billed_units` or `usage.search_units`).
+  Mixed token + unit bills sum both components in one
+  rounding; either component unrated, an absent rate, or
+  an absent quantity books unpriced, never $0 (an explicit
+  `0` unit rate states that side free, e.g. token-billed
+  images — note token-priced image/rerank/transcription
+  answers that also state a unit quantity now need the
+  unit side stated, `0` included, instead of pricing
+  tokens alone). Usage row, cost header, and body
+  `usage.cost_micros` carry the same figure. A model with
+  only a unit rate no longer reads free to the
+  daily-budget gate on side operations; chat pricing is
+  unchanged. No dashboard rates surface exists, so the
+  dashboard is untouched.
+
 - **Wave 58 audit fixes** (batch A). Alert webhooks: the
   webhook secret resolves once at sink construction and on
   config reload (a same-config reload re-resolves, so

@@ -4247,6 +4247,18 @@ async fn side_route(
         attach_guardrails_headers(&mut resp, guardrails_stats);
         return resp;
     }
+    // Speech bills by input character: the known quantity is
+    // the Unicode-scalar count of the input actually sent
+    // upstream (post-guardrail, so a redaction prices what
+    // the provider received). Captured before routing; the
+    // answer is binary audio with no usage of its own.
+    let speech_input_chars = (operation == UpstreamOperation::AudioSpeech)
+        .then(|| {
+            body.get("input")
+                .and_then(Value::as_str)
+                .map(|input| u32::try_from(input.chars().count()).unwrap_or(u32::MAX))
+        })
+        .flatten();
     let role = match capped_role(headers) {
         Ok(role) => role,
         Err(()) => {
@@ -4348,9 +4360,12 @@ async fn side_route(
             let dropped_fields = routed.dropped_fields;
             // No usage from the upstream is an estimated zero,
             // never a reported zero (chat discipline).
-            let usage = routed
+            let mut usage = routed
                 .usage
                 .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
+            if speech_input_chars.is_some() {
+                usage.speech_input_chars = speech_input_chars;
+            }
             let mut rec = record_for(
                 &requested_model,
                 &candidate,
@@ -6509,6 +6524,13 @@ fn record_for(
         // whose usage carries no reported cache tokens).
         cache_read_input_tokens: usage.cache_read_input_tokens,
         cache_creation_input_tokens: usage.cache_creation_input_tokens,
+        // Stated/known unit quantities ride along so storage
+        // can price the unit component beside any token
+        // component (absent stays absent, never zero).
+        images_returned: usage.images_returned,
+        speech_input_chars: usage.speech_input_chars,
+        transcription_millis: usage.transcription_millis,
+        search_units_micro: usage.search_units_micro,
         usage_estimated: usage.estimated,
         latency: started.elapsed(),
         failovers,
@@ -10087,6 +10109,12 @@ pub async fn api_usage_recent(
                         // field names as `/api/costs` metrics/lines.
                         "cache_read_input_tokens": r.record.cache_read_input_tokens,
                         "cache_creation_input_tokens": r.record.cache_creation_input_tokens,
+                        // Stated/known unit quantities (null =
+                        // absent/unknown, never zero).
+                        "images_returned": r.record.images_returned,
+                        "speech_input_chars": r.record.speech_input_chars,
+                        "transcription_millis": r.record.transcription_millis,
+                        "search_units_micro": r.record.search_units_micro,
                         // The flag travels with the numbers: the UI renders
                         // estimates with a ~, and this field is why it can.
                         "usage_estimated": r.record.usage_estimated,
@@ -10119,7 +10147,7 @@ pub async fn api_usage_recent(
 /// No prompt/response content exists in a usage row, so
 /// none can leak; the full route trail stays on
 /// `/api/usage/recent`.
-const USAGE_EXPORT_FIELDS: [&str; 23] = [
+const USAGE_EXPORT_FIELDS: [&str; 27] = [
     "id",
     "ts_ms",
     "requested_model",
@@ -10143,6 +10171,10 @@ const USAGE_EXPORT_FIELDS: [&str; 23] = [
     "operation",
     "combo_strategy",
     "sticky_limit",
+    "images_returned",
+    "speech_input_chars",
+    "transcription_millis",
+    "search_units_micro",
 ];
 
 /// One export row as a JSON object over
@@ -10174,6 +10206,10 @@ fn usage_export_row(row: &vibe_router_storage::StoredUsage) -> Value {
         "operation": r.operation,
         "combo_strategy": route.get("combo_strategy").cloned().unwrap_or(Value::Null),
         "sticky_limit": route.get("sticky_limit").cloned().unwrap_or(Value::Null),
+        "images_returned": r.images_returned,
+        "speech_input_chars": r.speech_input_chars,
+        "transcription_millis": r.transcription_millis,
+        "search_units_micro": r.search_units_micro,
     })
 }
 
@@ -10425,6 +10461,20 @@ fn rate_json(rate: Option<vibe_router_storage::Rates>) -> Value {
             if let Some(cache_creation) = r.cache_creation_micros {
                 value["cache_creation_micros"] = json!(cache_creation);
             }
+            // Stated unit rates only, same rule: unstated is
+            // absent, never presented as a zero price.
+            if let Some(image) = r.image_micros {
+                value["image_micros"] = json!(image);
+            }
+            if let Some(speech_char) = r.speech_char_micros {
+                value["speech_char_micros"] = json!(speech_char);
+            }
+            if let Some(transcription_second) = r.transcription_second_micros {
+                value["transcription_second_micros"] = json!(transcription_second);
+            }
+            if let Some(search_unit) = r.search_unit_micros {
+                value["search_unit_micros"] = json!(search_unit);
+            }
             value
         }
         None => Value::Null,
@@ -10498,6 +10548,20 @@ pub struct RateInput {
     pub cache_read_micros: Option<u64>,
     #[serde(default)]
     pub cache_creation_micros: Option<u64>,
+    /// Optional stated unit rates for side operations
+    /// (wave 58 batch B): micro-dollars per returned image,
+    /// per 1M speech input characters, per transcription
+    /// second, per rerank search unit. Absent is unstated
+    /// (a stated unit quantity then books unpriced, never
+    /// $0); an explicit 0 states the unit side free.
+    #[serde(default)]
+    pub image_micros: Option<u64>,
+    #[serde(default)]
+    pub speech_char_micros: Option<u64>,
+    #[serde(default)]
+    pub transcription_second_micros: Option<u64>,
+    #[serde(default)]
+    pub search_unit_micros: Option<u64>,
 }
 
 /// `POST /api/rates` — set a persisted operator rate. The model
@@ -10510,7 +10574,12 @@ pub struct RateInput {
 /// silently disabled the daily-budget gate. Optional
 /// `cache_read_micros` / `cache_creation_micros` state explicit
 /// prompt-cache rates; absent, cache tokens price at 0.1x / 1.25x
-/// the prompt rate.
+/// the prompt rate. Optional unit rates (`image_micros` per
+/// returned image, `speech_char_micros` per 1M speech input
+/// characters, `transcription_second_micros` per transcription
+/// second, `search_unit_micros` per rerank search unit) price
+/// the unit component of side operations beside any token
+/// component; absent, a stated unit quantity books unpriced.
 pub async fn api_rate_create(
     State(state): State<Arc<AppState>>,
     AdminJson(input): AdminJson<RateInput>,
@@ -10536,6 +10605,10 @@ pub async fn api_rate_create(
         completion_micros: input.completion_micros,
         cache_read_micros: input.cache_read_micros,
         cache_creation_micros: input.cache_creation_micros,
+        image_micros: input.image_micros,
+        speech_char_micros: input.speech_char_micros,
+        transcription_second_micros: input.transcription_second_micros,
+        search_unit_micros: input.search_unit_micros,
     };
     if let Err(e) = rates.validate() {
         return bad_request(&e);
@@ -10565,6 +10638,18 @@ pub async fn api_rate_create(
     }
     if let Some(cache_creation) = rates.cache_creation_micros {
         body["cache_creation_micros"] = json!(cache_creation);
+    }
+    if let Some(image) = rates.image_micros {
+        body["image_micros"] = json!(image);
+    }
+    if let Some(speech_char) = rates.speech_char_micros {
+        body["speech_char_micros"] = json!(speech_char);
+    }
+    if let Some(transcription_second) = rates.transcription_second_micros {
+        body["transcription_second_micros"] = json!(transcription_second);
+    }
+    if let Some(search_unit) = rates.search_unit_micros {
+        body["search_unit_micros"] = json!(search_unit);
     }
     (StatusCode::CREATED, Json(body)).into_response()
 }
@@ -13303,13 +13388,23 @@ mod batch3_tests {
         .unwrap();
         assert_eq!(plain.cache_read_micros, None);
         assert_eq!(plain.cache_creation_micros, None);
+        assert_eq!(plain.image_micros, None);
+        assert_eq!(plain.speech_char_micros, None);
+        assert_eq!(plain.transcription_second_micros, None);
+        assert_eq!(plain.search_unit_micros, None);
         let stated: RateInput = serde_json::from_value(json!({
             "model": "a/b", "prompt_micros": 1, "completion_micros": 2,
-            "cache_read_micros": 0, "cache_creation_micros": 3
+            "cache_read_micros": 0, "cache_creation_micros": 3,
+            "image_micros": 40_000, "speech_char_micros": 15_000_000,
+            "transcription_second_micros": 100, "search_unit_micros": 0
         }))
         .unwrap();
         assert_eq!(stated.cache_read_micros, Some(0));
         assert_eq!(stated.cache_creation_micros, Some(3));
+        assert_eq!(stated.image_micros, Some(40_000));
+        assert_eq!(stated.speech_char_micros, Some(15_000_000));
+        assert_eq!(stated.transcription_second_micros, Some(100));
+        assert_eq!(stated.search_unit_micros, Some(0));
 
         let view = rate_json(Some(vibe_router_storage::Rates {
             prompt_micros: 10,
@@ -13317,14 +13412,21 @@ mod batch3_tests {
             ..Default::default()
         }));
         assert!(view.get("cache_read_micros").is_none(), "{view}");
+        assert!(view.get("image_micros").is_none(), "{view}");
         let view = rate_json(Some(vibe_router_storage::Rates {
             prompt_micros: 10,
             completion_micros: 20,
             cache_read_micros: Some(1),
             cache_creation_micros: None,
+            image_micros: Some(40_000),
+            search_unit_micros: Some(0),
+            ..Default::default()
         }));
         assert_eq!(view["cache_read_micros"], 1);
         assert!(view.get("cache_creation_micros").is_none(), "{view}");
+        assert_eq!(view["image_micros"], 40_000);
+        assert_eq!(view["search_unit_micros"], 0);
+        assert!(view.get("speech_char_micros").is_none(), "{view}");
     }
 
     #[tokio::test]

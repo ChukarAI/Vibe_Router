@@ -384,7 +384,7 @@ impl ProviderPreference {
 /// meter-bills). `None` = price unknown — never zero, never
 /// free — and sorts last.
 fn stated_price_key(cand: &Candidate) -> Option<(u64, u64)> {
-    match judged_price(cand.price_micros, cand.persisted_rate) {
+    match judged_price(cand.price_micros, cand.persisted_rate()) {
         Some(price) => Some((price.prompt.saturating_add(price.completion), price.prompt)),
         None if cand.free == Some(true) || cand.subscription => Some((0, 0)),
         None => None,

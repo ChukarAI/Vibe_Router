@@ -337,6 +337,21 @@ pub struct Usage {
     /// Prompt tokens spent writing to a prompt cache, when reported
     /// (Anthropic `cache_creation_input_tokens`).
     pub cache_creation_input_tokens: u32,
+    /// Unit-billing quantities on side operations (wave 58
+    /// batch B), stated/known or absent (`None` = unknown,
+    /// never zero): images actually returned (`data[]`
+    /// length), speech input characters (Unicode scalars of
+    /// the input sent upstream; set by the server, which owns
+    /// the request), transcription duration in milliseconds
+    /// (stated `usage.seconds`), rerank search units in
+    /// micro-units (stated `search_units` x 1,000,000, so
+    /// fractional units survive). Pricing sums a stated unit
+    /// component with any stated token component and books
+    /// unpriced when either is unrated.
+    pub images_returned: Option<u32>,
+    pub speech_input_chars: Option<u32>,
+    pub transcription_millis: Option<u64>,
+    pub search_units_micro: Option<u64>,
 }
 
 impl Usage {
@@ -368,6 +383,7 @@ impl Usage {
             estimated: false,
             cache_creation_input_tokens,
             cache_read_input_tokens,
+            ..Default::default()
         }
     }
 

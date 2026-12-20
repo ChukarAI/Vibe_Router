@@ -145,7 +145,11 @@ CREATE TABLE IF NOT EXISTS rates (
     prompt_micros         INTEGER NOT NULL DEFAULT 0,
     completion_micros     INTEGER NOT NULL DEFAULT 0,
     cache_read_micros     INTEGER,
-    cache_creation_micros INTEGER
+    cache_creation_micros INTEGER,
+    image_micros          INTEGER,
+    speech_char_micros    INTEGER,
+    transcription_second_micros INTEGER,
+    search_unit_micros    INTEGER
 );
 CREATE TABLE IF NOT EXISTS usage (
     id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,7 +173,11 @@ CREATE TABLE IF NOT EXISTS usage (
     error_code         TEXT,
     unpriced           INTEGER NOT NULL DEFAULT 0,
     route_explanation  TEXT,
-    operation          TEXT NOT NULL DEFAULT 'chat'
+    operation          TEXT NOT NULL DEFAULT 'chat',
+    images_returned    INTEGER,
+    speech_input_chars INTEGER,
+    transcription_millis INTEGER,
+    search_units_micro INTEGER
 );
 CREATE TABLE IF NOT EXISTS usage_rollup (
     day                INTEGER NOT NULL,
@@ -263,7 +271,15 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// `usage.operation` (`TEXT NOT NULL DEFAULT 'chat'`, additive,
 /// usage table only): pre-existing rows read as `chat`, which
 /// is what they recorded — side-endpoint rows written before
-/// it are indistinguishable and are not relabelled. Bump when
+/// it are indistinguishable and are not relabelled. Version 6
+/// adds the nullable unit-rate columns on `rates`
+/// (`image_micros`, `speech_char_micros`,
+/// `transcription_second_micros`, `search_unit_micros`; NULL =
+/// unstated, never free) and the nullable unit-quantity
+/// columns on `usage` (`images_returned`, `speech_input_chars`,
+/// `transcription_millis`, `search_units_micro`; NULL = absent/
+/// unknown, never zero), all additive via the migration below.
+/// Bump when
 /// a future migration
 /// must run once. (The
 /// `catalog_snapshot` table is additive `CREATE TABLE IF NOT
@@ -271,7 +287,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_ts_cost ON usage (ts, cost_micros);
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -1882,11 +1898,60 @@ impl SqliteStore {
         if record.cached {
             return (0, false);
         }
-        if record.prompt_tokens == 0
-            && record.completion_tokens == 0
-            && record.cache_read_input_tokens == 0
-            && record.cache_creation_input_tokens == 0
-        {
+        let keys = price_keys(record);
+        let rate = [persisted, declared, frontier_rates()]
+            .into_iter()
+            .find_map(|tier| keys.iter().find_map(|key| tier.get(key)));
+        let tokens_present = record.prompt_tokens > 0
+            || record.completion_tokens > 0
+            || record.cache_read_input_tokens > 0
+            || record.cache_creation_input_tokens > 0;
+        // Unit-billed side operations (wave 58 batch B), on
+        // success only: an error row consumed nothing the
+        // router can state, exactly as before. A positive
+        // stated quantity is a billed component: it prices
+        // only beside a stated unit rate (explicit 0 states
+        // free), summed with any stated token component, and
+        // either component unrated makes the whole row
+        // unpriced. An absent quantity beside a stated unit
+        // rate is likewise unpriced — the operator declared
+        // unit billing and this answer stated no quantity to
+        // price it from, never a fabricated $0. With no unit
+        // rate stated and no quantity stated, the token bill
+        // prices exactly as before (token-billed rerank /
+        // transcription answers keep working); a stated zero
+        // quantity is a known no-charge component and also
+        // falls through to the token logic.
+        if (200..300).contains(&record.status) {
+            if let Some(quantity) = record.unit_quantity() {
+                match quantity {
+                    Some(quantity) if quantity.is_positive() => {
+                        return match rate.and_then(|r| {
+                            r.cost_micros_with_unit(
+                                record.prompt_tokens,
+                                record.completion_tokens,
+                                record.cache_read_input_tokens,
+                                record.cache_creation_input_tokens,
+                                Some(quantity),
+                            )
+                        }) {
+                            Some(cost) => (cost, false),
+                            None => (0, true),
+                        };
+                    }
+                    None if rate.is_some_and(|r| {
+                        r.unit_rate_for_operation(&record.operation)
+                            .flatten()
+                            .is_some()
+                    }) =>
+                    {
+                        return (0, true);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !tokens_present {
             // Wave 39 audit M1: an estimated zero on a success
             // is absent usage (e.g. an Anthropic cache pre-warm
             // whose upstream reported none) — consumption is
@@ -1905,10 +1970,6 @@ impl SqliteStore {
             // unknown-cost count with rows that cost nothing.
             return (0, false);
         }
-        let keys = price_keys(record);
-        let rate = [persisted, declared, frontier_rates()]
-            .into_iter()
-            .find_map(|tier| keys.iter().find_map(|key| tier.get(key)));
         match rate {
             Some(r) => (
                 r.cost_micros_with_cache(
@@ -2741,7 +2802,9 @@ impl UsageStore for SqliteStore {
                         status, streamed, prompt_tokens, completion_tokens,
                         usage_estimated, latency_ms, failovers, cost_micros, role, cached,
                         error_code, unpriced, cache_read_input_tokens,
-                        cache_creation_input_tokens, route_explanation, operation
+                        cache_creation_input_tokens, route_explanation, operation,
+                        images_returned, speech_input_chars,
+                        transcription_millis, search_units_micro
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -2769,7 +2832,9 @@ impl UsageStore for SqliteStore {
                         status, streamed, prompt_tokens, completion_tokens,
                         usage_estimated, latency_ms, failovers, cost_micros, role, cached,
                         error_code, unpriced, cache_read_input_tokens,
-                        cache_creation_input_tokens, route_explanation, operation
+                        cache_creation_input_tokens, route_explanation, operation,
+                        images_returned, speech_input_chars,
+                        transcription_millis, search_units_micro
                  FROM usage
                  WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts <= ?2)
                  ORDER BY id ASC LIMIT ?3",
@@ -3176,11 +3241,16 @@ impl StorageBackend for SqliteStore {
             let conn = self.conn.lock();
             conn.execute(
                 "INSERT INTO rates (model, prompt_micros, completion_micros,
-                                    cache_read_micros, cache_creation_micros)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                                    cache_read_micros, cache_creation_micros,
+                                    image_micros, speech_char_micros,
+                                    transcription_second_micros, search_unit_micros)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(model) DO UPDATE SET
                     prompt_micros = ?2, completion_micros = ?3,
-                    cache_read_micros = ?4, cache_creation_micros = ?5",
+                    cache_read_micros = ?4, cache_creation_micros = ?5,
+                    image_micros = ?6, speech_char_micros = ?7,
+                    transcription_second_micros = ?8,
+                    search_unit_micros = ?9",
                 rusqlite::params![
                     model,
                     saturating_i64(rates.prompt_micros),
@@ -3188,7 +3258,14 @@ impl StorageBackend for SqliteStore {
                     // NULL = unstated (multiplier pricing); an
                     // explicit 0 persists as a stated free cache.
                     rates.cache_read_micros.map(saturating_i64),
-                    rates.cache_creation_micros.map(saturating_i64)
+                    rates.cache_creation_micros.map(saturating_i64),
+                    // NULL = unstated unit rate (a stated unit
+                    // quantity then books unpriced); explicit 0
+                    // persists as a stated free unit side.
+                    rates.image_micros.map(saturating_i64),
+                    rates.speech_char_micros.map(saturating_i64),
+                    rates.transcription_second_micros.map(saturating_i64),
+                    rates.search_unit_micros.map(saturating_i64)
                 ],
             )
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -3472,7 +3549,10 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
     let mut stmt = conn
         .prepare(
             "SELECT model, prompt_micros, completion_micros,
-                    cache_read_micros, cache_creation_micros FROM rates",
+                    cache_read_micros, cache_creation_micros,
+                    image_micros, speech_char_micros,
+                    transcription_second_micros, search_unit_micros
+             FROM rates",
         )
         .map_err(|e| BackendError::Query(e.to_string()))?;
     let rows = stmt
@@ -3483,13 +3563,26 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
                 r.get::<_, i64>(2)?,
                 r.get::<_, Option<i64>>(3)?,
                 r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+                r.get::<_, Option<i64>>(6)?,
+                r.get::<_, Option<i64>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
             ))
         })
         .map_err(|e| BackendError::Query(e.to_string()))?;
     let mut out = HashMap::new();
     for row in rows {
-        let (model, p, c, cache_read, cache_creation) =
-            row.map_err(|e| BackendError::Query(e.to_string()))?;
+        let (
+            model,
+            p,
+            c,
+            cache_read,
+            cache_creation,
+            image,
+            speech_char,
+            transcription_second,
+            search_unit,
+        ) = row.map_err(|e| BackendError::Query(e.to_string()))?;
         // A row written before the rate ceiling existed can hold a
         // negative value (a u64 rate that wrapped through the i64
         // column) or one above the ceiling. Reading it back with a
@@ -3515,11 +3608,21 @@ fn load_persisted_rates(conn: &rusqlite::Connection) -> BackendResult<HashMap<St
             completion_micros: clamp_side(c),
             cache_read_micros: cache_read.map(clamp_side),
             cache_creation_micros: cache_creation.map(clamp_side),
+            // NULL unit rates stay unstated; a stated side
+            // clamps exactly like every other side.
+            image_micros: image.map(clamp_side),
+            speech_char_micros: speech_char.map(clamp_side),
+            transcription_second_micros: transcription_second.map(clamp_side),
+            search_unit_micros: search_unit.map(clamp_side),
         };
         if rates.prompt_micros as i64 != p
             || rates.completion_micros as i64 != c
             || rates.cache_read_micros.map(|v| v as i64) != cache_read
             || rates.cache_creation_micros.map(|v| v as i64) != cache_creation
+            || rates.image_micros.map(|v| v as i64) != image
+            || rates.speech_char_micros.map(|v| v as i64) != speech_char
+            || rates.transcription_second_micros.map(|v| v as i64) != transcription_second
+            || rates.search_unit_micros.map(|v| v as i64) != search_unit
         {
             tracing::warn!(
                 model = %model,
@@ -4371,6 +4474,12 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
             ),
             ("route_explanation", "TEXT", "TEXT"),
             ("operation", "TEXT NOT NULL DEFAULT 'chat'", "TEXT"),
+            // Unit quantities (wave 58 batch B): nullable,
+            // NULL = absent/unknown, never a stated zero.
+            ("images_returned", "INTEGER", "INTEGER"),
+            ("speech_input_chars", "INTEGER", "INTEGER"),
+            ("transcription_millis", "INTEGER", "INTEGER"),
+            ("search_units_micro", "INTEGER", "INTEGER"),
         ],
     ),
     (
@@ -4393,6 +4502,13 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
         &[
             ("cache_read_micros", "INTEGER", "INTEGER"),
             ("cache_creation_micros", "INTEGER", "INTEGER"),
+            // Unit rates (wave 58 batch B): nullable, NULL =
+            // unstated (unit quantity books unpriced), an
+            // explicit 0 states the unit side free.
+            ("image_micros", "INTEGER", "INTEGER"),
+            ("speech_char_micros", "INTEGER", "INTEGER"),
+            ("transcription_second_micros", "INTEGER", "INTEGER"),
+            ("search_unit_micros", "INTEGER", "INTEGER"),
         ],
     ),
 ];
@@ -4721,8 +4837,10 @@ fn write_usage(
                             streamed, prompt_tokens, completion_tokens, usage_estimated,
                             latency_ms, failovers, cost_micros, role, cached, error_code, unpriced,
                             cache_read_input_tokens, cache_creation_input_tokens,
-                            route_explanation, operation)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
+                            route_explanation, operation,
+                            images_returned, speech_input_chars,
+                            transcription_millis, search_units_micro)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -4754,6 +4872,11 @@ fn write_usage(
             } else {
                 record.operation.as_str()
             },
+            // NULL = quantity absent/unknown, never zero.
+            record.images_returned.map(i64::from),
+            record.speech_input_chars.map(i64::from),
+            record.transcription_millis.map(saturating_i64),
+            record.search_units_micro.map(saturating_i64),
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -4803,6 +4926,29 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
             .flatten()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "chat".to_string()),
+        // NULL (pre-v6 rows, surfaces with no unit billing,
+        // absent quantity) reads absent; a corrupt negative
+        // quantity is absent too, never a negative bill.
+        images_returned: r
+            .get::<_, Option<i64>>(22)
+            .ok()
+            .flatten()
+            .and_then(|v| u32::try_from(v).ok()),
+        speech_input_chars: r
+            .get::<_, Option<i64>>(23)
+            .ok()
+            .flatten()
+            .and_then(|v| u32::try_from(v).ok()),
+        transcription_millis: r
+            .get::<_, Option<i64>>(24)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok()),
+        search_units_micro: r
+            .get::<_, Option<i64>>(25)
+            .ok()
+            .flatten()
+            .and_then(|v| u64::try_from(v).ok()),
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -5680,6 +5826,7 @@ mod tests {
             completion_micros: 0,
             cache_read_micros: Some(100_000),
             cache_creation_micros: Some(0),
+            ..Default::default()
         };
         let mut rec = priced_record("paid", "paid/m");
         rec.cache_read_input_tokens = 400_000;
@@ -5704,6 +5851,103 @@ mod tests {
             Some(1_500_000 + 120_000 + 375_000),
             "multipliers apply again once unstated"
         );
+        drop(reopened);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn unit_rates_persist_and_price_side_rows() {
+        // Wave 58 batch B: persisted unit rates survive a
+        // reopen (NULL = unstated), price stated quantities
+        // beside any token component, and book unpriced —
+        // never $0 — when the rate or the quantity is absent.
+        let (path, dir) = temp_db("unit-rates");
+        let stated = Rates {
+            prompt_micros: 1_000_000,
+            completion_micros: 1_000_000,
+            image_micros: Some(40_000),
+            speech_char_micros: Some(15_000_000),
+            transcription_second_micros: Some(100),
+            search_unit_micros: Some(2_000),
+            ..Default::default()
+        };
+        let side = |operation: &str| UsageRecord {
+            requested_model: "paid/m".into(),
+            served_model: "paid/m".into(),
+            provider: "paid".into(),
+            status: 200,
+            operation: operation.into(),
+            ..UsageRecord::default()
+        };
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.set_rate("paid/m", stated).await.unwrap();
+            // Images: 2 returned, no token usage stated
+            // (estimated zero tokens) — unit component prices.
+            let mut rec = side("images/generations");
+            rec.usage_estimated = true;
+            rec.images_returned = Some(2);
+            assert_eq!(store.record_usage(&rec).await.unwrap(), Some(80_000));
+            // Speech: 1,000 chars at $15/1M.
+            let mut rec = side("audio/speech");
+            rec.usage_estimated = true;
+            rec.speech_input_chars = Some(1_000);
+            assert_eq!(store.record_usage(&rec).await.unwrap(), Some(15_000));
+            // Transcription mixed: 12.5 s (1,250) + 40 prompt
+            // tokens at $1/1M (40).
+            let mut rec = side("audio/transcriptions");
+            rec.prompt_tokens = 40;
+            rec.transcription_millis = Some(12_500);
+            assert_eq!(store.record_usage(&rec).await.unwrap(), Some(1_290));
+            // Rerank mixed fractional: 1.5 search units
+            // (3,000) + 42 tokens at $1/1M (42).
+            let mut rec = side("rerank");
+            rec.prompt_tokens = 40;
+            rec.completion_tokens = 2;
+            rec.search_units_micro = Some(1_500_000);
+            assert_eq!(store.record_usage(&rec).await.unwrap(), Some(3_042));
+            // Absent quantity beside a stated unit rate:
+            // unpriced, even with stated tokens.
+            let mut rec = side("audio/transcriptions");
+            rec.prompt_tokens = 40;
+            assert_eq!(store.record_usage(&rec).await.unwrap(), None);
+            store.flush().await.unwrap();
+            let rows = store.recent(10).unwrap();
+            assert_eq!(rows[0].record.transcription_millis, None);
+            assert!(rows[0].record.unpriced);
+            assert_eq!(rows[1].record.search_units_micro, Some(1_500_000));
+            assert_eq!(rows[1].record.cost_micros, 3_042);
+            assert_eq!(rows[4].record.images_returned, Some(2));
+            assert_eq!(rows[4].record.cost_micros, 80_000);
+        }
+        // Reopen: unit rates and quantities read back stated.
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(reopened.get_rates().await.unwrap()["paid/m"], stated);
+        // Re-setting without unit rates clears them to
+        // unstated: a stated quantity then books unpriced
+        // even beside priced tokens (mixed bill, unit side
+        // unrated), while a token-only rerank answer (no
+        // search quantity stated) prices as before.
+        reopened.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        let cleared = reopened.get_rates().await.unwrap()["paid/m"];
+        assert_eq!(cleared.image_micros, None);
+        assert_eq!(cleared.search_unit_micros, None);
+        let mut rec = side("rerank");
+        rec.prompt_tokens = 40;
+        rec.completion_tokens = 2;
+        rec.search_units_micro = Some(1_000_000);
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), None);
+        rec.search_units_micro = None;
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), Some(40));
+        // No rate at all: stated quantity is unpriced, and a
+        // stated zero quantity with reported zero tokens is
+        // a known no-charge row.
+        reopened.delete_rate("paid/m").await.unwrap();
+        let mut rec = side("images/generations");
+        rec.images_returned = Some(1);
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), None);
+        rec.images_returned = Some(0);
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), Some(0));
         drop(reopened);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -8929,11 +9173,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn v4_database_migrates_operation_column() {
+    async fn v4_database_migrates_operation_and_unit_columns() {
         // Fixture: a version-4 database (usage table without
-        // `operation`, stamped 4) with one old row. Opening
-        // migrates to 5, the old row reads `chat` (what it
-        // recorded — side rows from before the column are not
+        // `operation` or the unit-quantity columns, rates
+        // without the unit-rate columns, stamped 4) with one
+        // old row. Opening migrates to 6, the old row reads
+        // `chat` with absent quantities (what it recorded —
+        // side rows from before the columns are not
         // relabelled), and a side-operation row round-trips.
         let (path, dir) = temp_db("operation-v4");
         {
@@ -8942,6 +9188,16 @@ mod tests {
                 let conn = store.conn.lock();
                 conn.execute_batch(
                     "ALTER TABLE usage DROP COLUMN operation;
+                 ALTER TABLE usage DROP COLUMN images_returned;
+                 ALTER TABLE usage DROP COLUMN speech_input_chars;
+                 ALTER TABLE usage DROP COLUMN transcription_millis;
+                 ALTER TABLE usage DROP COLUMN search_units_micro;
+                 ALTER TABLE rates DROP COLUMN image_micros;
+                 ALTER TABLE rates DROP COLUMN speech_char_micros;
+                 ALTER TABLE rates DROP COLUMN transcription_second_micros;
+                 ALTER TABLE rates DROP COLUMN search_unit_micros;
+                 INSERT INTO rates (model, prompt_micros, completion_micros)
+                 VALUES ('paid/m', 1000000, 1000000);
                  INSERT INTO usage (ts, requested_model, served_model, provider, combo,
                     status, streamed, prompt_tokens, completion_tokens, usage_estimated,
                     latency_ms, failovers, cost_micros)
@@ -8958,11 +9214,22 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 5);
-        assert_eq!(SCHEMA_VERSION, 5);
+        assert_eq!(version, 6);
+        assert_eq!(SCHEMA_VERSION, 6);
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].record.operation, "chat", "pre-v5 row reads chat");
+        assert_eq!(
+            rows[0].record.images_returned, None,
+            "pre-v6 quantity absent"
+        );
+        assert_eq!(rows[0].record.search_units_micro, None);
+        let rates = store.get_rates().await.unwrap();
+        assert_eq!(
+            rates["paid/m"].image_micros, None,
+            "pre-v6 unit rate unstated"
+        );
+        assert_eq!(rates["paid/m"].search_unit_micros, None);
 
         let mut rec = record("emb/m");
         rec.operation = "embeddings".to_string();

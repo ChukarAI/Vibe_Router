@@ -3155,43 +3155,113 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
     Ok(secret)
 }
 
-/// Cohere-shape rerank usage: the answer carries no `usage`
-/// object; token counts live under `meta.billed_units`
-/// (`input_tokens` / `output_tokens`, the billed spelling)
-/// or `meta.tokens` (same field names). `billed_units`
-/// present is authoritative (wave 52 audit): it states what
-/// was charged, so any bill carrying `search_units` —
-/// search-only, zero tokens beside a search unit, or a
-/// mixed search+token bill (wave 53 audit: pricing the
-/// tokens alone would silently drop the search charge) —
-/// stays unpriced (`None`) even when `meta.tokens` states
-/// raw counts, rather than inventing a token price for a
-/// search-unit charge. `meta.tokens` prices only when
-/// `billed_units` is absent entirely.
-///
-/// Wave 54 audit: the search bill also overrides a stated
-/// top-level `usage` object — nonzero or cache-only usage
-/// beside `search_units` is the same mixed bill, and
-/// pricing the usage tokens alone would drop the search
-/// charge. Float (`1.0`) and string (`"1"`) spellings of
-/// `search_units` are the same bill; only a provably-zero
-/// spelling (`0`, `0.0`, `"0"`) is no search charge.
-fn rerank_search_units_billed(body: &serde_json::Value) -> bool {
-    let Some(search) = body
-        .get("meta")
-        .and_then(|meta| meta.get("billed_units"))
-        .and_then(|units| units.get("search_units"))
-    else {
-        return false;
-    };
-    match search {
-        serde_json::Value::Null => false,
-        serde_json::Value::Number(n) => n.as_f64().is_none_or(|v| v != 0.0),
-        serde_json::Value::String(text) => text.trim().parse::<f64>() != Ok(0.0),
-        // A stated search bill in a spelling that cannot be
-        // read as zero is still a stated search bill.
-        _ => true,
+/// Unit-billing quantities stated/known on a side-operation
+/// answer (wave 58 batch B): returned images, transcription
+/// milliseconds, rerank search micro-units. Speech characters
+/// are request-side and set by the server. Each field is
+/// `Some` only when the answer states/knows the quantity;
+/// absent is unknown, never zero.
+#[derive(Debug, Clone, Copy, Default)]
+struct UnitQuantities {
+    images_returned: Option<u32>,
+    transcription_millis: Option<u64>,
+    search_units_micro: Option<u64>,
+}
+
+impl UnitQuantities {
+    fn any(&self) -> bool {
+        self.images_returned.is_some()
+            || self.transcription_millis.is_some()
+            || self.search_units_micro.is_some()
     }
+
+    fn attach(&self, usage: &mut Usage) {
+        usage.images_returned = self.images_returned;
+        usage.transcription_millis = self.transcription_millis;
+        usage.search_units_micro = self.search_units_micro;
+    }
+}
+
+/// Parse one stated unit quantity in the spellings upstreams
+/// use — number (`1`, `1.0`, `0.5`) or numeric string (`"1"`,
+/// `" 2 "`) — scaled (`seconds` x 1,000 to milliseconds,
+/// `search_units` x 1,000,000 to micro-units) and rounded to
+/// the nearest scaled unit. Absent/`null` states nothing
+/// (`Ok(None)`); a stated spelling that cannot be read as a
+/// finite non-negative quantity (negative, boolean, object,
+/// non-numeric string) is a stated bill the router cannot
+/// price (`Err`), never a zero. Absurd magnitudes clamp to
+/// `cap` so they price astronomically and trip the budget
+/// instead of wrapping.
+fn parse_unit_quantity(
+    field: Option<&serde_json::Value>,
+    scale: f64,
+    cap: u64,
+) -> Result<Option<u64>, ()> {
+    let value = match field {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Number(n)) => n.as_f64().ok_or(())?,
+        Some(serde_json::Value::String(text)) => text.trim().parse::<f64>().map_err(|_| ())?,
+        Some(_) => return Err(()),
+    };
+    if !value.is_finite() || value < 0.0 {
+        return Err(());
+    }
+    let scaled = (value * scale).round();
+    if scaled >= cap as f64 {
+        return Ok(Some(cap));
+    }
+    Ok(Some(scaled as u64))
+}
+
+/// The unit quantity one side answer states, by operation.
+/// Images price the returned `data[]` length (never the
+/// requested `n`); transcription/translation price stated
+/// `usage.seconds` (millis internally); rerank prices stated
+/// `search_units` — Cohere-shape `meta.billed_units` first
+/// (authoritative), else a top-level `usage.search_units`.
+/// `Err` = a stated unit bill in an unreadable spelling:
+/// the whole row stays unpriced.
+fn extract_unit_quantities(
+    operation: UpstreamOperation,
+    body: &serde_json::Value,
+) -> Result<UnitQuantities, ()> {
+    // ~10 years of audio / 1e9 search units: far above any
+    // real bill, far below overflow in pricing arithmetic.
+    const MAX_TRANSCRIPTION_MILLIS: u64 = 315_576_000_000;
+    const MAX_SEARCH_UNITS_MICRO: u64 = 1_000_000_000_000_000;
+    let mut unit = UnitQuantities::default();
+    match operation {
+        UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => {
+            unit.images_returned = body
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .map(|data| u32::try_from(data.len()).unwrap_or(u32::MAX));
+        }
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
+            unit.transcription_millis = parse_unit_quantity(
+                body.get("usage").and_then(|usage| usage.get("seconds")),
+                1_000.0,
+                MAX_TRANSCRIPTION_MILLIS,
+            )?;
+        }
+        UpstreamOperation::Rerank => {
+            let billed = body
+                .get("meta")
+                .and_then(|meta| meta.get("billed_units"))
+                .and_then(|units| units.get("search_units"));
+            let field = match billed {
+                Some(_) => billed,
+                None => body
+                    .get("usage")
+                    .and_then(|usage| usage.get("search_units")),
+            };
+            unit.search_units_micro =
+                parse_unit_quantity(field, 1_000_000.0, MAX_SEARCH_UNITS_MICRO)?;
+        }
+        _ => {}
+    }
+    Ok(unit)
 }
 
 /// Wave 55 audit R1 (rerank), widened wave 56 to every
@@ -3243,14 +3313,30 @@ fn usage_tokens_unreadable(usage: &serde_json::Value) -> bool {
             })
 }
 
-fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
-    let meta = body.get("meta")?;
+/// Cohere-shape rerank token usage: the answer carries no
+/// `usage` object; token counts live under
+/// `meta.billed_units` (`input_tokens` / `output_tokens`, the
+/// billed spelling) or `meta.tokens` (same field names).
+/// `billed_units` present is authoritative (wave 52 audit):
+/// it states what was charged, so `meta.tokens` raw counts
+/// beside a billed search-unit bill never invent a token
+/// price; `meta.tokens` prices only when `billed_units` is
+/// absent entirely. Since wave 58 batch B a stated
+/// `search_units` bill is a priced component beside any
+/// billed tokens (summed in storage, unpriced when no
+/// search-unit rate is stated) instead of forcing the whole
+/// row unpriced. `Err` = a stated-but-unreadable token bill:
+/// the whole row stays unpriced, unit component included.
+fn extract_rerank_meta_usage(body: &serde_json::Value) -> Result<Option<Usage>, ()> {
+    let Some(meta) = body.get("meta") else {
+        return Ok(None);
+    };
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     if let Some(units) = meta.get("billed_units") {
         if token_field_unreadable(units.get("input_tokens"))
             || token_field_unreadable(units.get("output_tokens"))
         {
-            return None;
+            return Err(());
         }
         let p = units
             .get("input_tokens")
@@ -3258,19 +3344,21 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
         let c = units
             .get("output_tokens")
             .and_then(serde_json::Value::as_u64);
-        if rerank_search_units_billed(body) {
-            return None;
-        }
         if p.is_none() && c.is_none() {
-            return None;
+            return Ok(None);
         }
-        return Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))));
+        return Ok(Some(Usage::reported(
+            sat(p.unwrap_or(0)),
+            sat(c.unwrap_or(0)),
+        )));
     }
-    let units = meta.get("tokens")?;
+    let Some(units) = meta.get("tokens") else {
+        return Ok(None);
+    };
     if token_field_unreadable(units.get("input_tokens"))
         || token_field_unreadable(units.get("output_tokens"))
     {
-        return None;
+        return Err(());
     }
     let p = units
         .get("input_tokens")
@@ -3279,9 +3367,12 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
         .get("output_tokens")
         .and_then(serde_json::Value::as_u64);
     if p.is_none() && c.is_none() {
-        return None;
+        return Ok(None);
     }
-    Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))))
+    Ok(Some(Usage::reported(
+        sat(p.unwrap_or(0)),
+        sat(c.unwrap_or(0)),
+    )))
 }
 
 fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
@@ -3290,23 +3381,51 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
     if operation == UpstreamOperation::CountTokens {
         return None;
     }
-    // Wave 54 audit: a rerank search-unit bill is unpriced
-    // whatever token spelling rides beside it — billed
-    // tokens, `meta.tokens`, or a nonzero/cache-only
-    // top-level `usage` object.
-    if operation == UpstreamOperation::Rerank && rerank_search_units_billed(body) {
-        return None;
+    // Wave 58 batch B: the stated unit quantity (returned
+    // images, transcription seconds, rerank search units)
+    // rides beside any stated token bill and storage sums
+    // the components. A stated unit bill in an unreadable
+    // spelling is unpriced whole, never priced tokens-only
+    // with the unit charge dropped.
+    let unit = extract_unit_quantities(operation, body).ok()?;
+    let token_usage = extract_token_usage_for(operation, body).ok()?;
+    match token_usage {
+        Some(mut usage) => {
+            unit.attach(&mut usage);
+            Some(usage)
+        }
+        // No stated token bill, but a stated unit quantity:
+        // usage is known in the unit the operation bills by.
+        // Token counts stay estimated-zero (unreported, never
+        // a reported zero); pricing prices the unit component
+        // beside a stated unit rate and books unpriced
+        // without one.
+        None if unit.any() => {
+            let mut usage = Usage::estimated(0, 0);
+            unit.attach(&mut usage);
+            Some(usage)
+        }
+        None => None,
     }
-    // Wave 55 audit R1, widened wave 56: a stated-but-
-    // unreadable token field in the top-level `usage`
-    // (float/string/negative/boolean spelling) is the same
-    // mixed bill on every operation, chat included —
-    // unpriced, never the readable side alone with the
-    // stated side zeroed. Provably-zero spellings (`0.0`,
-    // `"0"`) and `null` are not unreadable (see
+}
+
+/// The stated token bill alone (see `extract_usage_for` for
+/// the unit component). `Err` = a stated-but-unreadable token
+/// bill, which makes the whole row unpriced.
+fn extract_token_usage_for(
+    operation: UpstreamOperation,
+    body: &serde_json::Value,
+) -> Result<Option<Usage>, ()> {
+    // Wave 55 audit R1, widened wave 56 to every operation: a
+    // stated-but-unreadable token field in the top-level
+    // `usage` object (float/string/negative/boolean spelling)
+    // is the same mixed bill on every operation, chat
+    // included — unpriced, never the readable side alone with
+    // the stated side zeroed. Provably-zero spellings
+    // (`0.0`, `"0"`) and `null` are not unreadable (see
     // `token_field_unreadable`).
     if body.get("usage").is_some_and(usage_tokens_unreadable) {
-        return None;
+        return Err(());
     }
     // Rerank upstreams in the Cohere shape state usage only
     // under `meta` (see `extract_rerank_meta_usage`); a stated
@@ -3316,9 +3435,11 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
     // override the authoritative `meta.billed_units`
     // (wave 53 audit).
     let Some(u) = body.get("usage") else {
-        return (operation == UpstreamOperation::Rerank)
-            .then(|| extract_rerank_meta_usage(body))
-            .flatten();
+        return if operation == UpstreamOperation::Rerank {
+            extract_rerank_meta_usage(body)
+        } else {
+            Ok(None)
+        };
     };
     // Partial usage is real usage: the old code required *both* token
     // fields and dropped the whole object when one was missing, and it
@@ -3395,9 +3516,11 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
                 .unwrap_or(0),
         );
     if p.is_none() && c.is_none() && creation == 0 && read_anthropic == 0 && read_openai == 0 {
-        return (operation == UpstreamOperation::Rerank)
-            .then(|| extract_rerank_meta_usage(body))
-            .flatten();
+        return if operation == UpstreamOperation::Rerank {
+            extract_rerank_meta_usage(body)
+        } else {
+            Ok(None)
+        };
     }
     // Explicit-zero rerank usage beside a stated meta bill:
     // the bill is authoritative (see above). Wave 54 audit:
@@ -3421,12 +3544,12 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
         return extract_rerank_meta_usage(body);
     }
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    Some(Usage::reported_with_cache(
+    Ok(Some(Usage::reported_with_cache(
         sat(p.unwrap_or(0)),
         sat(c.unwrap_or(0)),
         sat(creation),
         sat(read_anthropic.max(read_openai)),
-    ))
+    )))
 }
 
 /// What a stream's pump reports when it terminates.
@@ -3984,10 +4107,11 @@ mod tests {
         let usage = extract_usage_for(UpstreamOperation::Rerank, &billed).unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
         assert!(!usage.estimated);
-        // Wave 53 audit (mixed-bill honesty): search units
-        // beside nonzero billed tokens cannot price through
-        // the per-token table without silently dropping the
-        // search charge — unpriced, never tokens-only.
+        // Wave 53 audit (mixed-bill honesty), wave 58 batch
+        // B: search units beside nonzero billed tokens are a
+        // mixed bill — both components extract and storage
+        // sums them (unpriced when either side is unrated),
+        // never tokens-only with the search charge dropped.
         let mixed = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "meta": {
@@ -3995,7 +4119,10 @@ mod tests {
                 "tokens": {"input_tokens": 40, "output_tokens": 2}
             }
         });
-        assert!(extract_usage_for(UpstreamOperation::Rerank, &mixed).is_none());
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &mixed).unwrap();
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
+        assert_eq!(usage.search_units_micro, Some(1_000_000));
+        assert!(!usage.estimated);
         // `meta.tokens` alone prices too.
         let tokens = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
@@ -4003,18 +4130,21 @@ mod tests {
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &tokens).unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (12, 3));
-        // Search-units-only states no token count: unpriced,
-        // never a fabricated token figure.
+        // Search-units-only states no token count: the unit
+        // quantity extracts with estimated-zero tokens, never
+        // a fabricated token figure.
         let search_only = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "meta": {"billed_units": {"search_units": 1}}
         });
-        assert!(extract_usage_for(UpstreamOperation::Rerank, &search_only).is_none());
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &search_only).unwrap();
+        assert_eq!(usage.search_units_micro, Some(1_000_000));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
+        assert!(usage.estimated, "token counts unreported");
         // Wave 52 audit: `billed_units` present is
-        // authoritative — a search-units-only bill stays
-        // unpriced even when `meta.tokens` states counts
-        // (the bill says what was charged; raw tokens beside
-        // a search-unit bill must not invent a token price).
+        // authoritative — `meta.tokens` counts beside a
+        // search-units-only bill must not invent a token
+        // component (the bill says what was charged).
         let search_billed_tokens_stated = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "meta": {
@@ -4022,19 +4152,22 @@ mod tests {
                 "tokens": {"input_tokens": 40, "output_tokens": 2}
             }
         });
-        assert!(
-            extract_usage_for(UpstreamOperation::Rerank, &search_billed_tokens_stated).is_none()
-        );
+        let usage =
+            extract_usage_for(UpstreamOperation::Rerank, &search_billed_tokens_stated).unwrap();
+        assert_eq!(usage.search_units_micro, Some(1_000_000));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
         // Zero billed tokens beside a search unit is the
-        // same search-unit bill spelled out: unpriced, not
-        // a priced zero.
+        // same search-unit bill spelled out: the unit
+        // component prices, not a priced zero.
         let zero_plus_search = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "meta": {"billed_units": {
                 "search_units": 1, "input_tokens": 0, "output_tokens": 0
             }}
         });
-        assert!(extract_usage_for(UpstreamOperation::Rerank, &zero_plus_search).is_none());
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_plus_search).unwrap();
+        assert_eq!(usage.search_units_micro, Some(1_000_000));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 0));
         // The meta shape is rerank-only: a chat body carrying
         // it gains no usage from it.
         assert!(extract_usage_for(UpstreamOperation::Chat, &billed).is_none());
@@ -4057,21 +4190,21 @@ mod tests {
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_usage).unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
-        // Explicit zero beside a search-only bill stays
-        // unpriced (the bill is authoritative, and it states
-        // no token price).
+        // Explicit zero beside a search-only bill: the bill
+        // is authoritative and its unit component extracts.
         let zero_search = serde_json::json!({
             "results": [{"index": 0, "relevance_score": 0.9}],
             "usage": {"prompt_tokens": 0, "total_tokens": 0},
             "meta": {"billed_units": {"search_units": 1}}
         });
-        assert!(extract_usage_for(UpstreamOperation::Rerank, &zero_search).is_none());
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_search).unwrap();
+        assert_eq!(usage.search_units_micro, Some(1_000_000));
         // Wave 54 audit: a nonzero top-level `usage` beside
-        // a `meta.billed_units.search_units` bill is still a
-        // mixed bill — pricing the usage tokens alone would
-        // silently drop the search charge, so it stays
-        // unpriced. Cache-only usage (zero prompt/completion
-        // but stated cache tokens) is the same mixed bill.
+        // a `meta.billed_units.search_units` bill is a mixed
+        // bill — both components extract and sum, never
+        // usage tokens alone. Cache-only usage (zero
+        // prompt/completion but stated cache tokens) is the
+        // same mixed bill.
         for usage in [
             serde_json::json!({"prompt_tokens": 40, "completion_tokens": 2}),
             serde_json::json!({
@@ -4088,21 +4221,21 @@ mod tests {
                 "usage": usage,
                 "meta": {"billed_units": {"search_units": 1}}
             });
-            assert!(
-                extract_usage_for(UpstreamOperation::Rerank, &mixed_usage).is_none(),
-                "mixed usage+search bill unpriced: {mixed_usage}"
-            );
+            let usage = extract_usage_for(UpstreamOperation::Rerank, &mixed_usage)
+                .unwrap_or_else(|| panic!("mixed usage+search bill extracts: {mixed_usage}"));
+            assert_eq!(usage.search_units_micro, Some(1_000_000), "{mixed_usage}");
         }
         // Float and string spellings of `search_units` are
-        // the same search bill, not a token bill: `1.0` /
-        // `"1"` beside billed tokens (or a nonzero usage)
-        // stays unpriced. A stated zero in either spelling
-        // is no search charge and prices the tokens.
-        for search in [
-            serde_json::json!(1.0),
-            serde_json::json!(0.5),
-            serde_json::json!("1"),
-            serde_json::json!(" 2 "),
+        // the same search bill, fractional included: `1.0` /
+        // `0.5` / `"1"` / `" 2 "` beside billed tokens
+        // extract at micro-unit scale. A stated zero in
+        // either spelling is no search charge and prices the
+        // tokens.
+        for (search, micro) in [
+            (serde_json::json!(1.0), 1_000_000),
+            (serde_json::json!(0.5), 500_000),
+            (serde_json::json!("1"), 1_000_000),
+            (serde_json::json!(" 2 "), 2_000_000),
         ] {
             let spelled = serde_json::json!({
                 "results": [{"index": 0, "relevance_score": 0.9}],
@@ -4112,10 +4245,10 @@ mod tests {
                     "input_tokens": 40, "output_tokens": 2
                 }}
             });
-            assert!(
-                extract_usage_for(UpstreamOperation::Rerank, &spelled).is_none(),
-                "search_units spelling {search} unpriced"
-            );
+            let usage = extract_usage_for(UpstreamOperation::Rerank, &spelled)
+                .unwrap_or_else(|| panic!("search_units spelling {search} extracts"));
+            assert_eq!(usage.search_units_micro, Some(micro), "{search}");
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
         }
         for search in [serde_json::json!(0.0), serde_json::json!("0")] {
             let zero_search_spelled = serde_json::json!({
@@ -4127,6 +4260,7 @@ mod tests {
             });
             let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_search_spelled).unwrap();
             assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
+            assert_eq!(usage.search_units_micro, Some(0), "stated zero quantity");
         }
         // Wave 54 audit: explicit-zero `usage` beside
         // `meta.tokens` (no `billed_units`) is the same
@@ -4139,6 +4273,100 @@ mod tests {
         });
         let usage = extract_usage_for(UpstreamOperation::Rerank, &zero_usage_tokens).unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (12, 3));
+    }
+
+    #[test]
+    fn unit_quantities_extract_from_side_answers() {
+        // Wave 58 batch B: images price the returned data[]
+        // length; transcription prices stated usage.seconds
+        // (millis internally, string spelling included);
+        // rerank also reads usage.search_units. Unreadable
+        // stated quantities make the whole bill unpriced
+        // (None), never a tokens-only figure.
+        let images = serde_json::json!({
+            "created": 1,
+            "data": [{"b64_json": "aa"}, {"url": "https://x.test/i.png"}]
+        });
+        for op in [
+            UpstreamOperation::ImagesGenerations,
+            UpstreamOperation::ImagesEdits,
+        ] {
+            let usage = extract_usage_for(op, &images).unwrap();
+            assert_eq!(usage.images_returned, Some(2), "{op:?}");
+            assert!(usage.estimated, "no token usage stated");
+        }
+        // Token usage beside returned images: both extract.
+        let mixed = serde_json::json!({
+            "data": [{"b64_json": "aa"}],
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let usage = extract_usage_for(UpstreamOperation::ImagesGenerations, &mixed).unwrap();
+        assert_eq!(usage.images_returned, Some(1));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (10, 5));
+        assert!(!usage.estimated);
+        // No data array: quantity absent, not zero.
+        let usage = extract_usage_for(
+            UpstreamOperation::ImagesGenerations,
+            &serde_json::json!({"usage": {"input_tokens": 10}}),
+        )
+        .unwrap();
+        assert_eq!(usage.images_returned, None);
+
+        for (seconds, millis) in [
+            (serde_json::json!(12.5), 12_500),
+            (serde_json::json!(7), 7_000),
+            (serde_json::json!("2.25"), 2_250),
+            (serde_json::json!(0), 0),
+        ] {
+            let body = serde_json::json!({
+                "text": "hi",
+                "usage": {"type": "duration", "seconds": seconds}
+            });
+            let usage = extract_usage_for(UpstreamOperation::AudioTranscriptions, &body).unwrap();
+            assert_eq!(usage.transcription_millis, Some(millis), "{seconds}");
+        }
+        // Mixed duration + tokens extract together.
+        let body = serde_json::json!({
+            "text": "hi",
+            "usage": {"seconds": 10, "input_tokens": 40, "output_tokens": 2}
+        });
+        let usage = extract_usage_for(UpstreamOperation::AudioTranslations, &body).unwrap();
+        assert_eq!(usage.transcription_millis, Some(10_000));
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
+        // Unreadable stated seconds: whole bill unpriced,
+        // tokens included.
+        for seconds in [
+            serde_json::json!(-3),
+            serde_json::json!("soon"),
+            serde_json::json!(true),
+        ] {
+            let body = serde_json::json!({
+                "text": "hi",
+                "usage": {"seconds": seconds, "input_tokens": 40}
+            });
+            assert!(
+                extract_usage_for(UpstreamOperation::AudioTranscriptions, &body).is_none(),
+                "seconds {seconds} unpriced"
+            );
+        }
+        // usage.search_units spelling (no meta bill).
+        let body = serde_json::json!({
+            "results": [{"index": 0}],
+            "usage": {"search_units": 0.25, "prompt_tokens": 40}
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &body).unwrap();
+        assert_eq!(usage.search_units_micro, Some(250_000));
+        assert_eq!(usage.prompt_tokens, 40);
+        // Unreadable search units beside readable tokens:
+        // unpriced whole.
+        let body = serde_json::json!({
+            "results": [{"index": 0}],
+            "usage": {"prompt_tokens": 40},
+            "meta": {"billed_units": {"search_units": "many", "input_tokens": 40}}
+        });
+        assert!(extract_usage_for(UpstreamOperation::Rerank, &body).is_none());
+        // Chat never gains a unit quantity from these shapes.
+        assert!(extract_usage_for(UpstreamOperation::Chat, &images).is_none());
     }
 
     #[test]

@@ -2340,6 +2340,10 @@ impl AppState {
                         completion_micros: rate.completion_micros,
                         cache_read_micros: rate.cache_read_micros,
                         cache_creation_micros: rate.cache_creation_micros,
+                        image_micros: rate.image_micros,
+                        speech_char_micros: rate.speech_char_micros,
+                        transcription_second_micros: rate.transcription_second_micros,
+                        search_unit_micros: rate.search_unit_micros,
                     },
                 )
             })

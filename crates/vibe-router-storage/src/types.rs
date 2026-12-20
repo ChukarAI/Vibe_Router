@@ -339,6 +339,79 @@ pub struct UsageRecord {
     /// `chat`, exactly what they recorded.
     #[serde(default = "default_operation")]
     pub operation: String,
+    /// Unit-billing quantities for side operations (wave 58
+    /// batch B), each stated/known or absent (`None`): images
+    /// actually returned (`data[]` length, never the requested
+    /// `n`), speech input characters (Unicode scalars of the
+    /// input sent upstream), transcription duration in
+    /// milliseconds (from stated `usage.seconds`), and rerank
+    /// search units in micro-units (stated `search_units`
+    /// scaled by 1,000,000, so fractional units survive).
+    /// Absent is unknown, never zero: a unit-priced operation
+    /// whose quantity is absent books unpriced, and a stated
+    /// quantity with no stated unit rate does too. Additive:
+    /// old payloads/rows read `None` for every quantity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_returned: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_input_chars: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription_millis: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_units_micro: Option<u64>,
+}
+
+/// One stated/known unit-billing quantity on a side-operation
+/// row, in the scale pricing consumes. The operation decides
+/// which variant applies (see [`UsageRecord::unit_quantity`]);
+/// a quantity carried on the wrong operation never prices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitQuantity {
+    /// Images actually returned.
+    Images(u32),
+    /// Speech input characters (Unicode scalars).
+    SpeechChars(u32),
+    /// Transcription duration, milliseconds.
+    TranscriptionMillis(u64),
+    /// Rerank search units, micro-units (units x 1,000,000).
+    SearchUnitsMicro(u64),
+}
+
+impl UnitQuantity {
+    /// True when the stated quantity bills something: a
+    /// stated zero is a known no-charge unit component and
+    /// needs no unit rate to price.
+    pub fn is_positive(&self) -> bool {
+        match self {
+            UnitQuantity::Images(n) | UnitQuantity::SpeechChars(n) => *n > 0,
+            UnitQuantity::TranscriptionMillis(n) | UnitQuantity::SearchUnitsMicro(n) => *n > 0,
+        }
+    }
+}
+
+impl UsageRecord {
+    /// The unit-billing quantity this row's operation prices,
+    /// if the operation has one: outer `None` = no unit
+    /// billing on this surface (chat, embeddings,
+    /// moderations — token pricing exactly as before); inner
+    /// `None` = the operation bills by unit but this row's
+    /// quantity is absent/unknown, which is never a zero.
+    /// Translations share the transcription duration shape
+    /// (`usage.seconds`), so they price by the same rate.
+    pub fn unit_quantity(&self) -> Option<Option<UnitQuantity>> {
+        match self.operation.as_str() {
+            "images/generations" | "images/edits" => {
+                Some(self.images_returned.map(UnitQuantity::Images))
+            }
+            "audio/speech" => Some(self.speech_input_chars.map(UnitQuantity::SpeechChars)),
+            "audio/transcriptions" | "audio/translations" => Some(
+                self.transcription_millis
+                    .map(UnitQuantity::TranscriptionMillis),
+            ),
+            "rerank" => Some(self.search_units_micro.map(UnitQuantity::SearchUnitsMicro)),
+            _ => None,
+        }
+    }
 }
 
 fn default_operation() -> String {
@@ -421,6 +494,10 @@ impl Default for UsageRecord {
             unpriced: false,
             route_explanation: None,
             operation: default_operation(),
+            images_returned: None,
+            speech_input_chars: None,
+            transcription_millis: None,
+            search_units_micro: None,
         }
     }
 }
@@ -619,6 +696,17 @@ impl std::fmt::Debug for CatalogSnapshot {
 /// applies the Anthropic convention of 0.1x the prompt rate for a
 /// cache read and 1.25x for a cache creation. An explicitly stated
 /// cache rate (including an explicit 0) is honored as stated.
+///
+/// Side operations may also bill by unit (wave 58 batch B):
+/// per returned image, per 1M speech input characters, per
+/// transcription second, per rerank search unit. Those rates
+/// are optional and persisted-operator only (declared
+/// `price_micros` and frontier estimates never state them):
+/// `None` is unstated, never free, and a stated unit quantity
+/// beside an unstated unit rate books unpriced rather than
+/// dropping the unit charge. An explicit 0 states the unit
+/// side is free (e.g. token-billed images whose token rates
+/// carry the whole bill).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rates {
     /// Micro-dollars per 1M prompt tokens (the non-cache share).
@@ -635,6 +723,21 @@ pub struct Rates {
     /// stated. `None` prices creations at 1.25x `prompt_micros`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation_micros: Option<u64>,
+    /// Micro-dollars per returned image, when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_micros: Option<u64>,
+    /// Micro-dollars per 1M speech input characters
+    /// (Unicode scalars), when stated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_char_micros: Option<u64>,
+    /// Micro-dollars per transcription second, when stated
+    /// (quantities ride in milliseconds internally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription_second_micros: Option<u64>,
+    /// Micro-dollars per rerank search unit, when stated
+    /// (fractional units price proportionally).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_unit_micros: Option<u64>,
 }
 
 /// Ceiling for one side of a [`Rates`] pair, in micro-dollars per
@@ -661,12 +764,21 @@ impl Rates {
             ("completion_micros", Some(self.completion_micros)),
             ("cache_read_micros", self.cache_read_micros),
             ("cache_creation_micros", self.cache_creation_micros),
+            ("image_micros", self.image_micros),
+            ("speech_char_micros", self.speech_char_micros),
+            (
+                "transcription_second_micros",
+                self.transcription_second_micros,
+            ),
+            ("search_unit_micros", self.search_unit_micros),
         ] {
             let Some(value) = value else { continue };
             if value > MAX_RATE_MICROS {
                 return Err(format!(
                     "{field} {value} exceeds the maximum rate of {MAX_RATE_MICROS} \
-                     micro-dollars per 1M tokens ($1,000,000 per 1M tokens)"
+                     micro-dollars ($1,000,000 per 1M tokens, per image, \
+                     per 1M speech characters, per transcription second, \
+                     or per search unit, by field)"
                 ));
             }
         }
@@ -684,6 +796,12 @@ impl Rates {
             completion_micros: self.completion_micros.min(MAX_RATE_MICROS),
             cache_read_micros: self.cache_read_micros.map(|v| v.min(MAX_RATE_MICROS)),
             cache_creation_micros: self.cache_creation_micros.map(|v| v.min(MAX_RATE_MICROS)),
+            image_micros: self.image_micros.map(|v| v.min(MAX_RATE_MICROS)),
+            speech_char_micros: self.speech_char_micros.map(|v| v.min(MAX_RATE_MICROS)),
+            transcription_second_micros: self
+                .transcription_second_micros
+                .map(|v| v.min(MAX_RATE_MICROS)),
+            search_unit_micros: self.search_unit_micros.map(|v| v.min(MAX_RATE_MICROS)),
         }
     }
 
@@ -708,13 +826,34 @@ impl Rates {
             .max(creation)
     }
 
-    /// True when any side (cache sides included) states a
-    /// nonzero rate.
+    /// True when any side (cache and unit sides included)
+    /// states a nonzero rate: a model priced only per image /
+    /// character / second / search unit still meter-bills, so
+    /// it must not read free to the budget gate on side
+    /// operations.
     pub fn is_nonzero(&self) -> bool {
         self.prompt_micros > 0
             || self.completion_micros > 0
             || self.cache_read_micros.is_some_and(|r| r > 0)
             || self.cache_creation_micros.is_some_and(|r| r > 0)
+            || self.image_micros.is_some_and(|r| r > 0)
+            || self.speech_char_micros.is_some_and(|r| r > 0)
+            || self.transcription_second_micros.is_some_and(|r| r > 0)
+            || self.search_unit_micros.is_some_and(|r| r > 0)
+    }
+
+    /// The stated unit rate for one operation's unit billing:
+    /// outer `None` = the operation has no unit billing;
+    /// inner `None` = unit billing exists but this rate does
+    /// not state it (unstated, never free).
+    pub fn unit_rate_for_operation(&self, operation: &str) -> Option<Option<u64>> {
+        match operation {
+            "images/generations" | "images/edits" => Some(self.image_micros),
+            "audio/speech" => Some(self.speech_char_micros),
+            "audio/transcriptions" | "audio/translations" => Some(self.transcription_second_micros),
+            "rerank" => Some(self.search_unit_micros),
+            _ => None,
+        }
     }
 
     /// Cost in micro-dollars for a request, rounded to the
@@ -754,6 +893,28 @@ impl Rates {
         cache_read_input_tokens: u32,
         cache_creation_input_tokens: u32,
     ) -> u64 {
+        let numerator = self.token_numerator(
+            prompt_tokens,
+            completion_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        );
+        let total = (numerator + 10_000_000) / 20_000_000;
+        total.min(u64::MAX as u128) as u64
+    }
+
+    /// Token-cost numerator over a denominator of 20,000,000
+    /// (the cache multipliers' common denominator 20, times
+    /// the per-1M-token scale), shared by the plain and
+    /// unit-inclusive prices so both round once, half up,
+    /// over the combined bill.
+    fn token_numerator(
+        &self,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        cache_read_input_tokens: u32,
+        cache_creation_input_tokens: u32,
+    ) -> u128 {
         let read = cache_read_input_tokens.min(prompt_tokens) as u128;
         let creation = cache_creation_input_tokens.min(prompt_tokens - read as u32) as u128;
         let non_cache = prompt_tokens as u128 - read - creation;
@@ -774,8 +935,60 @@ impl Rates {
             Some(rate) => 20 * creation * rate as u128,
             None => 25 * creation * self.prompt_micros as u128,
         };
-        let total = (numerator + 10_000_000) / 20_000_000;
-        total.min(u64::MAX as u128) as u64
+        numerator
+    }
+
+    /// Cost in micro-dollars for a mixed token + unit bill,
+    /// rounded half up once over the combined numerator.
+    /// `None` when a positive stated unit quantity has no
+    /// stated unit rate: that component is unrated, so the
+    /// whole bill is unpriced rather than silently dropping
+    /// the unit charge. A stated zero quantity needs no rate
+    /// (known no-charge), and `unit: None` is the plain token
+    /// price. Token sides price at their stated rates
+    /// (including stated zeros) exactly as
+    /// [`Rates::cost_micros_with_cache`].
+    pub fn cost_micros_with_unit(
+        &self,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+        cache_read_input_tokens: u32,
+        cache_creation_input_tokens: u32,
+        unit: Option<UnitQuantity>,
+    ) -> Option<u64> {
+        // Unit numerator over the same 20,000,000 denominator:
+        // per-image is exact micros (x20M), per-1M-chars and
+        // per-search-unit (micro-unit quantities) divide by
+        // 1M (x20), per-second over millisecond quantities
+        // divides by 1,000 (x20,000). Saturating: a hostile
+        // quantity/rate pair prices astronomically and trips
+        // the budget, never wraps cheap.
+        let unit_numerator: u128 = match unit {
+            None => 0,
+            Some(quantity) if !quantity.is_positive() => 0,
+            Some(UnitQuantity::Images(count)) => (count as u128)
+                .saturating_mul(self.image_micros? as u128)
+                .saturating_mul(20_000_000),
+            Some(UnitQuantity::SpeechChars(chars)) => (chars as u128)
+                .saturating_mul(self.speech_char_micros? as u128)
+                .saturating_mul(20),
+            Some(UnitQuantity::TranscriptionMillis(millis)) => (millis as u128)
+                .saturating_mul(self.transcription_second_micros? as u128)
+                .saturating_mul(20_000),
+            Some(UnitQuantity::SearchUnitsMicro(micro)) => (micro as u128)
+                .saturating_mul(self.search_unit_micros? as u128)
+                .saturating_mul(20),
+        };
+        let numerator = self
+            .token_numerator(
+                prompt_tokens,
+                completion_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            )
+            .saturating_add(unit_numerator);
+        let total = numerator.saturating_add(10_000_000) / 20_000_000;
+        Some(total.min(u64::MAX as u128) as u64)
     }
 
     /// Return embedded default rates for major frontier models and providers.
@@ -1134,6 +1347,7 @@ mod tests {
             completion_micros: 0,
             cache_read_micros: Some(100_000), // stated, below 0.1x
             cache_creation_micros: Some(0),   // stated free creations
+            ..Default::default()
         };
         // 500k full ($1.50) + 400k read at $0.10/1M ($0.04) + 100k
         // creation at the stated zero.
@@ -1195,6 +1409,7 @@ mod tests {
             completion_micros: 1,
             cache_read_micros: Some(MAX_RATE_MICROS + 1),
             cache_creation_micros: None,
+            ..Default::default()
         };
         assert!(over.validate().is_err());
         assert_eq!(over.clamped().cache_read_micros, Some(MAX_RATE_MICROS));
@@ -1254,6 +1469,95 @@ mod tests {
     }
 
     #[test]
+    fn unit_rates_price_each_shape_and_sum_with_tokens() {
+        // Wave 58 batch B: per returned image, per 1M speech
+        // chars, per transcription second (millis), per
+        // search unit (fractional, micro-units) — summed with
+        // any token component, rounded once half up.
+        let r = Rates {
+            prompt_micros: 1_000_000,               // $1 / 1M prompt tokens
+            completion_micros: 2_000_000,           // $2 / 1M completion
+            image_micros: Some(40_000),             // $0.04 / image
+            speech_char_micros: Some(15_000_000),   // $15 / 1M chars
+            transcription_second_micros: Some(100), // $0.0001 / s
+            search_unit_micros: Some(2_000),        // $0.002 / search unit
+            ..Default::default()
+        };
+        // 2 images, no tokens: exactly 2 x 40,000.
+        assert_eq!(
+            r.cost_micros_with_unit(0, 0, 0, 0, Some(UnitQuantity::Images(2))),
+            Some(80_000)
+        );
+        // Mixed: 1M prompt ($1) + 1 image ($0.04).
+        assert_eq!(
+            r.cost_micros_with_unit(1_000_000, 0, 0, 0, Some(UnitQuantity::Images(1))),
+            Some(1_040_000)
+        );
+        // 1,000 speech chars at $15/1M = $0.015 = 15,000 micros.
+        assert_eq!(
+            r.cost_micros_with_unit(0, 0, 0, 0, Some(UnitQuantity::SpeechChars(1_000))),
+            Some(15_000)
+        );
+        // 12.5 s = 12,500 millis at 100 micros/s = 1,250.
+        assert_eq!(
+            r.cost_micros_with_unit(0, 0, 0, 0, Some(UnitQuantity::TranscriptionMillis(12_500))),
+            Some(1_250)
+        );
+        // Fractional search units: 1.5 units = 1,500,000
+        // micro-units at 2,000 micros/unit = 3,000, plus
+        // 40 prompt + 2 completion tokens at $1/$2 per 1M
+        // (44 micros) in one combined rounding.
+        assert_eq!(
+            r.cost_micros_with_unit(40, 2, 0, 0, Some(UnitQuantity::SearchUnitsMicro(1_500_000))),
+            Some(3_044)
+        );
+        // A positive quantity with no stated unit rate is
+        // unrated (None), never dropped to a tokens-only or
+        // $0 figure; a stated zero quantity needs no rate.
+        let token_only = Rates {
+            prompt_micros: 1_000_000,
+            completion_micros: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            token_only.cost_micros_with_unit(0, 0, 0, 0, Some(UnitQuantity::Images(1))),
+            None
+        );
+        assert_eq!(
+            token_only.cost_micros_with_unit(0, 0, 0, 0, Some(UnitQuantity::Images(0))),
+            Some(0)
+        );
+        // Explicit zero unit rate states the unit side free
+        // (token-billed images): tokens price alone.
+        let free_unit = Rates {
+            image_micros: Some(0),
+            ..token_only
+        };
+        assert_eq!(
+            free_unit.cost_micros_with_unit(1_000_000, 0, 0, 0, Some(UnitQuantity::Images(3))),
+            Some(1_000_000)
+        );
+        // A unit-only rate is nonzero (meter-bills; must not
+        // read free), validates/clamps like every side, and
+        // serializes additively.
+        let unit_only = Rates {
+            image_micros: Some(40_000),
+            ..Default::default()
+        };
+        assert!(unit_only.is_nonzero());
+        assert_eq!(
+            serde_json::to_string(&unit_only).unwrap(),
+            r#"{"prompt_micros":0,"completion_micros":0,"image_micros":40000}"#
+        );
+        let over = Rates {
+            search_unit_micros: Some(MAX_RATE_MICROS + 1),
+            ..Default::default()
+        };
+        assert!(over.validate().unwrap_err().contains("search_unit_micros"));
+        assert_eq!(over.clamped().search_unit_micros, Some(MAX_RATE_MICROS));
+    }
+
+    #[test]
     fn usage_record_without_cache_fields_deserializes_zero() {
         // Snapshots/JSON written before cache tokens were carried
         // read back as zero, not as a corrupt row.
@@ -1268,5 +1572,9 @@ mod tests {
             record.operation, "chat",
             "pre-operation payloads read as chat"
         );
+        assert_eq!(record.images_returned, None);
+        assert_eq!(record.speech_input_chars, None);
+        assert_eq!(record.transcription_millis, None);
+        assert_eq!(record.search_units_micro, None);
     }
 }

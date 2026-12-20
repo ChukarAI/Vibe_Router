@@ -3093,6 +3093,7 @@ mod tests {
             completion_micros: completion,
             cache_read_micros: None,
             cache_creation_micros: None,
+            ..Default::default()
         };
         r.set_persisted_rates(HashMap::from([
             // Cheap declaration, expensive persisted rate.
@@ -3116,7 +3117,7 @@ mod tests {
             Resolution::Single(cand) => {
                 assert!(cand.price_micros.is_none());
                 assert_eq!(
-                    cand.persisted_rate.map(|rate| rate.prompt_micros),
+                    cand.persisted_rate().map(|rate| rate.prompt_micros),
                     Some(1_000_000)
                 );
             }

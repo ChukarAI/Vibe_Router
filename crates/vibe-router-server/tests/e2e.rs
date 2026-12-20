@@ -14598,13 +14598,12 @@ async fn usage_cost_rerank_cohere_meta_prices_and_records_operation_e2e() {
 
 #[tokio::test]
 async fn usage_cost_rerank_search_units_only_stays_unpriced_e2e() {
-    // Wave 53 audit (mixed-bill honesty): search units
-    // beside nonzero billed tokens cannot price through
-    // the per-token table without silently dropping the
-    // search charge — even with a declared price the cost
-    // is unknown: no header, unpriced row, never a
-    // tokens-only figure or a $0. (Search-only is the
-    // same bill with zero tokens; unit-pinned.)
+    // Wave 53 audit (mixed-bill honesty), wave 58 batch B:
+    // search units beside nonzero billed tokens price only
+    // beside a stated search-unit rate — with a declared
+    // token price alone the cost is unknown: no header,
+    // unpriced row, never a tokens-only figure or a $0.
+    // (Search-only is the same bill with zero tokens.)
     let mock = MockUpstream::json(
         200,
         "OK",
@@ -14640,10 +14639,11 @@ async fn usage_cost_rerank_search_units_only_stays_unpriced_e2e() {
 
 #[tokio::test]
 async fn usage_cost_speech_unpriced_no_fabricated_zero_e2e() {
-    // Speech answers binary audio with no usage: per-character
-    // TTS pricing is not modelled, so even a priced model
-    // books unknown cost — no cost header in either spelling,
-    // an unpriced row naming its operation, never a $0.
+    // Speech answers binary audio with no usage: without a
+    // stated speech-char rate (wave 58 batch B) even a
+    // token-priced model books unknown cost — no cost
+    // header in either spelling, an unpriced row naming its
+    // operation, never a $0.
     let audio = vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3, 4];
     let mock = MockUpstream::bytes(200, "audio/mpeg", audio.clone()).await;
     let mut tts = capable_provider("tts", &mock.url(), &["audio_speech"]);
@@ -14671,6 +14671,176 @@ async fn usage_cost_speech_unpriced_no_fabricated_zero_e2e() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.operation, "audio/speech");
     assert!(rows[0].record.unpriced, "TTS row is unpriced");
+}
+
+#[tokio::test]
+async fn usage_cost_unit_rates_price_side_operations_e2e() {
+    // Wave 58 batch B: persisted unit rates price the unit
+    // component of side operations beside any token
+    // component — returned images (not requested n), speech
+    // input Unicode scalars, stated transcription seconds,
+    // fractional rerank search units — with header, body
+    // `usage.cost_micros`, and the stored row agreeing.
+    let img_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"data":[{"url":"https://example.test/a.png"},{"url":"https://example.test/b.png"}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
+    )
+    .await;
+    let tts_mock = MockUpstream::bytes(200, "audio/mpeg", vec![0xff, 0xfb, 1, 2, 3]).await;
+    let stt_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"text":"hello","usage":{"type":"duration","seconds":12.5,"input_tokens":40,"output_tokens":2}}"#,
+    )
+    .await;
+    let rr_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"r1","results":[{"index":0,"relevance_score":0.9}],"meta":{"billed_units":{"search_units":1.5,"input_tokens":40,"output_tokens":2}}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![
+            capable_provider("img", &img_mock.url(), &["images_generations"]),
+            capable_provider("tts", &tts_mock.url(), &["audio_speech"]),
+            capable_provider("stt", &stt_mock.url(), &["audio_transcriptions"]),
+            capable_provider("rr", &rr_mock.url(), &["rerank"]),
+        ],
+        vec![],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    // Token sides $1/1M on every model; unit sides per shape.
+    for (model, unit_field, unit_value) in [
+        ("img/m", "image_micros", 40_000),
+        ("tts/m", "speech_char_micros", 15_000_000),
+        ("stt/m", "transcription_second_micros", 100),
+        ("rr/m", "search_unit_micros", 2_000),
+    ] {
+        let mut payload = serde_json::json!({
+            "model": model, "prompt_micros": 1_000_000,
+            "completion_micros": 1_000_000
+        });
+        payload[unit_field] = serde_json::json!(unit_value);
+        let resp = c
+            .post(format!("{base}/api/rates"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "{model}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v[unit_field], unit_value, "{model}: {v}");
+    }
+    // The rates view shows the stated unit rates.
+    let rates: serde_json::Value = c
+        .get(format!("{base}/api/rates"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let img_rate = rates["rates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "img/m")
+        .unwrap();
+    assert_eq!(img_rate["effective"]["image_micros"], 40_000, "{rates}");
+    assert!(img_rate["effective"].get("search_unit_micros").is_none());
+
+    // Images: n=3 requested, 2 returned — 2 x 40,000 + 15
+    // tokens at $1/1M = 80,015.
+    let resp = c
+        .post(format!("{base}/v1/images/generations"))
+        .json(&serde_json::json!({"model": "img/m", "prompt": "a cat", "n": 3}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "80015");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 80_015);
+
+    // Speech: 100 Unicode scalars (200 UTF-8 bytes) at
+    // $15/1M chars = 1,500 micros, header-only (binary body).
+    let resp = c
+        .post(format!("{base}/v1/audio/speech"))
+        .json(&serde_json::json!({
+            "model": "tts/m", "input": "é".repeat(100), "voice": "alloy"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "1500");
+
+    // Transcription: 12.5 s x 100 + 42 tokens = 1,292.
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "stt/m"),
+        ("file", Some("a.wav"), "FAKEWAVBYTES"),
+    ]);
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "1292");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_body_usage_cost(&v, 1_292);
+    assert_eq!(v["usage"]["seconds"], 12.5, "stated seconds relay: {v}");
+
+    // Rerank: 1.5 search units x 2,000 + 42 tokens = 3,042;
+    // no usage object synthesized into the Cohere body.
+    let resp = c
+        .post(format!("{base}/v1/rerank"))
+        .json(&serde_json::json!({
+            "model": "rr/m", "query": "q", "documents": ["d0"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cost-micros"], "3042");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.get("usage").is_none(), "no usage synthesized: {v}");
+
+    // Stored rows agree with headers/bodies and carry the
+    // stated quantities (newest first).
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].record.operation, "rerank");
+    assert_eq!(rows[0].record.cost_micros, 3_042);
+    assert_eq!(rows[0].record.search_units_micro, Some(1_500_000));
+    assert_eq!(rows[1].record.operation, "audio/transcriptions");
+    assert_eq!(rows[1].record.cost_micros, 1_292);
+    assert_eq!(rows[1].record.transcription_millis, Some(12_500));
+    assert_eq!(rows[2].record.operation, "audio/speech");
+    assert_eq!(rows[2].record.cost_micros, 1_500);
+    assert_eq!(rows[2].record.speech_input_chars, Some(100));
+    assert_eq!(rows[3].record.operation, "images/generations");
+    assert_eq!(rows[3].record.cost_micros, 80_015);
+    assert_eq!(rows[3].record.images_returned, Some(2));
+    assert!(rows.iter().all(|r| !r.record.unpriced));
+
+    // Recent rows state the quantities (null when absent).
+    let recent: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?limit=5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent[0]["search_units_micro"], 1_500_000, "{recent}");
+    assert!(recent[0]["images_returned"].is_null(), "{recent}");
+    assert_eq!(recent[3]["images_returned"], 2, "{recent}");
 }
 
 fn streamed_cost_chunks() -> Vec<String> {

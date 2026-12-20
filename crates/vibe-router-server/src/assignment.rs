@@ -155,7 +155,7 @@ fn floor_members(
                 Ok(Resolution::Single(cand)) => ceiling
                     .check_judged(
                         cand.price_micros,
-                        cand.persisted_rate,
+                        cand.persisted_rate(),
                         cand.free,
                         cand.subscription,
                     )

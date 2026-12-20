@@ -125,18 +125,34 @@ pub struct PersistedRate {
     pub completion_micros: u64,
     pub cache_read_micros: Option<u64>,
     pub cache_creation_micros: Option<u64>,
+    /// Optional unit rates (wave 58 batch B): per returned
+    /// image, per 1M speech input characters, per
+    /// transcription second, per rerank search unit. They
+    /// carry no per-token price for the ceiling to judge, but
+    /// a nonzero one meter-bills, so it clears known-free /
+    /// subscription exactly like a nonzero token side.
+    pub image_micros: Option<u64>,
+    pub speech_char_micros: Option<u64>,
+    pub transcription_second_micros: Option<u64>,
+    pub search_unit_micros: Option<u64>,
 }
 
 impl PersistedRate {
-    /// True when any side (cache sides included) states a
-    /// nonzero rate: the candidate meter-bills at this rate
-    /// whatever its free flag or subscription declaration
-    /// says, so the ceiling judges it.
+    /// True when any side (cache and unit sides included)
+    /// states a nonzero rate: the candidate meter-bills at
+    /// this rate whatever its free flag or subscription
+    /// declaration says, so the ceiling judges it and the
+    /// budget gate does not read it free. A unit-only rate
+    /// (token sides zero) is nonzero here.
     pub fn is_nonzero(&self) -> bool {
         self.prompt_micros > 0
             || self.completion_micros > 0
             || self.cache_read_micros.is_some_and(|r| r > 0)
             || self.cache_creation_micros.is_some_and(|r| r > 0)
+            || self.image_micros.is_some_and(|r| r > 0)
+            || self.speech_char_micros.is_some_and(|r| r > 0)
+            || self.transcription_second_micros.is_some_and(|r| r > 0)
+            || self.search_unit_micros.is_some_and(|r| r > 0)
     }
 
     /// The honest effective input rate: the highest price a
@@ -606,6 +622,7 @@ mod tests {
             completion_micros: 10,
             cache_read_micros: None,
             cache_creation_micros: None,
+            ..Default::default()
         };
         let dear = PersistedRate {
             prompt_micros: 999,
@@ -719,6 +736,7 @@ mod tests {
                 completion_micros: completion,
                 cache_read_micros: None,
                 cache_creation_micros: None,
+                ..Default::default()
             })
         };
         // Persisted-only price counts as known: under the
@@ -785,6 +803,7 @@ mod tests {
                 completion_micros: 0,
                 cache_read_micros: read,
                 cache_creation_micros: creation,
+                ..Default::default()
             })
         };
         assert_eq!(
@@ -1003,6 +1022,50 @@ mod tests {
         ] {
             assert_eq!(PriceCeiling::parse_canonical(raw), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn unit_only_persisted_rate_meter_bills_not_free() {
+        // Wave 58 batch B: a model priced only per image /
+        // speech char / transcription second / search unit
+        // (token sides zero) still meter-bills on side
+        // operations: it is nonzero, clears a known-free
+        // flag for the budget gate, and loses the
+        // subscription ceiling exemption. An explicit zero
+        // unit rate states free and changes nothing.
+        for rate in [
+            PersistedRate {
+                image_micros: Some(40_000),
+                ..Default::default()
+            },
+            PersistedRate {
+                speech_char_micros: Some(15_000_000),
+                ..Default::default()
+            },
+            PersistedRate {
+                transcription_second_micros: Some(100),
+                ..Default::default()
+            },
+            PersistedRate {
+                search_unit_micros: Some(2_000),
+                ..Default::default()
+            },
+        ] {
+            assert!(rate.is_nonzero(), "{rate:?}");
+            let candidate = crate::Candidate::direct("paid/m")
+                .with_stated_metadata(None, None, Some(true))
+                .with_persisted_rate(Some(rate));
+            assert_eq!(candidate.free, Some(false), "{rate:?}");
+        }
+        let free_unit = PersistedRate {
+            image_micros: Some(0),
+            ..Default::default()
+        };
+        assert!(!free_unit.is_nonzero());
+        let candidate = crate::Candidate::direct("paid/m")
+            .with_stated_metadata(None, None, Some(true))
+            .with_persisted_rate(Some(free_unit));
+        assert_eq!(candidate.free, Some(true));
     }
 
     #[test]

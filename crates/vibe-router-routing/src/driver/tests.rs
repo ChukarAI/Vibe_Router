@@ -4193,6 +4193,7 @@ async fn budget_gate_persisted_nonzero_rate_is_not_free() {
             completion_micros: 100,
             cache_read_micros: None,
             cache_creation_micros: None,
+            ..Default::default()
         },
     );
     let registry = Arc::new(
@@ -6253,6 +6254,7 @@ async fn price_ceiling_judges_persisted_operator_rate() {
         completion_micros: completion,
         cache_read_micros: None,
         cache_creation_micros: None,
+        ..Default::default()
     };
     let persisted = HashMap::from([
         ("a/x".to_string(), rate(2_000_000, 0)),

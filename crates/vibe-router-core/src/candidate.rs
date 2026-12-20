@@ -59,8 +59,10 @@ pub struct Candidate {
     /// [`crate::judged_price`] of declared + persisted, so a
     /// persisted-only price is known and a nonzero persisted
     /// rate judges even a known-free/subscription candidate.
-    /// `None` = no persisted rate.
-    pub persisted_rate: Option<PersistedRate>,
+    /// `None` = no persisted rate. Boxed: the rate carries
+    /// token, cache, and unit sides, and candidates are
+    /// materialised per request in chains.
+    pub persisted_rate: Option<Box<PersistedRate>>,
     /// The serving provider is operator-declared
     /// `billing = "subscription"` (flat, already paid), copied
     /// at resolve time. Its marginal per-request cost is
@@ -144,12 +146,16 @@ impl Candidate {
         // A nonzero persisted operator rate meter-bills even
         // a stated-free model (wave 42 audit): it is not free
         // for the budget gate / free-only chains.
-        self.free =
-            if free == Some(true) && self.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
-                Some(false)
-            } else {
-                free
-            };
+        self.free = if free == Some(true)
+            && self
+                .persisted_rate
+                .as_deref()
+                .is_some_and(|rate| rate.is_nonzero())
+        {
+            Some(false)
+        } else {
+            free
+        };
         self
     }
 
@@ -178,11 +184,17 @@ impl Candidate {
     /// for the price-ceiling gate (see
     /// [`Candidate::persisted_rate`]).
     pub fn with_persisted_rate(mut self, persisted_rate: Option<PersistedRate>) -> Self {
-        self.persisted_rate = persisted_rate;
         if self.free == Some(true) && persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
             self.free = Some(false);
         }
+        self.persisted_rate = persisted_rate.map(Box::new);
         self
+    }
+
+    /// The persisted operator rate by value, when stated
+    /// (the field is boxed; see its doc).
+    pub fn persisted_rate(&self) -> Option<PersistedRate> {
+        self.persisted_rate.as_deref().copied()
     }
 
     /// Attach the concrete model's stated context window, for

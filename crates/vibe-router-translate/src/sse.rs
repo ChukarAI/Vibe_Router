@@ -502,6 +502,7 @@ impl UsageAccumulator {
             estimated,
             cache_read_input_tokens: self.cache_read,
             cache_creation_input_tokens: self.cache_creation,
+            ..Default::default()
         }
     }
 
