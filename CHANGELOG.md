@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 57 audit fixes** (batch A). Alert webhooks:
+  `provider.exhausted` cooldowns are expiry-based (the
+  expiry is stored at reserve), so a new exhaustion after
+  a short reopen is no longer suppressed by its own longer
+  reopen and a repeat inside a long reopen no longer
+  re-fires; auth-failed/budget pacing and drop rollback are
+  unchanged. Delivery classifies from the status alone
+  without draining the response body (fresh client per
+  attempt, so a stalling body no longer holds the
+  sequential worker), and a 429/503 `Retry-After`
+  (delta-seconds or HTTP-date) floors the retry delay,
+  clamped to 60s so one receiver cannot stall the queue.
+  Multipart: `_vibe_*` parts are a loud 400 on
+  transcriptions/translations/edits like `models`/
+  `provider` (and drop at encode as the second lock);
+  duplicate undefined `file` parts on image edits are a
+  loud 400 instead of silently dropping at encode; a bare
+  CR/LF in a filename or content-type is rejected at parse
+  instead of being silently stripped upstream. Capability
+  vocabulary: bare `translation`/`translations` no longer
+  state `audio_translations` (ambiguous with text
+  translation); `audio_translation`/`speech_translation`
+  keep working.
+
 - **Wave 56 numbers sync** (batch C). README/ARCHITECTURE
   numbers sync to wave 56; introduction brief/demo numbers
   updated to match. Numbers (wave 56, batches A–C): binary

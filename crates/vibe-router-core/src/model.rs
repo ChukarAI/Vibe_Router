@@ -615,8 +615,14 @@ impl Capability {
             | "transcriptions"
             | "stt"
             | "speech_to_text" => Capability::AudioTranscriptions,
-            "audio_translations" | "translation" | "translations" | "speech_translation"
-            | "audio_translation" => Capability::AudioTranslations,
+            // No bare `translation`/`translations` alias
+            // (wave 57 audit): text translation is not this
+            // audio operation, and an ambiguous stated name
+            // must state nothing rather than gate the wrong
+            // surface open.
+            "audio_translations" | "speech_translation" | "audio_translation" => {
+                Capability::AudioTranslations
+            }
             "images_generations" | "image_generation" | "images" | "text_to_image" => {
                 Capability::ImagesGenerations
             }
@@ -1013,6 +1019,21 @@ mod tests {
         assert_eq!(
             Capability::parse_stated("image_edit"),
             Some(Capability::ImagesEdits)
+        );
+        // Wave 57 audit: bare `translation`/`translations`
+        // are ambiguous (text translation is not the audio
+        // operation) and must state nothing; the audio-
+        // qualified spellings keep working.
+        assert_eq!(Capability::parse_stated("translation"), None);
+        assert_eq!(Capability::parse_stated("translations"), None);
+        assert_eq!(Capability::parse_stated(" Translation "), None);
+        assert_eq!(
+            Capability::parse_stated("audio_translation"),
+            Some(Capability::AudioTranslations)
+        );
+        assert_eq!(
+            Capability::parse_stated("speech_translation"),
+            Some(Capability::AudioTranslations)
         );
         // Neighbouring capabilities never imply each other:
         // generations is not edits, transcription is not

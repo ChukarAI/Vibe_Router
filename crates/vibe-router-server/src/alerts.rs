@@ -39,8 +39,10 @@
 //! the address that is dialed — DNS rebinding between check
 //! and connect has no window. Redirects are never followed,
 //! proxies from the environment are never used, the response
-//! body read is capped, and logs carry host + status only,
-//! never the full URL or the secret.
+//! body is never read (the status alone classifies the
+//! attempt; the client is fresh per attempt, so there is no
+//! connection to reuse — wave 57 audit), and logs carry
+//! host + status only, never the full URL or the secret.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -94,13 +96,17 @@ const EXHAUSTED_COOLDOWN_MIN: Duration = Duration::from_secs(60);
 const EXHAUSTED_COOLDOWN_MAX: Duration = Duration::from_secs(24 * 3600);
 /// Total delivery attempts per event (1 initial + 3 retries).
 const MAX_ATTEMPTS: u32 = 4;
-/// Per-attempt wall-clock bound (connect + send + capped read).
+/// Per-attempt wall-clock bound (connect + send; the
+/// response body is never read).
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// Response body read cap: the body is discarded, this only
-/// bounds how much a hostile/broken receiver can make us read
-/// before the attempt timeout.
-const RESPONSE_READ_CAP: usize = 4 * 1024;
+/// Ceiling on a receiver's `Retry-After` hint (wave 57
+/// audit): the hint floors the retry delay on 429/503, but
+/// one receiver must not stall the sequential delivery
+/// queue (and every alert behind it) for an unbounded
+/// stated window. A longer stated wait retries at the
+/// ceiling; attempts stay bounded either way.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
 /// Secret-file read cap, mirroring the transport's.
 const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
@@ -179,10 +185,15 @@ pub struct AlertSink {
     sender: tokio::sync::mpsc::Sender<Job>,
     receiver: Mutex<Option<tokio::sync::mpsc::Receiver<Job>>>,
     worker_started: Mutex<bool>,
-    /// (event, scope) -> last emission. Budget scopes carry
-    /// the UTC day start, so each budget event fires at most
-    /// once per UTC day (the 24h cooldown and the day reset
-    /// coincide); entries from past days are pruned on insert.
+    /// (event, scope) -> cooldown expiry instant, stored at
+    /// reserve as `now + cooldown` (wave 57 audit: comparing
+    /// elapsed time against the *next* event's cooldown
+    /// missed a new exhaustion after a short reopen and
+    /// duplicated one inside a long reopen). Budget scopes
+    /// carry the UTC day start, so each budget event fires
+    /// at most once per UTC day (the 24h cooldown and the
+    /// day reset coincide); stale entries are pruned on
+    /// insert.
     cooldowns: Mutex<HashMap<(String, String), Instant>>,
     /// (event, scope) -> last enqueue drop, for the negative
     /// cooldown (see `DROP_NEGATIVE_COOLDOWN`). Distinct from
@@ -268,30 +279,44 @@ impl AlertSink {
         format!("evt_{ms}_{n}")
     }
 
-    /// Cooldown gate: reserves `(event, scope)` and returns
-    /// the reservation instant when it has not fired within
-    /// `cooldown`; `None` (counted as suppressed) when it
-    /// has. The reservation is what keeps concurrent checks
+    /// Cooldown gate: reserves `(event, scope)` until
+    /// `now + cooldown` and returns that expiry instant
+    /// when no stored expiry is still in the future;
+    /// `None` (counted as suppressed) when one is. The
+    /// stored expiry decides, never the new event's
+    /// cooldown length (wave 57 audit). The reservation is what keeps concurrent checks
     /// from double-firing, but it is only *kept* when the
     /// alert actually queues: the caller rolls it back via
     /// [`Self::cooldown_rollback`] when enqueue drops the
     /// alert (wave 55 audit A1 — recording first and dropping
     /// second lost the event for the whole UTC day).
     fn cooldown_reserve(&self, event: &str, scope: &str, cooldown: Duration) -> Option<Instant> {
-        let now = Instant::now();
+        self.cooldown_reserve_at(event, scope, cooldown, Instant::now())
+    }
+
+    fn cooldown_reserve_at(
+        &self,
+        event: &str,
+        scope: &str,
+        cooldown: Duration,
+        now: Instant,
+    ) -> Option<Instant> {
         let mut table = self.cooldowns.lock();
         // Prune stale entries so the table cannot grow with
         // day-scoped keys forever.
-        table.retain(|_, at| now.duration_since(*at) < Duration::from_secs(48 * 3600));
+        table.retain(|_, expiry| {
+            *expiry > now || now.duration_since(*expiry) < Duration::from_secs(48 * 3600)
+        });
         let key = (event.to_string(), scope.to_string());
-        if let Some(at) = table.get(&key) {
-            if now.duration_since(*at) < cooldown {
+        if let Some(expiry) = table.get(&key) {
+            if *expiry > now {
                 self.suppressed_total.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         }
-        table.insert(key, now);
-        Some(now)
+        let expiry = now + cooldown;
+        table.insert(key, expiry);
+        Some(expiry)
     }
 
     /// Undo a [`Self::cooldown_reserve`] whose alert never
@@ -299,10 +324,10 @@ impl AlertSink {
     /// cause (unresolvable secret, full queue) clears. Only
     /// the exact reservation is removed: a newer entry for
     /// the same key (a later successful queue) stands.
-    fn cooldown_rollback(&self, event: &str, scope: &str, reserved_at: Instant) {
+    fn cooldown_rollback(&self, event: &str, scope: &str, reserved_expiry: Instant) {
         let mut table = self.cooldowns.lock();
         let key = (event.to_string(), scope.to_string());
-        if table.get(&key) == Some(&reserved_at) {
+        if table.get(&key) == Some(&reserved_expiry) {
             table.remove(&key);
         }
     }
@@ -340,14 +365,14 @@ impl AlertSink {
         if self.drop_cooldown_active(event, scope) {
             return;
         }
-        let Some(reserved_at) = self.cooldown_reserve(event, scope, cooldown) else {
+        let Some(reserved_expiry) = self.cooldown_reserve(event, scope, cooldown) else {
             return;
         };
         if self.enqueue(event, severity, message, data).is_none() {
             self.drop_cooldowns
                 .lock()
                 .insert((event.to_string(), scope.to_string()), Instant::now());
-            self.cooldown_rollback(event, scope, reserved_at);
+            self.cooldown_rollback(event, scope, reserved_expiry);
         }
     }
 
@@ -603,7 +628,7 @@ impl AlertSink {
                     );
                     return;
                 }
-                AttemptOutcome::Retryable(reason) => {
+                AttemptOutcome::Retryable(reason, retry_after) => {
                     if attempt == MAX_ATTEMPTS {
                         self.failed_total.fetch_add(1, Ordering::Relaxed);
                         tracing::warn!(
@@ -615,7 +640,7 @@ impl AlertSink {
                         );
                         return;
                     }
-                    tokio::time::sleep(retry_backoff(attempt, &job.event.id)).await;
+                    tokio::time::sleep(retry_delay(attempt, &job.event.id, retry_after)).await;
                 }
                 AttemptOutcome::Permanent(reason) => {
                     self.failed_total.fetch_add(1, Ordering::Relaxed);
@@ -662,27 +687,28 @@ impl AlertSink {
             let signature = sign(secret.as_bytes(), timestamp, body.as_bytes());
             request = request.header("x-webhook-signature", format!("sha256={signature}"));
         }
-        let mut response = match request.send().await {
+        let response = match request.send().await {
             Ok(response) => response,
             // Transport errors (DNS, connect, TLS, timeout)
             // are transient by default. The error's Display
             // can carry the full URL, so only its kind-ish
             // classification is logged, never the error text.
             Err(e) => {
-                return AttemptOutcome::Retryable(transport_reason(&e).to_string());
+                return AttemptOutcome::Retryable(transport_reason(&e).to_string(), None);
             }
         };
+        // Classify from the status alone, without waiting
+        // for the body (wave 57 audit): the client is built
+        // fresh per attempt, so draining for keep-alive
+        // reuse bought nothing and a receiver stalling its
+        // body held the sequential worker until the attempt
+        // timeout. Dropping the response closes the
+        // connection; the body is never materialised. The
+        // `Retry-After` hint is read from the headers here,
+        // before the drop.
         let status = response.status().as_u16();
-        // Drain a capped slice so keep-alive can reuse the
-        // connection; the body itself is discarded unread.
-        let mut read = 0usize;
-        while read < RESPONSE_READ_CAP {
-            match response.chunk().await {
-                Ok(Some(chunk)) => read += chunk.len(),
-                _ => break,
-            }
-        }
-        classify_status(status)
+        let retry_after = retry_after_hint(response.headers(), now_unix_ms());
+        classify_status(status, retry_after)
     }
 }
 
@@ -714,7 +740,10 @@ fn ceil_secs(duration: Duration) -> u64 {
 
 enum AttemptOutcome {
     Delivered(u16),
-    Retryable(String),
+    /// Reason, plus the receiver's `Retry-After` hint when
+    /// it stated one on a 429/503 (floors the retry delay,
+    /// clamped to `RETRY_AFTER_MAX`).
+    Retryable(String, Option<Duration>),
     Permanent(String),
 }
 
@@ -722,12 +751,38 @@ enum AttemptOutcome {
 /// transport errors retry; every other status (including
 /// 3xx — redirects are never followed, so a redirect is a
 /// misconfigured receiver, not a hop to chase) is permanent.
-fn classify_status(status: u16) -> AttemptOutcome {
+/// A `Retry-After` hint is honoured only on 429/503, the
+/// statuses that state a wait (wave 57 audit).
+fn classify_status(status: u16, retry_after: Option<Duration>) -> AttemptOutcome {
     match status {
         200..=299 => AttemptOutcome::Delivered(status),
-        408 | 429 | 500..=599 => AttemptOutcome::Retryable(format!("receiver answered {status}")),
+        408 | 429 | 500..=599 => AttemptOutcome::Retryable(
+            format!("receiver answered {status}"),
+            retry_after.filter(|_| matches!(status, 429 | 503)),
+        ),
         _ => AttemptOutcome::Permanent(format!("receiver answered {status}")),
     }
+}
+
+/// The receiver's `Retry-After` hint, clamped to
+/// `RETRY_AFTER_MAX`: delta-seconds or HTTP-date, parsed by
+/// the health crate's existing parser (the same one the
+/// upstream cooldown path uses). The first header value
+/// that parses wins; garbage states nothing.
+fn retry_after_hint(headers: &reqwest::header::HeaderMap, now_ms: u64) -> Option<Duration> {
+    headers
+        .get_all(reqwest::header::RETRY_AFTER)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|value| vibe_router_health::parse_retry_after_ms(value, now_ms))
+        .map(|ms| Duration::from_millis(ms).min(RETRY_AFTER_MAX))
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// `Retry-After` seconds for a remaining rate-limit window:
@@ -763,6 +818,20 @@ fn retry_backoff(attempt: u32, event_id: &str) -> Duration {
     Duration::from_millis(base_ms + hash % 250)
 }
 
+/// Delay before the next attempt: the backoff, floored by
+/// the receiver's `Retry-After` hint when it stated one
+/// (wave 57 audit — the hint was ignored and the retry
+/// landed inside the stated window), the hint clamped to
+/// `RETRY_AFTER_MAX` so one receiver cannot stall the
+/// queue unboundedly.
+fn retry_delay(attempt: u32, event_id: &str, retry_after: Option<Duration>) -> Duration {
+    let backoff = retry_backoff(attempt, event_id);
+    match retry_after {
+        Some(hint) => backoff.max(hint.min(RETRY_AFTER_MAX)),
+        None => backoff,
+    }
+}
+
 /// Why resolving the webhook hostname produced no usable
 /// answers. Every variant is transient (wave 56 audit): a
 /// resolution timeout, a lookup failure (NXDOMAIN, SERVFAIL,
@@ -786,7 +855,7 @@ impl ResolutionFailure {
             ResolutionFailure::Lookup => "webhook host could not be resolved",
             ResolutionFailure::Empty => "webhook host resolved to no addresses",
         };
-        AttemptOutcome::Retryable(reason.to_string())
+        AttemptOutcome::Retryable(reason.to_string(), None)
     }
 }
 
@@ -964,25 +1033,102 @@ mod tests {
     #[test]
     fn retry_classification() {
         assert!(matches!(
-            classify_status(200),
+            classify_status(200, None),
             AttemptOutcome::Delivered(200)
         ));
         assert!(matches!(
-            classify_status(204),
+            classify_status(204, None),
             AttemptOutcome::Delivered(204)
         ));
         for status in [408, 429, 500, 502, 503] {
             assert!(
-                matches!(classify_status(status), AttemptOutcome::Retryable(_)),
+                matches!(classify_status(status, None), AttemptOutcome::Retryable(..)),
                 "{status} must retry"
             );
         }
         for status in [301, 302, 400, 401, 403, 404, 422] {
             assert!(
-                matches!(classify_status(status), AttemptOutcome::Permanent(_)),
+                matches!(classify_status(status, None), AttemptOutcome::Permanent(_)),
                 "{status} must not retry"
             );
         }
+    }
+
+    #[test]
+    fn retry_after_hint_floors_delay_and_is_clamped() {
+        // Wave 57 audit: 429/503 `Retry-After` (delta-seconds
+        // and HTTP-date) floors the retry delay, clamped so
+        // one receiver cannot stall the sequential queue;
+        // other statuses do not carry the hint.
+        let hint = Some(Duration::from_secs(30));
+        assert!(matches!(
+            classify_status(429, hint),
+            AttemptOutcome::Retryable(_, Some(d)) if d == Duration::from_secs(30)
+        ));
+        assert!(matches!(
+            classify_status(503, hint),
+            AttemptOutcome::Retryable(_, Some(_))
+        ));
+        assert!(matches!(
+            classify_status(500, hint),
+            AttemptOutcome::Retryable(_, None)
+        ));
+        assert!(matches!(
+            classify_status(408, hint),
+            AttemptOutcome::Retryable(_, None)
+        ));
+        // Floor, not replacement: a short hint never shortens
+        // the backoff, a long one raises it to the ceiling.
+        let backoff = retry_backoff(1, "evt_x");
+        assert_eq!(retry_delay(1, "evt_x", None), backoff);
+        assert_eq!(
+            retry_delay(1, "evt_x", Some(Duration::from_millis(10))),
+            backoff
+        );
+        assert_eq!(
+            retry_delay(1, "evt_x", Some(Duration::from_secs(30))),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            retry_delay(1, "evt_x", Some(Duration::from_secs(86_400))),
+            RETRY_AFTER_MAX
+        );
+        // Header parsing: delta-seconds, HTTP-date, garbage,
+        // and the ceiling applied at parse time.
+        let headers = |value: &str| {
+            let mut map = reqwest::header::HeaderMap::new();
+            map.insert(
+                reqwest::header::RETRY_AFTER,
+                reqwest::header::HeaderValue::from_str(value).expect("header value"),
+            );
+            map
+        };
+        assert_eq!(
+            retry_after_hint(&headers("45"), 0),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            retry_after_hint(&headers("86400"), 0),
+            Some(RETRY_AFTER_MAX)
+        );
+        assert_eq!(retry_after_hint(&headers("soon"), 0), None);
+        assert_eq!(
+            retry_after_hint(&reqwest::header::HeaderMap::new(), 0),
+            None
+        );
+        // IMF-fixdate 30s ahead of `now_ms`
+        // (Wed, 21 Oct 2015 07:28:00 GMT = 1445412480s).
+        let now_ms = (1_445_412_480u64 - 30) * 1000;
+        assert_eq!(
+            retry_after_hint(&headers("Wed, 21 Oct 2015 07:28:00 GMT"), now_ms),
+            Some(Duration::from_secs(30))
+        );
+        // A date in the past states "retry now": zero, which
+        // never shortens the backoff.
+        assert_eq!(
+            retry_after_hint(&headers("Wed, 21 Oct 2015 07:28:00 GMT"), 1_445_412_480_000),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]
@@ -1010,6 +1156,112 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_cooldown_compares_against_stored_expiry_not_new_reopen() {
+        // Wave 57 audit: the gate compared elapsed time
+        // against the *new* event's cooldown, so a short
+        // first reopen followed by a long one suppressed a
+        // genuinely new exhaustion (missed alert), and a
+        // long first reopen followed by a short remaining
+        // reopen re-fired inside the same episode
+        // (duplicate). The stored expiry decides.
+        let t0 = Instant::now();
+        // Missed-alert case: reopen=60 fires; at +120s a new
+        // exhaustion with reopen=3600 must fire.
+        let sink = AlertSink::new(AlertsConfig::default());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(60),
+                t0
+            )
+            .is_some());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(3600),
+                t0 + Duration::from_secs(120)
+            )
+            .is_some());
+        // Duplicate case: reopen=3600 fires; a repeat at
+        // +1801s stating the remaining reopen=1799 must not
+        // fire, and at the stored expiry it may.
+        let sink = AlertSink::new(AlertsConfig::default());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(3600),
+                t0
+            )
+            .is_some());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(1799),
+                t0 + Duration::from_secs(1801)
+            )
+            .is_none());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(60),
+                t0 + Duration::from_secs(3600)
+            )
+            .is_some());
+        // Constant-cooldown semantics (auth_failed 30m,
+        // budget day) are unchanged by expiry storage.
+        let sink = AlertSink::new(AlertsConfig::default());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.auth_failed",
+                "provider:p",
+                AUTH_FAILED_COOLDOWN,
+                t0
+            )
+            .is_some());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.auth_failed",
+                "provider:p",
+                AUTH_FAILED_COOLDOWN,
+                t0 + Duration::from_secs(1799)
+            )
+            .is_none());
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.auth_failed",
+                "provider:p",
+                AUTH_FAILED_COOLDOWN,
+                t0 + AUTH_FAILED_COOLDOWN
+            )
+            .is_some());
+        // Rollback removes exactly the reservation made, so
+        // a dropped alert can refire at once.
+        let sink = AlertSink::new(AlertsConfig::default());
+        let reserved = sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(3600),
+                t0,
+            )
+            .expect("first reserve");
+        sink.cooldown_rollback("provider.exhausted", "provider:p", reserved);
+        assert!(sink
+            .cooldown_reserve_at(
+                "provider.exhausted",
+                "provider:p",
+                Duration::from_secs(3600),
+                t0
+            )
+            .is_some());
+    }
+
+    #[test]
     fn dns_resolution_failures_retry_policy_answers_do_not() {
         // Wave 56 audit: every build_pinned_client error was
         // permanent, so a transient DNS timeout/NXDOMAIN
@@ -1023,7 +1275,7 @@ mod tests {
             ResolutionFailure::Empty,
         ] {
             assert!(
-                matches!(failure.outcome(), AttemptOutcome::Retryable(_)),
+                matches!(failure.outcome(), AttemptOutcome::Retryable(..)),
                 "resolution failure must retry"
             );
         }
@@ -1148,6 +1400,60 @@ mod tests {
         (format!("http://{addr}/hook"), handle)
     }
 
+    /// Sequential receiver answering each connection with
+    /// the next `(status, extra_headers)` pair.
+    async fn mock_receiver_responses(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for (status, extra) in responses {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                        .await
+                        .expect("read timeout")
+                        .expect("read request");
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let len: usize = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if text.len() >= split + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-length: 2\r\n{extra}connection: close\r\n\r\nok"
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("respond");
+                captured.push(String::from_utf8_lossy(&raw).to_string());
+            }
+            captured
+        });
+        (format!("http://{addr}/hook"), handle)
+    }
+
     async fn wait_for(mut check: impl FnMut() -> bool) {
         for _ in 0..100 {
             if check() {
@@ -1221,6 +1527,63 @@ mod tests {
         assert!(raw2.contains("budget.exhausted"), "{raw2}");
         assert_eq!(sink.counters().queued_total, 2);
         assert!(sink.counters().suppressed_total >= 2);
+    }
+
+    #[tokio::test]
+    async fn stalling_response_body_does_not_delay_classification() {
+        // Wave 57 audit: the attempt drained a capped body
+        // slice before classifying, so a receiver that sent
+        // headers then stalled held the (sequential) worker
+        // until the attempt timeout even though the status
+        // already decided the outcome. The client is fresh
+        // per attempt, so there is no connection to reuse:
+        // classify from the status and drop the response.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            stream
+                .write_all(b"HTTP/1.1 200 X\r\ncontent-length: 100\r\nconnection: close\r\n\r\nok")
+                .await
+                .expect("respond headers");
+            // Stall the remaining 98 bytes well past the
+            // test's delivery window.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let sink = AlertSink::new(alerts_cfg(format!("http://{addr}/hook")));
+        assert!(matches!(
+            sink.enqueue_test_ping(),
+            TestPingOutcome::Queued(_)
+        ));
+        wait_for(|| sink.counters().delivered_total == 1).await;
+    }
+
+    #[tokio::test]
+    async fn retry_after_on_429_floors_the_retry_delay() {
+        // Wave 57 audit: a 429/503 `Retry-After` was
+        // ignored, so the retry landed inside the receiver's
+        // stated window (backoff is ~1s here).
+        let (url, receiver) =
+            mock_receiver_responses(vec![(429, "retry-after: 2\r\n"), (200, "")]).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        let started = Instant::now();
+        assert!(matches!(
+            sink.enqueue_test_ping(),
+            TestPingOutcome::Queued(_)
+        ));
+        let raws = receiver.await.expect("receiver task");
+        assert_eq!(raws.len(), 2);
+        wait_for(|| sink.counters().delivered_total == 1).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(1900),
+            "retry honoured Retry-After: 2, elapsed {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

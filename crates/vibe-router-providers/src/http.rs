@@ -3745,6 +3745,13 @@ fn encode_multipart(parts: &[MultipartPart], model: &str) -> (String, Vec<u8>) {
         if part.name.contains(['\r', '\n']) {
             continue;
         }
+        // Router-internal `_vibe_*` parts never forward
+        // (wave 57 audit): ingress rejects them loud on
+        // every multipart surface; this is the second lock,
+        // matching the JSON markers the transport strips.
+        if part.name.starts_with("_vibe_") {
+            continue;
+        }
         // Only the one plain `model` field forwards (rewritten
         // below): a duplicate, or a `model` part carrying a
         // filename, is not a model field and must not ride
@@ -4376,6 +4383,9 @@ mod tests {
             // Wave 37 audit: a duplicate file part must not
             // forward (it rode guardrails-exempt as audio).
             part("file", Some("b.mp3"), "SMUGGLED-BYTES"),
+            // Wave 57 audit: a router-internal marker part
+            // must not forward either.
+            part("_vibe_retry", None, "3"),
         ];
         let (_content_type, bytes) = encode_multipart(&parts, "upstream/model");
         let text = String::from_utf8_lossy(&bytes);
@@ -4388,6 +4398,7 @@ mod tests {
         assert!(text.contains("BYTES"), "{text}");
         assert!(!text.contains("SMUGGLED-BYTES"), "{text}");
         assert_eq!(text.matches("name=\"file\"").count(), 1, "{text}");
+        assert!(!text.contains("_vibe_retry"), "{text}");
     }
 
     #[test]

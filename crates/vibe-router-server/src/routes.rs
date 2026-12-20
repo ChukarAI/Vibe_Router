@@ -4504,10 +4504,12 @@ pub async fn images_generations(
 /// `POST /v1/audio/translations`, `POST /v1/images/edits`) —
 /// multipart form (`model` plus the operation's file/image
 /// parts and provider fields verbatim — except parts named
-/// `models` / `provider`, which are a loud 400: router
-/// routing fields have no multipart spelling and must never
-/// forward for an upstream to reinterpret, wave 50 audit
-/// L2). The form is parsed (bounded, hand-rolled) so the
+/// `models` / `provider` or in the router-internal `_vibe_*`
+/// namespace, which are a loud 400: router routing fields
+/// have no multipart spelling and internal markers must
+/// never forward for an upstream to reinterpret, wave 50
+/// audit L2 / wave 57 audit). The form is parsed (bounded,
+/// hand-rolled) so the
 /// `model` part can be rewritten per candidate during
 /// failover; parts re-encode at the transport under a fresh
 /// boundary, every `image[]` part preserved.
@@ -4568,21 +4570,25 @@ async fn side_multipart(
     // spelling (wave 50 audit L2): a part named `models` or
     // `provider` used to forward verbatim, where an upstream
     // could read it as a fallback list / provider preference
-    // the router never enforced. Consistent with the JSON
-    // surfaces (a `models[]` list while the opt-in is off,
-    // an unsupported `provider.*` key), it is a loud 400
-    // naming the part — never forwarded, never silently
+    // the router never enforced. The router-internal
+    // `_vibe_*` namespace forwarded the same way (wave 57
+    // audit): JSON ingress strips/forbids those markers, so
+    // a forged `_vibe_retry` / `_vibe_models` part must not
+    // ride multipart upstream either. Consistent with the
+    // JSON surfaces (a `models[]` list while the opt-in is
+    // off, an unsupported `provider.*` key), both are a loud
+    // 400 naming the part — never forwarded, never silently
     // stripped. (`response_format` stays a legitimate
     // transcription/translation field; the price-ceiling
     // header remains the multipart spelling for caps.)
-    if let Some(part) = parts
-        .iter()
-        .find(|part| part.name == "models" || part.name == "provider")
-    {
+    if let Some(part) = parts.iter().find(|part| {
+        part.name == "models" || part.name == "provider" || part.name.starts_with("_vibe_")
+    }) {
         return side_bad_request(format!(
             "multipart form part `{}` is not supported on {}: \
-             routing fields have no multipart spelling and are never \
-             forwarded; send a single `model` (the `x-vibe-max-price` \
+             routing fields have no multipart spelling and \
+             router-internal `_vibe_*` fields are never forwarded; \
+             send a single `model` (the `x-vibe-max-price` \
              header still caps price)",
             part.name,
             operation.name()
@@ -4702,6 +4708,14 @@ fn validate_multipart_shape(
             let mask_parts = any("mask");
             if mask_parts.len() > 1 || mask_parts.first().is_some_and(|p| p.data.is_empty()) {
                 return Some("at most one non-empty `mask` form part is allowed".into());
+            }
+            // An undefined `file` part forwards (and scans,
+            // wave 56), but only one: the transport encoder
+            // forwards a single `file` part, so a duplicate
+            // used to drop silently at encode (wave 57
+            // audit). Reject loud at ingress instead.
+            if any("file").len() > 1 {
+                return Some("at most one `file` form part is allowed on images/edits".into());
             }
             // Optional `n`: one plain field, integer 1..=10
             // (the generations rule).
@@ -4938,8 +4952,23 @@ fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPar
     if filename.as_ref().is_some_and(|f| f.len() > 512) {
         return Err("multipart filename exceeds 512 bytes".into());
     }
+    // A bare CR/LF inside a filename or content-type cannot
+    // be re-emitted upstream: the transport encoder used to
+    // strip the filename / content-type header silently, so
+    // the upstream received a different part than the
+    // client sent (wave 57 audit). Loud at ingress, like a
+    // CR/LF part name above.
+    if filename.as_ref().is_some_and(|f| f.contains(['\r', '\n'])) {
+        return Err("multipart filename must not contain CR or LF".into());
+    }
     if content_type.as_ref().is_some_and(|c| c.len() > 256) {
         return Err("multipart part content-type exceeds 256 bytes".into());
+    }
+    if content_type
+        .as_ref()
+        .is_some_and(|c| c.contains(['\r', '\n']))
+    {
+        return Err("multipart part content-type must not contain CR or LF".into());
     }
     Ok(MultipartPart {
         name,
@@ -4951,7 +4980,7 @@ fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPar
 
 #[cfg(test)]
 mod multipart_part_tests {
-    use super::parse_multipart_part;
+    use super::{parse_multipart_part, validate_multipart_shape, MultipartPart, UpstreamOperation};
 
     #[test]
     fn quoted_semicolon_in_filename_and_name_survives() {
@@ -4982,6 +5011,59 @@ mod multipart_part_tests {
         )
         .expect("escaped-quote filename parses");
         assert_eq!(part.filename.as_deref(), Some("a\";b.png"));
+    }
+
+    #[test]
+    fn bare_cr_in_filename_or_content_type_is_rejected_at_parse() {
+        // Wave 57 audit: a bare CR inside a quoted filename
+        // or a content-type survived parsing, then the
+        // transport encoder silently stripped the filename /
+        // content-type header — the upstream received a
+        // different part than the client sent. Loud at
+        // ingress instead, like a CR/LF part name.
+        for header in [
+            "Content-Disposition: form-data; name=\"image\"; filename=\"a\rb.png\"",
+            "Content-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\
+             Content-Type: image/png\rx-injected: 1",
+            "Content-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\n\
+             Content-Type: image/\rpng",
+        ] {
+            assert!(
+                parse_multipart_part(header, b"PNG".to_vec()).is_err(),
+                "bare CR must reject: {header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_file_parts_on_edits_are_rejected_at_ingress() {
+        // Wave 57 audit: an undefined `file` part on edits
+        // forwards (and scans, wave 56), but the transport
+        // encoder forwards only the first `file` part, so a
+        // duplicate was silently dropped upstream. Reject
+        // duplicates loud; one `file` part stays forwarded.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let base = vec![
+            part("model", None, "img/m"),
+            part("image", Some("a.png"), "PNG"),
+            part("prompt", None, "edit it"),
+        ];
+        let mut one_file = base.clone();
+        one_file.push(part("file", Some("notes.txt"), "notes"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &one_file),
+            None
+        );
+        let mut two_files = one_file;
+        two_files.push(part("file", Some("more.txt"), "more"));
+        let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &two_files)
+            .expect("duplicate file parts rejected");
+        assert!(message.contains("file"), "{message}");
     }
 }
 

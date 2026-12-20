@@ -15842,6 +15842,89 @@ async fn wave50_multipart_models_and_provider_parts_are_loud_400_e2e() {
 }
 
 #[tokio::test]
+async fn wave57_multipart_vibe_parts_and_silent_alterations_are_loud_400_e2e() {
+    // Wave 57 audit: `_vibe_*` parts forwarded upstream on
+    // every multipart surface (JSON ingress strips/forbids
+    // the router-internal namespace; multipart only rejected
+    // `models`/`provider`). Duplicate `file` parts on edits
+    // were silently dropped at encode, and a bare CR in a
+    // filename was silently stripped there. All loud 400s,
+    // nothing forwarded.
+    let mock = MockUpstream::json(200, "OK", r#"{"text":"hello","data":[]}"#).await;
+    let cfg = side_cfg(
+        vec![
+            capable_provider("stt", &mock.url(), &["audio_transcriptions"]),
+            capable_provider("tr", &mock.url(), &["audio_translations"]),
+            capable_provider("img", &mock.url(), &["images_edits"]),
+        ],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let cases = vec![
+        (
+            "/v1/audio/transcriptions",
+            vec![
+                ("model", None, "stt/m"),
+                ("file", Some("a.wav"), "BYTES"),
+                ("_vibe_retry", None, "3"),
+            ],
+        ),
+        (
+            "/v1/audio/translations",
+            vec![
+                ("model", None, "tr/m"),
+                ("file", Some("a.wav"), "BYTES"),
+                ("_vibe_models", None, "tr/m"),
+            ],
+        ),
+        (
+            "/v1/images/edits",
+            vec![
+                ("model", None, "img/m"),
+                ("image", Some("a.png"), "PNG"),
+                ("prompt", None, "edit it"),
+                ("_vibe_affinity", None, "x"),
+            ],
+        ),
+        // Duplicate undefined `file` parts on edits.
+        (
+            "/v1/images/edits",
+            vec![
+                ("model", None, "img/m"),
+                ("image", Some("a.png"), "PNG"),
+                ("prompt", None, "edit it"),
+                ("file", Some("a.txt"), "one"),
+                ("file", Some("b.txt"), "two"),
+            ],
+        ),
+        // Bare CR in a filename.
+        (
+            "/v1/images/edits",
+            vec![
+                ("model", None, "img/m"),
+                ("image", Some("a\rb.png"), "PNG"),
+                ("prompt", None, "edit it"),
+            ],
+        ),
+    ];
+    for (path, parts) in cases {
+        let (content_type, body) = multipart_form(&parts);
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path} parts {parts:?}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        let message = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(!message.is_empty(), "{path} 400 explains itself: {v}");
+    }
+    assert_eq!(mock.request_count(), 0, "nothing reached upstream");
+}
+
+#[tokio::test]
 async fn round_robin_combo_rotates_over_http_with_strategy_header() {
     // Two healthy providers, one round-robin combo with a
     // sticky batch of 2: serves rotate good,good,bad,bad,
