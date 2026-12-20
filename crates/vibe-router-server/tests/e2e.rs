@@ -19703,3 +19703,206 @@ async fn response_healing_precedence_plain_text_and_truncation_e2e() {
     assert_eq!(status["response_healing"]["healed"], 1, "{status}");
     assert_eq!(status["response_healing"]["unrepairable"], 1, "{status}");
 }
+
+#[tokio::test]
+async fn response_healing_plugins_enforced_on_every_surface_e2e() {
+    // Wave 71 audit: `plugins` is a router-owned field, but
+    // only chat/Responses consumed it. On the Anthropic
+    // surface it rode the unknown-field bag (restricting
+    // routing to Anthropic candidates and forwarding
+    // verbatim) with healing never running; on
+    // count_tokens and JSON side surfaces it forwarded
+    // verbatim; as a multipart part it forwarded too; an
+    // unknown plugin id was nowhere loud. The fallbacks
+    // wave-68 discipline applies: honoured where healing
+    // can run, parsed loud and stripped where it is inert,
+    // never forwarded.
+    let c = client();
+
+    // Anthropic: the body plugin honours exactly like the
+    // header, and never reaches the upstream.
+    let mut mock = MockUpstream::json(200, "OK", HEAL_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "max_tokens": 256,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema",
+                                         "schema": {"type": "object"}}},
+            "tools": [{"name": "f", "description": "f",
+                       "input_schema": {"type": "object"}}],
+            "plugins": [{"id": "response-healing"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-response-healed"], "true");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let blocks = v["content"].as_array().unwrap();
+    let text = blocks.iter().find(|b| b["type"] == "text").unwrap();
+    assert_eq!(text["text"], "{\"a\":1}", "{v}");
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("plugins"), "plugins leaked upstream: {sent}");
+
+    // Anthropic: unknown plugin id is a loud 400 in the
+    // Anthropic envelope, zero upstream contact.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 256,
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [{"id": "web-search"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web-search"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 1, "rejection contacted no upstream");
+
+    // An entry carrying keys beside `id` states config this
+    // router does not run (`enabled: false` must not heal):
+    // loud, never silently ignored.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [{"id": "response-healing", "enabled": false}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("enabled"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 1, "rejection contacted no upstream");
+
+    // count_tokens: a valid plugin is inert (nothing to
+    // heal) but stripped; an unknown id is loud.
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [{"id": "response-healing"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "plugins": [{"id": "web-search"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("web-search"),
+        "{v}"
+    );
+
+    // JSON side surface (embeddings): valid plugin stripped
+    // and inert, unknown id loud, invalid healing header
+    // loud, none of it forwarded.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "emb/m", "input": "hello",
+            "plugins": [{"id": "response-healing"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("plugins"), "plugins leaked upstream: {sent}");
+    for (payload, header) in [
+        (
+            serde_json::json!({"model": "emb/m", "input": "hello",
+                               "plugins": [{"id": "web-search"}]}),
+            None,
+        ),
+        (
+            serde_json::json!({"model": "emb/m", "input": "hello"}),
+            Some("maybe"),
+        ),
+    ] {
+        let mut req = c.post(format!("{base}/v1/embeddings")).json(&payload);
+        if let Some(value) = header {
+            req = req.header("x-vibe-response-healing", value);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 400, "{payload}");
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 1, "rejections contacted no upstream");
+
+    // Multipart: a `plugins` part is a routing field with
+    // no multipart spelling, loud like `models`/`fallbacks`.
+    let mock = MockUpstream::json(200, "OK", r#"{"text":"hello"}"#).await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "stt/m"),
+        ("file", Some("a.wav"), "WAV"),
+        ("plugins", None, "[{\"id\":\"response-healing\"}]"),
+    ]);
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("plugins"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 0, "rejection contacted no upstream");
+}

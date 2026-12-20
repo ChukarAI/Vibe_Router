@@ -2705,6 +2705,10 @@ pub fn openai_chunk_to_responses_events(
     if let Some(finish) = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
+        // Trimmed (wave 71 audit): a whitespace-only
+        // finish is no terminal evidence, and a padded
+        // `"error "` is the error it states.
+        .map(str::trim)
         .filter(|f| !f.is_empty())
     {
         state.finish_reason = Some(finish.to_string());

@@ -2306,6 +2306,29 @@ async fn empty_finish_reason_then_eof_is_truncated() {
     );
 }
 
+/// Wave 71 audit: a whitespace-only `finish_reason` is the
+/// wave-70 empty string with padding: it proves nothing, so
+/// content then EOF after it is truncation at the pump too.
+#[tokio::test]
+async fn whitespace_finish_reason_then_eof_is_truncated() {
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n".into(),
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\" \"}]}\n\n".into(),
+    ])
+    .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Truncated(_))),
+        "whitespace finish_reason must not mask truncation: {seen:?}"
+    );
+}
+
 /// Wave 69 batch B: content chunks then EOF without [DONE] or
 /// a finish_reason is truncation, not Done.
 #[tokio::test]

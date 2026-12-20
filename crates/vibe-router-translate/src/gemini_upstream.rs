@@ -1319,7 +1319,11 @@ impl GeminiToOpenAiStream {
         if let Some(reason) = candidate
             .and_then(|c| c.get("finishReason"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            // A blank finishReason is no terminal evidence
+            // (wave 71 audit): emitting terminal chunks for
+            // it would fabricate the finish the pump verdict
+            // now refuses to count.
+            .filter(|s| !s.trim().is_empty())
         {
             self.finish_reason = Some(reason.to_string());
             self.finished = true;

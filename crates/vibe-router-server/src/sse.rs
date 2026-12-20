@@ -721,6 +721,11 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
             choices.iter().find_map(|c| {
                 c.get("finish_reason")
                     .and_then(|f| f.as_str())
+                    // Trimmed (wave 71 audit): a
+                    // whitespace-only finish proves
+                    // nothing, and a padded `"error "`
+                    // is the error it states.
+                    .map(str::trim)
                     .filter(|f| !f.is_empty())
             })
         })
@@ -1105,6 +1110,52 @@ mod tests {
             frames.iter().any(|s| s.contains("stream_truncated")),
             "{frames:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn whitespace_finish_reason_is_not_terminal_evidence() {
+        // Wave 71 audit: the wave-70 empty-string rule left
+        // its whitespace sibling open: `finish_reason: " "`
+        // counted as terminal evidence and masked
+        // content-then-EOF truncation as a clean success,
+        // and a padded `"error "` read as a clean finish
+        // instead of the error it states.
+        for fin in [
+            r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":" "}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":" error "}]}"#,
+        ] {
+            let (frames, outcome) = run(
+                vec![
+                    StreamEvent::Chunk(chunk("hi")),
+                    StreamEvent::Chunk(fin.into()),
+                    StreamEvent::Done,
+                ],
+                "a/x",
+            )
+            .await;
+            assert!(!outcome.completed, "{fin}");
+            assert!(
+                !frames.iter().any(|s| s.contains("[DONE]")),
+                "{fin}: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|s| s.contains("\"error\"")),
+                "{fin}: {frames:?}"
+            );
+        }
+        // The whitespace-only spelling is truncation; the
+        // padded error is an error finish, not truncation.
+        let fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"  "}]}"#;
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(fin.into()),
+                StreamEvent::Done,
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(outcome.truncated);
     }
 
     #[tokio::test]

@@ -2731,9 +2731,13 @@ impl StreamVerdict {
                             if v.get("error").is_some_and(|e| !e.is_null()) {
                                 self.saw_error = true;
                             } else {
-                                // Terminal evidence: any non-empty
-                                // finish_reason (an empty string
-                                // proves nothing). `error` is a
+                                // Terminal evidence: any
+                                // non-blank finish_reason (an
+                                // empty or whitespace-only
+                                // string proves nothing, wave
+                                // 71 audit; a padded `"error "`
+                                // is the error it states).
+                                // `error` is a
                                 // failure, never a clean end;
                                 // anything else (stop, length,
                                 // tool_calls, content_filter, ...)
@@ -2747,6 +2751,7 @@ impl StreamVerdict {
                                         choices.iter().find_map(|c| {
                                             c.get("finish_reason")
                                                 .and_then(serde_json::Value::as_str)
+                                                .map(str::trim)
                                                 .filter(|f| !f.is_empty())
                                         })
                                     }) {
@@ -2784,7 +2789,7 @@ impl StreamVerdict {
                                 .and_then(|c| c.first())
                                 .and_then(|c| c.get("finishReason"))
                                 .and_then(serde_json::Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
+                                .is_some_and(|s| !s.trim().is_empty())
                             {
                                 self.saw_terminal = true;
                             }
@@ -2857,7 +2862,7 @@ impl StreamVerdict {
                     .and_then(|v| v.get("delta"))
                     .and_then(|d| d.get("stop_reason"))
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|r| !r.is_empty()) =>
+                    .is_some_and(|r| !r.trim().is_empty()) =>
             {
                 self.saw_terminal = true;
             }
@@ -3001,7 +3006,7 @@ fn frame_terminal(format: WireFormat, event: Option<&str>, data: &str) -> FrameT
                 .and_then(|c| c.first())
                 .and_then(|c| c.get("finishReason"))
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
+                .is_some_and(|s| !s.trim().is_empty())
             {
                 FrameTerminal::Finish
             } else {

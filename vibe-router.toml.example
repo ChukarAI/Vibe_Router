@@ -277,9 +277,10 @@ allow_header_override = false
 # Opt-in bounded, syntax-only repair of JSON answers on the
 # way out. Default off. Precedence per request: header
 # `x-vibe-response-healing: on|off` (every surface) > body
-# `plugins: [{"id": "response-healing"}]` (chat/Responses,
-# consumed by the Router and never forwarded; an unknown
-# plugin id is a loud 400) > this section. Non-streaming
+# `plugins: [{"id": "response-healing"}]`
+# (chat/Anthropic/Responses; consumed by the Router on
+# every surface and never forwarded; an unknown plugin
+# id is a loud 400) > this section. Non-streaming
 # only: healing with stream:true is a loud 400. Healing
 # requests bypass the prompt cache get and put (cache
 # header states MISS). Only message content when JSON was

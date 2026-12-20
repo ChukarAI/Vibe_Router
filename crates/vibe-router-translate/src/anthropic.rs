@@ -2273,6 +2273,13 @@ pub fn openai_chunk_to_anthropic_events(
     if let Some(reason) = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
+        // Trimmed (wave 71 audit): a blank finish_reason
+        // is no terminal evidence — closing the message
+        // for it would fabricate the clean end the relay
+        // refuses to count — and a padded `"error "` is
+        // the error it states.
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
     {
         // Wave 60 audit: the translator finish lock on the
         // terminal chunk — the label was mapped to `stop`

@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 71 audit fixes** (batch A). `plugins` is now
+  enforced on every surface: only chat/Responses
+  consumed it, so on Anthropic it rode the unknown-field
+  bag (restricting routing to Anthropic candidates and
+  forwarding verbatim with healing never running), on
+  count_tokens and JSON side endpoints it forwarded
+  verbatim, and as a multipart part it forwarded too.
+  It is honoured on Anthropic exactly like chat/Responses,
+  parsed loud and stripped inert where nothing can heal,
+  a multipart `plugins` part is a loud 400, an unknown
+  plugin id is loud everywhere, and a plugin entry
+  carrying keys beside `id` (e.g. `enabled: false`) is a
+  loud 400 instead of silently healing anyway; the
+  healing header is likewise validated loud on
+  count_tokens and side surfaces. A whitespace-only
+  `finish_reason` / `finishReason` / `stop_reason` no
+  longer counts as terminal evidence (the wave-70
+  empty-string rule's padded sibling masked
+  content-then-EOF truncation as a clean success), and
+  a padded `"error "` finish reads as the error it
+  states. Three regression tests, each proven failing
+  pre-fix.
+
 - **Wave 70 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 70, batches A-B): binary

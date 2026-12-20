@@ -1154,18 +1154,28 @@ struct HealingRequest {
 }
 
 /// Parse and consume the OpenRouter-compatible body
-/// `plugins` field (chat / Responses): the Router owns this
-/// field, so it is stripped here — before the cache key,
-/// before guardrails, and before any upstream send, never
-/// forwarded verbatim. `{"id": "response-healing"}` (the
-/// `response_healing` spelling also accepted) requests
-/// healing; there is no body "off" spelling, so an absent
-/// field, an empty array, or `null` states nothing
-/// (`Ok(None)`) and the config decides. An unknown plugin
-/// id is a loud 400 naming the id — silently ignoring a
-/// plugin the client believes is running would be lossy —
-/// and a malformed field is a 400. Zero upstream contact
-/// either way: this runs at ingress.
+/// `plugins` field: the Router owns this field on every
+/// surface (wave 71 audit: only chat/Responses consumed
+/// it, so on Anthropic it rode the unknown-field bag —
+/// restricting routing and forwarding verbatim with
+/// healing never running — and on count_tokens / side
+/// surfaces it forwarded verbatim), so it is stripped
+/// here — before the cache key, before guardrails, and
+/// before any upstream send, never forwarded verbatim.
+/// `{"id": "response-healing"}` (the `response_healing`
+/// spelling also accepted) requests healing where healing
+/// can run (chat / Anthropic / Responses) and is inert
+/// where it cannot (count_tokens, side endpoints: parsed
+/// loud and stripped, the price-ceiling precedent); there
+/// is no body "off" spelling, so an absent field, an
+/// empty array, or `null` states nothing (`Ok(None)`) and
+/// the config decides. An unknown plugin id is a loud 400
+/// naming the id — silently ignoring a plugin the client
+/// believes is running would be lossy — an entry carrying
+/// keys beside `id` states config this router does not
+/// run and is likewise loud, and a malformed field is a
+/// 400. Zero upstream contact either way: this runs at
+/// ingress.
 fn parse_plugins(body: &mut Value) -> Result<Option<bool>, String> {
     let Some(obj) = body.as_object_mut() else {
         return Ok(None);
@@ -1189,6 +1199,23 @@ fn parse_plugins(body: &mut Value) -> Result<Option<bool>, String> {
                 "`plugins[{index}]` must be an object with a string `id`"
             ));
         };
+        // Keys beside `id` state plugin config this router
+        // does not run (`enabled: false` must not heal):
+        // loud, never silently ignored (wave 71 audit).
+        if let Some(obj) = entry.as_object() {
+            for key in obj.keys() {
+                if key != "id" {
+                    let shown: String = key
+                        .chars()
+                        .take(64)
+                        .map(|c| if c.is_control() { '?' } else { c })
+                        .collect();
+                    return Err(format!(
+                        "`plugins[{index}]` key `{shown}` is not supported: a plugin entry carries only `id`"
+                    ));
+                }
+            }
+        }
         match id {
             "response-healing" | "response_healing" => requested = Some(true),
             other => {
@@ -1210,8 +1237,8 @@ fn parse_plugins(body: &mut Value) -> Result<Option<bool>, String> {
 
 /// Resolve response healing for one request, in precedence
 /// order: the `x-vibe-response-healing: on|off` header
-/// (every surface), then body `plugins` (chat / Responses;
-/// `None` on Anthropic), then the `[response_healing]
+/// (every surface), then body `plugins` (chat / Anthropic
+/// / Responses), then the `[response_healing]
 /// enabled` operator default. An
 /// unrecognized header value is `Err(message)` — the caller
 /// answers its surface's 400 rather than silently serving
@@ -3150,6 +3177,17 @@ pub async fn anthropic_messages(
     // (and `model` materialises as `models[0]` when only
     // the list was sent).
     apply_anthropic_model_ingress(&mut body, &model_list);
+    // Response healing body plugin (wave 71 audit):
+    // consumed and stripped here, before translation —
+    // left in, the translator bagged it as an
+    // Anthropic-only field, restricting routing and
+    // forwarding it verbatim with healing never running.
+    let body_plugins = match parse_plugins(&mut body) {
+        Ok(requested) => requested,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     // `:nitro` / `:floor` model suffix (wave 66 batch B),
     // before translation so the canonical body carries the
     // base model; errors in the Anthropic envelope.
@@ -3194,15 +3232,14 @@ pub async fn anthropic_messages(
             );
         }
     };
-    // Response healing: header > config on this surface
-    // (the body `plugins` spelling is chat / Responses).
+    // Response healing: header > body plugin > config.
     // Content eligibility is read from the Anthropic-shaped
     // original before translation drops it. Non-streaming
     // only, loud 400 in the Anthropic envelope.
     let healing = match resolve_response_healing(
         &state,
         &headers,
-        None,
+        body_plugins,
         anthropic_healing_content_mode(&body),
     ) {
         Ok(healing) => healing,
@@ -3931,6 +3968,21 @@ pub async fn anthropic_count_tokens(
     // verbatim, never count them. `fallbacks` is
     // router-enforced and leaves with `models`.
     apply_anthropic_model_ingress(&mut body, &model_list);
+    // `plugins` likewise (wave 71 audit): a count has no
+    // generated content to heal, so a valid response-
+    // healing plugin is inert here — but its carrier is
+    // parsed loud and stripped, never forwarded verbatim
+    // for an upstream to reinterpret, and an unknown id
+    // is the same 400 every other surface gives (the
+    // price-ceiling precedent above). The healing header
+    // is validated loud for the same reason; its value is
+    // inert on a count.
+    if let Err(message) = parse_plugins(&mut body) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
+    if let Err(message) = resolve_response_healing(&state, &headers, None, None) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     // `:nitro` / `:floor` model suffix (wave 66 batch B):
     // the count head follows the suffix sort exactly as a
     // generating request's head would.
@@ -4963,6 +5015,22 @@ async fn side_route(
     // Held until the response is built, exactly like chat.
     let _permit = permit;
     let started = Instant::now();
+    // `plugins` is router-owned on side surfaces too
+    // (wave 71 audit): these endpoints return no JSON
+    // answer text to heal, so a valid response-healing
+    // plugin is inert — but parsed loud and stripped,
+    // never forwarded verbatim, and an unknown id is a
+    // loud 400 with zero upstream contact. The healing
+    // header is validated loud likewise (its value is
+    // inert here); multipart bodies carry no JSON field
+    // (a `plugins` part is refused at multipart ingress),
+    // so only the header check bites there.
+    if let Err(message) = parse_plugins(&mut body) {
+        return side_bad_request(message);
+    }
+    if let Err(message) = resolve_response_healing(&state, headers, None, None) {
+        return side_bad_request(message);
+    }
     // PII-only guardrails over the outbound text, before
     // routing: a block refuses locally, no upstream contact.
     let guardrails_stats = apply_side_guardrails(
@@ -5444,8 +5512,9 @@ async fn side_multipart(
         Err(message) => return side_bad_request(message),
     };
     // Router-enforced routing fields have no multipart
-    // spelling (wave 50 audit L2; `fallbacks` wave 68): a
-    // part named `models`, `provider`, or `fallbacks` used
+    // spelling (wave 50 audit L2; `fallbacks` wave 68;
+    // `plugins` wave 71): a part named `models`,
+    // `provider`, `fallbacks`, or `plugins` used
     // to forward verbatim, where an upstream
     // could read it as a fallback list / provider preference
     // the router never enforced. The router-internal
@@ -5515,12 +5584,14 @@ async fn side_multipart(
 /// the bracket-index forms).
 fn is_multipart_routing_part(name: &str) -> bool {
     name.starts_with("_vibe_")
-        || ["models", "provider", "fallbacks"].iter().any(|field| {
-            name == *field
-                || name
-                    .strip_prefix(field)
-                    .is_some_and(|rest| rest.starts_with('['))
-        })
+        || ["models", "provider", "fallbacks", "plugins"]
+            .iter()
+            .any(|field| {
+                name == *field
+                    || name
+                        .strip_prefix(field)
+                        .is_some_and(|rest| rest.starts_with('['))
+            })
 }
 
 /// Per-operation multipart shape validation. Extra parts pass
@@ -8631,7 +8702,10 @@ pub(crate) async fn anthropic_stream_task(
                             choices.iter().any(|c| {
                                 c.get("finish_reason")
                                     .and_then(Value::as_str)
-                                    .is_some_and(|f| !f.is_empty() && f != "error")
+                                    .is_some_and(|f| {
+                                        let f = f.trim();
+                                        !f.is_empty() && f != "error"
+                                    })
                             })
                         })
                 {
@@ -8889,7 +8963,10 @@ pub(crate) async fn responses_stream_task(
                             choices.iter().any(|c| {
                                 c.get("finish_reason")
                                     .and_then(Value::as_str)
-                                    .is_some_and(|f| !f.is_empty() && f != "error")
+                                    .is_some_and(|f| {
+                                        let f = f.trim();
+                                        !f.is_empty() && f != "error"
+                                    })
                             })
                         })
                 {
@@ -14830,6 +14907,11 @@ mod panic_guard_tests {
             "fallbacks[]",
             "fallbacks[0]",
             "fallbacks[0][model]",
+            // `plugins` likewise (wave 71 audit).
+            "plugins",
+            "plugins[]",
+            "plugins[0]",
+            "plugins[0][id]",
         ] {
             assert!(is_multipart_routing_part(name), "{name}");
         }

@@ -251,9 +251,13 @@ extract, trailing-comma removal, raw-control escaping in
 strings, missing-closer append gated on a non-truncation
 finish and a finished final token). Resolution precedence
 is header (`x-vibe-response-healing`, every surface) >
-body `plugins` (chat/Responses, consumed and stripped at
-ingress before the cache key and any upstream send;
-unknown ids are a loud local 400) > config (hot-reloadable
+body `plugins` (chat/Anthropic/Responses honoured;
+count_tokens and side surfaces parse it loud and strip
+it inert, a multipart `plugins` part is a loud 400 —
+consumed and stripped at ingress before the cache key
+and any upstream send on every surface, never forwarded
+verbatim; unknown ids and entry keys beside `id` are a
+loud local 400) > config (hot-reloadable
 atomic in `AppState`, cumulative counters beside it).
 Healing is non-streaming only (stream combination is a
 loud 400 naming the stating surface) and bypasses the
