@@ -4693,12 +4693,18 @@ async fn side_multipart(
 
 /// Per-operation multipart shape validation. Extra parts pass
 /// through verbatim — the upstream owns its full schema —
-/// but the parts the router relies on are exact: singleton
-/// fields (`prompt`, `mask`, `n`, `stream`) appear at most
-/// once as plain fields, so no second copy can ride along
-/// for the upstream to pick between; `stream` must state
-/// false (these surfaces do not stream through the router,
-/// the JSON side rule in multipart spelling).
+/// but known singleton fields appear at most once, so no
+/// second copy can ride along for the upstream to pick
+/// between (wave 58 audit: only `prompt`/`mask`/`n`/
+/// `stream`/`model`/`file` were checked; a duplicated
+/// `language`/`response_format`/`temperature`/`size`/…
+/// forwarded both copies and the upstream's parser chose).
+/// Array spellings (`image[]`, `timestamp_granularities[]`,
+/// `include[]`) stay repeatable, unknown provider-extension
+/// parts still pass verbatim however often they repeat, and
+/// `stream` must state false (these surfaces do not stream
+/// through the router, the JSON side rule in multipart
+/// spelling).
 fn validate_multipart_shape(
     operation: UpstreamOperation,
     parts: &[MultipartPart],
@@ -4724,6 +4730,45 @@ fn validate_multipart_shape(
             _ => return Some("`stream` must be a boolean".into()),
         }
     }
+    // Known singleton fields beyond the ones checked
+    // individually below (`model`/`stream` above,
+    // `file`/`prompt`/`mask`/`n` in the operation arms):
+    // a duplicate is a loud 400 naming the field, never
+    // two copies for the upstream parser to choose between
+    // (wave 58 audit).
+    let singletons: &[&str] = match operation {
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => &[
+            "language",
+            "prompt",
+            "response_format",
+            "temperature",
+            "chunking_strategy",
+            // Singular spellings of the array fields; the
+            // `[]` spellings are the repeatable forms.
+            "timestamp_granularities",
+            "include",
+        ],
+        UpstreamOperation::ImagesEdits => &[
+            "size",
+            "quality",
+            "response_format",
+            "user",
+            "background",
+            "input_fidelity",
+            "output_format",
+            "output_compression",
+            "partial_images",
+        ],
+        _ => &[],
+    };
+    for field in singletons {
+        if any(field).len() > 1 {
+            return Some(format!(
+                "at most one `{field}` form field is allowed on {}",
+                operation.name()
+            ));
+        }
+    }
     match operation {
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
             // Exactly one `file` part (wave 37 audit): a
@@ -4740,8 +4785,13 @@ fn validate_multipart_shape(
             None
         }
         UpstreamOperation::ImagesEdits => {
-            // One or more image parts, `image` or `image[]`
-            // spelling, each non-empty; every one forwards.
+            // One image spelling only (wave 58 audit):
+            // exactly one `image` part, or one or more
+            // `image[]` parts. A repeated singular `image`,
+            // or mixing both spellings, forwarded every copy
+            // and the upstream's parser picked — silently
+            // dropping images it did not read. Each part
+            // non-empty; every accepted part forwards.
             let image_parts: Vec<&MultipartPart> = parts
                 .iter()
                 .filter(|part| part.name == "image" || part.name == "image[]")
@@ -4749,6 +4799,13 @@ fn validate_multipart_shape(
             if image_parts.is_empty() || image_parts.iter().any(|part| part.data.is_empty()) {
                 return Some(
                     "at least one non-empty `image` (or `image[]`) form part is required".into(),
+                );
+            }
+            let singular = any("image").len();
+            if singular > 1 || (singular == 1 && !any("image[]").is_empty()) {
+                return Some(
+                    "use a single image spelling on images/edits: one `image` part,                      or one or more `image[]` parts, not repeated `image` or both spellings"
+                        .into(),
                 );
             }
             // Exactly one plain, non-empty, capped `prompt`
@@ -5128,6 +5185,151 @@ mod multipart_part_tests {
         let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &two_files)
             .expect("duplicate file parts rejected");
         assert!(message.contains("file"), "{message}");
+    }
+
+    #[test]
+    fn duplicate_known_singleton_fields_are_rejected() {
+        // Wave 58 audit: known singleton fields beyond
+        // prompt/mask/n/stream/model/file forwarded both
+        // copies for the upstream parser to choose between.
+        // Duplicates reject naming the field; array
+        // spellings and unknown extension parts repeat
+        // freely.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let audio = vec![
+            part("model", None, "stt/m"),
+            part("file", Some("a.wav"), "WAV"),
+        ];
+        for field in [
+            "language",
+            "prompt",
+            "response_format",
+            "temperature",
+            "chunking_strategy",
+            "timestamp_granularities",
+            "include",
+        ] {
+            let mut parts = audio.clone();
+            parts.push(part(field, None, "one"));
+            parts.push(part(field, None, "two"));
+            for operation in [
+                UpstreamOperation::AudioTranscriptions,
+                UpstreamOperation::AudioTranslations,
+            ] {
+                let message = validate_multipart_shape(operation, &parts)
+                    .expect("duplicate singleton rejected");
+                assert!(message.contains(field), "{field}: {message}");
+            }
+            // A single copy is fine.
+            let mut parts = audio.clone();
+            parts.push(part(field, None, "one"));
+            assert_eq!(
+                validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+                None,
+                "{field} once"
+            );
+        }
+        // Array spellings repeat.
+        let mut parts = audio.clone();
+        parts.push(part("timestamp_granularities[]", None, "word"));
+        parts.push(part("timestamp_granularities[]", None, "segment"));
+        parts.push(part("include[]", None, "logprobs"));
+        parts.push(part("include[]", None, "usage"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+            None
+        );
+
+        let edits = vec![
+            part("model", None, "img/m"),
+            part("image", Some("a.png"), "PNG"),
+            part("prompt", None, "edit it"),
+        ];
+        for field in [
+            "size",
+            "quality",
+            "response_format",
+            "user",
+            "background",
+            "input_fidelity",
+            "output_format",
+            "output_compression",
+            "partial_images",
+        ] {
+            let mut parts = edits.clone();
+            parts.push(part(field, None, "one"));
+            parts.push(part(field, None, "two"));
+            let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts)
+                .expect("duplicate singleton rejected");
+            assert!(message.contains(field), "{field}: {message}");
+        }
+        // Unknown extension parts still pass verbatim,
+        // repeated or not (the upstream owns its schema).
+        let mut parts = edits.clone();
+        parts.push(part("x-provider-option", None, "one"));
+        parts.push(part("x-provider-option", None, "two"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts),
+            None
+        );
+    }
+
+    #[test]
+    fn edits_use_a_single_image_spelling() {
+        // Wave 58 audit: repeated singular `image` parts,
+        // or `image` mixed with `image[]`, forwarded every
+        // copy and the upstream parser silently dropped the
+        // spelling it did not read.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let edits = |images: Vec<MultipartPart>| {
+            let mut parts = vec![part("model", None, "img/m")];
+            parts.extend(images);
+            parts.push(part("prompt", None, "edit it"));
+            parts
+        };
+        // One `image`, or several `image[]`: accepted.
+        assert_eq!(
+            validate_multipart_shape(
+                UpstreamOperation::ImagesEdits,
+                &edits(vec![part("image", Some("a.png"), "PNG")])
+            ),
+            None
+        );
+        assert_eq!(
+            validate_multipart_shape(
+                UpstreamOperation::ImagesEdits,
+                &edits(vec![
+                    part("image[]", Some("a.png"), "PNG-A"),
+                    part("image[]", Some("b.png"), "PNG-B"),
+                ])
+            ),
+            None
+        );
+        // Repeated singular, or mixed spellings: rejected.
+        for images in [
+            vec![
+                part("image", Some("a.png"), "PNG-A"),
+                part("image", Some("b.png"), "PNG-B"),
+            ],
+            vec![
+                part("image", Some("a.png"), "PNG-A"),
+                part("image[]", Some("b.png"), "PNG-B"),
+            ],
+        ] {
+            let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(images))
+                .expect("mixed/repeated image spelling rejected");
+            assert!(message.contains("image"), "{message}");
+        }
     }
 }
 

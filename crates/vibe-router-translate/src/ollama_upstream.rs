@@ -649,16 +649,19 @@ pub fn ollama_to_openai_response(ollama: &Value, model: &str) -> Value {
         .unwrap_or_default();
     // Wave 57 batch B: `stop` beside a named tool call is a
     // tool-call finish; a nameless call and a length finish
-    // never promote.
+    // never promote. Promotion is allowlisted to `stop`
+    // alone (wave 58 audit): the catch-all promoted
+    // `load`/`unload`, an absent reason, and any unknown
+    // label beside a named call.
     let has_named_tool_call = tool_calls.iter().any(|call| {
         call.get("function")
             .and_then(|f| f.get("name"))
             .and_then(Value::as_str)
-            .is_some_and(|name| !name.is_empty())
+            .is_some_and(|name| !name.trim().is_empty())
     });
     let finish_reason = match ollama.get("done_reason").and_then(Value::as_str) {
         Some("length") => "length",
-        _ if has_named_tool_call => "tool_calls",
+        Some("stop") if has_named_tool_call => "tool_calls",
         _ => "stop",
     };
     let mut message = json!({"role": "assistant"});
@@ -719,9 +722,11 @@ impl OllamaToOpenAiStream {
     }
 
     fn terminal_chunks(&mut self) -> Vec<String> {
+        // Allowlisted like the non-streaming map (wave 58
+        // audit): only `stop` beside a named call promotes.
         let reason = match self.finish_reason.as_deref() {
             Some("length") => "length",
-            _ if self.saw_tool_call => "tool_calls",
+            Some("stop") if self.saw_tool_call => "tool_calls",
             _ => "stop",
         };
         let mut out = vec![self.chunk(json!({}), Some(reason))];
@@ -810,7 +815,7 @@ impl OllamaToOpenAiStream {
                 }
                 let index = self.next_tool_index;
                 self.next_tool_index += 1;
-                if !name.is_empty() {
+                if !name.trim().is_empty() {
                     self.saw_tool_call = true;
                 }
                 let mut tool_call = tool_call_value(call, index);
@@ -1085,6 +1090,36 @@ mod tests {
             "m",
         );
         assert_eq!(truncated["choices"][0]["finish_reason"], "length");
+        // Wave 58 audit: promotion is allowlisted to `stop`.
+        // `load`/`unload`, an unknown label, and an absent
+        // done_reason beside a named call stay `stop`; a
+        // whitespace-only name is not complete.
+        for done_reason in [Some("load"), Some("unload"), Some("error"), None] {
+            let mut body = json!({
+                "message": {"role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"name": "f",
+                                                         "arguments": {}}}]},
+                "done": true
+            });
+            if let Some(reason) = done_reason {
+                body["done_reason"] = json!(reason);
+            }
+            let out = ollama_to_openai_response(&body, "m");
+            assert_eq!(
+                out["choices"][0]["finish_reason"], "stop",
+                "{done_reason:?}: {out}"
+            );
+        }
+        let blank = ollama_to_openai_response(
+            &json!({
+                "message": {"role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"name": "  ",
+                                                         "arguments": {}}}]},
+                "done": true, "done_reason": "stop"
+            }),
+            "m",
+        );
+        assert_eq!(blank["choices"][0]["finish_reason"], "stop");
 
         let mut s = OllamaToOpenAiStream::new("m");
         let out = s.push(
@@ -1097,6 +1132,27 @@ mod tests {
         );
         assert!(
             out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{out:?}"
+        );
+        // Streaming allowlist (wave 58): `load` beside a
+        // named call does not promote.
+        let mut s = OllamaToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({
+                "message": {"role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"name": "f",
+                                                         "arguments": {}}}]},
+                "done": true, "done_reason": "load"
+            })
+            .to_string(),
+        );
+        assert!(
+            out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
             "{out:?}"
         );
     }

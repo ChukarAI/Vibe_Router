@@ -2453,8 +2453,10 @@ pub struct AlertsConfig {
     /// `env:NAME` / `file:/path` secret reference like every
     /// other config secret. Absent = unsigned deliveries
     /// (allowed, not recommended). An empty reference
-    /// (`env:` with no name) is a config error; a reference
-    /// that fails to resolve at delivery drops the alert
+    /// (`env:` with no name) and an empty/whitespace literal
+    /// are config errors (wave 58 audit: a blank literal
+    /// passed load, then dropped every alert at resolve);
+    /// a reference that fails to resolve drops the alert
     /// rather than sending it unsigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
@@ -2706,6 +2708,12 @@ impl AlertsConfig {
             return Err("alerts.budget_threshold_pct must be between 1 and 99".to_string());
         }
         if let Some(secret) = &self.webhook_secret {
+            if secret.trim().is_empty() {
+                return Err(
+                    "alerts.webhook_secret is empty (omit it for unsigned deliveries, or state a literal / env:NAME / file:/path secret)"
+                        .to_string(),
+                );
+            }
             if matches!(
                 vibe_router_core::parse_secret_reference(secret),
                 Some(vibe_router_core::SecretRef::Empty)
@@ -4710,6 +4718,23 @@ id = "gpt-plain:free"
         );
         let err = RouterConfig::parse_str(&toml).expect_err("empty secret ref rejected");
         assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
+        // Wave 58 audit: an empty/whitespace *literal* secret
+        // passed load and then dropped every alert at
+        // resolve time. It is a config error, like the empty
+        // reference; a stated literal still parses.
+        for bad in ["", "   ", "\t "] {
+            let toml = format!(
+                "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
+                 webhook_secret = \"{bad}\"\n{MINIMAL_PROVIDER}"
+            );
+            let err = RouterConfig::parse_str(&toml).expect_err("blank literal secret rejected");
+            assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
+        }
+        let toml = format!(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
+             webhook_secret = \"literal-secret\"\n{MINIMAL_PROVIDER}"
+        );
+        assert!(RouterConfig::parse_str(&toml).is_ok());
         // Unknown key rejects (deny_unknown_fields).
         let toml = format!("[alerts]\nwebhook_urll = \"https://x.example\"\n{MINIMAL_PROVIDER}");
         assert!(RouterConfig::parse_str(&toml).is_err());

@@ -295,8 +295,10 @@ allow_header_override = false
 # event id (X-Webhook-Id). Signing: HMAC-SHA256 over
 # "{timestamp}.{raw_body}", headers X-Webhook-Id / -Event /
 # -Timestamp / -Signature: sha256=<hex>. webhook_secret takes a
-# literal or env:NAME / file:/path reference; omit = unsigned
-# (not recommended). Target policy: https to a public host by
+# literal or env:NAME / file:/path reference, resolved at
+# startup/reload (rotation lands on reload, never read on the
+# request path); omit = unsigned (not recommended); a blank
+# literal is a config error. Target policy: https to a public host by
 # default; loopback/private targets (and plain http to them)
 # need allow_private_targets = true; cloud-metadata and
 # link-local targets are always rejected; credentials and

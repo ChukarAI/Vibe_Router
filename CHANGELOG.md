@@ -6,6 +6,47 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 58 audit fixes** (batch A). Alert webhooks: the
+  webhook secret resolves once at sink construction and on
+  config reload (a same-config reload re-resolves, so
+  rotation lands there), never synchronously on the
+  provider-event request path, and enqueue checks queue
+  capacity before consulting the cached secret; a stated
+  secret that cannot resolve still drops fail-closed.
+  `config validate` now resolves `alerts.webhook_secret`
+  in both its env and file secret scans, and an
+  empty/whitespace literal `webhook_secret` is a config
+  error instead of dropping every alert at resolve time.
+  Budget alert cooldowns are scoped by day plus cap
+  (plus threshold percent for `budget.threshold_crossed`),
+  so raising the cap or changing the threshold mid-day
+  alerts for the new line. Tool-call finish promotion is
+  allowlisted in Gemini (`STOP` only), Anthropic-upstream
+  (`end_turn`/`stop_sequence`/`pause_turn`/`tool_use`),
+  and Ollama (`stop` only) translation: other terminal
+  labels (Gemini `OTHER`/`LANGUAGE`/unspecified, Ollama
+  `load`/`unload`, unknown Anthropic stop reasons) no
+  longer become callable `tool_calls` beside a named
+  call, and a whitespace-only tool-call id or name is
+  not a complete identity anywhere promotion is decided.
+  Multipart side surfaces reject duplicate known singleton
+  fields (audio `language`/`prompt`/`response_format`/
+  `temperature`/`chunking_strategy` and the singular
+  array spellings; edits `size`/`quality`/
+  `response_format`/`user`/`background`/`input_fidelity`/
+  `output_format`/`output_compression`/`partial_images`)
+  instead of forwarding both copies for the upstream
+  parser to choose between, and image edits take a single
+  image spelling: one `image` part or one or more
+  `image[]` parts, not repeated `image` or both. The side
+  usable-payload gate requires a real payload: image
+  generations/edits need a `data` entry with non-empty
+  `b64_json` or `url`, and audio translations (and
+  transcriptions) need a `text` string or a non-empty
+  `segments` array with a text-bearing segment, so
+  `data: [{}]` and `segments: []` fail over as unusable
+  2xx answers instead of booking empty successes.
+
 - **Wave 57 numbers sync** (batch D). README/ARCHITECTURE
   numbers sync to wave 57; introduction brief/demo numbers
   updated to match. Numbers (wave 57, batches A–D): binary

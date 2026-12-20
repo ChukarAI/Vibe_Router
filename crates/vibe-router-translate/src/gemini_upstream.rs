@@ -848,7 +848,14 @@ fn thinking_config(openai: &Value, effort: &str) -> Result<Value, String> {
 /// (named) function call under `STOP` is a tool-call finish
 /// (wave 57 batch B); safety-family reasons are content
 /// filtering, and truncation / a malformed-call finish always
-/// win over promotion.
+/// win over promotion. Promotion is allowlisted to `STOP`
+/// alone (wave 58 audit): the catch-all promoted every
+/// other terminal label — `OTHER`, `LANGUAGE`,
+/// `FINISH_REASON_UNSPECIFIED`, `IMAGE_OTHER`, `NO_IMAGE`,
+/// an absent reason, any future label — to `tool_calls`
+/// beside a named call, making a failed/blocked turn
+/// callable. Unknown/absent labels map to `stop` as before,
+/// never to `tool_calls`.
 fn map_finish_reason(reason: Option<&str>, saw_tool_call: bool) -> &'static str {
     match reason {
         Some("MAX_TOKENS") => "length",
@@ -862,8 +869,7 @@ fn map_finish_reason(reason: Option<&str>, saw_tool_call: bool) -> &'static str 
             | "IMAGE_PROHIBITED_CONTENT"
             | "IMAGE_RECITATION",
         ) => "content_filter",
-        Some("MALFORMED_FUNCTION_CALL") => "stop",
-        _ if saw_tool_call => "tool_calls",
+        Some("STOP") if saw_tool_call => "tool_calls",
         _ => "stop",
     }
 }
@@ -1031,7 +1037,7 @@ pub fn gemini_to_openai_response(gemini: &Value, model: &str) -> Value {
             call.get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
-                .is_some_and(|name| !name.is_empty())
+                .is_some_and(|name| !name.trim().is_empty())
         }),
     );
 
@@ -1235,7 +1241,7 @@ impl GeminiToOpenAiStream {
                     // delta per call, index incrementing.
                     let index = self.next_tool_index;
                     self.next_tool_index += 1;
-                    if !name.is_empty() {
+                    if !name.trim().is_empty() {
                         self.saw_tool_call = true;
                     }
                     let mut tool_call = tool_call_value(call, part_signature, index);
@@ -1721,9 +1727,26 @@ mod tests {
         assert_eq!(response(call.clone(), "STOP"), "tool_calls");
         assert_eq!(response(call.clone(), "MAX_TOKENS"), "length");
         assert_eq!(response(call.clone(), "SAFETY"), "content_filter");
-        assert_eq!(response(call, "MALFORMED_FUNCTION_CALL"), "stop");
+        assert_eq!(response(call.clone(), "MALFORMED_FUNCTION_CALL"), "stop");
+        // Wave 58 audit: promotion is allowlisted to STOP.
+        // Every other terminal label beside a named call —
+        // known non-stop reasons, an unknown/future label —
+        // stays `stop`, never callable `tool_calls`.
+        for finish in [
+            "OTHER",
+            "LANGUAGE",
+            "FINISH_REASON_UNSPECIFIED",
+            "IMAGE_OTHER",
+            "NO_IMAGE",
+            "SOME_FUTURE_REASON",
+        ] {
+            assert_eq!(response(call.clone(), finish), "stop", "{finish}");
+        }
         let nameless = json!({"functionCall": {"args": {}}});
         assert_eq!(response(nameless, "STOP"), "stop");
+        // Whitespace-only name is not complete (wave 58).
+        let blank = json!({"functionCall": {"name": "  ", "args": {}}});
+        assert_eq!(response(blank, "STOP"), "stop");
 
         // Streaming: nameless call under STOP stays `stop`.
         let mut s = GeminiToOpenAiStream::new("m");
@@ -1736,6 +1759,25 @@ mod tests {
         );
         assert!(
             out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{out:?}"
+        );
+        // Streaming: a named call under a non-STOP label
+        // does not promote either (wave 58 allowlist).
+        let mut s = GeminiToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"candidates": [{
+                "content": {"parts": [{"functionCall": {"name": "f", "args": {}}}]},
+                "finishReason": "OTHER"
+            }]})
+            .to_string(),
+        );
+        assert!(
+            out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{out:?}"
+        );
+        assert!(
+            !out.iter()
+                .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
             "{out:?}"
         );
     }

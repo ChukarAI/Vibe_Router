@@ -24,12 +24,15 @@ use serde_json::Value;
 const MAX_TRACKED_CHOICES: usize = 128;
 const MAX_TRACKED_CALLS_PER_CHOICE: usize = 1024;
 
-/// A non-empty string field of `value`.
+/// A string field of `value` carrying non-whitespace
+/// (wave 58 audit: a whitespace-only id/name is not a
+/// complete identity — it promoted a call no client could
+/// execute or correlate).
 fn nonempty_str<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value
         .get(field)
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// The callable name of one tool-call entry: `function.name`,
@@ -240,7 +243,17 @@ mod tests {
              "finish_reason": "stop"},
             {"index": 6, "message": {"tool_calls": [
                 {"id": "c4", "function": {"name": "f", "arguments": "{bad"}}]},
-             "finish_reason": "error"}
+             "finish_reason": "error"},
+            // Wave 58 audit: whitespace-only id/name is not
+            // a complete identity.
+            {"index": 7, "message": {"tool_calls": [
+                {"id": "  ", "function": {"name": "f"}}]},
+             "finish_reason": "stop"},
+            {"index": 8, "message": {"tool_calls": [
+                {"id": "c5", "function": {"name": " \t"}}]},
+             "finish_reason": "stop"},
+            {"index": 9, "message": {"function_call": {"name": "  "}},
+             "finish_reason": "stop"}
         ]});
         assert!(normalize_tool_finish_reason(&mut body));
         let reasons: Vec<&str> = body["choices"]
@@ -258,7 +271,10 @@ mod tests {
                 "tool_calls",
                 "stop",
                 "tool_calls",
-                "error"
+                "error",
+                "stop",
+                "stop",
+                "stop"
             ]
         );
         // Idempotent: a second pass promotes nothing.
@@ -301,6 +317,15 @@ mod tests {
             "finish_reason": "stop"}]});
         assert!(normalizer.observe_chunk(&mut chunk));
         assert_eq!(chunk["choices"][0]["finish_reason"], "tool_calls");
+
+        // Whitespace-only identity fragments never assemble
+        // into a complete call (wave 58 audit).
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        let mut chunk = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "  ", "function": {"name": " "}}]},
+            "finish_reason": "stop"}]});
+        assert!(!normalizer.observe_chunk(&mut chunk));
+        assert_eq!(chunk["choices"][0]["finish_reason"], "stop");
 
         // A usage-only / error chunk is never rewritten.
         let mut usage = json!({"choices": [], "usage": {"prompt_tokens": 1}});

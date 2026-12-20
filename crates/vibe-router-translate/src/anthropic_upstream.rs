@@ -1171,17 +1171,26 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
     let has_complete_tool_call = tool_calls.iter().any(|call| {
         call.get("id")
             .and_then(Value::as_str)
-            .is_some_and(|id| !id.is_empty())
+            .is_some_and(|id| !id.trim().is_empty())
             && call
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
-                .is_some_and(|name| !name.is_empty())
+                .is_some_and(|name| !name.trim().is_empty())
     });
+    // Promotion is allowlisted (wave 58 audit): only the
+    // natural-stop labels (`end_turn` / `stop_sequence` /
+    // `pause_turn`, plus `tool_use` itself) beside a
+    // complete call become `tool_calls`. The catch-all
+    // promoted any other stated label — an error/future
+    // stop reason included — making a failed turn callable;
+    // truncation and refusal still win above the allowlist.
     let finish_reason = match stop_reason {
         "max_tokens" | "model_context_window_exceeded" => "length",
         "refusal" => "content_filter",
-        _ if has_complete_tool_call => "tool_calls",
+        "end_turn" | "stop_sequence" | "pause_turn" | "tool_use" if has_complete_tool_call => {
+            "tool_calls"
+        }
         _ => "stop",
     };
 
@@ -1306,6 +1315,14 @@ pub struct AnthropicToOpenAiStream {
     finish_reason: String,
     /// A complete (id + name) tool_use block was seen.
     saw_tool_use: bool,
+    /// The stated `stop_reason` is outside the promotable
+    /// allowlist (`end_turn`/`stop_sequence`/`pause_turn`/
+    /// `tool_use`) — wave 58 audit: unknown labels mapped
+    /// to `stop` and then promoted beside a tool_use block.
+    /// False until a `message_delta` states otherwise, so a
+    /// stream ending without one still promotes (the
+    /// implicit natural stop, as before).
+    stop_reason_not_promotable: bool,
     stop_sequence: Option<String>,
     pause_turn: bool,
     context_window_exceeded: bool,
@@ -1371,7 +1388,7 @@ impl AnthropicToOpenAiStream {
     /// stream ending without `message_delta` likewise. Length
     /// and content-filter finishes always win.
     fn effective_finish_reason(&self) -> &str {
-        if self.saw_tool_use && self.finish_reason == "stop" {
+        if self.saw_tool_use && self.finish_reason == "stop" && !self.stop_reason_not_promotable {
             "tool_calls"
         } else {
             &self.finish_reason
@@ -1570,7 +1587,7 @@ impl AnthropicToOpenAiStream {
                         }
                         // Only a complete identity promotes the
                         // terminal label (wave 57 batch B).
-                        if !id.is_empty() && !name.is_empty() {
+                        if !id.trim().is_empty() && !name.trim().is_empty() {
                             self.saw_tool_use = true;
                         }
                         let tool_idx = self.next_tool_index;
@@ -1683,6 +1700,8 @@ impl AnthropicToOpenAiStream {
                             "refusal" => "content_filter".to_string(),
                             _ => "stop".to_string(),
                         };
+                        self.stop_reason_not_promotable =
+                            !matches!(sr, "end_turn" | "stop_sequence" | "pause_turn" | "tool_use");
                         self.pause_turn = sr == "pause_turn";
                         self.context_window_exceeded = sr == "model_context_window_exceeded";
                     }
@@ -2571,6 +2590,11 @@ mod tests {
             ("tool_use", "tool_calls"),
             ("max_tokens", "length"),
             ("refusal", "content_filter"),
+            // Wave 58 audit: promotion is allowlisted; an
+            // error/unknown stop label beside a complete
+            // call stays `stop`, never callable.
+            ("error", "stop"),
+            ("some_future_reason", "stop"),
         ] {
             let anth = json!({
                 "id": "msg_1",
@@ -2588,10 +2612,13 @@ mod tests {
                 assert_eq!(out["choices"][0]["stop_reason"], "pause_turn");
             }
         }
-        // Incomplete identity (empty id or name) never promotes.
+        // Incomplete identity (empty or whitespace-only id
+        // or name, wave 58) never promotes.
         for block in [
             json!({"type": "tool_use", "id": "", "name": "f", "input": {}}),
             json!({"type": "tool_use", "id": "tu_1", "name": "", "input": {}}),
+            json!({"type": "tool_use", "id": "  ", "name": "f", "input": {}}),
+            json!({"type": "tool_use", "id": "tu_1", "name": " \t", "input": {}}),
         ] {
             let anth = json!({"content": [block], "stop_reason": "end_turn"});
             let out = anthropic_to_openai_response(&anth, "m");
@@ -2623,6 +2650,39 @@ mod tests {
                 .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
             "{out:?}"
         );
+
+        // Streaming allowlist (wave 58): an unknown stop
+        // label after a complete tool_use block, and a
+        // whitespace-only identity under end_turn, both
+        // finish `stop`.
+        for (id, name, stop_reason) in [
+            ("tu_1", "f", "some_future_reason"),
+            ("  ", "f", "end_turn"),
+            ("tu_1", "  ", "end_turn"),
+        ] {
+            let mut s = AnthropicToOpenAiStream::new("m");
+            let mut out = Vec::new();
+            for ev in [
+                json!({"type": "content_block_start", "index": 0,
+                       "content_block": {"type": "tool_use", "id": id,
+                                         "name": name, "input": {}}}),
+                json!({"type": "message_delta",
+                       "delta": {"stop_reason": stop_reason},
+                       "usage": {"output_tokens": 4}}),
+                json!({"type": "message_stop"}),
+            ] {
+                out.extend(s.push(&ev.to_string()));
+            }
+            assert!(
+                out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+                "{id:?}/{name:?}/{stop_reason}: {out:?}"
+            );
+            assert!(
+                !out.iter()
+                    .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
+                "{id:?}/{name:?}/{stop_reason}: {out:?}"
+            );
+        }
     }
 
     #[test]

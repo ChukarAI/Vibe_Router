@@ -181,7 +181,21 @@ pub struct AlertSink {
     /// request path) can reach the worker-spawning enqueue
     /// path, which needs an `Arc` for the worker task.
     self_weak: Weak<AlertSink>,
-    config: RwLock<AlertsConfig>,
+    /// Config snapshot paired with its webhook secret,
+    /// resolved once at construction / reload (wave 58
+    /// audit): the provider-event path runs inline on a
+    /// request, so it must never synchronously read a
+    /// `file:` secret (or the environment) to enqueue.
+    /// Rotating the secret file/env value takes effect on
+    /// the next config reload — `set_config` re-resolves
+    /// even when the stated config is unchanged — and the
+    /// pairing is atomic, so an enqueue never signs with a
+    /// previous config's secret under a new config's URL.
+    /// The `Err` arm carries the resolution failure reason
+    /// (names the variable/path, never a value); enqueue
+    /// drops fail-closed on it, exactly as a live
+    /// resolution failure did.
+    config: RwLock<(AlertsConfig, Result<Option<String>, String>)>,
     sender: tokio::sync::mpsc::Sender<Job>,
     receiver: Mutex<Option<tokio::sync::mpsc::Receiver<Job>>>,
     worker_started: Mutex<bool>,
@@ -214,10 +228,11 @@ pub struct AlertSink {
 
 impl AlertSink {
     pub fn new(config: AlertsConfig) -> Arc<Self> {
+        let resolved_secret = resolve_config_secret(&config);
         let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
         Arc::new_cyclic(|self_weak| Self {
             self_weak: self_weak.clone(),
-            config: RwLock::new(config),
+            config: RwLock::new((config, resolved_secret)),
             sender,
             receiver: Mutex::new(Some(receiver)),
             worker_started: Mutex::new(false),
@@ -241,23 +256,34 @@ impl AlertSink {
     /// check, not up to a minute later. An unchanged reload
     /// (same values re-applied) keeps the pacing.
     pub fn set_config(&self, config: AlertsConfig) {
+        // Resolve before the swap (reload is not a request
+        // path), and re-resolve even for an unchanged stated
+        // config: a rotated secret file/env value is picked
+        // up here, never on the provider-event path.
+        let resolved_secret = resolve_config_secret(&config);
         let changed = {
             let current = self.config.read();
+            let (current, current_secret) = &*current;
             current.webhook_url != config.webhook_url
                 || current.webhook_secret != config.webhook_secret
                 || current.allow_private_targets != config.allow_private_targets
                 || current.budget_threshold_pct != config.budget_threshold_pct
                 || current.budget_events != config.budget_events
                 || current.provider_events != config.provider_events
+                // The stated reference is the same but what it
+                // resolves to changed (rotation, or a file
+                // that now reads): the drop cause cleared
+                // exactly as a stated-config change clears it.
+                || *current_secret != resolved_secret
         };
-        *self.config.write() = config;
+        *self.config.write() = (config, resolved_secret);
         if changed {
             self.drop_cooldowns.lock().clear();
         }
     }
 
     pub fn config_snapshot(&self) -> AlertsConfig {
-        self.config.read().clone()
+        self.config.read().0.clone()
     }
 
     pub fn counters(&self) -> AlertCounters {
@@ -380,7 +406,15 @@ impl AlertSink {
     /// the event id when queued, `None` when alerts are off,
     /// the secret cannot resolve (fail closed: never send
     /// unsigned when a secret is configured), or the queue is
-    /// full (drop + count). Never blocks, never awaits.
+    /// full (drop + count). Never blocks, never awaits, and
+    /// never touches the filesystem or environment: the
+    /// secret was resolved at construction/reload (wave 58
+    /// audit), so the provider-event path that calls this
+    /// inline on a request does no synchronous secret-file
+    /// read. Queue capacity is checked before the cached
+    /// secret is even consulted, so a full queue drops
+    /// without secret work of any kind; `try_send` below
+    /// stays the authoritative gate under races.
     fn enqueue(
         &self,
         event: &'static str,
@@ -388,26 +422,28 @@ impl AlertSink {
         message: String,
         data: Value,
     ) -> Option<String> {
-        let cfg = self.config_snapshot();
+        let (cfg, resolved_secret) = self.config.read().clone();
         let url = cfg.webhook_url.as_deref()?.trim().to_string();
         if url.is_empty() {
             return None;
         }
-        let secret = match cfg.webhook_secret.as_deref() {
-            None => None,
-            Some(raw) => match resolve_webhook_secret(raw) {
-                Ok(secret) => Some(secret),
-                Err(reason) => {
-                    // Reason names the env var / file path,
-                    // never a value.
-                    tracing::warn!(
-                        event,
-                        "alert dropped: webhook secret cannot resolve ({reason})"
-                    );
-                    self.dropped_total.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-            },
+        if self.sender.capacity() == 0 {
+            self.dropped_total.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(event, "alert dropped: delivery queue full");
+            return None;
+        }
+        let secret = match resolved_secret {
+            Ok(secret) => secret,
+            Err(reason) => {
+                // Reason names the env var / file path,
+                // never a value.
+                tracing::warn!(
+                    event,
+                    "alert dropped: webhook secret cannot resolve ({reason})"
+                );
+                self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
         };
         let alert = AlertEvent {
             id: self.mint_id(),
@@ -485,7 +521,6 @@ impl AlertSink {
         if !cfg.enabled() || !cfg.budget_events || cap_micros == 0 {
             return;
         }
-        let scope = format!("budget:{day_start}");
         let data = json!({
             "cap_micros": cap_micros,
             "spent_today_micros": spent_micros,
@@ -493,7 +528,16 @@ impl AlertSink {
             "threshold_pct": cfg.budget_threshold_pct,
             "day_start_unix": day_start,
         });
+        // Cooldown scopes carry the cap (and, for the
+        // threshold event, the threshold percent) beside
+        // the day (wave 58 audit): raising the cap mid-day
+        // is a new budget, so crossing/exhausting the new
+        // cap must alert even though the old cap already
+        // did today, and a changed threshold percent is a
+        // new crossing line. The exhausted scope omits the
+        // percent — the cap is the whole fact there.
         if spent_micros >= cap_micros {
+            let scope = format!("budget:{day_start}:cap:{cap_micros}");
             self.enqueue_cooled_event(
                 "budget.exhausted",
                 "critical",
@@ -509,6 +553,10 @@ impl AlertSink {
         let crossed = (spent_micros as u128) * 100
             >= (cap_micros as u128) * (cfg.budget_threshold_pct as u128);
         if crossed {
+            let scope = format!(
+                "budget:{day_start}:cap:{cap_micros}:pct:{}",
+                cfg.budget_threshold_pct
+            );
             self.enqueue_cooled_event(
                 "budget.threshold_crossed",
                 "warning",
@@ -928,6 +976,20 @@ async fn build_pinned_client(
     builder.build().map_err(|_| {
         AttemptOutcome::Permanent("webhook HTTP client could not be built".to_string())
     })
+}
+
+/// Resolve a config's webhook secret once, at sink
+/// construction / reload (wave 58 audit): `None` stated is
+/// `Ok(None)` (unsigned deliveries), a stated secret is
+/// its resolved value or the failure reason enqueue drops
+/// on. This is the only resolution site — enqueue reads
+/// the cached outcome, so no request path reads a secret
+/// file synchronously.
+fn resolve_config_secret(config: &AlertsConfig) -> Result<Option<String>, String> {
+    match config.webhook_secret.as_deref() {
+        None => Ok(None),
+        Some(raw) => resolve_webhook_secret(raw).map(Some),
+    }
 }
 
 /// Resolve `alerts.webhook_secret`: literal, `env:NAME`, or
@@ -1933,6 +1995,129 @@ mod tests {
         assert_eq!(sink.counters().queued_total, 1);
         let raw = receiver.await.expect("receiver task");
         assert!(raw.contains("provider.auth_failed"), "{raw}");
+    }
+
+    /// Wave 58 audit: the provider-event path resolved the
+    /// webhook secret inline, synchronously reading a
+    /// `file:` secret on the request path (and before the
+    /// queue-capacity check, so even a doomed enqueue paid
+    /// the read). The secret now resolves at construction /
+    /// reload and enqueue uses the cached outcome: deleting
+    /// the file after construction cannot drop the alert,
+    /// and rotating it plus a same-config reload re-resolves.
+    #[tokio::test]
+    async fn webhook_secret_resolves_at_construction_and_reload_not_enqueue() {
+        let dir = std::env::temp_dir().join(format!(
+            "vr-alert-secret-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let secret_file = dir.join("webhook.secret");
+        std::fs::write(&secret_file, "first-secret\n").expect("write secret");
+        let (url, receiver) = mock_receiver_n(200, 2).await;
+        let mut cfg = alerts_cfg(url);
+        cfg.webhook_secret = Some(format!("file:{}", secret_file.display()));
+        let sink = AlertSink::new(cfg.clone());
+        // Gone after construction: enqueue must not re-read.
+        std::fs::remove_file(&secret_file).expect("remove secret");
+        sink.provider_event(provider_event(
+            ProviderEventKind::AuthFailed,
+            Some(401),
+            1,
+            Some(Duration::from_secs(1800)),
+        ));
+        assert_eq!(sink.counters().queued_total, 1);
+        assert_eq!(sink.counters().dropped_total, 0);
+        // Rotation lands on reload, even with the stated
+        // config unchanged.
+        std::fs::write(&secret_file, "second-secret\n").expect("rotate secret");
+        sink.set_config(cfg);
+        sink.provider_event(provider_event(
+            ProviderEventKind::Exhausted,
+            Some(401),
+            0,
+            Some(Duration::from_secs(1800)),
+        ));
+        assert_eq!(sink.counters().queued_total, 2);
+        let raws = receiver.await.expect("receiver task");
+        wait_for(|| sink.counters().delivered_total == 2).await;
+        for (raw, secret) in raws.iter().zip(["first-secret", "second-secret"]) {
+            let (head, body) = raw.split_once("\r\n\r\n").expect("head/body split");
+            let head_lc = head.to_ascii_lowercase();
+            let timestamp: i64 = head_lc
+                .lines()
+                .find_map(|l| l.strip_prefix("x-webhook-timestamp:"))
+                .map(|v| v.trim().parse().expect("timestamp"))
+                .expect("timestamp header");
+            let expected = format!(
+                "sha256={}",
+                sign(secret.as_bytes(), timestamp, body.as_bytes())
+            );
+            assert!(
+                head_lc.contains(&format!("x-webhook-signature: {expected}")),
+                "signed with the cached/rotated secret: {head}"
+            );
+            assert!(!raw.contains(secret), "secret never sent: {raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 58 audit: budget cooldowns were scoped by day
+    /// alone, so raising the cap (or changing the threshold
+    /// percent) mid-day never alerted for the new line —
+    /// the old cap's alert had consumed the day. Scopes now
+    /// carry cap, and cap+percent for the threshold event;
+    /// repeats of the same line still suppress.
+    #[tokio::test]
+    async fn budget_cooldown_scope_includes_cap_and_threshold() {
+        let (url, receiver) = mock_receiver_n(200, 5).await;
+        let sink = AlertSink::new(alerts_cfg(url.clone()));
+        // 80% of 1M: fires once, repeat suppresses.
+        sink.check_budget(1_000_000, 800_000, 86_400);
+        sink.check_budget(1_000_000, 810_000, 86_400);
+        // Cap raised to 2M, 80% of the new cap: fires again.
+        sink.check_budget(2_000_000, 1_600_000, 86_400);
+        sink.check_budget(2_000_000, 1_610_000, 86_400);
+        // Threshold lowered to 50% (reload): crossing the
+        // new line on the same cap fires again.
+        let mut cfg = alerts_cfg(url);
+        cfg.budget_threshold_pct = 50;
+        sink.set_config(cfg);
+        sink.check_budget(2_000_000, 1_000_000, 86_400);
+        // Exhausting 2M fires; repeat suppresses; exhausting
+        // a further-raised 3M cap fires again.
+        sink.check_budget(2_000_000, 2_000_000, 86_400);
+        sink.check_budget(2_000_000, 2_100_000, 86_400);
+        sink.check_budget(3_000_000, 3_000_000, 86_400);
+        assert_eq!(sink.counters().queued_total, 5);
+        let raws = receiver.await.expect("receiver task");
+        let events: Vec<String> = raws
+            .iter()
+            .map(|raw| {
+                let (_, body) = raw.split_once("\r\n\r\n").expect("head/body split");
+                let payload: Value = serde_json::from_str(body).expect("json body");
+                format!(
+                    "{}:{}:{}",
+                    payload["event"].as_str().expect("event"),
+                    payload["data"]["cap_micros"].as_u64().expect("cap"),
+                    payload["data"]["threshold_pct"].as_u64().expect("pct")
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                "budget.threshold_crossed:1000000:80",
+                "budget.threshold_crossed:2000000:80",
+                "budget.threshold_crossed:2000000:50",
+                "budget.exhausted:2000000:50",
+                "budget.exhausted:3000000:50",
+            ]
+        );
     }
 
     #[tokio::test]

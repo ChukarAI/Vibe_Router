@@ -1886,9 +1886,12 @@ async fn shutdown_signal() {
 
 /// Every environment-secret reference in the config, as
 /// `(where, var_name)`: `server.api_key_env` / `admin_key_env`
-/// name lists, and `env:NAME` values in provider secrets and
-/// header values. Values are never read into output — only
-/// presence is checked.
+/// name lists, `alerts.webhook_secret` (wave 58 audit: it
+/// was missing from both scans, so `config validate` passed
+/// a webhook secret that could never resolve), and
+/// `env:NAME` values in provider secrets and header values.
+/// Values are never read into output — only presence is
+/// checked.
 fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
     let mut refs = Vec::new();
     for name in &cfg.server.api_key_env {
@@ -1908,6 +1911,9 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
             refs.push((where_, name));
         }
     };
+    if let Some(secret) = &cfg.alerts.webhook_secret {
+        push_ref("alerts.webhook_secret".to_string(), secret);
+    }
     for p in &cfg.providers {
         push_ref(format!("provider `{}` auth.secret", p.id), &p.auth.secret);
         for v in &p.auth.secrets {
@@ -1981,6 +1987,9 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
             refs.push((where_, path));
         }
     };
+    if let Some(secret) = &cfg.alerts.webhook_secret {
+        push_ref("alerts.webhook_secret".to_string(), secret);
+    }
     for p in &cfg.providers {
         push_ref(format!("provider `{}` auth.secret", p.id), &p.auth.secret);
         for v in &p.auth.secrets {
@@ -6272,6 +6281,19 @@ id = "m"
         assert!(err.to_string().contains("not set"), "{err}");
         let empty = |_: &str| Some("  ".to_string());
         assert!(validate_env_secrets(&cfg, empty).is_err());
+        // Wave 58 audit: `alerts.webhook_secret` was missing
+        // from the scan, so `config validate` passed a
+        // webhook secret whose env var was never set.
+        let cfg3 = AppConfig::parse_str(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
+             webhook_secret = \"env:VR_TEST_WEBHOOK\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        assert_eq!(validate_env_secrets(&cfg3, all).unwrap(), 1);
+        let err = validate_env_secrets(&cfg3, |_| None).unwrap_err();
+        assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
+        assert!(err.to_string().contains("VR_TEST_WEBHOOK"), "{err}");
     }
 
     #[test]
@@ -6289,7 +6311,22 @@ id = "m"
         ))
         .unwrap();
         assert_eq!(validate_file_secrets(&cfg).unwrap(), 1);
+        // Wave 58 audit: `alerts.webhook_secret` file:
+        // references are scanned too (same file here, so
+        // two references resolve).
+        let cfg_alerts = AppConfig::parse_str(&format!(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
+             webhook_secret = \"file:{}\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\n",
+            key.display(),
+            key.display()
+        ))
+        .unwrap();
+        assert_eq!(validate_file_secrets(&cfg_alerts).unwrap(), 2);
         std::fs::write(&key, "   \n").unwrap();
+        let err = validate_file_secrets(&cfg_alerts).unwrap_err();
+        assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
         assert!(validate_file_secrets(&cfg).is_err(), "empty file fails");
         std::fs::remove_file(&key).unwrap();
         let err = validate_file_secrets(&cfg).unwrap_err();

@@ -3630,11 +3630,16 @@ pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
 }
 
 /// A 2xx side-endpoint answer carries usable payload for its
-/// operation: embeddings/images (generations and edits) a
-/// non-empty `data` array, rerank/moderations a non-empty
-/// `results` array (rerank also accepts the `data` spelling
-/// some upstreams state), transcriptions/translations a
-/// `text` string (possibly empty for silence) or `segments`.
+/// operation: embeddings a non-empty `data` array, images
+/// (generations and edits) a `data` entry carrying a
+/// non-empty `b64_json` or `url` (wave 58 audit: `data:[{}]`
+/// and blank spellings passed as a fabricated empty
+/// success), rerank/moderations a non-empty `results` array
+/// (rerank also accepts the `data` spelling some upstreams
+/// state), transcriptions/translations a `text` string
+/// (possibly empty for silence) or a non-empty `segments`
+/// array with a text-bearing segment (wave 58 audit:
+/// `segments: []` / `[{}]` passed with no text at all).
 /// Anything else is a broken upstream (502, fail over), never
 /// a fabricated empty success.
 fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> bool {
@@ -3643,18 +3648,35 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
             .and_then(serde_json::Value::as_array)
             .is_some_and(|items| !items.is_empty())
     };
+    let non_blank_str = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    };
     match operation {
         UpstreamOperation::Chat => false,
-        UpstreamOperation::Embeddings
-        | UpstreamOperation::ImagesGenerations
-        | UpstreamOperation::ImagesEdits => non_empty_array("data"),
+        UpstreamOperation::Embeddings => non_empty_array("data"),
+        UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => body
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| non_blank_str(item, "b64_json") || non_blank_str(item, "url"))
+            }),
         UpstreamOperation::Rerank => non_empty_array("results") || non_empty_array("data"),
         UpstreamOperation::Moderations => non_empty_array("results"),
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
             body.get("text").is_some_and(serde_json::Value::is_string)
                 || body
                     .get("segments")
-                    .is_some_and(serde_json::Value::is_array)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|segments| {
+                        segments
+                            .iter()
+                            .any(|segment| non_blank_str(segment, "text"))
+                    })
         }
         // Speech success is bytes; JSON here is unusable.
         UpstreamOperation::AudioSpeech => false,
@@ -4308,6 +4330,73 @@ mod tests {
             let usage = extract_usage_for(op, &body).unwrap();
             assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
         }
+    }
+
+    #[test]
+    fn usable_side_json_requires_real_image_and_translation_payload() {
+        // Wave 58 audit: the side usable gate accepted
+        // `data: [{}]` (no image at all) for generations /
+        // edits and `segments: []` / `[{}]` (no text) for
+        // translations, booking a fabricated empty success
+        // instead of failing over.
+        for operation in [
+            UpstreamOperation::ImagesGenerations,
+            UpstreamOperation::ImagesEdits,
+        ] {
+            for body in [
+                serde_json::json!({"data": []}),
+                serde_json::json!({"data": [{}]}),
+                serde_json::json!({"data": [{"b64_json": ""}]}),
+                serde_json::json!({"data": [{"b64_json": "  "}]}),
+                serde_json::json!({"data": [{"url": ""}]}),
+                serde_json::json!({"data": [{"url": null}, {"revised_prompt": "x"}]}),
+                serde_json::json!({"data": [{"b64_json": 42}]}),
+            ] {
+                assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
+            }
+            for body in [
+                serde_json::json!({"data": [{"b64_json": "QUJD"}]}),
+                serde_json::json!({"data": [{"url": "https://example.test/i.png"}]}),
+                // One real entry among junk still carries an
+                // image the client can use.
+                serde_json::json!({"data": [{}, {"url": "https://example.test/i.png"}]}),
+            ] {
+                assert!(usable_side_json(operation, &body), "{operation:?} {body}");
+            }
+        }
+        for operation in [
+            UpstreamOperation::AudioTranslations,
+            UpstreamOperation::AudioTranscriptions,
+        ] {
+            for body in [
+                serde_json::json!({"segments": []}),
+                serde_json::json!({"segments": [{}]}),
+                serde_json::json!({"segments": [{"text": ""}]}),
+                serde_json::json!({"segments": [{"text": "  "}, {"start": 0.0}]}),
+                serde_json::json!({"language": "en", "duration": 1.0}),
+            ] {
+                assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
+            }
+            for body in [
+                serde_json::json!({"text": "hello"}),
+                // Empty text is silence, stated: still usable.
+                serde_json::json!({"text": ""}),
+                serde_json::json!({"segments": [{"text": "hello"}]}),
+                serde_json::json!({"text": "", "segments": []}),
+            ] {
+                assert!(usable_side_json(operation, &body), "{operation:?} {body}");
+            }
+        }
+        // Embeddings keep the non-empty-data rule (an entry
+        // needs no image spelling).
+        assert!(usable_side_json(
+            UpstreamOperation::Embeddings,
+            &serde_json::json!({"data": [{"embedding": [0.0]}]})
+        ));
+        assert!(!usable_side_json(
+            UpstreamOperation::Embeddings,
+            &serde_json::json!({"data": []})
+        ));
     }
 
     #[test]
