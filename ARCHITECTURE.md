@@ -176,7 +176,12 @@ after commit can then only be an in-stream error frame (OpenAI
 row keeps the real terminal status and error code, and a client disconnect
 during the grace or during committed silence cancels routing and books
 `499`. Absent the setting, behaviour is byte-identical to the uncommitted
-path.
+path. The pump's terminal verdict also tracks terminal evidence
+(`[DONE]`/finish_reason, `message_stop`/`message_delta` stop_reason,
+`finishReason`, `done: true`): content then EOF with none is a
+`StreamEvent::Truncated` failure, and no surface synthesizes a clean
+end for it (error frame instead; usage row 502/`stream_truncated`;
+never cacheable).
 
 When every candidate is blocked (cooldown / rate-limit window), routing
 waits for the earliest reopen only up to `strategy.max_blocked_wait_ms`

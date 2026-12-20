@@ -1386,6 +1386,12 @@ async fn gate_stream(
                     dropped_fields,
                 )));
             }
+            Some(StreamEvent::Truncated(message)) => {
+                // Unreachable in practice (truncation requires
+                // usable content, which releases the gate), but
+                // a gated attempt must never hang on it.
+                return Err(Box::new(gate_json_failure(502, &message, dropped_fields)));
+            }
             Some(StreamEvent::Error(message)) => {
                 let lower = message.to_ascii_lowercase();
                 if lower.contains("timeout") || lower.contains("stalled") {
@@ -2686,19 +2692,19 @@ async fn pump_stream(
 ///     model that truly returns only a finish reason with empty
 ///     content is a failure by the same rule (the terminal-only
 ///     precedent), not a clean empty success;
-///   * some usable chunks then EOF without a terminal marker is
-///     `Done` for OpenAI/Anthropic shapes: several such
-///     providers simply close after the last chunk, and
-///     punishing that would cool healthy providers for a wire
-///     quirk. Stray malformed chunks beside real content are
-///     tolerated the same way — counted for logging, never
-///     fatal on their own;
-///   * Gemini/Ollama are the exception (wave 31 M2): both
-///     protocols define an explicit terminal marker
-///     (`finishReason` / `done: true`) on every complete
-///     stream, so EOF without it is truncation — a failure
-///     verdict, and the client gets an error, never a
-///     fabricated `stop` (or `response.completed`).
+///   * some usable chunks then EOF with zero terminal
+///     evidence is truncation on every format (wave 69
+///     batch B, extending wave 31 M2's Gemini/Ollama rule):
+///     terminal evidence is `[DONE]` or any non-null
+///     `finish_reason` (OpenAI), `message_stop` or a
+///     `message_delta` stop_reason (Anthropic),
+///     `finishReason` (Gemini), `done: true` (Ollama).
+///     Providers that close right after their finish chunk
+///     stay successes; content then a bare EOF is a failure
+///     verdict and the client gets an error frame, never a
+///     fabricated `[DONE]`/`stop`/`response.completed`.
+///     Stray malformed chunks beside real content are
+///     tolerated: counted for logging, never fatal alone.
 #[derive(Default)]
 struct StreamVerdict {
     format: Option<WireFormat>,
@@ -2721,8 +2727,31 @@ impl StreamVerdict {
                         Ok(v) => {
                             if v.get("error").is_some_and(|e| !e.is_null()) {
                                 self.saw_error = true;
-                            } else if openai_body_usable(&v) {
-                                self.usable_chunks += 1;
+                            } else {
+                                // Terminal evidence: any non-null
+                                // finish_reason. `error` is a
+                                // failure, never a clean end;
+                                // anything else (stop, length,
+                                // tool_calls, content_filter, ...)
+                                // proves the provider finished,
+                                // even when it then closes
+                                // without `[DONE]`.
+                                match v
+                                    .get("choices")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|choices| {
+                                        choices.iter().find_map(|c| {
+                                            c.get("finish_reason")
+                                                .and_then(serde_json::Value::as_str)
+                                        })
+                                    }) {
+                                    Some("error") => self.saw_error = true,
+                                    Some(_) => self.saw_terminal = true,
+                                    None => {}
+                                }
+                                if openai_body_usable(&v) {
+                                    self.usable_chunks += 1;
+                                }
                             }
                         }
                         Err(_) => self.malformed_chunks += 1,
@@ -2814,6 +2843,19 @@ impl StreamVerdict {
         };
         match kind {
             Some("message_stop") => self.saw_terminal = true,
+            // `message_delta` with a stop_reason is terminal
+            // evidence even when `message_stop` never arrives
+            // (providers closing right after the delta).
+            Some("message_delta")
+                if payload
+                    .as_ref()
+                    .and_then(|v| v.get("delta"))
+                    .and_then(|d| d.get("stop_reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|r| !r.is_empty()) =>
+            {
+                self.saw_terminal = true;
+            }
             Some("error") => self.saw_error = true,
             Some("content_block_delta") => {
                 // Only a delta carrying actual payload counts:
@@ -2856,13 +2898,15 @@ impl StreamVerdict {
         }
     }
 
-    /// Gemini/Ollama EOF without the native terminal marker:
-    /// truncation (see the struct docs). Meaningful only at
-    /// EOF — mid-stream the marker simply has not arrived yet.
+    /// EOF with usable content and zero terminal evidence:
+    /// truncation, on every format (wave 69 batch B extends
+    /// the wave-31 Gemini/Ollama rule to OpenAI/Anthropic,
+    /// whose content-then-EOF used to mask as clean success).
+    /// Meaningful only at EOF: mid-stream the marker simply
+    /// has not arrived yet. Zero usable content is the
+    /// empty-stream failure, not truncation.
     fn is_truncated(&self) -> bool {
-        matches!(self.format, Some(WireFormat::Gemini | WireFormat::Ollama))
-            && !self.saw_terminal
-            && !self.saw_error
+        self.usable_chunks > 0 && !self.saw_terminal && !self.saw_error
     }
 
     fn is_failure(&self) -> bool {
@@ -2870,8 +2914,8 @@ impl StreamVerdict {
         // marker: a bare `[DONE]` / `message_stop` stream — or one
         // padded with shapeless chunks — delivered no completion,
         // and booking it as success poisons health and the stream
-        // cache. A truncated Gemini/Ollama stream (usable
-        // content, no terminal marker) is failure too.
+        // cache. A truncated stream (usable content, no
+        // terminal evidence) is failure too.
         self.saw_error || self.usable_chunks == 0 || self.is_truncated()
     }
 }
@@ -3089,6 +3133,20 @@ impl UpstreamStream {
             UpstreamStream::Ollama(stream) => stream.finish(),
         }
     }
+
+    /// Terminal chunks for a truncated EOF (content, no
+    /// terminal evidence): Anthropic keeps its reported usage
+    /// but fabricates no finish chunk; Gemini/Ollama keep
+    /// their converter error payload (wave 31); OpenAI has
+    /// nothing to add.
+    fn finish_truncated(&mut self) -> Vec<String> {
+        match self {
+            UpstreamStream::OpenAi => Vec::new(),
+            UpstreamStream::Anthropic(stream) => stream.finish_truncated(),
+            UpstreamStream::Gemini(stream) => stream.finish(),
+            UpstreamStream::Ollama(stream) => stream.finish(),
+        }
+    }
 }
 
 async fn pump_stream_inner(
@@ -3258,22 +3316,21 @@ async fn pump_stream_inner(
             break 'read;
         }
     }
-    // EOF without a terminal marker. Anthropic: the converter
-    // emits its finish/usage chunks so usage is not silently
-    // lost (skipped for an empty/errored stream: there is no
-    // completion to attach them to). Gemini/Ollama: EOF
-    // without `finishReason`/`done: true` is truncation
-    // (wave 31 M2) — forward the converter's error payload,
-    // then a terminal Error so every client surface ends in
-    // failure (Responses: `response.failed`, never
+    // EOF without terminal evidence after usable content is
+    // truncation on every format (wave 69 batch B; Gemini/
+    // Ollama since wave 31 M2): forward the converter's
+    // truncated terminal chunks (Anthropic usage only, no
+    // fabricated finish; Gemini/Ollama error payload), then a
+    // terminal Truncated so every client surface ends in an
+    // error frame (never a synthesized `[DONE]`/stop/
     // `response.completed`), and book the health failure.
-    if verdict.is_truncated() && verdict.usable_chunks > 0 {
+    if verdict.is_truncated() {
         tracing::warn!(
             format = %format,
             usable_chunks = verdict.usable_chunks,
             "upstream stream truncated: EOF without terminal marker"
         );
-        for chunk in converter.finish() {
+        for chunk in converter.finish_truncated() {
             stamp_ttft(&ttft, attempt_started, &chunk);
             match forward(&tx, chunk, deadline).await {
                 Ok(()) => {}
@@ -3285,7 +3342,7 @@ async fn pump_stream_inner(
         }
         send_terminal(
             &tx,
-            StreamEvent::Error(format!(
+            StreamEvent::Truncated(format!(
                 "upstream {format} stream truncated: connection closed without a terminal marker"
             )),
             deadline,

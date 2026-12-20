@@ -7742,6 +7742,141 @@ async fn gate_fails_over_on_anthropic_and_responses_surfaces() {
     assert_eq!(rows[0].record.served_model, "good/m");
 }
 
+/// Content chunk + usage chunk, then EOF: no finish_reason, no
+/// [DONE]. Truncation on every surface.
+fn truncated_chunks() -> Vec<String> {
+    vec![
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n".to_string(),
+    ]
+}
+
+#[tokio::test]
+async fn truncation_openai_surface_error_frame_and_502_row() {
+    let bad = MockUpstream::sse(truncated_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "content committed the stream");
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel"), "{body}");
+    assert!(body.contains("stream_truncated"), "error frame: {body}");
+    assert!(!body.contains("[DONE]"), "no synthesized [DONE]: {body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.status, 502);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("stream_truncated")
+    );
+    assert_eq!(rows[0].record.prompt_tokens, 3, "partial reported usage");
+    assert_eq!(rows[0].record.completion_tokens, 1);
+}
+
+#[tokio::test]
+async fn truncation_anthropic_surface_error_event_and_502_row() {
+    let bad = MockUpstream::sse(truncated_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel"), "{body}");
+    assert!(body.contains("event: error"), "error event: {body}");
+    assert!(
+        !body.contains("end_turn"),
+        "no synthesized end_turn: {body}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.status, 502);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("stream_truncated")
+    );
+}
+
+#[tokio::test]
+async fn truncation_responses_surface_failed_and_502_row() {
+    let bad = MockUpstream::sse(truncated_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "input": "hi",
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel"), "{body}");
+    assert!(
+        body.contains("response.failed") || body.contains("event: error"),
+        "failure event: {body}"
+    );
+    assert!(
+        !body.contains("response.completed"),
+        "no synthesized response.completed: {body}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].record.status, 502);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("stream_truncated")
+    );
+}
+
+#[tokio::test]
+async fn finish_without_done_token_still_succeeds_e2e() {
+    // Provider closes after the finish chunk without [DONE]:
+    // terminal evidence present, clean success, [DONE]
+    // synthesized by the relay.
+    let mock = MockUpstream::sse(vec![
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+    ])
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("Hel"), "{body}");
+    assert!(body.contains("[DONE]"), "{body}");
+    assert!(!body.contains("stream_truncated"), "{body}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 200);
+    assert_eq!(rows[0].record.error_code, None);
+}
+
 /// Default path (no early commit): a client disconnect while
 /// `route()` is still awaited inline cancels the handler, and
 /// the request must still book exactly one 499

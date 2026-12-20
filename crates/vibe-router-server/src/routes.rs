@@ -2695,6 +2695,7 @@ pub async fn chat_completions(
                     recorded_frames: Vec::new(),
                     recording_truncated: false,
                     terminal_marker_seen: false,
+                    truncated: false,
                     usage_recorded: false,
                     recorded_cost_micros: None,
                     finish_reason_normalized: false,
@@ -2740,6 +2741,8 @@ pub async fn chat_completions(
                     );
                     if outcome.client_disconnected && !outcome.completed {
                         rec.error_code = Some("client_disconnected".to_string());
+                    } else if outcome.truncated && !outcome.completed {
+                        rec.error_code = Some("stream_truncated".to_string());
                     }
                     rec.ttft_ms = ttft.get_ms();
                     rec.route_explanation = explanation;
@@ -3409,16 +3412,21 @@ pub async fn anthropic_messages(
                         // Hold the concurrency slot until the
                         // stream task finishes (stream end).
                         let _permit = permit;
-                        let (completed, client_disconnected, final_usage, usage_recorded) =
-                            anthropic_stream_task(
-                                events,
-                                &request_model,
-                                request_stops,
-                                tx,
-                                sse::HEARTBEAT_INTERVAL,
-                                Some(resolver),
-                            )
-                            .await;
+                        let (
+                            completed,
+                            client_disconnected,
+                            final_usage,
+                            usage_recorded,
+                            truncated,
+                        ) = anthropic_stream_task(
+                            events,
+                            &request_model,
+                            request_stops,
+                            tx,
+                            sse::HEARTBEAT_INTERVAL,
+                            Some(resolver),
+                        )
+                        .await;
                         if !usage_recorded {
                             let mut cand_rec = Candidate::direct(&served_model);
                             cand_rec.combo = combo;
@@ -3436,6 +3444,8 @@ pub async fn anthropic_messages(
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
+                            } else if truncated && !completed {
+                                rec.error_code = Some("stream_truncated".to_string());
                             }
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation;
@@ -4215,15 +4225,20 @@ pub async fn responses(
                         // Hold the concurrency slot until the
                         // stream task finishes (stream end).
                         let _permit = permit;
-                        let (completed, client_disconnected, final_usage, usage_recorded) =
-                            responses_stream_task(
-                                events,
-                                ctx,
-                                tx,
-                                sse::HEARTBEAT_INTERVAL,
-                                Some(resolver),
-                            )
-                            .await;
+                        let (
+                            completed,
+                            client_disconnected,
+                            final_usage,
+                            usage_recorded,
+                            truncated,
+                        ) = responses_stream_task(
+                            events,
+                            ctx,
+                            tx,
+                            sse::HEARTBEAT_INTERVAL,
+                            Some(resolver),
+                        )
+                        .await;
                         if !usage_recorded {
                             let mut cand_rec = Candidate::direct(&served_model);
                             cand_rec.combo = combo;
@@ -4241,6 +4256,8 @@ pub async fn responses(
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
+                            } else if truncated && !completed {
+                                rec.error_code = Some("stream_truncated".to_string());
                             }
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation;
@@ -6756,6 +6773,8 @@ fn openai_committed_stream(
                             );
                             if outcome.client_disconnected && !outcome.completed {
                                 rec.error_code = Some("client_disconnected".to_string());
+                            } else if outcome.truncated && !outcome.completed {
+                                rec.error_code = Some("stream_truncated".to_string());
                             }
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
@@ -6961,16 +6980,21 @@ fn anthropic_committed_stream(
                             request_id.clone(),
                             ttft.clone(),
                         );
-                        let (completed, client_disconnected, final_usage, usage_recorded) =
-                            anthropic_stream_task(
-                                events,
-                                &requested_model,
-                                requested_stops.clone(),
-                                tx,
-                                sse::HEARTBEAT_INTERVAL,
-                                Some(resolver),
-                            )
-                            .await;
+                        let (
+                            completed,
+                            client_disconnected,
+                            final_usage,
+                            usage_recorded,
+                            truncated,
+                        ) = anthropic_stream_task(
+                            events,
+                            &requested_model,
+                            requested_stops.clone(),
+                            tx,
+                            sse::HEARTBEAT_INTERVAL,
+                            Some(resolver),
+                        )
+                        .await;
                         if !usage_recorded {
                             let mut cand_rec = Candidate::direct(&served_model);
                             cand_rec.combo = combo;
@@ -6988,6 +7012,8 @@ fn anthropic_committed_stream(
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
+                            } else if truncated && !completed {
+                                rec.error_code = Some("stream_truncated".to_string());
                             }
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
@@ -7192,15 +7218,20 @@ fn responses_committed_stream(
                             request_id.clone(),
                             ttft.clone(),
                         );
-                        let (completed, client_disconnected, final_usage, usage_recorded) =
-                            responses_stream_task(
-                                events,
-                                ctx,
-                                tx,
-                                sse::HEARTBEAT_INTERVAL,
-                                Some(resolver),
-                            )
-                            .await;
+                        let (
+                            completed,
+                            client_disconnected,
+                            final_usage,
+                            usage_recorded,
+                            truncated,
+                        ) = responses_stream_task(
+                            events,
+                            ctx,
+                            tx,
+                            sse::HEARTBEAT_INTERVAL,
+                            Some(resolver),
+                        )
+                        .await;
                         if !usage_recorded {
                             let mut cand_rec = Candidate::direct(&served_model);
                             cand_rec.combo = combo;
@@ -7218,6 +7249,8 @@ fn responses_committed_stream(
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
+                            } else if truncated && !completed {
+                                rec.error_code = Some("stream_truncated".to_string());
                             }
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
@@ -8101,6 +8134,7 @@ async fn flush_held_terminal(
     cost_resolver: &mut Option<sse::CostResolver>,
     usage: vibe_router_core::Usage,
     completed: bool,
+    truncated: bool,
     client_disconnected: &mut bool,
     responses: bool,
 ) -> bool {
@@ -8115,6 +8149,7 @@ async fn flush_held_terminal(
         completed,
         client_disconnected: false,
         terminal_marker_seen: completed,
+        truncated,
     })
     .await;
     let mut injected = false;
@@ -8151,12 +8186,15 @@ async fn flush_held_terminal(
 /// and every send is deadline-bounded
 /// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
 /// so a client that stops reading cannot pin the task/permit.
-/// Returns `(completed, client_disconnected, usage, usage_recorded)`; only
-/// termination via `StreamEvent::Done` without an in-stream error
-/// *and* with at least one usable payload chunk completes — a
-/// shapeless stream gets an `error` event and books 502, never a
-/// clean empty message with a 200 row (defence in depth behind
-/// the transport pump's own verdict).
+/// Returns `(completed, client_disconnected, usage, usage_recorded,
+/// truncated)`; only termination via `StreamEvent::Done` without
+/// an in-stream error, with at least one usable payload chunk
+/// *and* terminal evidence (`[DONE]` or a finish_reason)
+/// completes. A shapeless stream gets an `error` event and books
+/// 502, never a clean empty message with a 200 row; content then
+/// EOF with no terminal evidence is truncation (error event,
+/// 502/`stream_truncated`, no synthesized end_turn) — defence in
+/// depth behind the transport pump's own verdict.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn anthropic_stream_task(
     mut events: tokio::sync::mpsc::Receiver<vibe_router_core::StreamEvent>,
@@ -8165,7 +8203,7 @@ pub(crate) async fn anthropic_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
-) -> (bool, bool, vibe_router_core::Usage, bool) {
+) -> (bool, bool, vibe_router_core::Usage, bool, bool) {
     // Requested stops ride the stream state so a tail-matched
     // stop reports `stop_sequence`, parity with the JSON path.
     let mut stream_state =
@@ -8174,6 +8212,10 @@ pub(crate) async fn anthropic_stream_task(
     let mut completed = false;
     let mut client_disconnected = false;
     let mut saw_usable = false;
+    let mut truncated = false;
+    // Terminal evidence on the converted chunks: `[DONE]` or a
+    // non-null, non-error finish_reason.
+    let mut saw_terminal_evidence = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
@@ -8220,6 +8262,21 @@ pub(crate) async fn anthropic_stream_task(
                 {
                     saw_usable = true;
                 }
+                if chunk_data.trim() == "[DONE]"
+                    || parsed
+                        .as_ref()
+                        .and_then(|v| v.get("choices"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| {
+                            choices.iter().any(|c| {
+                                c.get("finish_reason")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|f| f != "error")
+                            })
+                        })
+                {
+                    saw_terminal_evidence = true;
+                }
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
@@ -8249,9 +8306,19 @@ pub(crate) async fn anthropic_stream_task(
             vibe_router_core::StreamEvent::Done => {
                 // No usable payload ever arrived: an error event,
                 // not the clean empty message `[DONE]` would
-                // synthesize. (An errored stream already emitted
-                // its error event; error_events is then a no-op.)
-                let done_evs = if saw_usable || stream_state.errored {
+                // synthesize. Content with no terminal evidence
+                // is truncation: error event, no end_turn. (An
+                // errored stream already emitted its error event;
+                // error_events is then a no-op.)
+                if saw_usable && !stream_state.errored && !saw_terminal_evidence {
+                    truncated = true;
+                }
+                let done_evs = if truncated {
+                    vibe_router_translate::anthropic_stream_error_events(
+                        &mut stream_state,
+                        "upstream stream truncated: connection closed without a terminal marker",
+                    )
+                } else if saw_usable || stream_state.errored {
                     vibe_router_translate::openai_chunk_to_anthropic_events(
                         "[DONE]",
                         &mut stream_state,
@@ -8277,8 +8344,27 @@ pub(crate) async fn anthropic_stream_task(
                 }
                 // An in-stream error payload already terminated the
                 // message with an error event: Done after it is not
-                // success. Neither is Done over a shapeless stream.
-                completed = saw_usable && !stream_state.errored;
+                // success. Neither is Done over a shapeless or
+                // truncated stream.
+                completed = saw_usable && !stream_state.errored && saw_terminal_evidence;
+                break;
+            }
+            vibe_router_core::StreamEvent::Truncated(err) => {
+                tracing::warn!("anthropic stream truncated: {err}");
+                truncated = true;
+                if send_stream_events(
+                    &tx,
+                    vibe_router_translate::anthropic_stream_error_events(&mut stream_state, &err),
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    false,
+                )
+                .await
+                {
+                    client_disconnected = true;
+                    break 'stream;
+                }
                 break;
             }
             vibe_router_core::StreamEvent::Error(err) => {
@@ -8312,8 +8398,18 @@ pub(crate) async fn anthropic_stream_task(
     // (or 499 when the client is the one who went away).
     if !stream_state.finished {
         // Channel closed with nothing usable: error events, not a
-        // fabricated clean finish over an empty message.
-        let terminal_evs = if saw_usable || stream_state.errored {
+        // fabricated clean finish over an empty message. Content
+        // with no terminal evidence: truncation, error events,
+        // no synthesized end_turn.
+        if saw_usable && !stream_state.errored && !saw_terminal_evidence && !client_disconnected {
+            truncated = true;
+        }
+        let terminal_evs = if truncated {
+            vibe_router_translate::anthropic_stream_error_events(
+                &mut stream_state,
+                "upstream stream truncated: connection closed without a terminal marker",
+            )
+        } else if saw_usable || stream_state.errored {
             vibe_router_translate::anthropic_stream_finish_events(&mut stream_state)
         } else {
             vibe_router_translate::anthropic_stream_error_events(
@@ -8342,11 +8438,18 @@ pub(crate) async fn anthropic_stream_task(
         &mut cost_resolver,
         usage,
         completed,
+        truncated,
         &mut client_disconnected,
         false,
     )
     .await;
-    (completed, client_disconnected, usage, usage_recorded)
+    (
+        completed,
+        client_disconnected,
+        usage,
+        usage_recorded,
+        truncated,
+    )
 }
 
 /// Drive one Responses streaming response: translate upstream
@@ -8365,12 +8468,16 @@ pub(crate) async fn responses_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
-) -> (bool, bool, vibe_router_core::Usage, bool) {
+) -> (bool, bool, vibe_router_core::Usage, bool, bool) {
     let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
     let mut client_disconnected = false;
     let mut saw_usable = false;
+    let mut truncated = false;
+    // Terminal evidence on the converted chunks: `[DONE]` or a
+    // non-null, non-error finish_reason.
+    let mut saw_terminal_evidence = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
@@ -8413,6 +8520,21 @@ pub(crate) async fn responses_stream_task(
                 {
                     saw_usable = true;
                 }
+                if chunk_data.trim() == "[DONE]"
+                    || parsed
+                        .as_ref()
+                        .and_then(|v| v.get("choices"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|choices| {
+                            choices.iter().any(|c| {
+                                c.get("finish_reason")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|f| f != "error")
+                            })
+                        })
+                {
+                    saw_terminal_evidence = true;
+                }
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
@@ -8437,7 +8559,15 @@ pub(crate) async fn responses_stream_task(
                 ticker.reset();
             }
             vibe_router_core::StreamEvent::Done => {
-                let done_evs = if saw_usable || stream_state.errored {
+                if saw_usable && !stream_state.errored && !saw_terminal_evidence {
+                    truncated = true;
+                }
+                let done_evs = if truncated {
+                    vibe_router_translate::responses_stream_error_events(
+                        &mut stream_state,
+                        "upstream stream truncated: connection closed without a terminal marker",
+                    )
+                } else if saw_usable || stream_state.errored {
                     vibe_router_translate::openai_chunk_to_responses_events(
                         "[DONE]",
                         &mut stream_state,
@@ -8461,7 +8591,25 @@ pub(crate) async fn responses_stream_task(
                     client_disconnected = true;
                     break 'stream;
                 }
-                completed = saw_usable && !stream_state.errored;
+                completed = saw_usable && !stream_state.errored && saw_terminal_evidence;
+                break;
+            }
+            vibe_router_core::StreamEvent::Truncated(err) => {
+                tracing::warn!("responses stream truncated: {err}");
+                truncated = true;
+                if send_stream_events(
+                    &tx,
+                    vibe_router_translate::responses_stream_error_events(&mut stream_state, &err),
+                    deadline,
+                    &mut held_terminal,
+                    hold_terminal,
+                    true,
+                )
+                .await
+                {
+                    client_disconnected = true;
+                    break 'stream;
+                }
                 break;
             }
             vibe_router_core::StreamEvent::Error(err) => {
@@ -8488,7 +8636,15 @@ pub(crate) async fn responses_stream_task(
     // terminated it; `completed` is untouched — an unterminated
     // stream still records 502 (or 499 on client disconnect).
     if !stream_state.finished {
-        let terminal_evs = if saw_usable || stream_state.errored {
+        if saw_usable && !stream_state.errored && !saw_terminal_evidence && !client_disconnected {
+            truncated = true;
+        }
+        let terminal_evs = if truncated {
+            vibe_router_translate::responses_stream_error_events(
+                &mut stream_state,
+                "upstream stream truncated: connection closed without a terminal marker",
+            )
+        } else if saw_usable || stream_state.errored {
             vibe_router_translate::responses_stream_finish_events(&mut stream_state)
         } else {
             vibe_router_translate::responses_stream_error_events(
@@ -8517,11 +8673,18 @@ pub(crate) async fn responses_stream_task(
         &mut cost_resolver,
         usage,
         completed,
+        truncated,
         &mut client_disconnected,
         true,
     )
     .await;
-    (completed, client_disconnected, usage, usage_recorded)
+    (
+        completed,
+        client_disconnected,
+        usage,
+        usage_recorded,
+        truncated,
+    )
 }
 
 /// Headers every SSE response carries: event-stream content type,
@@ -8586,6 +8749,8 @@ fn stream_cost_resolver(
             );
             if info.client_disconnected && !info.completed {
                 rec.error_code = Some("client_disconnected".to_string());
+            } else if info.truncated && !info.completed {
+                rec.error_code = Some("stream_truncated".to_string());
             }
             // Measured TTFT (wave 63 batch B): the serving
             // send's first content-bearing chunk, stamped by
@@ -15968,6 +16133,12 @@ mod batch3_tests {
             tokio::time::sleep(std::time::Duration::from_millis(120)).await;
             let _ = etx
                 .send(vibe_router_core::StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#
+                        .into(),
+                ))
+                .await;
+            let _ = etx
+                .send(vibe_router_core::StreamEvent::Chunk(
                     r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#.into(),
                 ))
                 .await;
@@ -15981,7 +16152,7 @@ mod batch3_tests {
             }
             frames
         });
-        let (completed, disconnected, usage, _recorded) = anthropic_stream_task(
+        let (completed, disconnected, usage, _recorded, _truncated) = anthropic_stream_task(
             erx,
             "claude-test",
             Vec::new(),
@@ -16040,7 +16211,7 @@ mod batch3_tests {
         });
         let _first = rx.recv().await.expect("first frame");
         drop(rx);
-        let (completed, disconnected, _usage, _recorded) =
+        let (completed, disconnected, _usage, _recorded, _truncated) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)
                 .await
                 .expect("task must terminate promptly on idle disconnect")
@@ -16446,7 +16617,7 @@ mod second_pass_audit_tests {
             )
             .await
         });
-        let (completed, disconnected, _usage, _recorded) =
+        let (completed, disconnected, _usage, _recorded, _truncated) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)
                 .await
                 .expect("stalled client must terminate the stream task")

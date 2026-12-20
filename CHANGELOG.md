@@ -6,6 +6,28 @@ such change is called out below.
 
 ## Unreleased
 
+- **Truncation honesty** (wave 69 batch B, part 2). A
+  stream that delivers usable content then EOFs with zero
+  terminal evidence is now a truncated failure on every
+  surface and upstream format, not a masked clean success:
+  terminal evidence is `[DONE]` or any non-null
+  `finish_reason` (OpenAI), `message_stop` or a
+  `message_delta` stop_reason (Anthropic), `finishReason`
+  (Gemini) / `done: true` (Ollama, already truncation
+  failures since wave 31). No `[DONE]`, stop/end_turn, or
+  `response.completed` is synthesized (the Anthropic
+  converter no longer fabricates `finish_reason: "stop"`;
+  its reported usage still survives as a usage-only
+  chunk); the client gets the surface error frame
+  (OpenAI error payload with code `stream_truncated`,
+  Anthropic `error` event, Responses `response.failed`),
+  the usage row books 502 with error code
+  `stream_truncated` and the partial reported/estimated
+  usage, health books the pump failure verdict, and the
+  stream is never cacheable. Providers closing right
+  after their finish chunk (finish_reason, no `[DONE]`)
+  remain clean successes.
+
 - **Stream commit gate** (wave 69 batch B, part 1).
   Streaming chat (all three client surfaces, every upstream
   wire format) is now held uncommitted until the first

@@ -531,6 +531,7 @@ async fn stream_forwards_decoded_chunks_then_done() {
             Some(StreamEvent::Chunk(d)) => datas.push(d),
             Some(StreamEvent::Done) => break,
             Some(StreamEvent::Error(e)) => panic!("unexpected stream error: {e}"),
+            Some(StreamEvent::Truncated(e)) => panic!("unexpected truncation: {e}"),
             None => panic!("stream ended without Done"),
         }
     }
@@ -604,6 +605,9 @@ async fn trickling_stream_is_cut_at_total_timeout_with_timeout_verdict() {
             Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
             Ok(Some(StreamEvent::Error(e))) => break e,
             Ok(Some(StreamEvent::Done)) => panic!("cut stream must not report Done"),
+            Ok(Some(StreamEvent::Truncated(e))) => {
+                panic!("cut stream must not report Truncated: {e}")
+            }
             Ok(None) => panic!("channel closed without a terminal Error"),
             Err(_) => panic!("stream was not cut at the total timeout"),
         }
@@ -1726,6 +1730,7 @@ async fn anthropic_event_mentioning_message_stop_does_not_end_the_stream() {
             Some(StreamEvent::Chunk(d)) => datas.push(d),
             Some(StreamEvent::Done) => break,
             Some(StreamEvent::Error(e)) => panic!("unexpected stream error: {e}"),
+            Some(StreamEvent::Truncated(e)) => panic!("unexpected truncation: {e}"),
             None => panic!("stream ended without Done"),
         }
     }
@@ -1766,7 +1771,10 @@ async fn wait_until(mut check: impl FnMut() -> bool, what: &str) {
 async fn drain_stream(events: &mut tokio::sync::mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
     let mut out = Vec::new();
     while let Some(ev) = events.recv().await {
-        let done = matches!(ev, StreamEvent::Done | StreamEvent::Error(_));
+        let done = matches!(
+            ev,
+            StreamEvent::Done | StreamEvent::Error(_) | StreamEvent::Truncated(_)
+        );
         out.push(ev);
         if done {
             break;
@@ -2247,10 +2255,10 @@ async fn gate_429_rotates_key() {
     assert_eq!(mock.request_count(), 2, "both keys were tried");
 }
 
-/// M3 (documented decision): content chunks then EOF without
-/// [DONE] is Done — several providers simply close.
+/// Wave 69 batch B: content chunks then EOF without [DONE] or
+/// a finish_reason is truncation, not Done.
 #[tokio::test]
-async fn truncated_stream_with_chunks_is_done() {
+async fn truncated_stream_with_chunks_is_truncated_failure() {
     use vibe_router_health::HealthState;
     let health = Arc::new(HealthState::new(
         Duration::from_secs(30),
@@ -2269,17 +2277,102 @@ async fn truncated_stream_with_chunks_is_done() {
         panic!("expected Stream, got {resp:?}");
     };
     let seen = drain_stream(&mut events).await;
-    assert!(matches!(seen.last(), Some(StreamEvent::Done)), "{seen:?}");
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Truncated(_))),
+        "content then EOF with no terminal evidence is truncation: {seen:?}"
+    );
     wait_until(
         || {
             health
                 .snapshot()
                 .iter()
-                .any(|m| m.model == "mock/m1" && m.last_error.is_none() && !m.is_cooling())
+                .any(|m| m.model == "mock/m1" && m.last_error.is_some() && m.is_cooling())
         },
-        "success recorded in health",
+        "truncation recorded as health failure",
     )
     .await;
+}
+
+#[tokio::test]
+async fn finish_reason_without_done_token_is_success() {
+    // Providers closing right after the finish chunk (no
+    // [DONE]) stay successes: finish_reason is terminal
+    // evidence.
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n".into(),
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+    ])
+    .await;
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(matches!(seen.last(), Some(StreamEvent::Done)), "{seen:?}");
+}
+
+#[tokio::test]
+async fn anthropic_message_delta_stop_reason_then_eof_is_success() {
+    // message_delta stop_reason is terminal evidence even when
+    // message_stop never arrives.
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".into(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n".into(),
+    ])
+    .await;
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let datas = drain_chunks(resp).await;
+    assert!(
+        datas
+            .iter()
+            .any(|d| d.contains("\"finish_reason\":\"stop\"")),
+        "{datas:?}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_content_then_eof_is_truncated_with_usage_only() {
+    // Content then EOF, no stop evidence: Truncated terminal,
+    // reported usage survives as a usage-only chunk, and no
+    // finish_reason is fabricated.
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n".into(),
+    ])
+    .await;
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    let datas: Vec<&String> = seen
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Chunk(d) => Some(d),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        datas.iter().any(|d| d.contains("\"prompt_tokens\":5")),
+        "partial reported usage survives: {datas:?}"
+    );
+    assert!(
+        !datas
+            .iter()
+            .any(|d| d.contains("\"finish_reason\":\"stop\"")),
+        "no fabricated finish: {datas:?}"
+    );
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Truncated(_))),
+        "{seen:?}"
+    );
 }
 
 /// M3: an Anthropic 200 without message shape is a 502, not a
@@ -2610,6 +2703,7 @@ async fn drain_chunks(resp: UpstreamResponse) -> Vec<String> {
             Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
             Ok(Some(StreamEvent::Done)) => break,
             Ok(Some(StreamEvent::Error(e))) => panic!("unexpected stream error: {e}"),
+            Ok(Some(StreamEvent::Truncated(e))) => panic!("unexpected truncation: {e}"),
             Ok(None) => panic!("stream ended without Done"),
             Err(_) => panic!("stream did not terminate"),
         }
@@ -2677,10 +2771,11 @@ async fn anthropic_bare_start_stop_is_failure_verdict() {
 }
 
 #[tokio::test]
-async fn anthropic_no_delta_tool_call_eof_is_success() {
+async fn anthropic_no_delta_tool_call_eof_is_truncated() {
     // Item 8: a tool_use block with its input in the start and no
-    // deltas, then EOF, was a failure verdict and lost its finish
-    // chunk.
+    // deltas, then EOF. Wave 69 batch B: tool content forwards,
+    // but no message_stop/message_delta stop_reason means
+    // truncation: no fabricated finish_reason.
     let mock = MockUpstream::sse(vec![
         "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
         "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"f\",\"input\":{\"x\":1}}}\n\n".into(),
@@ -2689,7 +2784,17 @@ async fn anthropic_no_delta_tool_call_eof_is_success() {
     let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
         .execute(req("mock", true, Duration::from_secs(5)))
         .await;
-    let datas = drain_chunks(resp).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    let datas: Vec<&String> = seen
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Chunk(d) => Some(d),
+            _ => None,
+        })
+        .collect();
     assert!(
         datas
             .iter()
@@ -2697,10 +2802,14 @@ async fn anthropic_no_delta_tool_call_eof_is_success() {
         "{datas:?}"
     );
     assert!(
-        datas
+        !datas
             .iter()
             .any(|d| d.contains("\"finish_reason\":\"tool_calls\"")),
-        "{datas:?}"
+        "no fabricated finish on truncation: {datas:?}"
+    );
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Truncated(_))),
+        "{seen:?}"
     );
 }
 

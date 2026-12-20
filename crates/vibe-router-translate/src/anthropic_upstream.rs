@@ -1507,6 +1507,28 @@ impl AnthropicToOpenAiStream {
         out
     }
 
+    /// Terminal chunks for a truncated stream (EOF after content,
+    /// no `message_stop`/`message_delta` stop_reason): the usage
+    /// chunk only, when any usage was seen, so partial reported
+    /// usage survives. No finish chunk: fabricating
+    /// `finish_reason: "stop"` would mask the truncation as a
+    /// clean end on every client surface.
+    pub fn finish_truncated(&mut self) -> Vec<String> {
+        if self.finished {
+            return Vec::new();
+        }
+        self.finished = true;
+        if self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read > 0
+            || self.cache_creation > 0
+        {
+            vec![self.usage_chunk()]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Convert one Anthropic SSE `data:` payload into zero or more OpenAI chunk
     /// JSON strings. The terminal `[DONE]` token is emitted by the caller after
     /// `message_stop`. Once the stream has terminated (message_stop or

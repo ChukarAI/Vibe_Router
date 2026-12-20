@@ -65,14 +65,14 @@ pub struct StreamOutcome {
     pub recording_truncated: bool,
     /// True when the upstream itself signalled a proper end: a
     /// `[DONE]` token or a non-null, non-error `finish_reason`.
-    /// Distinct from `completed`: the provider pump tolerates
-    /// content-then-EOF (no `[DONE]`, no finish_reason) as a
-    /// health success, and the relay synthesizes `[DONE]` for
-    /// the client — but that stream may be truncated mid-answer,
-    /// so it must never enter the stream cache. Caching requires
-    /// `completed && terminal_marker_seen`; health booking keeps
-    /// using `completed` alone.
+    /// Caching requires `completed && terminal_marker_seen`.
     pub terminal_marker_seen: bool,
+    /// True when usable content arrived but the stream ended
+    /// with zero terminal evidence (wave 69 batch B): the
+    /// answer is truncated. Books 502/`stream_truncated`,
+    /// never completes, never caches, and the client gets an
+    /// error frame instead of a synthesized `[DONE]`.
+    pub truncated: bool,
     /// True when the terminal cost resolver already recorded the
     /// usage row (the held usage chunk carried the recorded
     /// cost): the caller must not record a second row. False
@@ -116,6 +116,9 @@ pub struct TerminalStreamInfo {
     pub completed: bool,
     pub client_disconnected: bool,
     pub terminal_marker_seen: bool,
+    /// Truncated stream (see `StreamOutcome::truncated`): the
+    /// resolver books `stream_truncated` on the 502 row.
+    pub truncated: bool,
 }
 
 /// Records the terminal usage row and returns its priced cost
@@ -268,12 +271,16 @@ pub async fn relay(
 enum Terminal {
     /// Upstream sent the `[DONE]` token.
     DoneToken,
-    /// Upstream closed cleanly without `[DONE]`
-    /// (`StreamEvent::Done`): `[DONE]` is synthesized.
+    /// Upstream closed without `[DONE]` (`StreamEvent::Done`).
+    /// `[DONE]` is synthesized only with terminal evidence
+    /// (a finish_reason); content-then-EOF with none is
+    /// truncation and gets an error frame instead.
     Eof,
-    /// Upstream failed mid-stream: no `[DONE]`, so well-behaved
-    /// clients notice truncation.
-    Error,
+    /// Upstream failed mid-stream: error frame, no `[DONE]`.
+    Error(String),
+    /// Upstream truncated (content, then EOF with zero
+    /// terminal evidence): error frame, no `[DONE]`.
+    Truncated(String),
     /// The event channel closed with no terminal event: no
     /// `[DONE]` is synthesized (the pump died; inventing a clean
     /// end would hide it).
@@ -306,6 +313,7 @@ pub(crate) async fn relay_with_heartbeat(
             recorded_frames: Vec::new(),
             recording_truncated: false,
             terminal_marker_seen: false,
+            truncated: false,
             usage_recorded: false,
             recorded_cost_micros: None,
             finish_reason_normalized: false,
@@ -321,6 +329,7 @@ pub(crate) async fn relay_with_heartbeat(
         recorded_frames: Vec::new(),
         recording_truncated: false,
         terminal_marker_seen: false,
+        truncated: false,
         usage_recorded: false,
         recorded_cost_micros: None,
         finish_reason_normalized: false,
@@ -506,7 +515,12 @@ pub(crate) async fn relay_with_heartbeat(
             StreamEvent::Error(message) => {
                 // Terminal: bytes already went out; failover is impossible.
                 tracing::warn!(candidate = %candidate, "stream failed mid-flight: {message}");
-                terminal = Some(Terminal::Error);
+                terminal = Some(Terminal::Error(message));
+                break 'relay;
+            }
+            StreamEvent::Truncated(message) => {
+                tracing::warn!(candidate = %candidate, "stream truncated: {message}");
+                terminal = Some(Terminal::Truncated(message));
                 break 'relay;
             }
         }
@@ -524,8 +538,23 @@ pub(crate) async fn relay_with_heartbeat(
     let Some(terminal) = terminal else {
         return outcome;
     };
-    let completed_upstream =
-        matches!(terminal, Terminal::DoneToken | Terminal::Eof) && !saw_error && saw_usable;
+    // Truncation: usable content, no terminal evidence, no
+    // error payload. The pump reports it as Truncated; Eof/
+    // Closed with the same shape is the same verdict defence
+    // in depth (a Done over content with no marker must not
+    // synthesize a clean end).
+    let terminal_evidence = saw_done_token || saw_finish_reason;
+    outcome.truncated = matches!(terminal, Terminal::Truncated(_))
+        || (matches!(terminal, Terminal::Eof | Terminal::Closed)
+            && saw_usable
+            && !terminal_evidence
+            && !saw_error
+            && !saw_error_finish);
+    let completed_upstream = matches!(terminal, Terminal::DoneToken | Terminal::Eof)
+        && !saw_error
+        && !saw_error_finish
+        && saw_usable
+        && terminal_evidence;
     let mut disconnected_during_hold = false;
     if let Some(mut value) = held.take() {
         if out.is_closed() {
@@ -551,6 +580,7 @@ pub(crate) async fn relay_with_heartbeat(
                 completed: completed_upstream,
                 client_disconnected: false,
                 terminal_marker_seen: outcome.terminal_marker_seen,
+                truncated: outcome.truncated,
             };
             let mut record = resolver(info);
             let cost = loop {
@@ -595,10 +625,49 @@ pub(crate) async fn relay_with_heartbeat(
             return outcome;
         }
     }
-    if matches!(terminal, Terminal::DoneToken | Terminal::Eof) {
+    // Failure terminals owe the client an error frame unless
+    // an error payload chunk already reached it (Gemini/Ollama
+    // converter error, in-stream error): a bare close after
+    // content reads as a clean end to too many parsers.
+    let error_frame = if saw_error {
+        None
+    } else if outcome.truncated {
+        let message = match &terminal {
+            Terminal::Truncated(message) => message.clone(),
+            _ => {
+                "upstream stream truncated: connection closed without a terminal marker".to_string()
+            }
+        };
+        Some((message, "stream_truncated"))
+    } else if let Terminal::Error(message) = &terminal {
+        Some((message.clone(), "api_error"))
+    } else if saw_error_finish {
+        Some((
+            "upstream stream ended with an error finish_reason".to_string(),
+            "api_error",
+        ))
+    } else {
+        None
+    };
+    if let Some((message, code)) = error_frame {
+        let frame = encode_frame(
+            &serde_json::json!({
+                "error": {"message": message, "type": "api_error", "code": code}
+            })
+            .to_string(),
+        );
+        outcome.events_sent += 1;
+        if send_frame(&out, frame, deadline).await.is_err() {
+            outcome.client_disconnected = true;
+        }
+        return outcome;
+    }
+    if matches!(terminal, Terminal::DoneToken)
+        || (matches!(terminal, Terminal::Eof) && terminal_evidence && !saw_error)
+    {
         // Terminate: `[DONE]` passed through, or synthesized on
-        // clean EOF so the client's parser sees a well-formed
-        // stream end.
+        // EOF after a finish_reason so the client's parser sees
+        // a well-formed stream end.
         let frame = encode_frame(DONE_TOKEN);
         push_recorded(
             &mut outcome,
@@ -994,14 +1063,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upstream_done_without_marker_is_synthesized() {
+    async fn upstream_done_without_marker_is_truncated() {
+        // Wave 69 batch B: Done over content with no [DONE]/
+        // finish_reason is truncation: error frame, no
+        // synthesized [DONE], not completed.
         let (frames, outcome) = run(
             vec![StreamEvent::Chunk(chunk("hi")), StreamEvent::Done],
             "a/x",
         )
         .await;
-        assert!(outcome.completed);
-        assert!(frames.iter().any(|s| s.contains("[DONE]")));
+        assert!(!outcome.completed);
+        assert!(outcome.truncated);
+        assert!(!frames.iter().any(|s| s.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames.iter().any(|s| s.contains("stream_truncated")),
+            "{frames:?}"
+        );
     }
 
     #[tokio::test]
@@ -1019,11 +1096,17 @@ mod tests {
             !outcome.client_disconnected,
             "upstream failure must not masquerade as a client disconnect"
         );
-        assert_eq!(outcome.events_sent, 1);
+        assert_eq!(outcome.events_sent, 2);
         // No usage reported → estimated from what streamed.
         assert!(outcome.usage.estimated);
         assert_eq!(outcome.usage.completion_tokens, 0); // "par" = 3 chars / 4
-        assert_eq!(frames.len(), 1, "only the pre-failure chunk went out");
+        assert_eq!(
+            frames.len(),
+            2,
+            "pre-failure chunk + error frame: {frames:?}"
+        );
+        assert!(frames[1].contains("\"error\""), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.contains("[DONE]")), "{frames:?}");
     }
 
     #[tokio::test]
@@ -1421,20 +1504,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eof_without_terminal_marker_completes_but_is_not_cacheable() {
-        // M2: content-then-EOF (no [DONE], no finish_reason) is
-        // tolerated as completed for health booking, but the
-        // stream may be truncated mid-answer — it must not be
-        // marked cacheable.
-        let (_frames, outcome) = run(
+    async fn eof_without_terminal_marker_is_truncated_not_cacheable() {
+        // Wave 69 batch B (was M2 tolerance): content-then-EOF
+        // (no [DONE], no finish_reason) is a truncated failure:
+        // not completed, error frame with stream_truncated, no
+        // synthesized [DONE], never cacheable.
+        let (frames, outcome) = run(
             vec![StreamEvent::Chunk(chunk("hi")), StreamEvent::Done],
             "a/x",
         )
         .await;
-        assert!(outcome.completed, "health tolerance unchanged");
+        assert!(!outcome.completed, "truncation is not completion");
+        assert!(outcome.truncated);
         assert!(
             !outcome.terminal_marker_seen,
             "EOF without [DONE]/finish_reason must not enter the cache"
+        );
+        assert!(!frames.iter().any(|f| f.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames.iter().any(|f| f.contains("stream_truncated")),
+            "{frames:?}"
         );
     }
 
@@ -1690,12 +1779,15 @@ mod tests {
 
     #[tokio::test]
     async fn held_usage_chunk_injects_on_clean_eof_without_done_token() {
-        // Upstream EOF (no [DONE] token): the held chunk still
-        // carries the recorded cost, then [DONE] is synthesized.
+        // Upstream EOF after a finish_reason (no [DONE] token):
+        // clean end, the held chunk still carries the recorded
+        // cost, then [DONE] is synthesized.
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
         let (frames, outcome) = run_with_options(
             vec![
                 StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(fin.into()),
                 StreamEvent::Chunk(usage_chunk(4, 2)),
                 StreamEvent::Done,
             ],
@@ -1703,8 +1795,12 @@ mod tests {
         )
         .await;
         assert!(outcome.completed);
+        assert!(!outcome.truncated);
         assert!(outcome.usage_recorded);
-        assert!(frames[1].contains("\"cost_micros\":7"), "{frames:?}");
+        assert!(
+            frames.iter().any(|f| f.contains("\"cost_micros\":7")),
+            "{frames:?}"
+        );
         assert_eq!(frames.last().unwrap(), "data: [DONE]");
     }
 

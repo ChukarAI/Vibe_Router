@@ -543,6 +543,13 @@ pub enum StreamEvent {
     /// client has already received bytes — so this is terminal for the
     /// request and must be surfaced.
     Error(String),
+    /// The upstream closed after usable content with no terminal
+    /// evidence (`[DONE]`/finish_reason, `message_stop`/
+    /// `message_delta` stop_reason, or the native Gemini/Ollama
+    /// marker): the answer is truncated, not complete. Terminal
+    /// like [`StreamEvent::Error`], but distinguished so surfaces
+    /// book `stream_truncated` and never synthesize a clean end.
+    Truncated(String),
 }
 
 /// How an upstream call failed at the transport level (no HTTP status).
