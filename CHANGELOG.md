@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 69 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 69, batches A-B): binary
+  13,703,032 bytes (13.70 MB / 13.07 MiB), 2013 tests
+  (2012 pass / 1 sandbox UDP fail), 69 waves, sampler
+  2640 live samples assignment 200, RSS mean
+  14.03 MiB, median 13.63 MiB, demo 12 beats exit 0
+  in 1.9 s, live catalog 49 entries (17 stated tier,
+  37 latency), recorded live totals 10 succeeded of
+  174 requests (daily series sums agree: 174/10/164),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet).
+
 - **Truncation honesty** (wave 69 batch B, part 2). A
   stream that delivers usable content then EOFs with zero
   terminal evidence is now a truncated failure on every
