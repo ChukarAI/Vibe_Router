@@ -6,6 +6,26 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 73 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 73, batches A-B): binary
+  13,861,048 bytes (13.86 MB / 13.22 MiB), 2102 tests
+  (2101 pass / 1 sandbox UDP fail), 73 waves, sampler
+  2782 live samples assignment 200, RSS mean
+  14.13 MiB, median 13.69 MiB, demo 12 beats exit 0
+  in 1.8 s, live catalog 49 entries (17 stated tier,
+  41 latency, all 49 free), recorded live totals 10
+  succeeded of 176 requests (daily series sums agree:
+  176/10/166; cost_micros 0 with 90 unpriced rows),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet), `/api/status`
+  `deadline` allow_client true with client_set 0 /
+  clamped 0 / exhausted 0 and `trace_context` enabled
+  with valid 0 / invalid 0 (counters reset on the
+  wave-73 redeploy), `per_api_key` null (no per-key
+  cap configured live, so no rate-limit headers are
+  emitted there).
+
 - **Gateway-own rate-limit headers** (wave 73 batch B).
   With `limits.per_api_key.requests_per_minute`
   configured, authenticated inference responses carry
