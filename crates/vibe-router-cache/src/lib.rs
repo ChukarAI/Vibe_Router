@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vibe_router_core::{openai_choice_usable, FinishLockedChoice, Usage};
+use vibe_router_core::{body_has_top_level_error, openai_choice_usable, FinishLockedChoice, Usage};
 
 /// Request fields that do NOT shape the response and are excluded
 /// from the cache key. Everything else in the body is hashed: the
@@ -966,6 +966,13 @@ impl<T: Clone> LRUInner<T> {
 /// stays cacheable. Bodies without a `choices` array (other
 /// shapes this cache may be handed) are not judged here.
 fn body_is_cacheable(body: &serde_json::Value) -> bool {
+    // A top-level error beside a usable payload is never
+    // pinned for the TTL (wave 75 batch A); one
+    // error-finished choice beside a good one stays
+    // cacheable below.
+    if body_has_top_level_error(body) {
+        return false;
+    }
     let Some(choices) = body.get("choices").and_then(|c| c.as_array()) else {
         return true;
     };
@@ -2253,6 +2260,33 @@ mod tests {
             cache.get("stale").is_none(),
             "stale entry survived weak put"
         );
+    }
+
+    #[test]
+    fn top_level_error_bodies_are_not_cached() {
+        // Wave 75 batch A: error-plus-usable is never pinned
+        // for the TTL, while the tested mixed-choice design
+        // (one error-finished choice beside a good one, no
+        // top-level error) stays cacheable.
+        let cache = PromptCache::new(1024 * 1024, Duration::from_secs(60));
+        let body = serde_json::json!({
+            "error": {"message": "overloaded", "type": "overloaded_error"},
+            "choices": [{"message": {"content": "partial"}, "finish_reason": "stop"}],
+        });
+        assert!(!cache.put("err".into(), body, None));
+        assert!(cache.get("err").is_none());
+        let typed = serde_json::json!({
+            "type": "error",
+            "choices": [{"message": {"content": "partial"}, "finish_reason": "stop"}],
+        });
+        assert!(!cache.put("typed".into(), typed, None));
+        assert!(cache.get("typed").is_none());
+        let mixed = serde_json::json!({"choices": [
+            {"message": {"content": ""}, "finish_reason": "error"},
+            {"message": {"content": "real"}, "finish_reason": "stop"}
+        ]});
+        assert!(cache.put("mixed".into(), mixed, None));
+        assert!(cache.get("mixed").is_some());
     }
 
     #[test]

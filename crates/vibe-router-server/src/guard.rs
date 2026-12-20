@@ -61,6 +61,17 @@ pub fn bearer_token(auth: &str) -> Option<&str> {
     Some(parts.next()?.trim())
 }
 
+/// Whether a Content-Type value's essence is exactly
+/// `application/json`, parameters (`; charset=utf-8`)
+/// allowed. Wave 75 batch A: this was a prefix match, so
+/// `application/jsonx` passed the CSRF guard as JSON.
+fn is_json_content_type(value: &str) -> bool {
+    value
+        .split(';')
+        .next()
+        .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// Authentication + CSRF middleware for `/api/*`.
 pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if let Some(err) = admin_auth_failure(&state, req.method(), req.headers()) {
@@ -125,8 +136,7 @@ pub(crate) fn admin_auth_failure(
         let json_ct = headers
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|c| c.to_ascii_lowercase().starts_with("application/json"))
-            .unwrap_or(false);
+            .is_some_and(is_json_content_type);
         let admin_header = headers
             .get("x-vibe-admin")
             .and_then(|v| v.to_str().ok())

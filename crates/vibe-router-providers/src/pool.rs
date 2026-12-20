@@ -110,6 +110,32 @@ pub struct ProviderKeyPool {
 /// Default auth-fault key cooldown: 30 minutes.
 pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 
+/// Whether a secret reference would resolve right now,
+/// mirroring the transport's `resolve_secret` verdict
+/// (present and non-empty after trim; a secret file
+/// readable, non-empty, within the same 64 KiB cap)
+/// without returning or logging the value. The file read
+/// is bounded one byte past the cap, never whole-file.
+fn secret_resolvable(secret: &SecretRef) -> bool {
+    match secret {
+        SecretRef::Env(name) => std::env::var(name).is_ok_and(|v| !v.trim().is_empty()),
+        SecretRef::File(path) => {
+            use std::io::Read;
+            let read = std::fs::File::open(path).and_then(|file| {
+                let mut buf = Vec::new();
+                file.take(64 * 1024 + 1).read_to_end(&mut buf)?;
+                String::from_utf8(buf)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))
+            });
+            read.is_ok_and(|contents| {
+                contents.len() as u64 <= 64 * 1024 && !contents.trim().is_empty()
+            })
+        }
+        SecretRef::Literal(value) => !value.trim().is_empty(),
+        SecretRef::Empty => false,
+    }
+}
+
 impl Default for ProviderKeyPool {
     fn default() -> Self {
         Self::empty()
@@ -206,13 +232,21 @@ impl ProviderKeyPool {
         self.slots.lock().len()
     }
 
-    /// Number of keys not currently in rate-limit cooldown.
+    /// Number of keys that could actually serve: not in
+    /// cooldown/pacing, and with a secret that resolves
+    /// (wave 75 batch A: an unset `env:` secret counted
+    /// healthy on the dashboard while every attempt failed
+    /// NoCredential). Selection is unchanged — an
+    /// unresolvable key is still attempted and rotated past
+    /// exactly as before; only the reported health is
+    /// truthful, and it recovers by itself if the secret
+    /// becomes resolvable (a file appearing, say).
     pub fn healthy_keys(&self) -> usize {
         let now = Instant::now();
         self.slots
             .lock()
             .iter()
-            .filter(|s| !s.is_blocked(now))
+            .filter(|s| !s.is_blocked(now) && secret_resolvable(&s.secret_ref))
             .count()
     }
 
@@ -489,6 +523,25 @@ mod tests {
             vec![4, 4, 4],
             "each key picked uniformly in round-robin"
         );
+    }
+
+    #[test]
+    fn healthy_keys_excludes_unresolvable_secrets() {
+        // Wave 75 batch A: a key whose env secret is unset
+        // counted healthy on the dashboard while every
+        // attempt failed NoCredential. It is not healthy;
+        // a resolvable key beside it still counts.
+        std::env::remove_var("VIBE_ROUTER_TEST_UNSET_HEALTHY_KEY");
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::Env("VIBE_ROUTER_TEST_UNSET_HEALTHY_KEY".into()),
+                SecretRef::Literal("sk-ok".into()),
+                SecretRef::Empty,
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        assert_eq!(pool.total_keys(), 3);
+        assert_eq!(pool.healthy_keys(), 1);
     }
 
     #[test]

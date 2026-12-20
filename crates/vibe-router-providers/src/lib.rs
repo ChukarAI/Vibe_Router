@@ -3617,7 +3617,11 @@ mod tests {
         // retirements and 429 backoff forgotten, dead keys
         // retried. Same declared keys => same pool Arc.
         let mut p = provider("a", vec!["x"], false);
-        p.api_keys = vec!["env:A_KEY_2".into()];
+        // Literal keys: an unset `env:` reference is not
+        // healthy since wave 75 batch A, and this test is
+        // about pool identity across reload.
+        p.auth.secret = "sk-a-key-1".into();
+        p.api_keys = vec!["sk-a-key-2".into()];
         let c = cfg(vec![p.clone()], vec![]);
         let r = Registry::from_config(&c);
         let pool_before = r.provider("a").unwrap().key_pool.clone();
@@ -3684,7 +3688,8 @@ mod tests {
 
         // Changed key set => fresh pool, no stale slot state.
         let mut p2 = provider("a", vec!["x"], false);
-        p2.api_keys = vec!["env:A_KEY_3".into()];
+        p2.auth.secret = "sk-a-key-1".into();
+        p2.api_keys = vec!["sk-a-key-3".into()];
         let c2 = cfg(vec![p2], vec![]);
         r.reload(&c2);
         let pool_fresh = r.provider("a").unwrap().key_pool.clone();

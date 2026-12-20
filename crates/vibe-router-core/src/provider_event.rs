@@ -19,7 +19,7 @@
 //! only that one did. One kind is not a mark: a configured
 //! secret that cannot be resolved at attempt time
 //! (`provider.secret_unresolvable`, wave 59) records no pool
-//! mark — the key stays nominally healthy — but is the same
+//! mark — but is the same
 //! class of operator fact as an auth retirement, so it rides
 //! the same channel with no upstream status.
 
@@ -43,9 +43,9 @@ pub enum ProviderEventKind {
     /// rotating to the next key (wave 59), or a pool-less
     /// configured header secret with nowhere to rotate
     /// (wave 60, counts 0/0). No mark is recorded and
-    /// `upstream_status` is `None`; pool counts are the
-    /// snapshot as-is, so the unresolvable key still counts
-    /// healthy. Emitted per unresolvable attempt; pacing
+    /// `upstream_status` is `None`; healthy counts exclude
+    /// unresolvable keys (wave 75 batch A). Emitted per
+    /// unresolvable attempt; pacing
     /// repeats is the sink's job. The payload never names
     /// the env var or file path.
     SecretUnresolvable,

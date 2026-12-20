@@ -7365,6 +7365,197 @@ async fn early_commit_json_success_for_stream_request() {
     assert!(rows[0].record.streamed);
 }
 
+/// Wave 75 batch A: without early commit, a `stream: true`
+/// request answered with plain JSON used to return that JSON
+/// (not SSE) on all three surfaces, booked `streamed: false`.
+/// The completion must replay as SSE frames and book streamed.
+#[tokio::test]
+async fn stream_json_answer_replays_as_sse_without_early_commit() {
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &good.url())).await;
+
+    // Chat: one data frame + [DONE], SSE content type.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(ct.contains("text/event-stream"), "chat content-type: {ct}");
+    let body = resp.text().await.unwrap();
+    assert!(body.starts_with("data: {"), "chat SSE frame: {body}");
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.trim_end().ends_with("data: [DONE]"), "{body}");
+
+    // Anthropic: the synthesized event sequence.
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16, "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        ct.contains("text/event-stream"),
+        "anthropic content-type: {ct}"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("event: message_start"), "{body}");
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.contains("event: message_stop"), "{body}");
+
+    // Responses: the synthesized event sequence.
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true, "input": "hi"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        ct.contains("text/event-stream"),
+        "responses content-type: {ct}"
+    );
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("response.created"), "{body}");
+    assert!(body.contains("hello"), "{body}");
+    assert!(body.contains("response.completed"), "{body}");
+
+    // Non-streaming is unchanged plain JSON.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["choices"][0]["message"]["content"], "hello");
+
+    let rows = wait_rows(&state, 4).await;
+    let streamed = rows.iter().filter(|r| r.record.streamed).count();
+    assert_eq!(streamed, 3, "three stream rows booked streamed: {rows:?}");
+}
+
+/// Wave 75 batch A: the CSRF content-type check was a prefix
+/// match, so `application/jsonx` passed as JSON. The essence
+/// must be exactly `application/json` (parameters allowed).
+#[tokio::test]
+async fn csrf_content_type_prefix_is_not_json() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-admin".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    for (ct, expected) in [
+        ("application/jsonx", 415),
+        ("application/json", 200),
+        ("application/json; charset=utf-8", 200),
+        ("Application/JSON ; charset=utf-8", 200),
+    ] {
+        let resp = c
+            .post(format!("{base}/api/cache/purge"))
+            .bearer_auth("sk-admin")
+            .header("content-type", ct)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected, "content-type {ct}");
+    }
+}
+
+/// Wave 75 batch A: count_tokens shares the Anthropic nested
+/// shape validation (a bogus role / bad text block is a loud
+/// Anthropic-envelope 400, never counted as an empty turn).
+#[tokio::test]
+async fn count_tokens_malformed_nested_shapes_are_loud() {
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &good.url())).await;
+    for body in [
+        serde_json::json!({"model": "good/m", "messages": [42]}),
+        serde_json::json!({"model": "good/m",
+            "messages": [{"role": "bogus", "content": "hi"}]}),
+        serde_json::json!({"model": "good/m",
+            "system": [{"type": "text", "text": 42}],
+            "messages": [{"role": "user", "content": "hi"}]}),
+    ] {
+        let resp = client()
+            .post(format!("{base}/v1/messages/count_tokens"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["type"], "error", "{v}");
+    }
+}
+
+/// Wave 75 batch A: a 2xx JSON body carrying a top-level
+/// `error` beside a usable payload was booked success (and
+/// cached) with no failover. It must fail over like the
+/// error it states.
+#[tokio::test]
+async fn error_plus_usable_payload_fails_over() {
+    let bad = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"error":{"message":"overloaded","type":"overloaded_error"},"choices":[{"message":{"role":"assistant","content":"partial"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+    )
+    .await;
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["choices"][0]["message"]["content"], "hello",
+        "served by the fallback, not the error body: {v}"
+    );
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.failovers, 1);
+    assert_eq!(rows[0].record.served_model, "good/m");
+}
+
 #[tokio::test]
 async fn early_commit_anthropic_slow_error_and_success() {
     // Slow terminal error: 200 + error event + message_stop, real status row.

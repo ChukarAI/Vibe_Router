@@ -58,8 +58,9 @@ pub use model_list::{
     ModelList, MAX_FALLBACK_ENTRIES, MAX_MODEL_LIST_ENTRIES, MAX_MODEL_LIST_ENTRY_BYTES,
 };
 pub use payload::{
-    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
-    ollama_body_usable, openai_body_usable, openai_choice_usable,
+    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable,
+    body_has_top_level_error, gemini_body_usable, ollama_body_usable, openai_body_usable,
+    openai_choice_usable,
 };
 pub use price_ceiling::{
     dollars_to_micros, judged_price, persisted_rate_for, PersistedRate, PriceCeiling,

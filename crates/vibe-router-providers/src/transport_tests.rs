@@ -154,6 +154,29 @@ async fn non_stream_success_carries_reported_usage() {
     let _ = mock.request_text(0).await;
 }
 
+/// Wave 75 batch A: a 2xx JSON body with a top-level error
+/// beside a usable payload classifies by that error (here
+/// rate-limit 429, key-cooling), never as a 200 success —
+/// on the non-streaming path and the stream-request-
+/// answered-with-JSON path alike.
+#[tokio::test]
+async fn error_plus_usable_json_classifies_by_the_error() {
+    let body = r#"{"error":{"message":"slow down","type":"rate_limit_error"},"choices":[{"message":{"content":"partial"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#;
+    for stream in [false, true] {
+        let mock = MockUpstream::json(200, "OK", body).await;
+        let resp = upstream_for(&mock)
+            .execute(req("mock", stream, Duration::from_secs(5)))
+            .await;
+        match resp {
+            UpstreamResponse::Json { status, body, .. } => {
+                assert_eq!(status, 429, "stream={stream}: {body}");
+                assert_eq!(body["error"]["type"], "rate_limit_error");
+            }
+            other => panic!("stream={stream}: expected Json, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn bearer_and_custom_headers_reach_the_wire() {
     let mut mock =
@@ -1218,7 +1241,7 @@ async fn rate_limit_marks_emit_exhausted_when_pool_empties() {
 /// answering 401 retired no key and emits nothing. Wave 59:
 /// a missing-secret key rotating to a healthy one emits
 /// exactly one `provider.secret_unresolvable` (no upstream
-/// status, counts as-is) — the dead env reference is no
+/// status, healthy counts exclude the dead key) — the dead env reference is no
 /// longer invisible while a 401-retired key alerts.
 #[tokio::test]
 async fn pool_less_emits_nothing_missing_secret_emits_secret_unresolvable() {
@@ -1260,9 +1283,10 @@ async fn pool_less_emits_nothing_missing_secret_emits_secret_unresolvable() {
     assert_eq!(events[0].kind.name(), "provider.secret_unresolvable");
     assert_eq!(events[0].upstream_status, None);
     assert_eq!(events[0].total_keys, 2);
-    // The unresolvable key counts healthy in the snapshot;
-    // no fabricated exhaustion rides along.
-    assert_eq!(events[0].healthy_keys, 2);
+    // Wave 75 batch A: the unresolvable key no longer
+    // counts healthy in the snapshot (only the serving key
+    // does); no fabricated exhaustion rides along.
+    assert_eq!(events[0].healthy_keys, 1);
 
     // Every key unresolvable: one emit per attempt (the
     // sink paces repeats), terminal error still surfaces.

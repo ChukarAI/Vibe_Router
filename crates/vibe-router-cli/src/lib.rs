@@ -1241,6 +1241,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                  or copy vibe-router.toml.example to vibe-router.toml and add a provider.",
             );
         }
+        // Wave 75 batch A: a provider secret that cannot
+        // resolve (unset/empty `env:` variable, unreadable
+        // `file:`) used to serve silently — dashboard
+        // healthy, every attempt NoCredential. Name each
+        // provider + variable/path at startup (never a
+        // value); serving continues for the other providers.
+        for warning in
+            unresolvable_provider_secret_warnings(&cfg, |name| std::env::var(name).ok())
+        {
+            warn_line(&warning);
+        }
         emit("Press Ctrl+C to stop.\n")?;
 
         // Every background producer (portable snapshot, config
@@ -1634,7 +1645,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // an impatient second Ctrl-C / SIGTERM during the drain
         // must be acknowledged, never silently swallowed (and
         // never force-exit — that semantics is not implemented).
-        if matches!(phase, ServerPhase::Signal) {
+        // The server's own signal handler may have won the
+        // race and already drained (phase Ended with the
+        // drain flag set): that is the same first signal.
+        if matches!(phase, ServerPhase::Signal) || state.is_draining() {
             tokio::spawn(watch_second_signals(shutdown_signal, || {
                 tracing::warn!(
                     "shutdown in progress; second signal ignored (force-exit not implemented)"
@@ -1678,9 +1692,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 }
             }
             ServerPhase::Ended(joined) => match joined {
-                Ok(()) => failures.push(
-                    "server exited unexpectedly without a shutdown signal".to_string(),
-                ),
+                Ok(()) => match ended_server_failure(state.is_draining()) {
+                    Some(failure) => failures.push(failure),
+                    None => tracing::info!("server drained cleanly"),
+                },
                 Err(e) => {
                     failures.push(format!("server task ended with error: {e}"));
                 }
@@ -1758,6 +1773,21 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
 
         Ok::<(), anyhow::Error>(())
     })
+}
+
+/// The verdict for a server task that ended before this
+/// process's own shutdown signal resolved. The server
+/// installs its own Ctrl-C/SIGTERM handler and sets the
+/// drain flag the moment it fires, before draining; a fast
+/// clean drain can therefore finish (and win the select
+/// above) before the CLI's signal future resolves. That
+/// intermittently exited 1 with "server exited
+/// unexpectedly without a shutdown signal" on a clean
+/// SIGTERM shutdown (wave 75 batch A). Signal-initiated
+/// (drain flag set) is clean; ended with no signal is the
+/// failure it always was.
+fn ended_server_failure(signal_draining: bool) -> Option<String> {
+    (!signal_draining).then(|| "server exited unexpectedly without a shutdown signal".to_string())
 }
 
 /// The nonzero-exit decision for serve shutdown: any collected
@@ -1960,10 +1990,10 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
 /// environment secrets, but it never looked — a missing
 /// `api_key_env` variable passed validation and failed serve.
 /// Returns how many references resolved.
-fn validate_env_secrets(
+fn env_secret_problems(
     cfg: &AppConfig,
     env_lookup: impl Fn(&str) -> Option<String>,
-) -> Result<usize> {
+) -> Vec<String> {
     let refs = env_secret_refs(cfg);
     let mut problems = Vec::new();
     for (where_, name) in &refs {
@@ -1988,8 +2018,16 @@ fn validate_env_secrets(
             }
         }
     }
+    problems
+}
+
+fn validate_env_secrets(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<usize> {
+    let problems = env_secret_problems(cfg, env_lookup);
     if problems.is_empty() {
-        Ok(refs.len())
+        Ok(env_secret_refs(cfg).len())
     } else {
         anyhow::bail!(
             "unresolved environment secrets:\n  - {}",
@@ -2043,7 +2081,7 @@ const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// an over-cap webhook secret file the runtime drops on
 /// every alert. The read itself is bounded one byte past
 /// the cap, never whole-file.
-fn validate_file_secrets(cfg: &AppConfig) -> Result<usize> {
+fn file_secret_problems(cfg: &AppConfig) -> Vec<String> {
     use std::io::Read;
     let refs = file_secret_refs(cfg);
     let mut problems = Vec::new();
@@ -2070,11 +2108,46 @@ fn validate_file_secrets(cfg: &AppConfig) -> Result<usize> {
             )),
         }
     }
+    problems
+}
+
+fn validate_file_secrets(cfg: &AppConfig) -> Result<usize> {
+    let problems = file_secret_problems(cfg);
     if problems.is_empty() {
-        Ok(refs.len())
+        Ok(file_secret_refs(cfg).len())
     } else {
         anyhow::bail!("unresolved file secrets:\n  - {}", problems.join("\n  - "))
     }
+}
+
+/// Startup warnings for provider secrets that cannot
+/// resolve (wave 75 batch A): one per unresolvable
+/// provider `env:`/`file:` reference, naming the provider
+/// and the variable/path, never a value. Server/alert
+/// references are `config validate`'s concern and stay out
+/// (a missing server key already changes the banner's auth
+/// line). Exact duplicates collapse.
+fn unresolvable_provider_secret_warnings(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut warnings: Vec<String> = Vec::new();
+    for problem in env_secret_problems(cfg, env_lookup)
+        .into_iter()
+        .chain(file_secret_problems(cfg))
+    {
+        if !problem.starts_with("provider ") {
+            continue;
+        }
+        let warning = format!(
+            "warning: {problem}; requests to this provider will fail \
+             until the secret resolves"
+        );
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    warnings
 }
 
 fn cmd_config_validate(args: CommonArgs) -> Result<()> {
@@ -8119,6 +8192,57 @@ models = ["deepseek/deepseek-chat"]
         assert!(!tui_should_exit(0));
         assert!(!tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES - 1));
         assert!(tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES));
+    }
+
+    #[test]
+    fn signal_drained_server_end_is_a_clean_shutdown() {
+        // Wave 75 batch A: the server's own signal handler
+        // can drain and finish before the CLI's signal
+        // future resolves; that ended-server verdict must
+        // be clean (exit 0), while an end with no signal
+        // stays the unexpected-exit failure.
+        assert_eq!(ended_server_failure(true), None);
+        let failure = ended_server_failure(false).expect("no-signal end is a failure");
+        assert!(failure.contains("without a shutdown signal"), "{failure}");
+    }
+
+    #[test]
+    fn unresolvable_provider_secrets_warn_at_serve_start() {
+        // Wave 75 batch A: each unresolvable provider
+        // secret is named (provider + variable/path, never
+        // a value) at serve start; server/alert references
+        // and resolvable secrets stay silent.
+        let cfg = AppConfig::parse_str(
+            "[server]\napi_key_env = [\"VR_TEST_MISSING_SERVER\"]\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:VR_TEST_MISSING_PROVIDER\", \"env:VR_TEST_PRESENT\", \
+             \"file:/nonexistent/vr-test-key\"]\n\
+             headers = [[\"x-a\", \"env:VR_TEST_EMPTY_HEADER\"]]\n",
+        )
+        .unwrap();
+        let lookup = |name: &str| match name {
+            "VR_TEST_PRESENT" => Some("secret".to_string()),
+            "VR_TEST_EMPTY_HEADER" => Some("  ".to_string()),
+            _ => None,
+        };
+        let warnings = unresolvable_provider_secret_warnings(&cfg, lookup);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        let joined = warnings.join("\n");
+        assert!(joined.contains("provider `p`"), "{joined}");
+        assert!(joined.contains("VR_TEST_MISSING_PROVIDER"), "{joined}");
+        assert!(joined.contains("VR_TEST_EMPTY_HEADER"), "{joined}");
+        assert!(joined.contains("/nonexistent/vr-test-key"), "{joined}");
+        assert!(!joined.contains("VR_TEST_MISSING_SERVER"), "{joined}");
+        assert!(!joined.contains("VR_TEST_PRESENT"), "{joined}");
+        // Everything resolvable: no warnings. (The file
+        // reference still cannot read, so use an env-only
+        // config for the silent case.)
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:VR_TEST_PRESENT\"]\n",
+        )
+        .unwrap();
+        assert!(unresolvable_provider_secret_warnings(&cfg, lookup).is_empty());
     }
 
     #[tokio::test]

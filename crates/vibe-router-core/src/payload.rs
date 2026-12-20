@@ -179,13 +179,41 @@ pub fn openai_choice_usable(choice: &Value) -> bool {
         || choice.get("message").is_some_and(message_like_usable)
 }
 
+/// A top-level error statement: an `error` object (or a
+/// non-blank `error` string, the Ollama spelling), or the
+/// Anthropic `type: "error"` envelope. `error: null` states
+/// nothing. Wave 75 batch A: a 2xx body carrying this beside
+/// a usable payload is the error it states, never a success
+/// — the stream gate already checked error first; the JSON
+/// usable predicates (and the cache) did not, so the body
+/// was booked success, cached, and never failed over. One
+/// error-finished *choice* beside a good choice is not a
+/// top-level error and stays usable/cacheable.
+pub fn body_has_top_level_error(body: &Value) -> bool {
+    if body
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.trim() == "error")
+    {
+        return true;
+    }
+    match body.get("error") {
+        Some(Value::Object(error)) => !error.is_empty(),
+        Some(Value::String(error)) => !error.trim().is_empty(),
+        _ => false,
+    }
+}
+
 /// An OpenAI-shaped body/chunk: any choice with usable payload.
 /// Usage-only chunks (`choices: []`) and shapeless choices
-/// (`{"choices":[{}]}`) are not usable.
+/// (`{"choices":[{}]}`) are not usable, and neither is a body
+/// stating a top-level error beside its payload.
 pub fn openai_body_usable(body: &Value) -> bool {
-    body.get("choices")
-        .and_then(Value::as_array)
-        .is_some_and(|choices| choices.iter().any(openai_choice_usable))
+    !body_has_top_level_error(body)
+        && body
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| choices.iter().any(openai_choice_usable))
 }
 
 /// One Anthropic content block (non-streaming `content[]` entry or
@@ -220,9 +248,11 @@ pub fn anthropic_block_usable(block: &Value) -> bool {
 /// An Anthropic message body: a `content` array with at least one
 /// usable block. `{"type":"message","content":[]}` is not usable.
 pub fn anthropic_body_usable(body: &Value) -> bool {
-    body.get("content")
-        .and_then(Value::as_array)
-        .is_some_and(|blocks| blocks.iter().any(anthropic_block_usable))
+    !body_has_top_level_error(body)
+        && body
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|blocks| blocks.iter().any(anthropic_block_usable))
 }
 
 /// The inner `delta` of an Anthropic `content_block_delta`: usable
@@ -280,13 +310,15 @@ fn gemini_part_usable(part: &Value) -> bool {
 /// with no candidate), a finish-reason-only candidate, and a
 /// usage-only chunk are not.
 pub fn gemini_body_usable(body: &Value) -> bool {
-    body.get("candidates")
-        .and_then(Value::as_array)
-        .and_then(|candidates| candidates.first())
-        .and_then(|candidate| candidate.get("content"))
-        .and_then(|content| content.get("parts"))
-        .and_then(Value::as_array)
-        .is_some_and(|parts| parts.iter().any(gemini_part_usable))
+    !body_has_top_level_error(body)
+        && body
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|candidates| candidates.first())
+            .and_then(|candidate| candidate.get("content"))
+            .and_then(|content| content.get("parts"))
+            .and_then(Value::as_array)
+            .is_some_and(|parts| parts.iter().any(gemini_part_usable))
 }
 
 /// An Ollama `/api/chat` body (or one NDJSON stream line): the
@@ -295,7 +327,7 @@ pub fn gemini_body_usable(body: &Value) -> bool {
 /// a `done: true` envelope with an empty message, and a
 /// usage-only terminal line are not usable.
 pub fn ollama_body_usable(body: &Value) -> bool {
-    if non_empty_str(body.get("error")) {
+    if body_has_top_level_error(body) {
         return false;
     }
     let Some(message) = body.get("message") else {
@@ -369,6 +401,37 @@ mod tests {
         ] {
             assert!(openai_body_usable(&body), "{body}");
         }
+    }
+
+    #[test]
+    fn top_level_error_beside_usable_payload_is_not_usable() {
+        // Wave 75 batch A: a 2xx body stating a top-level
+        // error beside a usable payload is the error it
+        // states, never a success (the stream gate already
+        // checked error first; the JSON predicates did not).
+        // `error: null` beside payload stays usable, and one
+        // error-finished choice beside a good choice (no
+        // top-level error) stays usable.
+        let openai = json!({"error": {"message": "overloaded", "type": "overloaded_error"},
+            "choices": [{"message": {"content": "partial"}, "finish_reason": "stop"}]});
+        assert!(!openai_body_usable(&openai), "{openai}");
+        let typed = json!({"type": "error",
+            "choices": [{"message": {"content": "partial"}}]});
+        assert!(!openai_body_usable(&typed), "{typed}");
+        let anthropic = json!({"type": "error", "error": {"message": "x"},
+            "content": [{"type": "text", "text": "partial"}]});
+        assert!(!anthropic_body_usable(&anthropic), "{anthropic}");
+        let gemini = json!({"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"},
+            "candidates": [{"content": {"parts": [{"text": "partial"}]}}]});
+        assert!(!gemini_body_usable(&gemini), "{gemini}");
+        let null_error = json!({"error": null,
+            "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]});
+        assert!(openai_body_usable(&null_error), "{null_error}");
+        let mixed = json!({"choices": [
+            {"message": {"content": ""}, "finish_reason": "error"},
+            {"message": {"content": "real"}, "finish_reason": "stop"},
+        ]});
+        assert!(openai_body_usable(&mixed), "{mixed}");
     }
 
     #[test]

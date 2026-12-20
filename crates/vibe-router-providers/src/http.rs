@@ -45,9 +45,9 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
-    anthropic_body_usable, gemini_body_usable, ollama_body_usable, openai_body_usable, Auth,
-    ContactSignal, Fallback, HeaderScheme, MultipartPart, Outcome, ProviderEvent,
-    ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
+    anthropic_body_usable, body_has_top_level_error, gemini_body_usable, ollama_body_usable,
+    openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme, MultipartPart, Outcome,
+    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
     TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
     UpstreamResponse, Usage, WireFormat,
 };
@@ -280,9 +280,9 @@ impl HttpUpstream {
     /// so this is its own emit path — reusing the mark
     /// transition would fabricate an exhaustion when
     /// healthy keys read zero for unrelated cooldowns.
-    /// Counts snapshot as-is (the unresolvable key counts
-    /// healthy; other keys' resolvability is unknown; a
-    /// pool-less configured header secret snapshots 0/0).
+    /// Healthy counts exclude unresolvable keys (wave 75
+    /// batch A); a pool-less configured header secret
+    /// snapshots 0/0.
     /// Gated by the caller so `count_tokens` emits
     /// nothing. The event carries no env var name or file
     /// path by construction.
@@ -974,6 +974,13 @@ impl HttpUpstream {
             // (booked 200, cached, synthesized into empty Anthropic
             // messages). Require usable payload (core predicate).
             if req.operation == UpstreamOperation::Chat {
+                // A top-level error beside a usable payload
+                // classifies by that error, never as success
+                // (wave 75 batch A; the stream gate already
+                // checked error first).
+                if let Some(error) = top_level_error_response(&body, dropped_fields) {
+                    return (error, observed);
+                }
                 if !usable_json_completion(format, &body)
                     && !prewarm_empty_success(req.prewarm, format, &body)
                 {
@@ -1143,6 +1150,9 @@ impl HttpUpstream {
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
             if req.operation == UpstreamOperation::Chat {
+                if let Some(error) = top_level_error_response(&body, dropped_fields) {
+                    return (error, observed);
+                }
                 if !usable_json_completion(format, &body)
                     && !prewarm_empty_success(req.prewarm, format, &body)
                 {
@@ -1550,6 +1560,54 @@ fn usable_json_completion(format: WireFormat, body: &serde_json::Value) -> bool 
         WireFormat::Gemini => gemini_body_usable(body),
         WireFormat::Ollama => ollama_body_usable(body),
     }
+}
+
+/// The classified failure for a 2xx JSON body stating a
+/// top-level error (wave 75 batch A), or `None` when it
+/// states none. The status/retry verdict is the in-stream
+/// error classification, so an `overloaded_error` beside a
+/// partial payload fails over exactly like the same error
+/// pre-stream; the body rides along (with `error.code`
+/// filled from `error.type` when unstated, as the stream
+/// gate does) so the driver's classifier sees the same
+/// text. A string `error` (Ollama spelling) or a bare
+/// `type: "error"` envelope is normalized to an error
+/// object the classifier can read.
+fn top_level_error_response(
+    body: &serde_json::Value,
+    dropped_fields: &[String],
+) -> Option<UpstreamResponse> {
+    if !body_has_top_level_error(body) {
+        return None;
+    }
+    let mut body = body.clone();
+    match body.get("error") {
+        Some(serde_json::Value::Object(_)) => {}
+        Some(serde_json::Value::String(message)) => {
+            let message = message.clone();
+            body["error"] = serde_json::json!({"message": message});
+        }
+        _ => {
+            body["error"] = serde_json::json!({
+                "message": "upstream returned an error",
+                "type": "api_error",
+            });
+        }
+    }
+    let error = body.get("error").cloned().unwrap_or_default();
+    let (status, retry_after) = in_stream_error_status(&error);
+    if body.pointer("/error/code").is_none() {
+        if let Some(err_type) = error.get("type").and_then(serde_json::Value::as_str) {
+            body["error"]["code"] = serde_json::Value::String(err_type.to_string());
+        }
+    }
+    Some(UpstreamResponse::Json {
+        status,
+        body,
+        usage: None,
+        retry_after,
+        dropped_fields: dropped_fields.to_vec(),
+    })
 }
 
 /// The expected answer to an Anthropic cache pre-warm: a

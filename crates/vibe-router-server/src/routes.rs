@@ -885,28 +885,51 @@ fn request_cache_key(
     }
 }
 
+/// The single value of a header that must appear at most
+/// once: `Ok(None)` absent, `Err(message)` on duplicate or
+/// multiple values (wave 75 batch A: caveman/RTK/guardrails
+/// were first-wins, so a second stated value silently lost;
+/// healing already rejected any duplicate, identical or
+/// not, and these now match).
+fn single_header_value<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &'static str,
+) -> Result<Option<&'a axum::http::HeaderValue>, String> {
+    let mut values = headers.get_all(name).iter();
+    match values.next() {
+        Some(_) if values.next().is_some() => Err(format!(
+            "`{name}` header must appear exactly once; \
+             duplicate or multiple values are not merged"
+        )),
+        value => Ok(value),
+    }
+}
+
 /// Resolve Caveman mode for one request: the `x-vibe-caveman`
 /// header (`off|light|medium|full`) overrides `[caveman]` either
-/// way; absent, the config decides. An unrecognized value is
-/// `Err(())` — the caller answers its surface's 400 rather than
-/// silently serving a style the client did not ask for.
+/// way; absent, the config decides. An unrecognized or
+/// duplicate value is `Err(message)` — the caller answers its
+/// surface's 400 rather than silently serving a style the
+/// client did not ask for.
 fn resolve_caveman(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-) -> Result<Option<vibe_router_config::CavemanLevel>, ()> {
-    match headers.get("x-vibe-caveman") {
+) -> Result<Option<vibe_router_config::CavemanLevel>, String> {
+    match single_header_value(headers, "x-vibe-caveman")? {
         None => {
             let (enabled, level) = state.caveman_snapshot();
             Ok(enabled.then_some(level))
         }
         Some(value) => {
-            let raw = value.to_str().map_err(|_| ())?;
+            let invalid =
+                || "`x-vibe-caveman` header must be one of off|light|medium|full".to_string();
+            let raw = value.to_str().map_err(|_| invalid())?;
             if raw.trim().eq_ignore_ascii_case("off") {
                 Ok(None)
             } else {
                 vibe_router_config::CavemanLevel::parse(raw)
                     .map(Some)
-                    .ok_or(())
+                    .ok_or_else(invalid)
             }
         }
     }
@@ -943,23 +966,25 @@ fn attach_caveman_headers(resp: &mut Response, level: Option<vibe_router_config:
 
 /// Resolve RTK compression for one request: the `x-vibe-rtk`
 /// header (`off|on`) overrides `[rtk]` either way; absent, the
-/// config decides. An unrecognized value is `Err(())` — the
-/// caller answers its surface's 400 rather than silently
-/// serving an uncompressed (or compressed) body the client did
-/// not ask for. Returns the effective config when RTK applies.
+/// config decides. An unrecognized or duplicate value is
+/// `Err(message)` — the caller answers its surface's 400
+/// rather than silently serving an uncompressed (or
+/// compressed) body the client did not ask for. Returns the
+/// effective config when RTK applies.
 fn resolve_rtk(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-) -> Result<Option<vibe_router_config::RtkConfig>, ()> {
+) -> Result<Option<vibe_router_config::RtkConfig>, String> {
     let cfg = state.rtk_snapshot();
-    match headers.get("x-vibe-rtk") {
+    match single_header_value(headers, "x-vibe-rtk")? {
         None => Ok(cfg.enabled.then_some(cfg)),
         Some(value) => {
-            let raw = value.to_str().map_err(|_| ())?;
+            let invalid = || "`x-vibe-rtk` header must be one of off|on".to_string();
+            let raw = value.to_str().map_err(|_| invalid())?;
             match raw.trim().to_ascii_lowercase().as_str() {
                 "off" => Ok(None),
                 "on" => Ok(Some(cfg)),
-                _ => Err(()),
+                _ => Err(invalid()),
             }
         }
     }
@@ -1031,18 +1056,19 @@ fn guardrails_enforcing(cfg: &vibe_router_config::GuardrailsConfig) -> bool {
 /// an inference client could switch off operator
 /// block/redact with one header (wave 31 H1), so the
 /// enabled config applies as if the header were absent.
-/// An unrecognized value is `Err(())` — the caller answers
-/// its surface's 400. Returns the effective config when
-/// guardrails apply.
+/// An unrecognized or duplicate value is `Err(message)` —
+/// the caller answers its surface's 400. Returns the
+/// effective config when guardrails apply.
 fn resolve_guardrails(
     state: &AppState,
     headers: &axum::http::HeaderMap,
-) -> Result<Option<vibe_router_config::GuardrailsConfig>, ()> {
+) -> Result<Option<vibe_router_config::GuardrailsConfig>, String> {
     let cfg = state.guardrails_snapshot();
-    match headers.get("x-vibe-guardrails") {
+    match single_header_value(headers, "x-vibe-guardrails")? {
         None => Ok(cfg.enabled.then_some(cfg)),
         Some(value) => {
-            let raw = value.to_str().map_err(|_| ())?;
+            let invalid = || "`x-vibe-guardrails` header must be one of off|on".to_string();
+            let raw = value.to_str().map_err(|_| invalid())?;
             match raw.trim().to_ascii_lowercase().as_str() {
                 "off" => {
                     if cfg.allow_header_override || !guardrails_enforcing(&cfg) {
@@ -1052,7 +1078,7 @@ fn resolve_guardrails(
                     }
                 }
                 "on" => Ok(Some(cfg)),
-                _ => Err(()),
+                _ => Err(invalid()),
             }
         }
     }
@@ -1983,6 +2009,12 @@ fn parse_model_list_ingress(
             .map(|list| list.primary().to_string())
             .unwrap_or_default(),
     };
+    // Wave 75 batch A: `models[]`/`fallbacks` entries reject
+    // control characters; the plain `model` string did not,
+    // on any surface sharing this ingress. Same verdict.
+    if requested.chars().any(char::is_control) {
+        return Err("`model` is not a model string".to_string());
+    }
     Ok((requested, list))
 }
 
@@ -2257,9 +2289,17 @@ fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
 /// forwarded to an upstream to reject in its own words — burning an
 /// attempt and surfacing upstream phrasing for a client error — or,
 /// for `stream: "yes"`, silently reinterpreted as non-streaming.
-/// Deeper shape (role/content dialects) stays the upstream's call:
-/// this is a passthrough gateway. An empty `messages` array is
-/// accepted, as before; some upstreams serve it.
+/// Wave 75 batch A: the known consumed sampling/tool fields are
+/// checked too — the native converters read them with
+/// `as_u64`/`as_f64`/`as_bool`, so a wrong-typed value vanished
+/// toward Anthropic/Gemini/Ollama upstreams (`max_tokens: "10"`
+/// became a fabricated 4096 or uncapped, `tools: "bogus"`
+/// dropped) instead of the loud 400 an OpenAI upstream would
+/// have given. `null` means unset for these fields, as the
+/// converters already read it. Deeper shape (role/content
+/// dialects) stays the upstream's call: this is a passthrough
+/// gateway. An empty `messages` array is accepted, as before;
+/// some upstreams serve it.
 fn validate_chat_shape(body: &Value) -> Option<String> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return Some("`messages` is required and must be an array".into());
@@ -2269,6 +2309,42 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     }
     if body.get("stream").is_some_and(|v| !v.is_boolean()) {
         return Some("`stream` must be a boolean".into());
+    }
+    // Wrong-typed consumed fields: loud, naming the field.
+    let present = |field: &str| body.get(field).filter(|v| !v.is_null());
+    for field in ["max_tokens", "max_completion_tokens", "top_k"] {
+        if present(field).is_some_and(|v| v.as_u64().is_none()) {
+            return Some(format!("`{field}` must be a non-negative integer"));
+        }
+    }
+    for field in [
+        "temperature",
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+    ] {
+        if present(field).is_some_and(|v| !v.is_number()) {
+            return Some(format!("`{field}` must be a number"));
+        }
+    }
+    if present("parallel_tool_calls").is_some_and(|v| !v.is_boolean()) {
+        return Some("`parallel_tool_calls` must be a boolean".into());
+    }
+    if present("seed").is_some_and(|v| v.as_i64().is_none() && v.as_u64().is_none()) {
+        return Some("`seed` must be an integer".into());
+    }
+    if present("tools").is_some_and(|v| !v.is_array()) {
+        return Some("`tools` must be an array".into());
+    }
+    for (i, message) in messages.iter().enumerate() {
+        if message
+            .get("tool_calls")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_array())
+        {
+            return Some(format!("`messages[{i}].tool_calls` must be an array"));
+        }
     }
     // Shared tool_choice validation: required/any/named with no
     // declared tools (or an undeclared named tool) is a local
@@ -2355,6 +2431,55 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
             return Some("`stop_sequences` must be an array of strings".into());
         }
     }
+    validate_anthropic_nested(body)
+}
+
+/// Nested Anthropic shape (wave 75 batch A): the entries the
+/// translator interprets inside `system[]` / `messages[]`.
+/// Malformed entries used to drop silently — a system text
+/// block with `text: 42` vanished, `messages: [42]` became
+/// an empty user turn, a bogus role forwarded, one bad text
+/// block in a mixed turn dropped — so each is a loud 400
+/// naming its entry. Valid shapes keep working, including
+/// verbatim-preserved non-text blocks (only `text` blocks
+/// are inspected). Shared by `/v1/messages` (via
+/// [`validate_anthropic_shape`]) and `count_tokens`.
+fn validate_anthropic_nested(body: &Value) -> Option<String> {
+    fn bad_text_block(blocks: &[Value], label: &str) -> Option<String> {
+        for (i, block) in blocks.iter().enumerate() {
+            if block.get("type").and_then(Value::as_str) == Some("text")
+                && !block.get("text").is_some_and(Value::is_string)
+            {
+                return Some(format!("`{label}[{i}].text` must be a string"));
+            }
+        }
+        None
+    }
+    if let Some(system) = body.get("system").and_then(Value::as_array) {
+        if let Some(message) = bad_text_block(system, "system") {
+            return Some(message);
+        }
+    }
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for (i, message) in messages.iter().enumerate() {
+            if !message.is_object() {
+                return Some(format!("`messages[{i}]` must be an object"));
+            }
+            match message.get("role").and_then(Value::as_str) {
+                Some("user" | "assistant") => {}
+                _ => {
+                    return Some(format!(
+                        "`messages[{i}].role` must be `user` or `assistant`"
+                    ));
+                }
+            }
+            if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+                if let Some(message) = bad_text_block(blocks, &format!("messages[{i}].content")) {
+                    return Some(message);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -2390,6 +2515,14 @@ fn validate_responses_shape(body: &Value) -> Option<(String, &'static str)> {
             ));
         }
         if let Some(items) = input.as_array() {
+            // `input: []` routed zero messages (wave 75
+            // batch A): the same loud 400 as absent input.
+            if items.is_empty() {
+                return Some((
+                    "`input` is required and must be a string or an array of items".into(),
+                    "input",
+                ));
+            }
             if let Some(i) = items.iter().position(|item| !item.is_object()) {
                 return Some((format!("`input[{i}]` must be an object"), "input"));
             }
@@ -2587,11 +2720,7 @@ pub async fn chat_completions(
     // of the cached request identity.
     let caveman = match resolve_caveman(&state, &headers) {
         Ok(level) => level,
-        Err(()) => {
-            return error_response(&RouterError::BadRequest(
-                "`x-vibe-caveman` header must be one of off|light|medium|full".into(),
-            ));
-        }
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
     apply_caveman_level(&state, &mut body, caveman);
 
@@ -2599,11 +2728,7 @@ pub async fn chat_completions(
     // compress BEFORE the cache key below, after Caveman.
     let rtk = match resolve_rtk(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return error_response(&RouterError::BadRequest(
-                "`x-vibe-rtk` header must be one of off|on".into(),
-            ));
-        }
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
     let rtk_stats = apply_rtk_config(&state, &mut body, rtk.as_ref());
 
@@ -2614,11 +2739,7 @@ pub async fn chat_completions(
     // no usage row (like an invalid header value).
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return error_response(&RouterError::BadRequest(
-                "`x-vibe-guardrails` header must be one of off|on".into(),
-            ));
-        }
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
     // Response healing: header > body plugin > config.
     // Non-streaming only — healing with `stream: true` is a
@@ -3056,8 +3177,13 @@ pub async fn chat_completions(
                 }
             };
             if !resp_body.is_null() {
-                // Non-streaming: echo the client's model string back and
-                // record usage with the reported/estimated flag intact.
+                // Plain-JSON answer: echo the client's model
+                // string back and record usage with the
+                // reported/estimated flag intact. A streaming
+                // request answered this way replays the
+                // completion as SSE below (wave 75 batch A:
+                // it used to return JSON, booked non-streamed,
+                // on the non-early-commit path).
                 if resp_body.is_object() {
                     resp_body["model"] = Value::String(requested_model.clone());
                 }
@@ -3107,7 +3233,7 @@ pub async fn chat_completions(
                     &candidate,
                     &provider,
                     StatusCode::OK.as_u16(),
-                    false,
+                    streaming,
                     &usage,
                     started,
                     routed.fell_back_past as u32,
@@ -3132,16 +3258,29 @@ pub async fn chat_completions(
                     model = %requested_model,
                     served_by = %candidate.model,
                     fallbacks = routed.fell_back_past,
-                    "non-streaming completion served"
+                    streamed = streaming,
+                    "completion served"
                 );
                 // After recording (and after the cache put
                 // above, so the stored body carries no router cost):
                 // the body's usage.cost mirrors the header.
                 // The finish lock never reaches the client.
                 vibe_router_translate::strip_finish_locked_markers(&mut resp_body);
-                inject_usage_cost(&mut resp_body, cost);
                 let latency_ms = started.elapsed().as_millis() as u64;
-                let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
+                let mut resp = if streaming {
+                    // Replay as one data frame + [DONE], like
+                    // the early-commit path; an include_usage
+                    // opt-out strips the recorded cost instead
+                    // of injecting it.
+                    inject_usage_cost(&mut resp_body, hold_usage_chunk.then_some(cost).flatten());
+                    let frame = format!("data: {resp_body}\n\ndata: [DONE]\n\n");
+                    let mut resp = Response::new(Body::from(frame));
+                    attach_sse_headers(&mut resp, "text/event-stream");
+                    resp
+                } else {
+                    inject_usage_cost(&mut resp_body, cost);
+                    (StatusCode::OK, Json(resp_body)).into_response()
+                };
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                 attach_dropped_fields_header(&mut resp, &dropped_fields);
                 attach_finish_normalized_header(&mut resp, finish_normalized);
@@ -3468,32 +3607,20 @@ pub async fn anthropic_messages(
 
     let caveman = match resolve_caveman(&state, &headers) {
         Ok(level) => level,
-        Err(()) => {
-            return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "`x-vibe-caveman` header must be one of off|light|medium|full",
-            );
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
     let rtk = match resolve_rtk(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "`x-vibe-rtk` header must be one of off|on",
-            );
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "`x-vibe-guardrails` header must be one of off|on",
-            );
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
     // Response healing: header > body plugin > config.
@@ -3945,7 +4072,7 @@ pub async fn anthropic_messages(
                         &candidate,
                         &provider,
                         StatusCode::OK.as_u16(),
-                        false,
+                        streaming,
                         &usage,
                         started,
                         routed.fell_back_past as u32,
@@ -3993,7 +4120,21 @@ pub async fn anthropic_messages(
                     // usage it carries the recorded cost.
                     inject_usage_cost(&mut anthropic_resp, cost);
                     let latency_ms = started.elapsed().as_millis() as u64;
-                    let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
+                    // A streaming request answered with plain
+                    // JSON replays the synthesized event
+                    // sequence (wave 75 batch A), exactly as
+                    // the early-commit path does.
+                    let mut resp = if streaming {
+                        let frames = vibe_router_translate::anthropic_response_to_stream_events(
+                            &anthropic_resp,
+                        )
+                        .concat();
+                        let mut resp = Response::new(Body::from(frames));
+                        attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
+                        resp
+                    } else {
+                        (StatusCode::OK, Json(anthropic_resp)).into_response()
+                    };
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_dropped_fields_header(&mut resp, &dropped_fields);
                     attach_finish_normalized_header(&mut resp, finish_normalized);
@@ -4262,6 +4403,12 @@ pub async fn anthropic_count_tokens(
             "`tools` must be an array",
         );
     }
+    // Nested shapes get the same loud validation as a
+    // generating request (wave 75 batch A): a bogus role or
+    // bad text block is never counted as an empty turn.
+    if let Some(message) = validate_anthropic_nested(&body) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     // Provider preference binds selection here as on every
     // other surface (wave 46 audit): parse it loud before
     // stripping — a native count sends the prompt upstream,
@@ -4318,12 +4465,8 @@ pub async fn anthropic_count_tokens(
     }
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "`x-vibe-guardrails` header must be one of off|on",
-            );
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
     let router = state.router();
@@ -4529,30 +4672,15 @@ pub async fn responses(
     }
     let caveman = match resolve_caveman(&state, &headers) {
         Ok(level) => level,
-        Err(()) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "`x-vibe-caveman` header must be one of off|light|medium|full",
-            );
-        }
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
     let rtk = match resolve_rtk(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "`x-vibe-rtk` header must be one of off|on",
-            );
-        }
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                "`x-vibe-guardrails` header must be one of off|on",
-            );
-        }
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
     // Response healing: header > body plugin > config.
     // Content eligibility is read from the Responses-shaped
@@ -4931,7 +5059,7 @@ pub async fn responses(
                         &candidate,
                         &provider,
                         StatusCode::OK.as_u16(),
-                        false,
+                        streaming,
                         &usage,
                         started,
                         routed.fell_back_past as u32,
@@ -4952,7 +5080,20 @@ pub async fn responses(
                         vibe_router_translate::openai_to_responses_response(&final_openai, &ctx);
                     inject_usage_cost(&mut responses_resp, cost);
                     let latency_ms = started.elapsed().as_millis() as u64;
-                    let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
+                    // Streaming answered with plain JSON:
+                    // replay the synthesized event sequence
+                    // (wave 75 batch A), as early commit does.
+                    let mut resp = if streaming {
+                        let frames = vibe_router_translate::responses_response_to_stream_events(
+                            &responses_resp,
+                        )
+                        .concat();
+                        let mut resp = Response::new(Body::from(frames));
+                        attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
+                        resp
+                    } else {
+                        (StatusCode::OK, Json(responses_resp)).into_response()
+                    };
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_dropped_fields_header(&mut resp, &dropped_fields);
                     attach_finish_normalized_header(&mut resp, finish_normalized);
@@ -5722,9 +5863,7 @@ async fn side_json(
     // verdict never depends on which error came first).
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return side_bad_request("`x-vibe-guardrails` header must be one of off|on".into());
-        }
+        Err(message) => return side_bad_request(message),
     };
     // `models[]` fallback list (wave 48), as on chat.
     let (requested_model, model_list) = match parse_model_list_ingress(&body) {
@@ -5929,9 +6068,7 @@ async fn side_multipart(
     };
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
-        Err(()) => {
-            return side_bad_request("`x-vibe-guardrails` header must be one of off|on".into());
-        }
+        Err(message) => return side_bad_request(message),
     };
     let boundary = match multipart_boundary(req.headers()) {
         Some(boundary) => boundary,
@@ -6019,6 +6156,9 @@ async fn side_multipart(
         .to_string();
     if requested_model.is_empty() || requested_model.len() > MAX_MODEL_NAME_BYTES {
         return side_bad_request("`model` is required and must be a non-empty string".into());
+    }
+    if requested_model.chars().any(char::is_control) {
+        return side_bad_request("`model` is not a model string".into());
     }
     if let Some(message) = validate_multipart_shape(operation, &parts) {
         return side_bad_request(message);
@@ -15828,6 +15968,186 @@ mod panic_guard_tests {
             assert!(is_multipart_routing_part(name), "{name}");
         }
         assert!(!is_multipart_routing_part("fallback"));
+    }
+
+    #[test]
+    fn chat_wrong_typed_consumed_fields_are_loud_shape_errors() {
+        // Wave 75 batch A: wrong-typed known consumed fields
+        // used to vanish toward native upstreams (converters
+        // read them with as_u64/as_f64/as_bool), so
+        // `max_tokens: "10"` became a fabricated 4096 on
+        // Anthropic / uncapped elsewhere and `tools: "bogus"`
+        // dropped silently. Every one is a local 400 naming
+        // the field; `null` stays unset.
+        let base = json!({"model": "a/m", "messages": [{"role": "user", "content": "hi"}]});
+        assert_eq!(validate_chat_shape(&base), None);
+        for (field, value) in [
+            ("max_tokens", json!("10")),
+            ("max_tokens", json!(-5)),
+            ("max_tokens", json!(1.5)),
+            ("max_completion_tokens", json!("10")),
+            ("max_completion_tokens", json!(-1)),
+            ("temperature", json!("hot")),
+            ("top_p", json!(true)),
+            ("frequency_penalty", json!("x")),
+            ("presence_penalty", json!([])),
+            ("repetition_penalty", json!({})),
+            ("top_k", json!(-1)),
+            ("top_k", json!("3")),
+            ("parallel_tool_calls", json!("yes")),
+            ("seed", json!("42")),
+            ("seed", json!(1.5)),
+            ("tools", json!("bogus")),
+        ] {
+            let mut body = base.clone();
+            body[field] = value;
+            let message = validate_chat_shape(&body)
+                .unwrap_or_else(|| panic!("{field} wrong type accepted: {body}"));
+            assert!(message.contains(field), "{field}: {message}");
+        }
+        let mut body = base.clone();
+        body["messages"][0]["tool_calls"] = json!("bogus");
+        let message = validate_chat_shape(&body).expect("tool_calls wrong type accepted");
+        assert!(message.contains("tool_calls"), "{message}");
+        // Null means unset; well-typed values pass.
+        let mut body = base.clone();
+        for field in [
+            "max_tokens",
+            "max_completion_tokens",
+            "temperature",
+            "top_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "repetition_penalty",
+            "top_k",
+            "parallel_tool_calls",
+            "seed",
+            "tools",
+        ] {
+            body[field] = Value::Null;
+        }
+        body["messages"][0]["tool_calls"] = Value::Null;
+        assert_eq!(validate_chat_shape(&body), None, "{body}");
+        let mut body = base;
+        body["max_tokens"] = json!(0);
+        body["temperature"] = json!(0);
+        body["seed"] = json!(-7);
+        body["tools"] = json!([]);
+        body["parallel_tool_calls"] = json!(false);
+        assert_eq!(validate_chat_shape(&body), None, "{body}");
+    }
+
+    #[test]
+    fn anthropic_malformed_nested_shapes_are_loud_shape_errors() {
+        // Wave 75 batch A: nested malformed shapes used to
+        // drop silently (system text `text: 42` vanished,
+        // `messages: [42]` became an empty user turn, a bogus
+        // role forwarded). Each names its entry; valid shapes
+        // including verbatim-preserved non-text blocks pass.
+        let base = json!({
+            "model": "a/m", "max_tokens": 16,
+            "system": [{"type": "text", "text": "be nice"}],
+            "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
+            ]}],
+        });
+        assert_eq!(validate_anthropic_shape(&base), None, "{base}");
+        for (body, needle) in [
+            (
+                json!({"model": "a/m", "system": [{"type": "text", "text": 42}],
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                "system[0].text",
+            ),
+            (json!({"model": "a/m", "messages": [42]}), "messages[0]"),
+            (
+                json!({"model": "a/m", "messages": [{"role": "bogus", "content": "hi"}]}),
+                "messages[0].role",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"content": "hi"}]}),
+                "messages[0].role",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "text", "text": 42},
+                ]}]}),
+                "messages[0].content[1].text",
+            ),
+            (
+                json!({"model": "a/m", "messages": [{"role": "assistant", "content": [
+                    {"type": "text"},
+                ]}]}),
+                "messages[0].content[0].text",
+            ),
+        ] {
+            let message = validate_anthropic_shape(&body)
+                .unwrap_or_else(|| panic!("malformed nested shape accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+    }
+
+    #[test]
+    fn responses_empty_input_is_a_loud_shape_error() {
+        // Wave 75 batch A: `input: []` routed zero messages;
+        // it is the same loud 400 (param `input`) as absent.
+        let (message, param) = validate_responses_shape(&json!({"model": "a/m", "input": []}))
+            .expect("empty input accepted");
+        assert_eq!(param, "input");
+        assert!(message.contains("input"), "{message}");
+        assert_eq!(
+            validate_responses_shape(&json!({"model": "a/m", "input": "hi"})),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_model_control_chars_are_rejected_at_ingress() {
+        // Wave 75 batch A: `models[]` entries rejected
+        // control characters; the plain `model` string did
+        // not, on any surface sharing this ingress.
+        for body in [
+            json!({"model": "a/\u{1}m", "messages": []}),
+            json!({"model": "a/m\nb", "messages": []}),
+        ] {
+            let err = parse_model_list_ingress(&body).unwrap_err();
+            assert!(err.contains("model"), "{err}");
+            let err = parse_anthropic_model_ingress(&body).unwrap_err();
+            assert!(err.contains("model"), "{err}");
+        }
+        assert!(parse_model_list_ingress(&json!({"model": " a/m ", "messages": []})).is_ok());
+    }
+
+    #[tokio::test]
+    async fn duplicate_caveman_rtk_guardrails_headers_are_loud() {
+        // Wave 75 batch A: duplicate differing (or identical,
+        // matching healing) x-vibe-caveman / x-vibe-rtk /
+        // x-vibe-guardrails headers were first-wins; the
+        // second stated value silently lost. Now loud.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        let dup = |name: &'static str, values: [&'static str; 2]| {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append(name, axum::http::HeaderValue::from_static(value));
+            }
+            headers
+        };
+        assert!(resolve_caveman(&state, &dup("x-vibe-caveman", ["off", "full"])).is_err());
+        assert!(resolve_caveman(&state, &dup("x-vibe-caveman", ["off", "off"])).is_err());
+        assert!(resolve_rtk(&state, &dup("x-vibe-rtk", ["off", "on"])).is_err());
+        assert!(resolve_rtk(&state, &dup("x-vibe-rtk", ["on", "on"])).is_err());
+        assert!(resolve_guardrails(&state, &dup("x-vibe-guardrails", ["off", "on"])).is_err());
+        assert!(resolve_guardrails(&state, &dup("x-vibe-guardrails", ["on", "on"])).is_err());
+        // Single values still resolve.
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            "x-vibe-caveman",
+            axum::http::HeaderValue::from_static("off"),
+        );
+        assert!(resolve_caveman(&state, &headers).is_ok());
     }
 
     #[tokio::test]
