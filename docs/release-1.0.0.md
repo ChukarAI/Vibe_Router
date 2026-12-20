@@ -6,6 +6,13 @@
 > checklist, the user-facing notes draft, and the changelog move
 > plan, kept in-repo so the release wave is mechanical.
 >
+> **Scope freeze (owner decision 2026-12-20):** from wave 75 the
+> focus is proof and launch, not new features. No marginal
+> features land before 1.0.0; waves close bugs (hostile hunt on
+> first-touch surfaces) or launch-proof gaps, or they do not land.
+> Deferred items stay deferred and labelled as such below and in
+> the README, however small they look.
+>
 > Remote tag check (wave 34 batch C, 2026-12-19, read-only
 > `git ls-remote --tags origin`): a **`v0.1.0` tag already exists
 > on the remote** (annotated tag object `618db31…`, peeling to
@@ -156,6 +163,14 @@ caps are designed, not shipped).
    environment), release build; binary size + RSS recorded.
 5. Live deploy smoke: assignment 200, model/tier counts, one bounded
    completion with the owner key, Responses 200, Codex smoke.
+   Scripted as `scripts/proof.sh` (wave 75): health probes,
+   assignment roles/readiness, catalog counts, one completion, one
+   Responses call, one Anthropic call, one stream, and the usage
+   row for the completion's request-id, each PASS/FAIL/SKIP with a
+   non-zero exit on any failure. Keys come from the environment
+   (`VIBE_ROUTER_API_KEY` / `VIBE_ROUTER_ADMIN_KEY`) and are never
+   printed. Dry-exercised 9/9 PASS against the zero-key demo
+   instance; the live run waits for owner keys.
 6. Intro brief + demo script numbers re-frozen (tests, waves, size,
    sampler window, catalog counts) on rehearsal day.
 7. Tag `v1.0.0` on the bump commit → workflow creates a **draft**

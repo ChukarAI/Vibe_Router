@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 75 hostile bug hunt** (batch A). Proof-and-launch focus:
+  no new features, first-touch surfaces audited hostilely.
+  Clean SIGTERM shutdown no longer intermittently exits 1; a
+  `stream: true` request answered with plain JSON is replayed as
+  SSE on all three surfaces; wrong-typed consumed chat fields
+  (`max_tokens: "10"`, `tools: "bogus"`, ...) are loud `400`s
+  instead of silently vanishing toward native upstreams;
+  malformed Anthropic nested message/system shapes are loud
+  `400`s naming the entry (also on `count_tokens`); a 2xx body
+  carrying a top-level `error` beside a usable payload is no
+  longer booked success, cached, or kept from failing over;
+  `serve` warns at startup about unresolvable provider
+  `env:`/`file:` secrets and `healthy_keys` excludes them; CSRF
+  content-type essence must be exactly `application/json`;
+  duplicate `x-vibe-caveman`/`x-vibe-rtk`/`x-vibe-guardrails`
+  headers are loud `400`s; control characters in plain `model`
+  are rejected; Responses `input: []` is a loud `400`.
+- **Full-path proof script** (wave 75 batch B).
+  `scripts/proof.sh` runs one bounded pass (health, assignment,
+  catalog counts, completion, Responses, Anthropic, streaming,
+  usage row) with PASS/FAIL/SKIP per step, ready for the moment
+  real keys land; dry-exercised 9/9 against the zero-key demo.
+  Scope freeze for 1.0.0 recorded in `docs/release-1.0.0.md`;
+  README startup banner corrected to the real output.
 - **Client-stated request tags** (wave 74 batch B).
   `x-vibe-tags: feature=doc-summarizer, env=prod` (with
   `x-litellm-tags` as a migration alias; both present and

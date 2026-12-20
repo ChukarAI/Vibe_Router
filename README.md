@@ -271,17 +271,17 @@ path will differ — `Providers: 2` below is the Groq + Ollama
 variant; the one-provider config prints `Providers: 1`):
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    VIBE ROUTER v0.1.0                    │
-├──────────────────────────────────────────────────────────┤
-│ Endpoint:  http://127.0.0.1:20128/v1                     │
-│ Claude:    http://127.0.0.1:20128/v1/messages            │
-│ Dashboard: http://127.0.0.1:20128/                       │
-│ Auth:      Open (no API key required)                    │
-│ Profile:   workstation (RAM: 8192MB, Cores: 4)           │
-│ Providers: 2                                             │
-│ Storage:   vibe-router.db                                │
-└──────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────┐
+│                     VIBE ROUTER v0.1.0         │
+├────────────────────────────────────────────────┤
+│ Endpoint:  http://127.0.0.1:20128/v1           │
+│ Claude:    http://127.0.0.1:20128/v1/messages  │
+│ Dashboard: http://127.0.0.1:20128/             │
+│ Auth:      Open (no API key required)          │
+│ Profile:   workstation (RAM: 8192MB, Cores: 4) │
+│ Providers: 2                                   │
+│ Storage:   vibe-router.db                      │
+└────────────────────────────────────────────────┘
 ```
 
 Open `http://localhost:20128` in your browser to access the dashboard.
@@ -303,6 +303,15 @@ Check the `x-vibe-router-provider:` response header: it names the
 provider that actually served the request (`groq`, or `ollama` if
 the combo failed over), alongside `x-vibe-router-cache:` and
 `x-vibe-router-cost-micros:`.
+
+For a whole-path check instead of one curl, `scripts/proof.sh`
+runs a bounded proof pass against a running router (health,
+assignment, catalog counts, one completion, Responses, Anthropic,
+streaming, usage row) and reports PASS/FAIL/SKIP per step:
+`VIBE_ROUTER_URL=http://127.0.0.1:20128 scripts/proof.sh smart-fallback`.
+It needs `bash`, `curl`, and `python3`; a client key, if your
+router requires one, comes from `VIBE_ROUTER_API_KEY` in the
+environment and is never printed.
 
 ---
 
