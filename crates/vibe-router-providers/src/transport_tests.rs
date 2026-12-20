@@ -2255,6 +2255,57 @@ async fn gate_429_rotates_key() {
     assert_eq!(mock.request_count(), 2, "both keys were tried");
 }
 
+/// Wave 70 audit: an in-stream error stating an absurd
+/// `retry_after` (1e300 seconds, numeric or string) must not
+/// panic `Duration::from_secs_f64` in the gate; the stated
+/// wait clamps to the one-day advertised ceiling.
+#[tokio::test]
+async fn gate_huge_retry_after_does_not_panic() {
+    for stated in ["1e300", "\"1e300\""] {
+        let mock = MockUpstream::sse(vec![format!(
+            "data: {{\"error\":{{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"retry_after\":{stated}}}}}\n\n"
+        )])
+        .await;
+        let resp = upstream_for(&mock)
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Json {
+            status,
+            retry_after,
+            ..
+        } = resp
+        else {
+            panic!("expected Json gate failure, got {resp:?}");
+        };
+        assert_eq!(status, 429);
+        assert_eq!(retry_after, Some(Duration::from_secs(86_400)));
+    }
+}
+
+/// Wave 70 audit: an empty `finish_reason` is not terminal
+/// evidence (the Anthropic/Gemini equivalents already require
+/// non-empty): content then EOF after `finish_reason: ""` is
+/// truncation, not a clean Done.
+#[tokio::test]
+async fn empty_finish_reason_then_eof_is_truncated() {
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n".into(),
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\n\n".into(),
+    ])
+    .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Truncated(_))),
+        "empty finish_reason must not mask truncation: {seen:?}"
+    );
+}
+
 /// Wave 69 batch B: content chunks then EOF without [DONE] or
 /// a finish_reason is truncation, not Done.
 #[tokio::test]

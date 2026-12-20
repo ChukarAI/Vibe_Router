@@ -1440,7 +1440,10 @@ fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duration>) 
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
         })
         .filter(|secs| secs.is_finite() && *secs > 0.0)
-        .map(Duration::from_secs_f64);
+        // Clamp before converting: `from_secs_f64` panics on
+        // an absurd stated wait (1e300), and the error layer
+        // caps the advertised wait at one day anyway.
+        .map(|secs| Duration::from_secs_f64(secs.min(86_400.0)));
     for field in ["code", "status"] {
         let numeric = error.get(field).and_then(|v| {
             v.as_u64()
@@ -2728,8 +2731,9 @@ impl StreamVerdict {
                             if v.get("error").is_some_and(|e| !e.is_null()) {
                                 self.saw_error = true;
                             } else {
-                                // Terminal evidence: any non-null
-                                // finish_reason. `error` is a
+                                // Terminal evidence: any non-empty
+                                // finish_reason (an empty string
+                                // proves nothing). `error` is a
                                 // failure, never a clean end;
                                 // anything else (stop, length,
                                 // tool_calls, content_filter, ...)
@@ -2743,6 +2747,7 @@ impl StreamVerdict {
                                         choices.iter().find_map(|c| {
                                             c.get("finish_reason")
                                                 .and_then(serde_json::Value::as_str)
+                                                .filter(|f| !f.is_empty())
                                         })
                                     }) {
                                     Some("error") => self.saw_error = true,

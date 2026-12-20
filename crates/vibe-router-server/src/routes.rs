@@ -8271,7 +8271,7 @@ pub(crate) async fn anthropic_stream_task(
                             choices.iter().any(|c| {
                                 c.get("finish_reason")
                                     .and_then(Value::as_str)
-                                    .is_some_and(|f| f != "error")
+                                    .is_some_and(|f| !f.is_empty() && f != "error")
                             })
                         })
                 {
@@ -8529,7 +8529,7 @@ pub(crate) async fn responses_stream_task(
                             choices.iter().any(|c| {
                                 c.get("finish_reason")
                                     .and_then(Value::as_str)
-                                    .is_some_and(|f| f != "error")
+                                    .is_some_and(|f| !f.is_empty() && f != "error")
                             })
                         })
                 {

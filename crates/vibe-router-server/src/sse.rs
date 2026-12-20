@@ -718,9 +718,11 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         .get("choices")
         .and_then(|c| c.as_array())
         .and_then(|choices| {
-            choices
-                .iter()
-                .find_map(|c| c.get("finish_reason").and_then(|f| f.as_str()))
+            choices.iter().find_map(|c| {
+                c.get("finish_reason")
+                    .and_then(|f| f.as_str())
+                    .filter(|f| !f.is_empty())
+            })
         })
         .map(str::to_string);
     let usable = !is_error && openai_body_usable(&v);
@@ -1069,6 +1071,30 @@ mod tests {
         // synthesized [DONE], not completed.
         let (frames, outcome) = run(
             vec![StreamEvent::Chunk(chunk("hi")), StreamEvent::Done],
+            "a/x",
+        )
+        .await;
+        assert!(!outcome.completed);
+        assert!(outcome.truncated);
+        assert!(!frames.iter().any(|s| s.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames.iter().any(|s| s.contains("stream_truncated")),
+            "{frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_finish_reason_is_not_terminal_evidence() {
+        // Wave 70 audit: `finish_reason: ""` proves nothing;
+        // content then EOF after it is truncation at the relay
+        // too, never a synthesized [DONE].
+        let fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":""}]}"#;
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(fin.into()),
+                StreamEvent::Done,
+            ],
             "a/x",
         )
         .await;
