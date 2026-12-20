@@ -334,7 +334,8 @@ pub struct UsageRecord {
     /// chat/Anthropic/Responses row) or the side operation's
     /// name (`embeddings`, `rerank`, `moderations`,
     /// `audio/speech`, `audio/transcriptions`,
-    /// `images/generations`). Additive: old payloads read as
+    /// `audio/translations`, `images/generations`,
+    /// `images/edits`). Additive: old payloads read as
     /// `chat`, exactly what they recorded.
     #[serde(default = "default_operation")]
     pub operation: String,

@@ -88,7 +88,9 @@ pub enum UpstreamOperation {
     Moderations,
     AudioSpeech,
     AudioTranscriptions,
+    AudioTranslations,
     ImagesGenerations,
+    ImagesEdits,
     /// Anthropic `POST /v1/messages/count_tokens`: forwarded
     /// verbatim (model id rewritten) to an Anthropic-format
     /// upstream only. Not a side endpoint in the capability
@@ -115,7 +117,9 @@ impl UpstreamOperation {
             UpstreamOperation::Moderations => Capability::Moderations,
             UpstreamOperation::AudioSpeech => Capability::AudioSpeech,
             UpstreamOperation::AudioTranscriptions => Capability::AudioTranscriptions,
+            UpstreamOperation::AudioTranslations => Capability::AudioTranslations,
             UpstreamOperation::ImagesGenerations => Capability::ImagesGenerations,
+            UpstreamOperation::ImagesEdits => Capability::ImagesEdits,
         })
     }
 
@@ -133,7 +137,9 @@ impl UpstreamOperation {
             UpstreamOperation::Moderations => "moderations",
             UpstreamOperation::AudioSpeech => "audio/speech",
             UpstreamOperation::AudioTranscriptions => "audio/transcriptions",
+            UpstreamOperation::AudioTranslations => "audio/translations",
             UpstreamOperation::ImagesGenerations => "images/generations",
+            UpstreamOperation::ImagesEdits => "images/edits",
             UpstreamOperation::CountTokens => "messages/count_tokens",
         })
     }
@@ -147,7 +153,9 @@ impl UpstreamOperation {
             UpstreamOperation::Moderations => "moderations",
             UpstreamOperation::AudioSpeech => "audio/speech",
             UpstreamOperation::AudioTranscriptions => "audio/transcriptions",
+            UpstreamOperation::AudioTranslations => "audio/translations",
             UpstreamOperation::ImagesGenerations => "images/generations",
+            UpstreamOperation::ImagesEdits => "images/edits",
             UpstreamOperation::CountTokens => "messages/count_tokens",
         }
     }
@@ -193,7 +201,9 @@ pub struct UpstreamRequest {
     /// endpoint URL can be derived (see
     /// [`UpstreamOperation::path_suffix`]).
     pub operation: UpstreamOperation,
-    /// Parsed multipart parts for `audio/transcriptions`;
+    /// Parsed multipart parts for the multipart side
+    /// surfaces (`audio/transcriptions`, `audio/translations`,
+    /// `images/edits`);
     /// `Some` replaces `body` as the wire payload (the `model`
     /// part is rewritten to [`Self::model`] at encode time).
     pub multipart: Option<Vec<MultipartPart>>,

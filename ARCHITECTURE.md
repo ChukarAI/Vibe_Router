@@ -803,7 +803,8 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
   state and built-in server tools refuse loudly with `400` + `param`)
 - Side endpoints, stated-capability gated: `POST /v1/embeddings`,
   `/v1/rerank`, `/v1/moderations`, `/v1/audio/speech`,
-  `/v1/audio/transcriptions`, `/v1/images/generations` — capability is
+  `/v1/audio/transcriptions`, `/v1/audio/translations`,
+  `/v1/images/generations`, `/v1/images/edits` — capability is
   stated in config/catalog, never inferred from the model id. Side
   pricing is token-count-only through the chat rate table: embeddings/
   moderations from stated `usage` tokens, rerank also from Cohere

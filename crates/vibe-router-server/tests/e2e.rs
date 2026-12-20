@@ -11398,6 +11398,416 @@ async fn images_generations_route_and_fill_created() {
     assert!(sent.starts_with("POST /v1/images/generations "), "{sent}");
 }
 
+/// Build a multipart body from `(name, filename, data)`
+/// parts under a fixed boundary (wave 55 batch B tests).
+fn multipart_form(parts: &[(&str, Option<&str>, &str)]) -> (String, String) {
+    let boundary = "----test-boundary-55";
+    let mut body = String::new();
+    for (name, filename, data) in parts {
+        body.push_str(&format!("--{boundary}\r\n"));
+        body.push_str(&format!("Content-Disposition: form-data; name=\"{name}\""));
+        if let Some(filename) = filename {
+            body.push_str(&format!("; filename=\"{filename}\""));
+        }
+        body.push_str("\r\n\r\n");
+        body.push_str(data);
+        body.push_str("\r\n");
+    }
+    body.push_str(&format!("--{boundary}--\r\n"));
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+#[tokio::test]
+async fn images_edits_multipart_failover_rewrites_model_and_keeps_images() {
+    // Wave 55 batch B: edits route like generations —
+    // stated capability only, combo failover past a 500,
+    // model part rewritten per candidate, every image[]
+    // part forwarded, created filled, model echoed, usage
+    // recorded under images/edits.
+    let bad = MockUpstream::json(500, "ERR", r#"{"error":{"message":"boom"}}"#).await;
+    let mut good = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"model":"m","data":[{"b64_json":"QUJD"}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}"#,
+    )
+    .await;
+    let chat_only = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = side_cfg(
+        vec![
+            provider("chatty", &chat_only.url()),
+            capable_provider("bad", &bad.url(), &["images_edits"]),
+            capable_provider("good", &good.url(), &["images_edits"]),
+        ],
+        vec![ComboConfig {
+            name: "edit-combo".into(),
+            description: None,
+            models: vec!["chatty/m".into(), "bad/m".into(), "good/m".into()],
+            ..Default::default()
+        }],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "edit-combo"),
+        ("image[]", Some("a.png"), "PNG-A-BYTES"),
+        ("image[]", Some("b.png"), "PNG-B-BYTES"),
+        ("mask", Some("mask.png"), "PNG-MASK"),
+        ("prompt", None, "make it blue"),
+        ("n", None, "2"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/images/edits"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["data"][0]["b64_json"], "QUJD");
+    assert!(v["created"].as_u64().is_some_and(|t| t > 0), "{v}");
+    assert_eq!(v["model"], "edit-combo", "client model string echoed");
+    assert_eq!(chat_only.request_count(), 0, "incapable member skipped");
+    assert_eq!(bad.wait_for_requests(1).await, 1);
+    let sent = good.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/images/edits "), "{sent}");
+    for needle in [
+        "PNG-A-BYTES",
+        "PNG-B-BYTES",
+        "PNG-MASK",
+        "make it blue",
+        "filename=\"a.png\"",
+        "filename=\"b.png\"",
+        "\r\n\r\nm\r\n",
+    ] {
+        assert!(sent.contains(needle), "missing {needle}: {sent}");
+    }
+    assert!(!sent.contains("edit-combo"), "model rewritten: {sent}");
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows[0].record.operation, "images/edits");
+    assert_eq!(rows[0].record.prompt_tokens, 11);
+    assert_eq!(rows[0].record.completion_tokens, 7);
+}
+
+#[tokio::test]
+async fn audio_translations_json_and_text_shapes() {
+    // Wave 55 batch B: translations mirror transcriptions —
+    // JSON text + stated token usage recorded under
+    // audio/translations, plain-text answers pass through
+    // the same content-type allowlist.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"text":"hello in english","usage":{"type":"tokens","input_tokens":9,"output_tokens":3,"total_tokens":12}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("tr", &mock.url(), &["audio_translations"])],
+        vec![],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "tr/m"),
+        ("file", Some("a.wav"), "FAKEWAVBYTES"),
+        ("response_format", None, "json"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/audio/translations"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["text"], "hello in english");
+    let sent = mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/audio/translations "), "{sent}");
+    assert!(sent.contains("FAKEWAVBYTES"), "{sent}");
+    assert!(sent.contains("\r\n\r\nm\r\n"), "model rewritten: {sent}");
+    state.sqlite.flush().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows[0].record.operation, "audio/translations");
+    assert_eq!(rows[0].record.prompt_tokens, 9);
+    assert_eq!(rows[0].record.completion_tokens, 3);
+
+    // Plain-text answer: allowlisted type rides along; a
+    // non-allowlisted declared type is served as octet-stream.
+    for (declared, served) in [
+        ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
+        ("text/html", "application/octet-stream"),
+    ] {
+        let mock = MockUpstream::bytes(200, declared, b"translated text".to_vec()).await;
+        let cfg = side_cfg(
+            vec![capable_provider("tr", &mock.url(), &["audio_translations"])],
+            vec![],
+        );
+        let (base, _state) = spawn_server(&cfg).await;
+        let (content_type, body) = multipart_form(&[
+            ("model", None, "tr/m"),
+            ("file", Some("a.wav"), "FAKEWAVBYTES"),
+            ("response_format", None, "text"),
+        ]);
+        let resp = client()
+            .post(format!("{base}/v1/audio/translations"))
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], served);
+        assert_eq!(resp.text().await.unwrap(), "translated text");
+    }
+}
+
+#[tokio::test]
+async fn media_endpoints_404_without_stated_capability() {
+    // Neighbouring capabilities do not imply each other: a
+    // generations model cannot edit, a transcriptions model
+    // cannot translate, and nothing is contacted.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = side_cfg(
+        vec![
+            capable_provider("gen", &mock.url(), &["images_generations"]),
+            capable_provider("stt", &mock.url(), &["audio_transcriptions"]),
+        ],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "gen/m"),
+        ("image", Some("a.png"), "PNG"),
+        ("prompt", None, "edit it"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/images/edits"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("images_edits"),
+        "{v}"
+    );
+    let (content_type, body) =
+        multipart_form(&[("model", None, "stt/m"), ("file", Some("a.wav"), "WAV")]);
+    let resp = client()
+        .post(format!("{base}/v1/audio/translations"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("audio_translations"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 0, "no upstream contact when gated");
+}
+
+#[tokio::test]
+async fn media_multipart_validation_400s_before_upstream() {
+    let mock = MockUpstream::json(200, "OK", r#"{"data":[{"url":"x"}],"text":"t"}"#).await;
+    let cfg = side_cfg(
+        vec![
+            capable_provider("img", &mock.url(), &["images_edits"]),
+            capable_provider("tr", &mock.url(), &["audio_translations"]),
+        ],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let edit_cases: Vec<Vec<(&str, Option<&str>, &str)>> = vec![
+        // No image part.
+        vec![("model", None, "img/m"), ("prompt", None, "x")],
+        // Empty image part.
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), ""),
+            ("prompt", None, "x"),
+        ],
+        // No prompt / blank prompt / duplicate prompt /
+        // prompt hiding behind a filename.
+        vec![("model", None, "img/m"), ("image", Some("a.png"), "PNG")],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "   "),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "one"),
+            ("prompt", None, "two"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", Some("p.txt"), "x"),
+        ],
+        // n out of range / unparseable / duplicated.
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("n", None, "0"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("n", None, "11"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("n", None, "two"),
+        ],
+        // Duplicate mask / empty mask.
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("mask", Some("m1.png"), "M1"),
+            ("mask", Some("m2.png"), "M2"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("mask", Some("m.png"), ""),
+        ],
+        // Routing fields / stream / duplicate model.
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("models", None, "img/m"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("provider", None, "{}"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+            ("stream", None, "true"),
+        ],
+        vec![
+            ("model", None, "img/m"),
+            ("model", None, "img/m"),
+            ("image", Some("a.png"), "PNG"),
+            ("prompt", None, "x"),
+        ],
+    ];
+    for parts in edit_cases {
+        let (content_type, body) = multipart_form(&parts);
+        let resp = client()
+            .post(format!("{base}/v1/images/edits"))
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "edits parts {parts:?}");
+    }
+    let translation_cases: Vec<Vec<(&str, Option<&str>, &str)>> = vec![
+        vec![("model", None, "tr/m")],
+        vec![("model", None, "tr/m"), ("file", Some("a.wav"), "")],
+        vec![
+            ("model", None, "tr/m"),
+            ("file", Some("a.wav"), "WAV1"),
+            ("file", Some("b.wav"), "WAV2"),
+        ],
+        vec![
+            ("model", None, "tr/m"),
+            ("file", Some("a.wav"), "WAV"),
+            ("models", None, "tr/m"),
+        ],
+        vec![
+            ("model", None, "tr/m"),
+            ("file", Some("a.wav"), "WAV"),
+            ("stream", None, "true"),
+        ],
+    ];
+    for parts in translation_cases {
+        let (content_type, body) = multipart_form(&parts);
+        let resp = client()
+            .post(format!("{base}/v1/audio/translations"))
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "translations parts {parts:?}");
+    }
+    assert_eq!(mock.request_count(), 0, "validation precedes contact");
+}
+
+#[tokio::test]
+async fn guardrails_block_edits_prompt_but_not_image_bytes() {
+    // Wave 55 batch B: the edits prompt is outbound text and
+    // PII-scans; image bytes are binary and exempt, exactly
+    // like transcription audio.
+    let mock = MockUpstream::json(200, "OK", r#"{"data":[{"url":"x"}]}"#).await;
+    let mut cfg = side_cfg(
+        vec![capable_provider("img", &mock.url(), &["images_edits"])],
+        vec![],
+    );
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Block,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "img/m"),
+        ("image", Some("a.png"), "PNG"),
+        ("prompt", None, "draw jane.doe@company.co.uk"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/images/edits"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "edits prompt PII blocks");
+    assert_eq!(resp.headers()["x-vibe-guardrails-action"], "block");
+    assert_eq!(mock.request_count(), 0);
+    // The same string inside image bytes is not text: passes.
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "img/m"),
+        ("image", Some("a.png"), "PNG jane.doe@company.co.uk PNG"),
+        ("prompt", None, "make it blue"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/images/edits"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(mock.wait_for_requests(1).await, 1);
+}
+
 #[tokio::test]
 async fn side_validation_and_auth_gate_before_upstream() {
     let mock = MockUpstream::json(

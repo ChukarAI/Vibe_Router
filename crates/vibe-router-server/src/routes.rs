@@ -937,12 +937,13 @@ fn merge_guardrails_stats(
 /// 33/34): PII only, over the whole forwarded body —
 /// `side_route` forwards every field but `_vibe_*`, so
 /// `metadata` and unknown fields are outbound exactly like
-/// each operation's named input — plus every transcription
-/// multipart carrier: part name, filename, and content-type
+/// each operation's named input — plus every multipart
+/// carrier (transcriptions, translations, image edits): part name, filename, and content-type
 /// (re-emitted upstream), and the data of every part but the
 /// `model` field (its value scans once as the body's
-/// `model`, PII-only — wave 39 audit L5) and the `file`
-/// audio bytes. A text part carrying a
+/// `model`, PII-only — wave 39 audit L5), the `file`
+/// audio bytes, and the edits `image`/`image[]`/`mask`
+/// image bytes (the edits `prompt` scans). A text part carrying a
 /// filename is still a text part, and non-UTF-8 data scans
 /// by ASCII projection (wave 34 audit M4). The injection
 /// scanner never runs here: side inputs are data to
@@ -961,7 +962,12 @@ fn apply_side_guardrails(
     let cfg = cfg?;
     let params = guardrails_params(cfg);
     let mut stats = vibe_router_translate::apply_guardrails_side(body, &params);
-    if operation == UpstreamOperation::AudioTranscriptions {
+    if matches!(
+        operation,
+        UpstreamOperation::AudioTranscriptions
+            | UpstreamOperation::AudioTranslations
+            | UpstreamOperation::ImagesEdits
+    ) {
         if let Some(parts) = multipart {
             let mut seen_model = false;
             let mut seen_file = false;
@@ -975,11 +981,18 @@ fn apply_side_guardrails(
                 // Only the first `file` part is audio bytes;
                 // ingress rejects duplicates outright (wave 37
                 // audit), and a duplicate reaching here scans
-                // like any other text part.
+                // like any other text part. Image-edit parts
+                // (`image`, `image[]`, `mask`) are image bytes
+                // — every one of them, since edits legitimately
+                // carry several — while the edits `prompt` part
+                // is outbound text and scans like any other
+                // field (wave 55 batch B).
                 let is_file = part.name == "file" && !seen_file;
                 if part.name == "file" {
                     seen_file = true;
                 }
+                let is_image_bytes = operation == UpstreamOperation::ImagesEdits
+                    && matches!(part.name.as_str(), "image" | "image[]" | "mask");
                 // Name, filename, and content-type ride the
                 // part headers upstream: scan all three.
                 merge_guardrails_stats(
@@ -1005,7 +1018,7 @@ fn apply_side_guardrails(
                 // not text. Every other part's data is a
                 // forwarded text field — filename or not,
                 // UTF-8 or not.
-                if is_model_field || is_file {
+                if is_model_field || is_file || is_image_bytes {
                     continue;
                 }
                 merge_guardrails_stats(
@@ -3885,7 +3898,8 @@ pub async fn responses(
 //
 // OpenAI-compatible side surfaces (`/v1/embeddings`, `/v1/rerank`,
 // `/v1/moderations`, `/v1/audio/speech`, `/v1/audio/transcriptions`,
-// `/v1/images/generations`), routed through the same failover
+// `/v1/audio/translations`, `/v1/images/generations`,
+// `/v1/images/edits`), routed through the same failover
 // engine as chat with one stricter rule: a candidate may serve a
 // side endpoint only when its declaration *states* the matching
 // capability (`capabilities = ["embeddings"]` in config, a
@@ -3912,9 +3926,10 @@ const MAX_SIDE_INPUT_CHARS: usize = 1_000_000;
 const MAX_SPEECH_INPUT_CHARS: usize = 16_384;
 /// Image prompt cap.
 const MAX_IMAGE_PROMPT_CHARS: usize = 32_000;
-/// Transcription upload cap: 25 MiB of audio (the stated OpenAI
-/// limit) plus form overhead.
-const MAX_TRANSCRIPTION_BYTES: usize = 26 * 1024 * 1024;
+/// Multipart upload cap (transcriptions, translations, image
+/// edits): 25 MiB of payload (the stated OpenAI audio limit,
+/// mirrored for edits) plus form overhead.
+const MAX_MULTIPART_UPLOAD_BYTES: usize = 26 * 1024 * 1024;
 
 fn side_bad_request(message: String) -> Response {
     error_response(&RouterError::BadRequest(message))
@@ -4057,8 +4072,12 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
             None
         }
+        // Multipart surfaces validate their parts in the
+        // multipart handler, not here.
         UpstreamOperation::Chat
         | UpstreamOperation::AudioTranscriptions
+        | UpstreamOperation::AudioTranslations
+        | UpstreamOperation::ImagesEdits
         | UpstreamOperation::CountTokens => None,
     }
 }
@@ -4098,14 +4117,16 @@ fn side_binary_content_type(operation: UpstreamOperation, upstream: Option<&str>
                         })
                 })
         }
-        UpstreamOperation::AudioTranscriptions => matches!(
-            base.as_str(),
-            "text/plain"
-                | "text/vtt"
-                | "application/x-subrip"
-                | "text/srt"
-                | "application/octet-stream"
-        ),
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
+            matches!(
+                base.as_str(),
+                "text/plain"
+                    | "text/vtt"
+                    | "application/x-subrip"
+                    | "text/srt"
+                    | "application/octet-stream"
+            )
+        }
         _ => false,
     };
     if allowed {
@@ -4287,7 +4308,10 @@ async fn side_route(
                     if resp_body.get("model").is_some() {
                         resp_body["model"] = Value::String(requested_model.clone());
                     }
-                    if operation == UpstreamOperation::ImagesGenerations {
+                    if matches!(
+                        operation,
+                        UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits
+                    ) {
                         ensure_created(&mut resp_body);
                     }
                     inject_usage_cost(&mut resp_body, cost);
@@ -4467,21 +4491,23 @@ pub async fn images_generations(
     .await
 }
 
-/// `POST /v1/audio/transcriptions` — multipart form (`file`,
-/// `model`, plus provider fields verbatim — except parts
-/// named `models` / `provider`, which are a loud 400: router
+/// Multipart side surfaces (`POST /v1/audio/transcriptions`,
+/// `POST /v1/audio/translations`, `POST /v1/images/edits`) —
+/// multipart form (`model` plus the operation's file/image
+/// parts and provider fields verbatim — except parts named
+/// `models` / `provider`, which are a loud 400: router
 /// routing fields have no multipart spelling and must never
 /// forward for an upstream to reinterpret, wave 50 audit
 /// L2). The form is parsed (bounded, hand-rolled) so the
 /// `model` part can be rewritten per candidate during
 /// failover; parts re-encode at the transport under a fresh
-/// boundary.
-pub async fn audio_transcriptions(
-    State(state): State<Arc<AppState>>,
-    _auth: InferenceAuth,
-    InferencePermit(permit): InferencePermit,
+/// boundary, every `image[]` part preserved.
+async fn side_multipart(
+    state: Arc<AppState>,
+    permit: RequestPermit,
     headers: axum::http::HeaderMap,
     req: Request,
+    operation: UpstreamOperation,
 ) -> Response {
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
@@ -4502,7 +4528,7 @@ pub async fn audio_transcriptions(
     let deadline = state.body_read_timeout();
     let bytes = match tokio::time::timeout(
         deadline,
-        axum::body::to_bytes(req.into_body(), MAX_TRANSCRIPTION_BYTES),
+        axum::body::to_bytes(req.into_body(), MAX_MULTIPART_UPLOAD_BYTES),
     )
     .await
     {
@@ -4519,7 +4545,7 @@ pub async fn audio_transcriptions(
         Ok(Err(_)) => {
             return openai_error_code(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                "request body exceeds the 26 MiB transcription limit",
+                "request body exceeds the 26 MiB upload limit",
                 "invalid_request",
             );
         }
@@ -4538,18 +4564,19 @@ pub async fn audio_transcriptions(
     // an unsupported `provider.*` key), it is a loud 400
     // naming the part — never forwarded, never silently
     // stripped. (`response_format` stays a legitimate
-    // transcription field; the price-ceiling header remains
-    // the multipart spelling for caps.)
+    // transcription/translation field; the price-ceiling
+    // header remains the multipart spelling for caps.)
     if let Some(part) = parts
         .iter()
         .find(|part| part.name == "models" || part.name == "provider")
     {
         return side_bad_request(format!(
-            "multipart form part `{}` is not supported on transcriptions: \
+            "multipart form part `{}` is not supported on {}: \
              routing fields have no multipart spelling and are never \
              forwarded; send a single `model` (the `x-vibe-max-price` \
              header still caps price)",
-            part.name
+            part.name,
+            operation.name()
         ));
     }
     // Exactly one `model` part, and it must be a plain field:
@@ -4568,15 +4595,8 @@ pub async fn audio_transcriptions(
     if requested_model.is_empty() || requested_model.len() > MAX_MODEL_NAME_BYTES {
         return side_bad_request("`model` is required and must be a non-empty string".into());
     }
-    // Exactly one `file` part (wave 37 audit): a duplicate
-    // used to ride guardrails-exempt as "audio bytes" while
-    // the upstream picked whichever copy it liked — the
-    // unscanned second file was the bypass. Reject at
-    // ingress; the transport encoder drops duplicates as
-    // the second lock.
-    let file_parts: Vec<&MultipartPart> = parts.iter().filter(|part| part.name == "file").collect();
-    if file_parts.len() != 1 || file_parts[0].data.is_empty() {
-        return side_bad_request("exactly one non-empty `file` form part is required".into());
+    if let Some(message) = validate_multipart_shape(operation, &parts) {
+        return side_bad_request(message);
     }
     side_route(
         state,
@@ -4584,12 +4604,157 @@ pub async fn audio_transcriptions(
         &headers,
         requested_model.clone(),
         json!({"model": requested_model}),
-        UpstreamOperation::AudioTranscriptions,
+        operation,
         Some(parts),
         guardrails,
         None,
     )
     .await
+}
+
+/// Per-operation multipart shape validation. Extra parts pass
+/// through verbatim — the upstream owns its full schema —
+/// but the parts the router relies on are exact: singleton
+/// fields (`prompt`, `mask`, `n`, `stream`) appear at most
+/// once as plain fields, so no second copy can ride along
+/// for the upstream to pick between; `stream` must state
+/// false (these surfaces do not stream through the router,
+/// the JSON side rule in multipart spelling).
+fn validate_multipart_shape(
+    operation: UpstreamOperation,
+    parts: &[MultipartPart],
+) -> Option<String> {
+    let any = |name: &str| -> Vec<&MultipartPart> {
+        parts.iter().filter(|part| part.name == name).collect()
+    };
+    // `stream`: at most one plain part, stating false.
+    let stream_parts = any("stream");
+    if stream_parts.len() > 1 || stream_parts.first().is_some_and(|p| p.filename.is_some()) {
+        return Some("at most one `stream` form field (without a filename) is allowed".into());
+    }
+    if let Some(part) = stream_parts.first() {
+        let value = String::from_utf8_lossy(&part.data);
+        match value.trim().to_ascii_lowercase().as_str() {
+            "false" | "0" => {}
+            "true" | "1" => {
+                return Some(format!(
+                    "streaming is not supported on POST /v1/{}",
+                    operation.name()
+                ));
+            }
+            _ => return Some("`stream` must be a boolean".into()),
+        }
+    }
+    match operation {
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
+            // Exactly one `file` part (wave 37 audit): a
+            // duplicate used to ride guardrails-exempt as
+            // "audio bytes" while the upstream picked
+            // whichever copy it liked — the unscanned second
+            // file was the bypass. Reject at ingress; the
+            // transport encoder drops duplicates as the
+            // second lock.
+            let file_parts = any("file");
+            if file_parts.len() != 1 || file_parts[0].data.is_empty() {
+                return Some("exactly one non-empty `file` form part is required".into());
+            }
+            None
+        }
+        UpstreamOperation::ImagesEdits => {
+            // One or more image parts, `image` or `image[]`
+            // spelling, each non-empty; every one forwards.
+            let image_parts: Vec<&MultipartPart> = parts
+                .iter()
+                .filter(|part| part.name == "image" || part.name == "image[]")
+                .collect();
+            if image_parts.is_empty() || image_parts.iter().any(|part| part.data.is_empty()) {
+                return Some(
+                    "at least one non-empty `image` (or `image[]`) form part is required".into(),
+                );
+            }
+            // Exactly one plain, non-empty, capped `prompt`
+            // (the generations prompt rule, multipart form).
+            let prompt_parts = any("prompt");
+            if prompt_parts.len() != 1 || prompt_parts[0].filename.is_some() {
+                return Some(
+                    "exactly one `prompt` form field (without a filename) is required".into(),
+                );
+            }
+            let prompt = String::from_utf8_lossy(&prompt_parts[0].data);
+            if prompt.trim().is_empty() {
+                return Some("`prompt` is required and must be a non-empty string".into());
+            }
+            if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
+                return Some(format!(
+                    "`prompt` exceeds {MAX_IMAGE_PROMPT_CHARS} characters"
+                ));
+            }
+            // Optional `mask`: at most one, non-empty.
+            let mask_parts = any("mask");
+            if mask_parts.len() > 1 || mask_parts.first().is_some_and(|p| p.data.is_empty()) {
+                return Some("at most one non-empty `mask` form part is allowed".into());
+            }
+            // Optional `n`: one plain field, integer 1..=10
+            // (the generations rule).
+            let n_parts = any("n");
+            if n_parts.len() > 1 || n_parts.first().is_some_and(|p| p.filename.is_some()) {
+                return Some("at most one `n` form field (without a filename) is allowed".into());
+            }
+            if let Some(part) = n_parts.first() {
+                let value = String::from_utf8_lossy(&part.data);
+                match value.trim().parse::<u64>() {
+                    Ok(n) if (1..=10).contains(&n) => {}
+                    _ => return Some("`n` must be an integer between 1 and 10".into()),
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub async fn audio_transcriptions(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    side_multipart(
+        state,
+        permit,
+        headers,
+        req,
+        UpstreamOperation::AudioTranscriptions,
+    )
+    .await
+}
+
+pub async fn audio_translations(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    side_multipart(
+        state,
+        permit,
+        headers,
+        req,
+        UpstreamOperation::AudioTranslations,
+    )
+    .await
+}
+
+pub async fn images_edits(
+    State(state): State<Arc<AppState>>,
+    _auth: InferenceAuth,
+    InferencePermit(permit): InferencePermit,
+    headers: axum::http::HeaderMap,
+    req: Request,
+) -> Response {
+    side_multipart(state, permit, headers, req, UpstreamOperation::ImagesEdits).await
 }
 
 /// The `boundary` parameter of a `multipart/form-data`
@@ -11539,7 +11704,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/moderations", post(moderations))
         .route("/v1/audio/speech", post(audio_speech))
         .route("/v1/audio/transcriptions", post(audio_transcriptions))
+        .route("/v1/audio/translations", post(audio_translations))
         .route("/v1/images/generations", post(images_generations))
+        .route("/v1/images/edits", post(images_edits))
         .route("/v1/models", get(models))
         .route("/v1/assignment", get(get_assignment))
         .nest("/api", api)

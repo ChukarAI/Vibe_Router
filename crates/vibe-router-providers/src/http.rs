@@ -830,7 +830,15 @@ impl HttpUpstream {
                     observed,
                 );
             }
-            if req.operation == UpstreamOperation::AudioTranscriptions && !is_json {
+            // Transcriptions/translations answer JSON or
+            // plain text by `response_format`; edits answer
+            // JSON only (a non-JSON 2xx there is unusable
+            // below, never binary passthrough).
+            if matches!(
+                req.operation,
+                UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations
+            ) && !is_json
+            {
                 if bytes.is_empty() {
                     return (unusable_side_response(req.operation), observed);
                 }
@@ -3503,12 +3511,13 @@ pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
 }
 
 /// A 2xx side-endpoint answer carries usable payload for its
-/// operation: embeddings/images a non-empty `data` array,
-/// rerank/moderations a non-empty `results` array (rerank also
-/// accepts the `data` spelling some upstreams state),
-/// transcriptions a `text` string (possibly empty for silence)
-/// or `segments`. Anything else is a broken upstream (502,
-/// fail over), never a fabricated empty success.
+/// operation: embeddings/images (generations and edits) a
+/// non-empty `data` array, rerank/moderations a non-empty
+/// `results` array (rerank also accepts the `data` spelling
+/// some upstreams state), transcriptions/translations a
+/// `text` string (possibly empty for silence) or `segments`.
+/// Anything else is a broken upstream (502, fail over), never
+/// a fabricated empty success.
 fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> bool {
     let non_empty_array = |key: &str| {
         body.get(key)
@@ -3517,12 +3526,12 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
     };
     match operation {
         UpstreamOperation::Chat => false,
-        UpstreamOperation::Embeddings | UpstreamOperation::ImagesGenerations => {
-            non_empty_array("data")
-        }
+        UpstreamOperation::Embeddings
+        | UpstreamOperation::ImagesGenerations
+        | UpstreamOperation::ImagesEdits => non_empty_array("data"),
         UpstreamOperation::Rerank => non_empty_array("results") || non_empty_array("data"),
         UpstreamOperation::Moderations => non_empty_array("results"),
-        UpstreamOperation::AudioTranscriptions => {
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
             body.get("text").is_some_and(serde_json::Value::is_string)
                 || body
                     .get("segments")
@@ -4097,6 +4106,62 @@ mod tests {
             Some((10, 0)),
             "chat does not derive"
         );
+    }
+
+    #[test]
+    fn encode_multipart_keeps_every_image_part_verbatim() {
+        // Wave 55 batch B: image edits carry one or more
+        // `image` / `image[]` parts plus an optional `mask`.
+        // The duplicate-part locks cover only `model` and
+        // `file`; every image part must survive re-encoding
+        // byte-for-byte, in order, with its filename and
+        // content type, while the model part rewrites.
+        let part = |name: &str, filename: Option<&str>, data: &[u8]| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: Some("image/png".to_string()),
+            data: data.to_vec(),
+        };
+        let parts = vec![
+            part("image[]", Some("a.png"), b"PNG-A"),
+            part("image[]", Some("b.png"), b"PNG-B"),
+            part("image", Some("c.png"), b"PNG-C"),
+            part("mask", Some("mask.png"), b"PNG-MASK"),
+            MultipartPart {
+                name: "prompt".to_string(),
+                filename: None,
+                content_type: None,
+                data: b"make it blue".to_vec(),
+            },
+            MultipartPart {
+                name: "model".to_string(),
+                filename: None,
+                content_type: None,
+                data: b"client/model".to_vec(),
+            },
+        ];
+        let (_content_type, bytes) = encode_multipart(&parts, "upstream/model");
+        let text = String::from_utf8_lossy(&bytes);
+        for needle in [
+            "name=\"image[]\"; filename=\"a.png\"",
+            "name=\"image[]\"; filename=\"b.png\"",
+            "name=\"image\"; filename=\"c.png\"",
+            "name=\"mask\"; filename=\"mask.png\"",
+            "PNG-A",
+            "PNG-B",
+            "PNG-C",
+            "PNG-MASK",
+            "make it blue",
+            "\r\n\r\nupstream/model\r\n",
+        ] {
+            assert!(text.contains(needle), "missing {needle}: {text}");
+        }
+        assert!(!text.contains("client/model"), "{text}");
+        // Order preserved: a before b before c before mask.
+        let pos = |needle: &str| text.find(needle).expect(needle);
+        assert!(pos("PNG-A") < pos("PNG-B"));
+        assert!(pos("PNG-B") < pos("PNG-C"));
+        assert!(pos("PNG-C") < pos("PNG-MASK"));
     }
 
     #[test]

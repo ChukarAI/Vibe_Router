@@ -1442,7 +1442,8 @@ where
 
     /// Route one side-endpoint request (`embeddings`, `rerank`,
     /// `moderations`, `audio/speech`, `audio/transcriptions`,
-    /// `images/generations`) through the same failover engine.
+    /// `audio/translations`, `images/generations`,
+    /// `images/edits`) through the same failover engine.
     ///
     /// Gating is stated-capability only, and stricter than the
     /// chat tools/vision filter: a candidate without the
@@ -1453,7 +1454,7 @@ where
     /// capability the answer is an honest 404 naming the
     /// declaration that would enable it, before any upstream
     /// contact. `multipart` carries the parsed form parts for
-    /// transcriptions (the JSON `body` then holds only
+    /// the multipart surfaces (the JSON `body` then holds only
     /// `model`); the transport rewrites the model part per
     /// candidate.
     ///

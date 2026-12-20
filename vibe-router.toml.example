@@ -573,11 +573,13 @@ models = [
     #   capabilities = ["embeddings"]    stated side-endpoint
     #     capabilities: "embeddings" | "rerank" | "moderations" |
     #     "audio_speech" | "audio_transcriptions" |
-    #     "images_generations" (aliases "tts"/"stt" parse too).
+    #     "audio_translations" | "images_generations" |
+    #     "images_edits" (aliases "tts"/"stt" parse too).
     #     This declaration is the ONLY thing that lets a side
     #     endpoint (POST /v1/embeddings, /v1/rerank,
     #     /v1/moderations, /v1/audio/speech,
-    #     /v1/audio/transcriptions, /v1/images/generations) route
+    #     /v1/audio/transcriptions, /v1/audio/translations,
+    #     /v1/images/generations, /v1/images/edits) route
     #     to the model — capability is never inferred from the
     #     id, and an unknown name is a config error. Side calls
     #     forward verbatim to OpenAI-format providers, deriving

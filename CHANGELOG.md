@@ -6,6 +6,46 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 55 media parity** (batch B). `POST /v1/images/edits`
+  and `POST /v1/audio/translations` join the side surfaces,
+  OpenAI-shaped passthrough gated on the stated
+  `images_edits` / `audio_translations` capabilities (never
+  inferred, honest `404` when nothing states them, no
+  upstream contact). Both are multipart through the
+  generalized transcription handler: bounded parser,
+  exactly one plain `model` part (rewritten per candidate
+  across failover), `models`/`provider` parts a loud `400`,
+  26 MiB upload bound, `stream: true` rejected. Edits
+  require at least one non-empty `image`/`image[]` part
+  (every part forwards verbatim), exactly one non-empty
+  capped `prompt`, at most one non-empty `mask`, `n` 1–10;
+  translations exactly one non-empty `file`. Auth, budget,
+  price ceiling, data policy, failover, usage, and
+  telemetry flow through the shared side route; guardrails
+  PII-scan the edits prompt (image bytes exempt); usage
+  records under `images/edits` / `audio/translations` from
+  stated token counts only; translation text answers ride
+  the transcription content-type allowlist; edits JSON gets
+  the generations `created`/model-echo treatment.
+
+- **Wave 55 audit fixes** (batch A). A dropped budget alert
+  (unresolvable webhook secret, full queue) no longer
+  consumes the once-per-day cooldown — the reservation
+  rolls back when enqueue drops, so the event fires once
+  the cause clears. Webhook delivery now applies the
+  guard's fake-IP DNS exemption (198.18.0.0/15 and
+  documentation ranges allowed as DNS answers; literals
+  stay blocked, metadata/link-local always blocked). The
+  daily-budget snapshot carries its own `day_start`, so a
+  budget alert evaluated across UTC midnight scopes to the
+  spend's day. `POST /api/alerts/test` is rate-limited to
+  one queued ping per 5s (`429` + `Retry-After`) so test
+  pings cannot starve real alerts. Rerank: a stated token
+  field in a float/string spelling (`40.0`, `"40"`) is
+  unpriced, never read as zero beside a priced other side
+  (only a provably-zero spelling is zero, mirroring
+  `search_units`).
+
 - **Wave 54 numbers sync** (batch C). README/ARCHITECTURE
   numbers sync to wave 54 and ARCHITECTURE gains the
   webhook-alerts operational bullet (README/CHANGELOG

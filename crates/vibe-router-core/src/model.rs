@@ -543,7 +543,7 @@ pub fn sanitize_effort_levels(levels: &[String]) -> Option<Vec<String>> {
 /// never a stated negative, and no variant is ever derived from
 /// the model id — an id containing `embed` or `tts` states
 /// nothing. The side-endpoint variants (`Embeddings` …
-/// `ImagesGenerations`) gate the OpenAI-compatible side surfaces:
+/// `ImagesEdits`) gate the OpenAI-compatible side surfaces:
 /// only a candidate whose declaration carries the matching
 /// variant may serve that endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -563,8 +563,12 @@ pub enum Capability {
     AudioSpeech,
     /// `POST /v1/audio/transcriptions` (speech-to-text).
     AudioTranscriptions,
+    /// `POST /v1/audio/translations` (speech-to-English-text).
+    AudioTranslations,
     /// `POST /v1/images/generations`.
     ImagesGenerations,
+    /// `POST /v1/images/edits`.
+    ImagesEdits,
 }
 
 impl Capability {
@@ -582,7 +586,9 @@ impl Capability {
             Capability::Moderations => "moderations",
             Capability::AudioSpeech => "audio_speech",
             Capability::AudioTranscriptions => "audio_transcriptions",
+            Capability::AudioTranslations => "audio_translations",
             Capability::ImagesGenerations => "images_generations",
+            Capability::ImagesEdits => "images_edits",
         }
     }
 
@@ -609,8 +615,13 @@ impl Capability {
             | "transcriptions"
             | "stt"
             | "speech_to_text" => Capability::AudioTranscriptions,
+            "audio_translations" | "translation" | "translations" | "speech_translation"
+            | "audio_translation" => Capability::AudioTranslations,
             "images_generations" | "image_generation" | "images" | "text_to_image" => {
                 Capability::ImagesGenerations
+            }
+            "images_edits" | "image_edit" | "image_edits" | "image_editing" => {
+                Capability::ImagesEdits
             }
             _ => return None,
         })
@@ -618,7 +629,7 @@ impl Capability {
 
     /// Every capability, in canonical order (for error messages
     /// and exhaustive tests).
-    pub const ALL: [Capability; 11] = [
+    pub const ALL: [Capability; 13] = [
         Capability::Tools,
         Capability::Vision,
         Capability::AudioInput,
@@ -629,7 +640,9 @@ impl Capability {
         Capability::Moderations,
         Capability::AudioSpeech,
         Capability::AudioTranscriptions,
+        Capability::AudioTranslations,
         Capability::ImagesGenerations,
+        Capability::ImagesEdits,
     ];
 }
 
@@ -991,6 +1004,26 @@ mod tests {
         assert_eq!(
             Capability::parse_stated("speech-to-text"),
             Some(Capability::AudioTranscriptions)
+        );
+        // Wave 55 batch B media parity vocabulary.
+        assert_eq!(
+            Capability::parse_stated("audio-translations"),
+            Some(Capability::AudioTranslations)
+        );
+        assert_eq!(
+            Capability::parse_stated("image_edit"),
+            Some(Capability::ImagesEdits)
+        );
+        // Neighbouring capabilities never imply each other:
+        // generations is not edits, transcription is not
+        // translation.
+        assert_ne!(
+            Capability::parse_stated("images_generations"),
+            Some(Capability::ImagesEdits)
+        );
+        assert_ne!(
+            Capability::parse_stated("audio_transcriptions"),
+            Some(Capability::AudioTranslations)
         );
         assert_eq!(Capability::parse_stated("embeding"), None);
         assert_eq!(Capability::parse_stated(""), None);
