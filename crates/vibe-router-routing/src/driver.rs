@@ -104,6 +104,7 @@ pub enum AttemptOutcomeCode {
     BlockedRateLimited,
     DemotedCapability,
     DemotedContext,
+    DemotedModality,
     SkippedBudget,
     SkippedCapability,
     SkippedDataPolicy,
@@ -128,6 +129,7 @@ impl AttemptOutcomeCode {
             Self::BlockedRateLimited => "blocked_rate_limited",
             Self::DemotedCapability => "demoted_capability",
             Self::DemotedContext => "demoted_context",
+            Self::DemotedModality => "demoted_modality",
             Self::SkippedBudget => "skipped_budget",
             Self::SkippedCapability => "skipped_capability",
             Self::SkippedDataPolicy => "skipped_data_policy",
@@ -157,6 +159,7 @@ impl AttemptOutcomeCode {
             Self::SkippedCapability
             | Self::DemotedCapability
             | Self::DemotedContext
+            | Self::DemotedModality
             | Self::SkippedBudget
             | Self::SkippedDataPolicy
             | Self::SkippedPriceCeiling
@@ -2281,7 +2284,12 @@ where
                     "modality filter demoted unproven candidates behind proven ones"
                 );
                 for cand in &unproven {
-                    explain_push!(explain_entry(cand, AttemptOutcomeCode::DemotedCapability));
+                    // Distinct code from the tools/vision
+                    // stated-incapability demotion below: a
+                    // candidate can earn both, and identical
+                    // entries would be indistinguishable
+                    // (wave 69 batch A).
+                    explain_push!(explain_entry(cand, AttemptOutcomeCode::DemotedModality));
                 }
                 pre_skipped.extend(unproven.iter().map(|c| (c.index, c.model.clone())));
                 candidates = proven_cands.into_iter().chain(unproven).collect();
@@ -5084,10 +5092,12 @@ fn modality_proven(cand: &Candidate, required: &[vibe_router_core::Capability]) 
 ///   `data` (flat or nested under `input_audio`).
 /// - `pdf`: a `file` / `input_file` / `document` part whose
 ///   evidence says PDF — a `data:application/pdf` payload,
-///   a stated `application/pdf` media/mime/content type, or
-///   a `.pdf` filename (Anthropic `title` included), on the
-///   part or its nested `file`/`source` object. A bare
-///   `file_id` states nothing and claims nothing.
+///   a stated `application/pdf` media/mime/content type, a
+///   `.pdf` filename (Anthropic `title` included), or a
+///   `url`/`file_url` whose path (query/fragment stripped)
+///   ends `.pdf`, on the part or its nested `file`/`source`
+///   object. A bare `file_id` states nothing and claims
+///   nothing.
 /// - `video_input`: a `video_url` / `input_video` / `video`
 ///   part with a non-empty `url` or `data` (flat, nested
 ///   under the type-named object, or a bare string value).
@@ -5104,14 +5114,20 @@ fn request_required_modalities(body: &serde_json::Value) -> Vec<vibe_router_core
             .is_some_and(|text| !text.is_empty())
     }
     fn pdf_evidence(obj: &serde_json::Value) -> bool {
+        // Bounded checks only (wave 69 batch A): payload
+        // strings can run to the body cap, so never copy or
+        // lowercase a whole value to judge its first/last
+        // few bytes.
+        const PDF_DATA_URI: &[u8] = b"data:application/pdf";
         let data_uri = ["file_data", "data", "url", "file_url"]
             .iter()
             .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
             .any(|text| {
-                let lower = text.to_ascii_lowercase();
-                lower
-                    .strip_prefix("data:application/pdf")
-                    .is_some_and(|rest| rest.starts_with(';') || rest.starts_with(','))
+                let bytes = text.as_bytes();
+                bytes
+                    .get(..PDF_DATA_URI.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PDF_DATA_URI))
+                    && matches!(bytes.get(PDF_DATA_URI.len()), Some(b';' | b','))
             });
         let media_type = ["media_type", "mime_type", "content_type"]
             .iter()
@@ -5123,11 +5139,29 @@ fn request_required_modalities(body: &serde_json::Value) -> Vec<vibe_router_core
                     .trim()
                     .eq_ignore_ascii_case("application/pdf")
             });
+        let pdf_suffix = |text: &str| {
+            text.as_bytes()
+                .get(text.len().saturating_sub(4)..)
+                .is_some_and(|suffix| suffix.len() == 4 && suffix.eq_ignore_ascii_case(b".pdf"))
+        };
         let filename = ["filename", "name", "title"]
             .iter()
             .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
-            .any(|name| name.to_ascii_lowercase().ends_with(".pdf"));
-        data_uri || media_type || filename
+            .any(pdf_suffix);
+        // PDF by URL (wave 69 batch A): an Anthropic
+        // document `url` source or an OpenAI `file_url`
+        // whose path ends `.pdf` is the same strength of
+        // evidence as a `.pdf` filename. Query/fragment are
+        // stripped first, so `.pdf` appearing only there
+        // claims nothing.
+        let url_path = ["url", "file_url"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
+            .any(|text| {
+                let path = text.split(['?', '#']).next().unwrap_or_default();
+                pdf_suffix(path)
+            });
+        data_uri || media_type || filename || url_path
     }
     fn part_modalities(part: &serde_json::Value, found: &mut Vec<Capability>) {
         let push = |cap: Capability, found: &mut Vec<Capability>| {

@@ -6,6 +6,37 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 69 audit fixes** (batch A). Four proven
+  findings: (1) Modality PDF detection copied and
+  lowercased whole payload strings (up to the body cap)
+  to judge a prefix/suffix; it now checks the first
+  bytes for a case-insensitive `data:application/pdf`
+  prefix plus delimiter and the last four bytes for
+  `.pdf`, with identical detection semantics. (2) A
+  candidate both modality-unproven and stated
+  tool/vision-incapable carried two indistinguishable
+  `demoted_capability` explanation entries; modality
+  demotion now carries its own `demoted_modality` code
+  (dashboard labels in English/Persian included), so
+  each demotion reason appears once per candidate.
+  (3) PDF-by-URL is now modality evidence: an Anthropic
+  document `url` source or an OpenAI `file_url` whose
+  path (query/fragment stripped) ends `.pdf` counts at
+  the same strength as a `.pdf` filename — `.pdf` only
+  in the query/fragment, or a non-pdf path, claims
+  nothing. The evidence enumeration is now:
+  `input_audio` with data; a
+  `file`/`input_file`/`document` part with a
+  `data:application/pdf` payload, a stated
+  `application/pdf` media type, a `.pdf` filename, or a
+  `.pdf`-path `url`/`file_url` (a bare `file_id` claims
+  nothing); `video_url`/`input_video`/`video` with a
+  url or data. (4) A comment in the assignment ranking
+  claimed TTFT samples were streamed successes; the
+  predicate deliberately also includes streams that
+  failed or disconnected after the first token, and
+  the comment now says so (semantics unchanged).
+
 - **Wave 68 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 68, batches A-B): binary

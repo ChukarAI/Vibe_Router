@@ -8963,9 +8963,41 @@ fn modality_detection_is_evidence_only() {
         serde_json::json!({"type": "file", "file": {"filename": "a.PDF"}}),
         serde_json::json!({"type": "input_file", "filename": "a.pdf",
             "file_url": "https://example.test/a"}),
+        // Mixed-case data URI scheme/media type still counts
+        // (wave 69 batch A: bounded prefix check, same
+        // semantics as the old whole-string lowercase).
+        serde_json::json!({"type": "input_file",
+            "file_data": "DATA:Application/PDF;base64,AA=="}),
+        serde_json::json!({"type": "input_file",
+            "file_data": "Data:APPLICATION/Pdf,AA=="}),
+        // PDF by URL (wave 69 batch A): Anthropic document
+        // url source and OpenAI file_url, query/fragment
+        // stripped before the path-suffix check.
+        serde_json::json!({"type": "document", "source": {
+            "type": "url", "url": "https://example.test/x.pdf"}}),
+        serde_json::json!({"type": "input_file",
+            "file_url": "https://example.test/x.PDF?download=1"}),
+        serde_json::json!({"type": "document", "source": {
+            "type": "url", "url": "https://example.test/x.pdf#page=2"}}),
+        serde_json::json!({"type": "file", "file": {
+            "file_url": "https://example.test/dir/x.pdf?sig=abc#frag"}}),
     ] {
         assert_eq!(required(part), [Capability::Pdf]);
     }
+    // A large payload is judged by its bounded prefix /
+    // suffix alone and still detected (wave 69 batch A:
+    // no whole-payload lowercase copy).
+    let large = "A".repeat(1_000_000);
+    assert_eq!(
+        required(serde_json::json!({"type": "input_file",
+            "file_data": format!("DATA:Application/PDF;base64,{large}")})),
+        [Capability::Pdf]
+    );
+    assert_eq!(
+        required(serde_json::json!({"type": "file", "file": {
+            "filename": format!("{large}.PDF")}})),
+        [Capability::Pdf]
+    );
     // No evidence, no claim: bare file_id, other types,
     // empty payloads.
     for part in [
@@ -8978,6 +9010,21 @@ fn modality_detection_is_evidence_only() {
         serde_json::json!({"type": "input_audio"}),
         serde_json::json!({"type": "video_url", "video_url": {"url": ""}}),
         serde_json::json!({"type": "text", "text": "a.pdf and video_url"}),
+        // PDF-by-URL negatives (wave 69 batch A): a non-pdf
+        // path, and `.pdf` only in the query or fragment,
+        // claim nothing.
+        serde_json::json!({"type": "document", "source": {
+            "type": "url", "url": "https://example.test/x.txt"}}),
+        serde_json::json!({"type": "input_file",
+            "file_url": "https://example.test/download?file=x.pdf"}),
+        serde_json::json!({"type": "input_file",
+            "file_url": "https://example.test/x#y.pdf"}),
+        serde_json::json!({"type": "input_file",
+            "file_url": "https://example.test/x.pdf/"}),
+        // A data URI whose media type merely starts like
+        // pdf but continues past the delimiter is not pdf.
+        serde_json::json!({"type": "input_file",
+            "file_data": "data:application/pdfx;base64,AA=="}),
     ] {
         assert_eq!(required(part), [], "no evidence claims nothing");
     }
@@ -9041,7 +9088,7 @@ async fn modality_unproven_demotes_behind_proven_never_excluded() {
     let e = explain.unwrap();
     assert_eq!(
         outcomes(&e),
-        ["demoted_capability", "demoted_capability", "served"]
+        ["demoted_modality", "demoted_modality", "served"]
     );
     assert_eq!(e.fell_back_past, Some(1));
 }
@@ -9235,4 +9282,59 @@ async fn modality_count_tokens_head_mirrors_the_walk() {
         }
         other => panic!("expected counted, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn modality_and_capability_demotions_have_distinct_codes() {
+    use vibe_router_core::Capability;
+    // Wave 69 batch A: a/x is both modality-unproven (no
+    // stated pdf) and stated tool-incapable; b/y proves pdf
+    // and tools. The trail must carry each demotion reason
+    // once for a/x, under distinct codes — before the fix
+    // both entries read `demoted_capability` and were
+    // indistinguishable.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let mut capabilities = HashMap::new();
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(false), None, None));
+    metadata.insert("b/y".to_string(), (Some(true), None, None));
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_capabilities(capabilities)
+            .with_metadata(metadata),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream,
+        quick_policy(),
+    );
+    let mut body = pdf_body();
+    body["tools"] = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    let e = explain.unwrap();
+    assert_eq!(
+        outcomes(&e),
+        ["demoted_modality", "demoted_capability", "served"]
+    );
+    // Both demotion entries name the same candidate, once
+    // per reason.
+    assert_eq!(e.attempts[0].candidate, "a/x");
+    assert_eq!(e.attempts[1].candidate, "a/x");
+    assert_eq!(e.attempts[2].candidate, "b/y");
 }

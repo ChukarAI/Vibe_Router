@@ -812,9 +812,13 @@ fn ranked_pick(
             .filter(|a| a.success_samples >= MIN_EVIDENCE_SAMPLES)
             .and_then(|a| a.latency_p50_ms)
     };
-    // TTFT evidence counts TTFT samples (streamed successes
-    // that produced a first token), the same floor the
-    // wave-63 combo / `auto/fast` ordering applies.
+    // TTFT evidence counts TTFT samples (streams that
+    // produced a first token, deliberately including
+    // streams that then failed or disconnected after that
+    // token, since the first-token timing was still
+    // measured; see `UsageRecord::ttft_sample_ms`), the
+    // same floor the wave-63 combo / `auto/fast` ordering
+    // applies.
     let ttft_evidence = |m: &ModelInfo| {
         aggregates
             .get(&m.id)
