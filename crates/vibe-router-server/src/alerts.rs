@@ -46,13 +46,20 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use vibe_router_config::{alert_ip_always_blocked, alert_ip_non_public, AlertsConfig};
+use vibe_router_config::{alert_ip_always_blocked, alert_ip_non_public_resolved, AlertsConfig};
 
 /// Bounded queue depth. Alerts are rare operator events; 64
 /// queued while a receiver is down (each taking up to ~4
 /// attempts of backoff) is already generous. Beyond it:
 /// drop + count, never block a request path.
 const QUEUE_CAPACITY: usize = 64;
+/// Minimum spacing between queued `test.ping` events
+/// (wave 55 audit A4): the test endpoint bypasses cooldowns
+/// by design, so without its own limit a scripted admin
+/// client could fill the bounded queue with pings and starve
+/// real budget alerts. One ping per 5s is plenty to verify a
+/// receiver.
+const TEST_PING_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Total delivery attempts per event (1 initial + 3 retries).
 const MAX_ATTEMPTS: u32 = 4;
 /// Per-attempt wall-clock bound (connect + send + capped read).
@@ -115,6 +122,16 @@ pub struct AlertCounters {
     pub suppressed_total: u64,
 }
 
+/// Outcome of one `POST /api/alerts/test` attempt, so the
+/// route can answer 200 / 429 / 503 honestly instead of
+/// folding the rate limit into "queue unavailable".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestPingOutcome {
+    Queued(String),
+    RateLimited { retry_after_secs: u64 },
+    Unavailable,
+}
+
 /// The alert sink owned by `AppState`: current config
 /// snapshot, bounded queue, cooldown table, counters. The
 /// worker task spawns lazily on the first enqueue (config
@@ -130,6 +147,10 @@ pub struct AlertSink {
     /// once per UTC day (the 24h cooldown and the day reset
     /// coincide); entries from past days are pruned on insert.
     cooldowns: Mutex<HashMap<(String, String), Instant>>,
+    /// Last successfully queued `test.ping` (rate limit,
+    /// see `TEST_PING_MIN_INTERVAL`). Recorded only on a
+    /// successful queue, like the budget cooldowns.
+    last_test_ping: Mutex<Option<Instant>>,
     next_id: AtomicU64,
     queued_total: AtomicU64,
     delivered_total: AtomicU64,
@@ -147,6 +168,7 @@ impl AlertSink {
             receiver: Mutex::new(Some(receiver)),
             worker_started: Mutex::new(false),
             cooldowns: Mutex::new(HashMap::new()),
+            last_test_ping: Mutex::new(None),
             next_id: AtomicU64::new(1),
             queued_total: AtomicU64::new(0),
             delivered_total: AtomicU64::new(0),
@@ -185,11 +207,16 @@ impl AlertSink {
         format!("evt_{ms}_{n}")
     }
 
-    /// Cooldown gate: true (and records the emission) when
-    /// `(event, scope)` has not fired within `cooldown`.
-    /// Suppressed emissions count, so an operator can see the
-    /// gate working instead of wondering.
-    fn cooldown_allows(&self, event: &str, scope: &str, cooldown: Duration) -> bool {
+    /// Cooldown gate: reserves `(event, scope)` and returns
+    /// the reservation instant when it has not fired within
+    /// `cooldown`; `None` (counted as suppressed) when it
+    /// has. The reservation is what keeps concurrent checks
+    /// from double-firing, but it is only *kept* when the
+    /// alert actually queues: the caller rolls it back via
+    /// [`Self::cooldown_rollback`] when enqueue drops the
+    /// alert (wave 55 audit A1 — recording first and dropping
+    /// second lost the event for the whole UTC day).
+    fn cooldown_reserve(&self, event: &str, scope: &str, cooldown: Duration) -> Option<Instant> {
         let now = Instant::now();
         let mut table = self.cooldowns.lock();
         // Prune stale entries so the table cannot grow with
@@ -199,11 +226,43 @@ impl AlertSink {
         if let Some(at) = table.get(&key) {
             if now.duration_since(*at) < cooldown {
                 self.suppressed_total.fetch_add(1, Ordering::Relaxed);
-                return false;
+                return None;
             }
         }
         table.insert(key, now);
-        true
+        Some(now)
+    }
+
+    /// Undo a [`Self::cooldown_reserve`] whose alert never
+    /// queued, so the next check can fire once the drop
+    /// cause (unresolvable secret, full queue) clears. Only
+    /// the exact reservation is removed: a newer entry for
+    /// the same key (a later successful queue) stands.
+    fn cooldown_rollback(&self, event: &str, scope: &str, reserved_at: Instant) {
+        let mut table = self.cooldowns.lock();
+        let key = (event.to_string(), scope.to_string());
+        if table.get(&key) == Some(&reserved_at) {
+            table.remove(&key);
+        }
+    }
+
+    /// Reserve-then-enqueue for one budget event: the day
+    /// cooldown is consumed only by an alert that queued.
+    fn enqueue_budget_event(
+        self: &Arc<Self>,
+        event: &'static str,
+        severity: &'static str,
+        message: String,
+        data: Value,
+        scope: &str,
+    ) {
+        let Some(reserved_at) = self.cooldown_reserve(event, scope, Duration::from_secs(24 * 3600))
+        else {
+            return;
+        };
+        if self.enqueue(event, severity, message, data).is_none() {
+            self.cooldown_rollback(event, scope, reserved_at);
+        }
     }
 
     /// Enqueue one event under the current config. Returns
@@ -268,16 +327,39 @@ impl AlertSink {
         }
     }
 
-    /// `test.ping` for `POST /api/alerts/test`: bypasses
-    /// cooldowns (the operator asked explicitly), still
-    /// bounded by the queue.
-    pub fn enqueue_test_ping(self: &Arc<Self>) -> Option<String> {
-        self.enqueue(
+    /// `test.ping` for `POST /api/alerts/test`: bypasses the
+    /// budget cooldowns (the operator asked explicitly) but
+    /// carries its own rate limit (wave 55 audit A4), and is
+    /// still bounded by the queue. The limit is consumed
+    /// only by a ping that actually queues, so a dropped
+    /// ping (full queue, unresolvable secret) does not lock
+    /// the operator out of retrying.
+    pub fn enqueue_test_ping(self: &Arc<Self>) -> TestPingOutcome {
+        // Held across the enqueue so concurrent test calls
+        // cannot both pass the spacing check; enqueue never
+        // blocks or re-enters this lock.
+        let mut last = self.last_test_ping.lock();
+        if let Some(at) = *last {
+            let elapsed = at.elapsed();
+            if elapsed < TEST_PING_MIN_INTERVAL {
+                let remaining = TEST_PING_MIN_INTERVAL - elapsed;
+                return TestPingOutcome::RateLimited {
+                    retry_after_secs: remaining.as_secs().max(1),
+                };
+            }
+        }
+        match self.enqueue(
             "test.ping",
             "info",
             "Vibe Router webhook test ping".to_string(),
             json!({}),
-        )
+        ) {
+            Some(id) => {
+                *last = Some(Instant::now());
+                TestPingOutcome::Queued(id)
+            }
+            None => TestPingOutcome::Unavailable,
+        }
     }
 
     /// Daily-budget evaluation, called after spend is noted
@@ -301,29 +383,21 @@ impl AlertSink {
             "day_start_unix": day_start,
         });
         if spent_micros >= cap_micros {
-            if self.cooldown_allows("budget.exhausted", &scope, Duration::from_secs(24 * 3600)) {
-                self.enqueue(
-                    "budget.exhausted",
-                    "critical",
-                    "Daily budget exhausted: routing is restricted to known-free models"
-                        .to_string(),
-                    data,
-                );
-            }
+            self.enqueue_budget_event(
+                "budget.exhausted",
+                "critical",
+                "Daily budget exhausted: routing is restricted to known-free models".to_string(),
+                data,
+                &scope,
+            );
             return;
         }
         // spent >= pct% of cap, in u128 so a huge cap cannot
         // overflow the comparison.
         let crossed = (spent_micros as u128) * 100
             >= (cap_micros as u128) * (cfg.budget_threshold_pct as u128);
-        if crossed
-            && self.cooldown_allows(
-                "budget.threshold_crossed",
-                &scope,
-                Duration::from_secs(24 * 3600),
-            )
-        {
-            self.enqueue(
+        if crossed {
+            self.enqueue_budget_event(
                 "budget.threshold_crossed",
                 "warning",
                 format!(
@@ -331,6 +405,7 @@ impl AlertSink {
                     cfg.budget_threshold_pct
                 ),
                 data,
+                &scope,
             );
         }
     }
@@ -548,7 +623,12 @@ async fn build_pinned_client(
                         "webhook host resolves to a link-local/metadata address".to_string()
                     );
                 }
-                if !allow_private && alert_ip_non_public(addr.ip()) {
+                // DNS answers, not literals: fake-IP
+                // placeholder ranges are exempt exactly as
+                // in the upstream guard (wave 55 audit A2);
+                // the always-blocked check above still
+                // refuses metadata/link-local answers.
+                if !allow_private && alert_ip_non_public_resolved(addr.ip()) {
                     return Err("webhook host resolves to a loopback/private address".to_string());
                 }
             }
@@ -688,16 +768,24 @@ mod tests {
     #[test]
     fn cooldown_suppresses_repeat_within_window() {
         let sink = AlertSink::new(AlertsConfig::default());
-        assert!(sink.cooldown_allows("budget.exhausted", "budget:1", Duration::from_secs(3600)));
-        assert!(!sink.cooldown_allows("budget.exhausted", "budget:1", Duration::from_secs(3600)));
+        assert!(sink
+            .cooldown_reserve("budget.exhausted", "budget:1", Duration::from_secs(3600))
+            .is_some());
+        assert!(sink
+            .cooldown_reserve("budget.exhausted", "budget:1", Duration::from_secs(3600))
+            .is_none());
         // A different scope (next UTC day) fires again.
-        assert!(sink.cooldown_allows("budget.exhausted", "budget:2", Duration::from_secs(3600)));
+        assert!(sink
+            .cooldown_reserve("budget.exhausted", "budget:2", Duration::from_secs(3600))
+            .is_some());
         // A different event in the same scope is independent.
-        assert!(sink.cooldown_allows(
-            "budget.threshold_crossed",
-            "budget:1",
-            Duration::from_secs(3600)
-        ));
+        assert!(sink
+            .cooldown_reserve(
+                "budget.threshold_crossed",
+                "budget:1",
+                Duration::from_secs(3600)
+            )
+            .is_some());
         assert_eq!(sink.counters().suppressed_total, 1);
     }
 
@@ -775,7 +863,9 @@ mod tests {
     async fn test_ping_delivers_signed_payload_without_secrets() {
         let (url, receiver) = mock_receiver(200).await;
         let sink = AlertSink::new(alerts_cfg(url));
-        let id = sink.enqueue_test_ping().expect("queued");
+        let TestPingOutcome::Queued(id) = sink.enqueue_test_ping() else {
+            panic!("queued")
+        };
         let raw = receiver.await.expect("receiver task");
         wait_for(|| sink.counters().delivered_total == 1).await;
         let (head, body) = raw.split_once("\r\n\r\n").expect("head/body split");
@@ -838,7 +928,10 @@ mod tests {
     async fn permanent_status_is_not_retried() {
         let (url, receiver) = mock_receiver(404).await;
         let sink = AlertSink::new(alerts_cfg(url));
-        sink.enqueue_test_ping().expect("queued");
+        assert!(matches!(
+            sink.enqueue_test_ping(),
+            TestPingOutcome::Queued(_)
+        ));
         let _ = receiver.await.expect("receiver task");
         wait_for(|| sink.counters().failed_total == 1).await;
         assert_eq!(sink.counters().delivered_total, 0);
@@ -850,15 +943,76 @@ mod tests {
         cfg.webhook_secret = Some("env:VIBE_ROUTER_TEST_UNSET_WEBHOOK_SECRET".to_string());
         cfg.allow_private_targets = false;
         let sink = AlertSink::new(cfg);
-        assert!(sink.enqueue_test_ping().is_none());
+        assert_eq!(sink.enqueue_test_ping(), TestPingOutcome::Unavailable);
         assert_eq!(sink.counters().dropped_total, 1);
         assert_eq!(sink.counters().queued_total, 0);
     }
 
     #[tokio::test]
+    async fn dropped_budget_alert_does_not_consume_the_day_cooldown() {
+        // Wave 55 audit A1: the cooldown was recorded before
+        // enqueue, so a dropped alert (unresolvable secret,
+        // full queue) suppressed the event for the whole UTC
+        // day even after the cause was fixed.
+        let (url, receiver) = mock_receiver(200).await;
+        let mut cfg = alerts_cfg(url.clone());
+        cfg.webhook_secret = Some("env:VIBE_ROUTER_TEST_UNSET_WEBHOOK_SECRET".to_string());
+        let sink = AlertSink::new(cfg);
+        sink.check_budget(1_000_000, 1_000_000, 86_400);
+        assert_eq!(sink.counters().dropped_total, 1);
+        assert_eq!(sink.counters().queued_total, 0);
+        // Operator fixes the secret; the same day's exhausted
+        // event must still fire.
+        sink.set_config(alerts_cfg(url));
+        sink.check_budget(1_000_000, 1_000_000, 86_400);
+        assert_eq!(sink.counters().queued_total, 1);
+        let raw = receiver.await.expect("receiver task");
+        assert!(raw.contains("budget.exhausted"), "{raw}");
+        // And once queued, the day cooldown holds as before.
+        sink.check_budget(1_000_000, 1_000_000, 86_400);
+        assert_eq!(sink.counters().queued_total, 1);
+    }
+
+    #[tokio::test]
+    async fn test_ping_is_rate_limited_so_it_cannot_starve_real_alerts() {
+        // Wave 55 audit A4: test pings bypassed every limit
+        // but the queue itself, so a scripted caller could
+        // fill all 64 slots and drop real budget alerts.
+        let (url, receiver) = mock_receiver(200).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        assert!(matches!(
+            sink.enqueue_test_ping(),
+            TestPingOutcome::Queued(_)
+        ));
+        match sink.enqueue_test_ping() {
+            TestPingOutcome::RateLimited { retry_after_secs } => {
+                assert!((1..=5).contains(&retry_after_secs), "{retry_after_secs}");
+            }
+            other => panic!("second ping inside 5s must rate-limit, got {other:?}"),
+        }
+        assert_eq!(sink.counters().queued_total, 1);
+        let _ = receiver.await.expect("receiver task");
+        // A dropped ping does not consume the limit: with an
+        // unresolvable secret the answer is Unavailable, and
+        // fixing the secret lets the operator retry at once.
+        let mut bad = alerts_cfg("https://hooks.example.com/x".to_string());
+        bad.webhook_secret = Some("env:VIBE_ROUTER_TEST_UNSET_WEBHOOK_SECRET".to_string());
+        bad.allow_private_targets = false;
+        let sink = AlertSink::new(bad);
+        assert_eq!(sink.enqueue_test_ping(), TestPingOutcome::Unavailable);
+        let (url, receiver) = mock_receiver(200).await;
+        sink.set_config(alerts_cfg(url));
+        assert!(matches!(
+            sink.enqueue_test_ping(),
+            TestPingOutcome::Queued(_)
+        ));
+        let _ = receiver.await.expect("receiver task");
+    }
+
+    #[tokio::test]
     async fn alerts_off_enqueues_nothing() {
         let sink = AlertSink::new(AlertsConfig::default());
-        assert!(sink.enqueue_test_ping().is_none());
+        assert_eq!(sink.enqueue_test_ping(), TestPingOutcome::Unavailable);
         sink.check_budget(100, 100, 0);
         assert_eq!(sink.counters().queued_total, 0);
     }

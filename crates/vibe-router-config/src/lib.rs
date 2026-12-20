@@ -17,13 +17,14 @@ pub mod schema;
 pub use classify::ConfigClassifier;
 pub use error::{ConfigError, ConfigResult};
 pub use schema::{
-    alert_ip_always_blocked, alert_ip_non_public, normalize_cors_origin, valid_header_name,
-    valid_header_value, validate_alert_webhook_url, AffinityConfig, AlertsConfig, AuthConfig,
-    AuthScheme, CacheConfig, CavemanConfig, CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch,
-    GuardrailsConfig, GuardrailsInjectionAction, GuardrailsPiiAction, LimitsConfig, ModelConfig,
-    PerApiKeyConfig, ProviderBilling, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig,
-    RetryEntry, RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig,
-    StrategyConfig, WireFormatSerde, MAX_CONFIG_BYTES,
+    alert_ip_always_blocked, alert_ip_non_public, alert_ip_non_public_resolved,
+    normalize_cors_origin, valid_header_name, valid_header_value, validate_alert_webhook_url,
+    AffinityConfig, AlertsConfig, AuthConfig, AuthScheme, CacheConfig, CavemanConfig, CavemanLevel,
+    ComboConfig, ErrorRule, ErrorRuleMatch, GuardrailsConfig, GuardrailsInjectionAction,
+    GuardrailsPiiAction, LimitsConfig, ModelConfig, PerApiKeyConfig, ProviderBilling,
+    ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig, RetryEntry, RoleConfig,
+    RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig, StrategyConfig,
+    WireFormatSerde, MAX_CONFIG_BYTES,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.

@@ -1033,6 +1033,16 @@ impl Drop for RefreshGuard<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DailyBudgetSnapshot {
     pub cap_micros: u64,
+    /// UTC day start (unix seconds) the spend total belongs
+    /// to — the cached total's own day when one is reported,
+    /// else the current day. Carried in the snapshot so a
+    /// consumer evaluating it across UTC midnight scopes its
+    /// verdict to the spend's day, not the evaluation's
+    /// (wave 55 audit A3: `check_budget_alerts` recomputed
+    /// "today" after taking the snapshot, so yesterday's
+    /// total evaluated a second after midnight fired today's
+    /// once-per-day alert and consumed today's cooldown).
+    pub day_start: i64,
     pub spent_today_micros: Option<u64>,
     pub remaining_micros: Option<u64>,
     /// Milliseconds until the UTC day rolls over and the cap
@@ -1165,6 +1175,7 @@ impl DailyBudget {
         };
         Some(DailyBudgetSnapshot {
             cap_micros: cap,
+            day_start: cached.map_or(day_start, |c| c.day_start),
             spent_today_micros: cached.map(|c| c.spend_micros),
             remaining_micros: cached.map(|c| cap.saturating_sub(c.spend_micros)),
             reset_in_ms,
@@ -2240,8 +2251,12 @@ impl AppState {
     pub fn check_budget_alerts(&self) {
         if let Some(snap) = self.budget.snapshot() {
             if let Some(spent) = snap.spent_today_micros {
-                let day_start = utc_day_start(now_unix_secs());
-                self.alerts.check_budget(snap.cap_micros, spent, day_start);
+                // The snapshot's own day, never a recomputed
+                // "today": across UTC midnight the spend and
+                // the alert scope must stay the same day
+                // (wave 55 audit A3).
+                self.alerts
+                    .check_budget(snap.cap_micros, spent, snap.day_start);
             }
         }
     }
@@ -4516,6 +4531,25 @@ mod tests {
                 .reset_in_ms,
             86_400_000
         );
+
+        // Wave 55 audit A3: the snapshot carries the spend's
+        // own day. A snapshot taken 1ms before midnight
+        // reports that day (so an alert evaluated after
+        // midnight still scopes to it); at midnight the
+        // cached total is yesterday's, reads unknown, and
+        // the snapshot day is the new day.
+        let budget = DailyBudget::new(Some(1_000));
+        budget.inner.lock().cached = Some(CachedSpend {
+            day_start: today - 86_400,
+            refreshed_at: Instant::now(),
+            spend_micros: 900,
+        });
+        let snap = budget.snapshot_at(midnight_ms - 1, Instant::now()).unwrap();
+        assert_eq!(snap.spent_today_micros, Some(900));
+        assert_eq!(snap.day_start, today - 86_400);
+        let snap = budget.snapshot_at(midnight_ms, Instant::now()).unwrap();
+        assert_eq!(snap.spent_today_micros, None);
+        assert_eq!(snap.day_start, today);
     }
 
     #[tokio::test]

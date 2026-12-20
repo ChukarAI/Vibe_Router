@@ -8048,7 +8048,9 @@ pub async fn api_cache_purge(State(state): State<Arc<AppState>>) -> Response {
 /// the answer is the queued event id, and delivery outcome
 /// shows in `GET /api/status` `alerts` counters. With no
 /// `alerts.webhook_url` configured this is a loud 409, not a
-/// silent no-op success.
+/// silent no-op success. Queued pings are rate-limited to
+/// one per 5s (429 + `Retry-After`) so test traffic cannot
+/// starve real alerts in the bounded queue.
 pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
     if !state.alerts.config_snapshot().enabled() {
         return admin_error(
@@ -8059,13 +8061,28 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
         );
     }
     match state.alerts.enqueue_test_ping() {
-        Some(id) => Json(json!({
+        crate::alerts::TestPingOutcome::Queued(id) => Json(json!({
             "status": "queued",
             "event": "test.ping",
             "id": id,
         }))
         .into_response(),
-        None => admin_error(
+        // Wave 55 audit A4: test pings are rate-limited (one
+        // queued ping per 5s) so they cannot fill the bounded
+        // queue and starve real budget alerts.
+        crate::alerts::TestPingOutcome::RateLimited { retry_after_secs } => {
+            let mut resp = admin_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "test ping rate limit: one queued ping per 5 seconds",
+                "rate_limit_error",
+                "alerts_test_rate_limited",
+            );
+            if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+            resp
+        }
+        crate::alerts::TestPingOutcome::Unavailable => admin_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "test ping could not be queued (queue full or webhook secret unresolvable)",
             "server_error",
@@ -14458,6 +14475,11 @@ mod wave28_quota_tests {
         assert!(queued["id"]
             .as_str()
             .is_some_and(|id| id.starts_with("evt_")));
+        // Wave 55 audit A4: an immediate second ping is a
+        // 429 with Retry-After, not another queued slot.
+        let resp = api_alerts_test(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
         let body = body_json(api_status(State(state.clone())).await).await;
         assert_eq!(body["alerts"]["configured"], true, "{body}");
         assert_eq!(body["alerts"]["budget_threshold_pct"], 80, "{body}");

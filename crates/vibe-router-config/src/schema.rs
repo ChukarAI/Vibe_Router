@@ -2537,8 +2537,29 @@ pub fn alert_ip_always_blocked(ip: std::net::IpAddr) -> bool {
 /// loopback, RFC1918/ULA private, CGNAT, documentation,
 /// benchmarking, reserved. Mirrors the server guard's table
 /// for the literal case; DNS answers are judged at delivery
-/// by the server (which also pins the validated answer).
+/// by the server (which also pins the validated answer)
+/// through [`alert_ip_non_public_resolved`].
 pub fn alert_ip_non_public(ip: std::net::IpAddr) -> bool {
+    alert_ip_non_public_inner(ip, false)
+}
+
+/// [`alert_ip_non_public`] for a DNS answer (wave 55 audit
+/// A2): identical except the fake-IP placeholder ranges —
+/// 198.18.0.0/15 benchmarking and the documentation ranges
+/// (TEST-NET-1/2/3, 2001:db8::/32) — are allowed, mirroring
+/// the server guard's resolved-answer exemption. Clash-style
+/// fake-IP resolvers answer public names from those ranges
+/// and intercept the connection; they are not routable
+/// targets a webhook could be steered to, unlike loopback /
+/// RFC1918 / CGNAT answers, which stay blocked. Literal IPs
+/// in the URL keep the full table ([`alert_ip_non_public`]),
+/// and metadata/link-local answers stay always-blocked
+/// ([`alert_ip_always_blocked`], also folded in here).
+pub fn alert_ip_non_public_resolved(ip: std::net::IpAddr) -> bool {
+    alert_ip_non_public_inner(ip, true)
+}
+
+fn alert_ip_non_public_inner(ip: std::net::IpAddr, resolved: bool) -> bool {
     use std::net::IpAddr;
     if alert_ip_always_blocked(ip) {
         return true;
@@ -2548,10 +2569,12 @@ pub fn alert_ip_non_public(ip: std::net::IpAddr) -> bool {
             let o = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
-                || v4.is_documentation()
+                // Fake-IP placeholders: blocked as literals,
+                // allowed as DNS answers (see above).
+                || (!resolved && v4.is_documentation())
                 || o[0] == 0
                 || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (!resolved && o[0] == 198 && (o[1] == 18 || o[1] == 19))
                 || o[0] >= 240
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
                 || (o[0] == 192 && o[1] == 88 && o[2] == 99)
@@ -2561,29 +2584,37 @@ pub fn alert_ip_non_public(ip: std::net::IpAddr) -> bool {
                 return true;
             }
             if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
-                return alert_ip_non_public(IpAddr::V4(v4));
+                return alert_ip_non_public_inner(IpAddr::V4(v4), resolved);
             }
             let seg = v6.segments();
             // NAT64 well-known / 6to4 embed an IPv4 target.
             if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
-                return alert_ip_non_public(IpAddr::V4(std::net::Ipv4Addr::new(
-                    (seg[6] >> 8) as u8,
-                    seg[6] as u8,
-                    (seg[7] >> 8) as u8,
-                    seg[7] as u8,
-                )));
+                return alert_ip_non_public_inner(
+                    IpAddr::V4(std::net::Ipv4Addr::new(
+                        (seg[6] >> 8) as u8,
+                        seg[6] as u8,
+                        (seg[7] >> 8) as u8,
+                        seg[7] as u8,
+                    )),
+                    resolved,
+                );
             }
             if seg[0] == 0x2002 {
-                return alert_ip_non_public(IpAddr::V4(std::net::Ipv4Addr::new(
-                    (seg[1] >> 8) as u8,
-                    seg[1] as u8,
-                    (seg[2] >> 8) as u8,
-                    seg[2] as u8,
-                )));
+                return alert_ip_non_public_inner(
+                    IpAddr::V4(std::net::Ipv4Addr::new(
+                        (seg[1] >> 8) as u8,
+                        seg[1] as u8,
+                        (seg[2] >> 8) as u8,
+                        seg[2] as u8,
+                    )),
+                    resolved,
+                );
             }
             (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
                 || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (also always-blocked)
-                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                // 2001:db8::/32 documentation is a fake-IP
+                // placeholder when resolved, like the guard.
+                || (!resolved && seg[0] == 0x2001 && seg[1] == 0x0db8)
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo
                 || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // benchmarking
                 || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // ORCHIDv2
@@ -4505,6 +4536,58 @@ id = "gpt-plain:free"
             format!("[alerts]\nwebhook_url = \"https://169.254.169.254/x\"\n{MINIMAL_PROVIDER}");
         let err = RouterConfig::parse_str(&toml).expect_err("metadata target rejected at load");
         assert!(err.to_string().contains("alerts.webhook_url"), "{err}");
+    }
+
+    #[test]
+    fn alerts_resolved_fake_ip_placeholders_allowed_literals_blocked() {
+        // Wave 55 audit A2: webhook delivery judged DNS
+        // answers with the literal table, so a fake-IP
+        // resolver answering a public webhook host from
+        // 198.18.0.0/15 (or a documentation range) was
+        // refused, unlike the upstream guard. Resolved
+        // answers get the guard's exemption; literals and
+        // reachable non-public answers do not.
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().expect("ip");
+        for placeholder in [
+            "198.18.0.1",
+            "198.19.255.254",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "2001:db8::1",
+            "::ffff:198.18.0.1",
+            "64:ff9b::c612:1", // NAT64 embedding 198.18.0.1
+        ] {
+            assert!(
+                !alert_ip_non_public_resolved(ip(placeholder)),
+                "resolved placeholder {placeholder} allowed"
+            );
+            assert!(
+                alert_ip_non_public(ip(placeholder)),
+                "literal placeholder {placeholder} still blocked"
+            );
+        }
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "100.64.0.1",         // CGNAT: reachable, not a placeholder
+            "169.254.169.254",    // metadata: always
+            "fd00:ec2::254",      // metadata v6: always
+            "fe80::1",            // link-local: always
+            "::ffff:127.0.0.1",   // mapped loopback
+            "64:ff9b::a9fe:a9fe", // NAT64 embedding 169.254.169.254
+            "2001:2::1",          // v6 benchmarking: not a fake-IP range
+        ] {
+            assert!(
+                alert_ip_non_public_resolved(ip(blocked)),
+                "resolved {blocked} still blocked"
+            );
+        }
+        assert!(!alert_ip_non_public_resolved(ip("8.8.8.8")));
+        // The literal URL table is unchanged: a placeholder
+        // written in the URL still needs allow_private.
+        assert!(validate_alert_webhook_url("https://198.18.0.1/hook", false).is_err());
     }
 
     #[test]
