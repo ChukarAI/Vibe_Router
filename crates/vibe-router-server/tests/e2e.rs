@@ -4280,6 +4280,82 @@ async fn anthropic_mid_stream_failure_records_502_usage_row() {
     assert!(rows[0].record.streamed);
 }
 
+#[tokio::test]
+async fn typed_mid_stream_error_books_typed_usage_status() {
+    // Wave 76 audit: content, then a typed rate-limit error.
+    // Failover is impossible (bytes already sent) and the
+    // error frame already carried the type, but the usage
+    // row booked a generic 502 on both surfaces. The row
+    // must carry the real classification: 429.
+    let chunks = vec![
+        sse_chunks().into_iter().next().unwrap(),
+        "data: {\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"}}\n\n"
+            .to_string(),
+    ];
+    for (path, body, frame_needle) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "stream to me"}],
+                "stream": true
+            }),
+            "rate_limit_error",
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "stream to me"}],
+                "stream": true
+            }),
+            "rate_limit_error",
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({
+                "model": "good/m",
+                "input": "stream to me",
+                "stream": true
+            }),
+            "rate_limit_error",
+        ),
+    ] {
+        let mock = MockUpstream::sse(chunks.clone()).await;
+        let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}: committed stream");
+        let text = resp.text().await.unwrap();
+        assert!(
+            text.contains(frame_needle),
+            "{path}: error frame keeps the typed classification: {text}"
+        );
+        assert!(
+            !text.contains("[DONE]"),
+            "{path}: no clean terminator after a typed error: {text}"
+        );
+        let mut rows = Vec::new();
+        for _ in 0..100 {
+            rows = state.store.recent(10).unwrap();
+            if !rows.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(rows.len(), 1, "{path}: exactly one usage row");
+        assert_eq!(
+            rows[0].record.status, 429,
+            "{path}: typed mid-stream error books 429, not generic 502"
+        );
+        assert!(rows[0].record.streamed, "{path}");
+    }
+}
+
 fn anthropic_frame(event: &str, data: &str) -> String {
     format!("event: {event}\ndata: {data}\n\n")
 }

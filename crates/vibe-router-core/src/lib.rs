@@ -35,7 +35,7 @@ pub mod trace_context;
 pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
-pub use classify::{ErrorClassifier, RetryHint};
+pub use classify::{in_stream_error_status, ErrorClassifier, RetryHint};
 pub use client_deadline::{
     parse_client_deadline_ms, ClientDeadline, DeadlineSource, CLIENT_DEADLINE_DISABLED_MESSAGE,
 };

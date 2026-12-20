@@ -128,18 +128,27 @@ fn anthropic_error_type(status: u16) -> &'static str {
     }
 }
 
-fn anthropic_error_for(err: &RouterError) -> Response {
+/// Anthropic error `type` for a router error, shared by the
+/// uncommitted error response and the early-committed
+/// in-stream error event (wave 76 audit: the committed
+/// frame flattened every failure to `api_error`, hiding
+/// rate-limit/auth retryability the status already knew).
+fn anthropic_error_type_for(err: &RouterError) -> &'static str {
     // Local saturation is Anthropic's `overloaded_error` (the
     // type clients branch on for backoff), at our 503 — not the
     // generic `api_error` other 503s carry.
-    let err_type = if matches!(
+    if matches!(
         err,
         RouterError::Overloaded { .. } | RouterError::ClientConcurrencyLimit { .. }
     ) {
         "overloaded_error"
     } else {
         anthropic_error_type(err.status())
-    };
+    }
+}
+
+fn anthropic_error_for(err: &RouterError) -> Response {
+    let err_type = anthropic_error_type_for(err);
     let mut resp = anthropic_error(
         StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
         err_type,
@@ -3368,6 +3377,7 @@ pub async fn chat_completions(
                     recorded_cost_micros: None,
                     finish_reason_normalized: false,
                     finish_locked_choices: Vec::new(),
+                    error_status: None,
                 });
                 if let Some(key) = s_cache_key {
                     // Never cache a truncated recording: it would
@@ -3399,7 +3409,11 @@ pub async fn chat_completions(
                         &request_model,
                         &candidate_rec,
                         &provider_echo,
-                        stream_status(outcome.completed, outcome.client_disconnected),
+                        stream_status(
+                            outcome.completed,
+                            outcome.client_disconnected,
+                            outcome.error_status,
+                        ),
                         true,
                         &outcome.usage,
                         started2,
@@ -4191,6 +4205,7 @@ pub async fn anthropic_messages(
                             final_usage,
                             usage_recorded,
                             truncated,
+                            error_status,
                         ) = anthropic_stream_task(
                             events,
                             &request_model,
@@ -4207,7 +4222,7 @@ pub async fn anthropic_messages(
                                 &request_model,
                                 &cand_rec,
                                 &provider_echo,
-                                stream_status(completed, client_disconnected),
+                                stream_status(completed, client_disconnected, error_status),
                                 true,
                                 &final_usage,
                                 started2,
@@ -5149,6 +5164,7 @@ pub async fn responses(
                             final_usage,
                             usage_recorded,
                             truncated,
+                            error_status,
                         ) = responses_stream_task(
                             events,
                             ctx,
@@ -5164,7 +5180,7 @@ pub async fn responses(
                                 &request_model,
                                 &cand_rec,
                                 &provider_echo,
-                                stream_status(completed, client_disconnected),
+                                stream_status(completed, client_disconnected, error_status),
                                 true,
                                 &final_usage,
                                 started2,
@@ -7857,7 +7873,11 @@ fn openai_committed_stream(
                                 &requested_model,
                                 &candidate_rec,
                                 &provider,
-                                stream_status(outcome.completed, outcome.client_disconnected),
+                                stream_status(
+                                    outcome.completed,
+                                    outcome.client_disconnected,
+                                    outcome.error_status,
+                                ),
                                 true,
                                 &outcome.usage,
                                 started,
@@ -8041,9 +8061,10 @@ fn anthropic_committed_stream(
             Err(err) => {
                 let mut stream_state =
                     vibe_router_translate::AnthropicStreamState::new(&requested_model);
-                for ev in vibe_router_translate::anthropic_stream_error_events(
+                for ev in vibe_router_translate::anthropic_stream_error_events_typed(
                     &mut stream_state,
                     &err.message(),
+                    anthropic_error_type_for(&err),
                 ) {
                     if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                         .await
@@ -8096,6 +8117,7 @@ fn anthropic_committed_stream(
                             final_usage,
                             usage_recorded,
                             truncated,
+                            error_status,
                         ) = anthropic_stream_task(
                             events,
                             &requested_model,
@@ -8112,7 +8134,7 @@ fn anthropic_committed_stream(
                                 &requested_model,
                                 &cand_rec,
                                 &provider,
-                                stream_status(completed, client_disconnected),
+                                stream_status(completed, client_disconnected, error_status),
                                 true,
                                 &final_usage,
                                 started,
@@ -8348,6 +8370,7 @@ fn responses_committed_stream(
                             final_usage,
                             usage_recorded,
                             truncated,
+                            error_status,
                         ) = responses_stream_task(
                             events,
                             ctx,
@@ -8363,7 +8386,7 @@ fn responses_committed_stream(
                                 &requested_model,
                                 &cand_rec,
                                 &provider,
-                                stream_status(completed, client_disconnected),
+                                stream_status(completed, client_disconnected, error_status),
                                 true,
                                 &final_usage,
                                 started,
@@ -8709,15 +8732,18 @@ fn record_cache_hit(
 
 /// Usage-row status for a finished stream: 200 when the client
 /// got the complete stream, 499 when the client hung up first
-/// (excluded from failed counts — see storage aggregates), 502
-/// for a genuine upstream mid-stream failure.
-fn stream_status(completed: bool, client_disconnected: bool) -> u16 {
+/// (excluded from failed counts — see storage aggregates), the
+/// typed in-stream error's own status when the upstream stated
+/// one after first content (wave 76 audit: a mid-stream 429/401
+/// booked a generic 502), else 502 for a genuine upstream
+/// mid-stream failure.
+fn stream_status(completed: bool, client_disconnected: bool, error_status: Option<u16>) -> u16 {
     if completed {
         200
     } else if client_disconnected {
         499
     } else {
-        502
+        error_status.unwrap_or(502)
     }
 }
 
@@ -9334,16 +9360,24 @@ async fn send_stream_events(
 /// usage row through the resolver (caller then skips its own
 /// record) and injects the recorded cost into the terminal usage
 /// event. A client already known disconnected never resolves:
-/// the caller books the 499 row exactly as before.
+/// the caller books the 499 row exactly as before. Keep-alives
+/// ride the hold exactly as on the OpenAI relay (wave 76
+/// audit: this await used to sit in silence, so a slow store
+/// could idle-timeout the client at the very end); a failed
+/// keep-alive is the disconnect signal during the hold — the
+/// record still lands exactly once, the held events are simply
+/// never sent.
 #[allow(clippy::too_many_arguments)]
 async fn flush_held_terminal(
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     held: Vec<String>,
     deadline: std::time::Duration,
+    heartbeat: std::time::Duration,
     cost_resolver: &mut Option<sse::CostResolver>,
     usage: vibe_router_core::Usage,
     completed: bool,
     truncated: bool,
+    error_status: Option<u16>,
     client_disconnected: &mut bool,
     responses: bool,
 ) -> bool {
@@ -9353,14 +9387,38 @@ async fn flush_held_terminal(
     let Some(resolver) = cost_resolver.take() else {
         return false;
     };
-    let cost = resolver(sse::TerminalStreamInfo {
+    let mut record = resolver(sse::TerminalStreamInfo {
         usage,
         completed,
         client_disconnected: false,
         terminal_marker_seen: completed,
         truncated,
-    })
-    .await;
+        error_status,
+    });
+    let cost = loop {
+        match tokio::time::timeout(
+            heartbeat.max(std::time::Duration::from_millis(1)),
+            &mut record,
+        )
+        .await
+        {
+            Ok(cost) => break cost,
+            Err(_) => {
+                if *client_disconnected {
+                    break record.await;
+                }
+                if sse::send_frame(tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
+                    .await
+                    .is_err()
+                {
+                    *client_disconnected = true;
+                }
+            }
+        }
+    };
+    if *client_disconnected {
+        return true;
+    }
     let mut injected = false;
     for ev in held {
         let terminal = if responses {
@@ -9418,6 +9476,45 @@ fn chunk_terminal_evidence(chunk_data: &str, parsed: Option<&Value>) -> (bool, b
     (clean, error_finish)
 }
 
+/// Capture a chunk's typed in-stream error (wave 76
+/// audit): records its classification into `error_status`
+/// (first typed stands, upgraded only from the generic
+/// 502 — the pump/relay rule) and returns
+/// `(message, type, code)` for the surface's error frame,
+/// mirroring the translators' own extraction. `None` when
+/// the chunk states no error.
+fn typed_error_payload(
+    parsed: Option<&Value>,
+    error_status: &mut Option<u16>,
+) -> Option<(String, String, String)> {
+    let error = parsed?.get("error").filter(|e| !e.is_null())?;
+    let status = vibe_router_core::in_stream_error_status(error).0;
+    match *error_status {
+        None => *error_status = Some(status),
+        Some(502) if status != 502 => *error_status = Some(status),
+        _ => {}
+    }
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .unwrap_or("upstream stream error")
+        .to_string();
+    let err_type = error
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("code").and_then(Value::as_str))
+        .unwrap_or("api_error")
+        .to_string();
+    let code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))
+        .unwrap_or("server_error")
+        .to_string();
+    Some((message, err_type, code))
+}
+
 /// Drive one Anthropic streaming response: translate upstream
 /// OpenAI chunks to Anthropic SSE events into `tx`, with the same
 /// reset-on-send keep-alive heartbeat as the OpenAI relay (shared
@@ -9429,7 +9526,7 @@ fn chunk_terminal_evidence(chunk_data: &str, parsed: Option<&Value>) -> (bool, b
 /// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
 /// so a client that stops reading cannot pin the task/permit.
 /// Returns `(completed, client_disconnected, usage, usage_recorded,
-/// truncated)`; only termination via `StreamEvent::Done` without
+/// truncated, error_status)`; only termination via `StreamEvent::Done` without
 /// an in-stream error, with at least one usable payload chunk
 /// *and* terminal evidence (`[DONE]` or a finish_reason)
 /// completes. A shapeless stream gets an `error` event and books
@@ -9445,7 +9542,7 @@ pub(crate) async fn anthropic_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
-) -> (bool, bool, vibe_router_core::Usage, bool, bool) {
+) -> (bool, bool, vibe_router_core::Usage, bool, bool, Option<u16>) {
     // Requested stops ride the stream state so a tail-matched
     // stop reports `stop_sequence`, parity with the JSON path.
     let mut stream_state =
@@ -9462,6 +9559,12 @@ pub(crate) async fn anthropic_stream_task(
     // truncation, and `[DONE]` after it is not a completion.
     let mut saw_terminal_evidence = false;
     let mut saw_error_finish = false;
+    // Typed in-stream error classification + whether any
+    // error payload arrived (wave 76 audit): an error after
+    // the finish chunk used to vanish into the finished
+    // translator and book a clean completion.
+    let mut error_status: Option<u16> = None;
+    let mut saw_error_payload = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
@@ -9498,9 +9601,9 @@ pub(crate) async fn anthropic_stream_task(
                 // always pass (they terminate the message as an
                 // error); the first usable chunk opens the message.
                 let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
-                let is_error = parsed
-                    .as_ref()
-                    .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()));
+                let typed_error = typed_error_payload(parsed.as_ref(), &mut error_status);
+                let is_error = typed_error.is_some();
+                saw_error_payload |= is_error;
                 if !is_error
                     && parsed
                         .as_ref()
@@ -9515,6 +9618,40 @@ pub(crate) async fn anthropic_stream_task(
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
+                }
+                if let Some((message, err_type, _code)) = &typed_error {
+                    if stream_state.finished && !held_terminal.is_empty() {
+                        // Error after the finish chunk, clean
+                        // terminal still held for cost: drop
+                        // the held clean end and terminate as
+                        // the typed error instead (wave 76
+                        // audit). Reopening `finished` lets
+                        // the translator mint the error
+                        // terminal; message_start/content
+                        // already sent stand.
+                        held_terminal.clear();
+                        stream_state.finished = false;
+                        let error_evs = vibe_router_translate::anthropic_stream_error_events_typed(
+                            &mut stream_state,
+                            message,
+                            err_type,
+                        );
+                        if send_stream_events(
+                            &tx,
+                            error_evs,
+                            deadline,
+                            &mut held_terminal,
+                            hold_terminal,
+                            false,
+                        )
+                        .await
+                        {
+                            client_disconnected = true;
+                            break 'stream;
+                        }
+                        ticker.reset();
+                        continue 'stream;
+                    }
                 }
                 let anthropic_events = vibe_router_translate::openai_chunk_to_anthropic_events(
                     &chunk_data,
@@ -9592,6 +9729,7 @@ pub(crate) async fn anthropic_stream_task(
                 // truncated stream.
                 completed = saw_usable
                     && !stream_state.errored
+                    && !saw_error_payload
                     && saw_terminal_evidence
                     && !saw_error_finish;
                 break;
@@ -9692,10 +9830,12 @@ pub(crate) async fn anthropic_stream_task(
         &tx,
         held_terminal,
         deadline,
+        heartbeat,
         &mut cost_resolver,
         usage,
         completed,
         truncated,
+        error_status,
         &mut client_disconnected,
         false,
     )
@@ -9706,6 +9846,7 @@ pub(crate) async fn anthropic_stream_task(
         usage,
         usage_recorded,
         truncated,
+        error_status,
     )
 }
 
@@ -9725,7 +9866,7 @@ pub(crate) async fn responses_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
-) -> (bool, bool, vibe_router_core::Usage, bool, bool) {
+) -> (bool, bool, vibe_router_core::Usage, bool, bool, Option<u16>) {
     let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut completed = false;
@@ -9738,6 +9879,10 @@ pub(crate) async fn responses_stream_task(
     // relay).
     let mut saw_terminal_evidence = false;
     let mut saw_error_finish = false;
+    // Typed in-stream error classification (wave 76 audit,
+    // as on the Anthropic relay).
+    let mut error_status: Option<u16> = None;
+    let mut saw_error_payload = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
@@ -9770,9 +9915,9 @@ pub(crate) async fn responses_stream_task(
                 // response as failed); the first usable chunk opens
                 // the response.
                 let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
-                let is_error = parsed
-                    .as_ref()
-                    .is_some_and(|v| v.get("error").is_some_and(|e| !e.is_null()));
+                let typed_error = typed_error_payload(parsed.as_ref(), &mut error_status);
+                let is_error = typed_error.is_some();
+                saw_error_payload |= is_error;
                 if !is_error
                     && parsed
                         .as_ref()
@@ -9787,6 +9932,36 @@ pub(crate) async fn responses_stream_task(
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
+                }
+                if let Some((message, _err_type, code)) = &typed_error {
+                    if stream_state.finished && !held_terminal.is_empty() {
+                        // Error after the finish chunk, clean
+                        // terminal still held: drop it and
+                        // terminate as the typed error (wave
+                        // 76 audit, Anthropic parity).
+                        held_terminal.clear();
+                        stream_state.finished = false;
+                        let error_evs = vibe_router_translate::responses_stream_error_events_typed(
+                            &mut stream_state,
+                            message,
+                            code,
+                        );
+                        if send_stream_events(
+                            &tx,
+                            error_evs,
+                            deadline,
+                            &mut held_terminal,
+                            hold_terminal,
+                            true,
+                        )
+                        .await
+                        {
+                            client_disconnected = true;
+                            break 'stream;
+                        }
+                        ticker.reset();
+                        continue 'stream;
+                    }
                 }
                 let responses_events = vibe_router_translate::openai_chunk_to_responses_events(
                     &chunk_data,
@@ -9851,6 +10026,7 @@ pub(crate) async fn responses_stream_task(
                 }
                 completed = saw_usable
                     && !stream_state.errored
+                    && !saw_error_payload
                     && saw_terminal_evidence
                     && !saw_error_finish;
                 break;
@@ -9941,10 +10117,12 @@ pub(crate) async fn responses_stream_task(
         &tx,
         held_terminal,
         deadline,
+        heartbeat,
         &mut cost_resolver,
         usage,
         completed,
         truncated,
+        error_status,
         &mut client_disconnected,
         true,
     )
@@ -9955,6 +10133,7 @@ pub(crate) async fn responses_stream_task(
         usage,
         usage_recorded,
         truncated,
+        error_status,
     )
 }
 
@@ -10012,7 +10191,7 @@ fn stream_cost_resolver(
                 &requested_model,
                 &candidate,
                 &provider,
-                stream_status(info.completed, info.client_disconnected),
+                stream_status(info.completed, info.client_disconnected, info.error_status),
                 true,
                 &info.usage,
                 started,
@@ -17859,7 +18038,7 @@ mod batch3_tests {
             }
             frames
         });
-        let (completed, disconnected, usage, _recorded, _truncated) = anthropic_stream_task(
+        let (completed, disconnected, usage, _recorded, _truncated, ..) = anthropic_stream_task(
             erx,
             "claude-test",
             Vec::new(),
@@ -17894,6 +18073,235 @@ mod batch3_tests {
     }
 
     #[tokio::test]
+    async fn held_terminal_heartbeat_parity_anthropic_and_responses() {
+        // Wave 76 audit: the OpenAI relay heartbeats while
+        // the terminal usage chunk is held for the cost
+        // resolver; Anthropic/Responses awaited the resolver
+        // in silence, so a slow store could idle-timeout the
+        // client at the very end. Both must keep-alive
+        // through the hold and still deliver the held
+        // terminal event with the recorded cost.
+        let slow_resolver = || -> sse::CostResolver {
+            Box::new(|_info| {
+                Box::pin(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    Some(42)
+                })
+            })
+        };
+        let chunks = [
+            r#"{"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+        ];
+        // Anthropic surface.
+        {
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+            tokio::spawn(async move {
+                for chunk in chunks {
+                    let _ = etx
+                        .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                        .await;
+                }
+                let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                frames
+            });
+            let (completed, disconnected, _usage, recorded, _truncated, ..) =
+                anthropic_stream_task(
+                    erx,
+                    "claude-test",
+                    Vec::new(),
+                    tx,
+                    std::time::Duration::from_millis(20),
+                    Some(slow_resolver()),
+                )
+                .await;
+            let frames = collector.await.expect("collector ok");
+            assert!(completed && !disconnected && recorded, "{frames:?}");
+            let keepalives = frames
+                .iter()
+                .filter(|f| f.as_str() == ": keep-alive\n\n")
+                .count();
+            assert!(
+                keepalives >= 2,
+                "anthropic held terminal must heartbeat: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|f| f.contains("\"cost_micros\":42")),
+                "held message_delta carries recorded cost: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|f| f.contains("message_stop")),
+                "terminal intact: {frames:?}"
+            );
+        }
+        // Responses surface.
+        {
+            let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+                &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+            )
+            .expect("responses request translates");
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+            tokio::spawn(async move {
+                for chunk in chunks {
+                    let _ = etx
+                        .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                        .await;
+                }
+                let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                frames
+            });
+            let (completed, disconnected, _usage, recorded, _truncated, ..) =
+                responses_stream_task(
+                    erx,
+                    ctx,
+                    tx,
+                    std::time::Duration::from_millis(20),
+                    Some(slow_resolver()),
+                )
+                .await;
+            let frames = collector.await.expect("collector ok");
+            assert!(completed && !disconnected && recorded, "{frames:?}");
+            let keepalives = frames
+                .iter()
+                .filter(|f| f.as_str() == ": keep-alive\n\n")
+                .count();
+            assert!(
+                keepalives >= 2,
+                "responses held terminal must heartbeat: {frames:?}"
+            );
+            assert!(
+                frames.iter().any(|f| f.contains("\"cost_micros\":42")),
+                "held response.completed carries recorded cost: {frames:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_after_finish_is_not_a_clean_completion() {
+        // Wave 76 hostile hunt: content, finish, usage, then
+        // a typed error. The translator had already finished,
+        // so the error vanished and the stream booked a clean
+        // completion (the OpenAI relay books the error). The
+        // held terminal must not present a clean end, and
+        // the verdict must be failure.
+        let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+        tokio::spawn(async move {
+            for chunk in [
+                r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+                r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+                r#"{"error":{"message":"slow down","type":"rate_limit_error"}}"#,
+            ] {
+                let _ = etx
+                    .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                    .await;
+            }
+            let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            frames
+        });
+        let resolver: sse::CostResolver = Box::new(|_info| Box::pin(async move { Some(42) }));
+        let (completed, disconnected, _usage, _recorded, _truncated, ..) = anthropic_stream_task(
+            erx,
+            "claude-test",
+            Vec::new(),
+            tx,
+            std::time::Duration::from_millis(20),
+            Some(resolver),
+        )
+        .await;
+        let frames = collector.await.expect("collector ok");
+        assert!(
+            !completed,
+            "error after finish must not complete: {frames:?}"
+        );
+        assert!(!disconnected, "{frames:?}");
+        assert!(
+            frames.iter().any(|f| f.contains("rate_limit_error")),
+            "client sees the typed error, not a clean end: {frames:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_error_after_finish_is_not_a_clean_completion() {
+        // Responses parity with the Anthropic case above:
+        // finish + usage held, then a typed error must
+        // terminate as response.failed, not response.completed.
+        let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+            &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+        )
+        .expect("responses request translates");
+        let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+        tokio::spawn(async move {
+            for chunk in [
+                r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#,
+                r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+                r#"{"error":{"message":"slow down","type":"rate_limit_error"}}"#,
+            ] {
+                let _ = etx
+                    .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                    .await;
+            }
+            let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            frames
+        });
+        let resolver: sse::CostResolver = Box::new(|_info| Box::pin(async move { Some(42) }));
+        let (completed, disconnected, _usage, _recorded, _truncated, error_status) =
+            responses_stream_task(
+                erx,
+                ctx,
+                tx,
+                std::time::Duration::from_millis(20),
+                Some(resolver),
+            )
+            .await;
+        let frames = collector.await.expect("collector ok");
+        assert!(
+            !completed,
+            "error after finish must not complete: {frames:?}"
+        );
+        assert!(!disconnected, "{frames:?}");
+        assert_eq!(error_status, Some(429));
+        assert!(
+            frames.iter().any(|f| f.contains("response.failed")),
+            "client sees the failure terminal: {frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|f| f.contains("response.completed")),
+            "no clean terminal after a typed error: {frames:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn anthropic_idle_disconnect_terminates_promptly() {
         let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
         let producer = tokio::spawn(async move {
@@ -17918,7 +18326,7 @@ mod batch3_tests {
         });
         let _first = rx.recv().await.expect("first frame");
         drop(rx);
-        let (completed, disconnected, _usage, _recorded, _truncated) =
+        let (completed, disconnected, _usage, _recorded, _truncated, ..) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)
                 .await
                 .expect("task must terminate promptly on idle disconnect")
@@ -17930,10 +18338,14 @@ mod batch3_tests {
 
     #[test]
     fn stream_status_distinguishes_client_disconnect() {
-        assert_eq!(stream_status(true, false), 200);
-        assert_eq!(stream_status(true, true), 200);
-        assert_eq!(stream_status(false, true), 499);
-        assert_eq!(stream_status(false, false), 502);
+        assert_eq!(stream_status(true, false, None), 200);
+        assert_eq!(stream_status(true, true, None), 200);
+        assert_eq!(stream_status(false, true, Some(429)), 499);
+        assert_eq!(stream_status(false, false, None), 502);
+        // Wave 76 audit: a typed mid-stream error books its
+        // own status, not the generic 502.
+        assert_eq!(stream_status(false, false, Some(429)), 429);
+        assert_eq!(stream_status(false, false, Some(401)), 401);
     }
 
     #[test]
@@ -18332,7 +18744,7 @@ mod second_pass_audit_tests {
             )
             .await
         });
-        let (completed, disconnected, _usage, _recorded, _truncated) =
+        let (completed, disconnected, _usage, _recorded, _truncated, ..) =
             tokio::time::timeout(std::time::Duration::from_secs(2), task)
                 .await
                 .expect("stalled client must terminate the stream task")

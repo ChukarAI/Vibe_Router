@@ -34,7 +34,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use vibe_router_core::{openai_body_usable, Candidate, StreamEvent, UpstreamResponse, Usage};
+use vibe_router_core::{
+    in_stream_error_status, openai_body_usable, Candidate, StreamEvent, UpstreamResponse, Usage,
+};
 use vibe_router_translate::{
     encode_frame, ToolFinishStreamNormalizer, UsageAccumulator, DONE_TOKEN,
 };
@@ -100,6 +102,12 @@ pub struct StreamOutcome {
     /// metadata and a replay seeds its normalizer from
     /// them.
     pub finish_locked_choices: Vec<vibe_router_core::FinishLockedChoice>,
+    /// The typed classification of an in-stream error
+    /// payload (wave 76 audit): the usage row books this
+    /// status instead of a generic 502 when the stream
+    /// failed after first content. `None` for a clean
+    /// stream and for untyped failures (stall, truncation).
+    pub error_status: Option<u16>,
 }
 
 /// What the relay knows at the terminal sequence, handed to the
@@ -119,6 +127,9 @@ pub struct TerminalStreamInfo {
     /// Truncated stream (see `StreamOutcome::truncated`): the
     /// resolver books `stream_truncated` on the 502 row.
     pub truncated: bool,
+    /// Typed in-stream error classification (see
+    /// `StreamOutcome::error_status`).
+    pub error_status: Option<u16>,
 }
 
 /// Records the terminal usage row and returns its priced cost
@@ -318,6 +329,7 @@ pub(crate) async fn relay_with_heartbeat(
             recorded_cost_micros: None,
             finish_reason_normalized: false,
             finish_locked_choices: Vec::new(),
+            error_status: None,
         };
     };
 
@@ -334,6 +346,7 @@ pub(crate) async fn relay_with_heartbeat(
         recorded_cost_micros: None,
         finish_reason_normalized: false,
         finish_locked_choices: Vec::new(),
+        error_status: None,
     };
     let mut acc = UsageAccumulator::new();
     // An in-stream error payload (top-level `error`) means the stream
@@ -408,6 +421,16 @@ pub(crate) async fn relay_with_heartbeat(
                 }
                 if inspected.is_error {
                     saw_error = true;
+                    // First typed classification stands,
+                    // upgraded only from the generic 502
+                    // (the pump's rule, wave 76 audit).
+                    match (outcome.error_status, inspected.error_status) {
+                        (None, Some(status)) => outcome.error_status = Some(status),
+                        (Some(502), Some(status)) if status != 502 => {
+                            outcome.error_status = Some(status)
+                        }
+                        _ => {}
+                    }
                 }
                 match inspected.finish.as_deref() {
                     Some("error") => saw_error_finish = true,
@@ -581,6 +604,7 @@ pub(crate) async fn relay_with_heartbeat(
                 client_disconnected: false,
                 terminal_marker_seen: outcome.terminal_marker_seen,
                 truncated: outcome.truncated,
+                error_status: outcome.error_status,
             };
             let mut record = resolver(info);
             let cost = loop {
@@ -691,6 +715,9 @@ struct InspectedChunk {
     /// OpenAI-shaped in-stream error: a JSON object whose
     /// top-level `error` is present and non-null.
     is_error: bool,
+    /// The error payload's typed classification, when
+    /// `is_error` (core's shared verdict).
+    error_status: Option<u16>,
     /// The chunk's terminal label across all choices: an
     /// error finish on any choice wins over a clean
     /// sibling's (wave 74 audit), else the first non-blank
@@ -710,12 +737,17 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
         return InspectedChunk {
             is_error: false,
+            error_status: None,
             finish: None,
             usable: false,
             has_usage_object: false,
         };
     };
-    let is_error = v.get("error").is_some_and(|e| !e.is_null());
+    let error_status = v
+        .get("error")
+        .filter(|e| !e.is_null())
+        .map(|e| in_stream_error_status(e).0);
+    let is_error = error_status.is_some();
     // Scan every choice (wave 74 audit): first-non-blank
     // let choice 0's `stop` mask choice 1's `error` in
     // the same chunk, booking a failed n=2 stream clean
@@ -747,6 +779,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
     let has_usage_object = v.get("usage").is_some_and(|u| u.is_object());
     InspectedChunk {
         is_error,
+        error_status,
         finish,
         usable,
         has_usage_object,

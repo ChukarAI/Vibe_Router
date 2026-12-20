@@ -45,11 +45,11 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
-    anthropic_body_usable, body_has_top_level_error, gemini_body_usable, ollama_body_usable,
-    openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme, MultipartPart, Outcome,
-    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
-    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
-    UpstreamResponse, Usage, WireFormat,
+    anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_status,
+    ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme,
+    MultipartPart, Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
+    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -1463,91 +1463,6 @@ fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> U
     }
 }
 
-/// The HTTP status an in-stream error payload stands for, so
-/// the driver's classifier (text rules, retry table, terminal
-/// ranking) judges it exactly like the same error returned
-/// pre-stream: an explicit numeric `code`/`status` wins, then
-/// the known type/code vocabulary (Anthropic `overloaded_error`
-/// is 529, Gemini `RESOURCE_EXHAUSTED` is 429, …), then the
-/// message's own rate-limit/overload wording, else 502. A
-/// stated `retry_after` (seconds) rides along for the retry
-/// floor / terminal `Retry-After`.
-fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duration>) {
-    let retry_after = error
-        .get("retry_after")
-        .and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-        })
-        .filter(|secs| secs.is_finite() && *secs > 0.0)
-        // Clamp before converting: `from_secs_f64` panics on
-        // an absurd stated wait (1e300), and the error layer
-        // caps the advertised wait at one day anyway.
-        .map(|secs| Duration::from_secs_f64(secs.min(86_400.0)));
-    for field in ["code", "status"] {
-        let numeric = error.get(field).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        });
-        if let Some(code) = numeric {
-            if (400..=599).contains(&code) {
-                return (code as u16, retry_after);
-            }
-        }
-    }
-    let vocabulary = ["type", "code", "status"]
-        .iter()
-        .filter_map(|field| error.get(field).and_then(serde_json::Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
-    let message = error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let status = if vocabulary.contains("rate_limit")
-        || vocabulary.contains("too_many_requests")
-        || vocabulary.contains("resource_exhausted")
-        || vocabulary.contains("quota")
-    {
-        429
-    } else if vocabulary.contains("overloaded") {
-        529
-    } else if vocabulary.contains("authentication")
-        || vocabulary.contains("invalid_api_key")
-        || vocabulary.contains("unauthenticated")
-    {
-        401
-    } else if vocabulary.contains("permission") {
-        403
-    } else if vocabulary.contains("billing") || vocabulary.contains("payment") {
-        402
-    } else if vocabulary.contains("not_found") {
-        404
-    } else if vocabulary.contains("invalid_request") || vocabulary.contains("invalid_argument") {
-        400
-    } else if vocabulary.contains("unavailable") {
-        503
-    } else if vocabulary.contains("deadline") || vocabulary.contains("timeout") {
-        504
-    } else if message.contains("rate limit")
-        || message.contains("too many requests")
-        || message.contains("quota")
-    {
-        429
-    } else if message.contains("overloaded") {
-        529
-    } else {
-        // Includes `api_error`/`server_error`/`internal` and a
-        // provider content block (`content_filter`): a
-        // candidate-scoped 502 the chain can fail over from,
-        // never a client-error verdict on the request itself.
-        502
-    };
-    (status, retry_after)
-}
-
 /// A 2xx JSON body is a usable completion only when it carries
 /// payload (core's usable-payload predicate for the provider's
 /// format). Shared by the non-streaming path and the
@@ -2759,11 +2674,13 @@ async fn pump_stream(
             PumpOutcome::Failed {
                 timeout: _,
                 gated: true,
+                typed: _,
             } => c.gate_failure(),
             PumpOutcome::Failed {
                 timeout,
                 gated: false,
-            } => c.failure(timeout),
+                typed,
+            } => c.failure(timeout, typed),
             // Client went away: no health verdict — but a half-open
             // canary claim must not strand, so release it neutrally.
             PumpOutcome::Abandoned => c.neutral(),
@@ -2822,9 +2739,37 @@ struct StreamVerdict {
     /// The error was stated as an OpenAI `finish_reason:
     /// "error"` (keeps its own terminal label, wave 72).
     saw_error_finish: bool,
+    /// The typed classification of an in-stream error
+    /// payload (wave 76 audit): `(status, stated wait)` from
+    /// core's shared verdict, so health/key accounting books
+    /// a mid-stream 429/401 as itself instead of a generic
+    /// 502. `None` when no error payload stated one (stall,
+    /// truncation, error finish, empty stream).
+    error_status: Option<(u16, Option<Duration>)>,
 }
 
 impl StreamVerdict {
+    /// Record a typed in-stream error payload. The native
+    /// frame is observed before its converted chunk, and
+    /// the native spelling is the richer one (a Gemini
+    /// numeric `code`, an Anthropic `retry_after` the
+    /// converter drops): the first classification stands,
+    /// upgraded only from the generic 502 by a typed
+    /// converted spelling, or with a stated wait the first
+    /// spelling lacked.
+    fn note_error(&mut self, error: &serde_json::Value) {
+        self.saw_error = true;
+        let candidate = in_stream_error_status(error);
+        match self.error_status {
+            None => self.error_status = Some(candidate),
+            Some((502, _)) if candidate.0 != 502 => self.error_status = Some(candidate),
+            Some((status, None)) if status == candidate.0 && candidate.1.is_some() => {
+                self.error_status = Some(candidate)
+            }
+            Some(_) => {}
+        }
+    }
+
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
         self.format = Some(format);
         match format {
@@ -2835,8 +2780,8 @@ impl StreamVerdict {
                 } else {
                     match serde_json::from_str::<serde_json::Value>(data) {
                         Ok(v) => {
-                            if v.get("error").is_some_and(|e| !e.is_null()) {
-                                self.saw_error = true;
+                            if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
+                                self.note_error(error);
                             } else {
                                 // Terminal evidence: any
                                 // non-blank finish_reason (an
@@ -2890,13 +2835,18 @@ impl StreamVerdict {
                 // verdict doc), not the native parts.
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
-                        if v.get("error").is_some_and(|e| !e.is_null())
-                            || v.get("promptFeedback")
-                                .and_then(|f| f.get("blockReason"))
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
+                        if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
+                            self.note_error(error);
+                        } else if v
+                            .get("promptFeedback")
+                            .and_then(|f| f.get("blockReason"))
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
                         {
-                            self.saw_error = true;
+                            // A content block is a candidate-scoped
+                            // 502 (see core's verdict), never a
+                            // client-error classification.
+                            self.note_error(&serde_json::json!({"type": "content_filter"}));
                         } else {
                             if v.get("candidates")
                                 .and_then(serde_json::Value::as_array)
@@ -2918,11 +2868,11 @@ impl StreamVerdict {
                 // chunk (see the verdict doc).
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
-                        if v.get("error")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
+                        if let Some(error) = v
+                            .get("error")
+                            .filter(|e| e.as_str().is_some_and(|s| !s.is_empty()))
                         {
-                            self.saw_error = true;
+                            self.note_error(error);
                         } else {
                             if v.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
                                 self.saw_terminal = true;
@@ -2974,7 +2924,19 @@ impl StreamVerdict {
             {
                 self.saw_terminal = true;
             }
-            Some("error") => self.saw_error = true,
+            Some("error") => {
+                // The typed payload rides `error` beside
+                // `type: "error"`; a bare error event with no
+                // payload still fails, generically.
+                match payload
+                    .as_ref()
+                    .and_then(|v| v.get("error"))
+                    .filter(|e| !e.is_null())
+                {
+                    Some(error) => self.note_error(error),
+                    None => self.saw_error = true,
+                }
+            }
             Some("content_block_delta") => {
                 // Payload is judged on the converted chunk
                 // (see the verdict doc); a delta carrying no
@@ -3023,8 +2985,8 @@ impl StreamVerdict {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
             return;
         };
-        if value.get("error").is_some_and(|e| !e.is_null()) {
-            self.saw_error = true;
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            self.note_error(error);
             return;
         }
         if openai_body_usable(&value) {
@@ -3349,6 +3311,7 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed {
                     timeout: true,
                     gated: gated(&verdict),
+                    typed: verdict.error_status,
                 };
             }
             Ok(Err(e)) => {
@@ -3361,6 +3324,7 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed {
                     timeout: false,
                     gated: gated(&verdict),
+                    typed: verdict.error_status,
                 };
             }
             Ok(Ok(None)) => (decoder.finish(), true),
@@ -3405,6 +3369,7 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed {
                     timeout: false,
                     gated: gated(&verdict),
+                    typed: verdict.error_status,
                 };
             }
             for chunk in converted {
@@ -3427,6 +3392,7 @@ async fn pump_stream_inner(
                     return PumpOutcome::Failed {
                         timeout: false,
                         gated: gated(&verdict),
+                        typed: verdict.error_status,
                     };
                 }
                 FrameTerminal::Finish => {
@@ -3461,6 +3427,7 @@ async fn pump_stream_inner(
             return PumpOutcome::Failed {
                 timeout: false,
                 gated: gated(&verdict),
+                typed: verdict.error_status,
             };
         }
         if eof {
@@ -3502,6 +3469,7 @@ async fn pump_stream_inner(
         return PumpOutcome::Failed {
             timeout: false,
             gated: gated(&verdict),
+            typed: verdict.error_status,
         };
     }
     if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
@@ -3540,6 +3508,7 @@ async fn pump_stream_inner(
         return PumpOutcome::Failed {
             timeout: false,
             gated: gated(&verdict),
+            typed: verdict.error_status,
         };
     }
     send_terminal(&tx, StreamEvent::Done, deadline).await;
@@ -3659,6 +3628,7 @@ async fn total_timeout_kill(
     PumpOutcome::Failed {
         timeout: true,
         gated,
+        typed: None,
     }
 }
 
@@ -4238,7 +4208,15 @@ enum PumpOutcome {
     /// attempt failure and the driver books the classifier
     /// verdict, so the pump books nothing (exactly one health
     /// record, with the error's real status/cooldown).
-    Failed { timeout: bool, gated: bool },
+    /// `typed` is the in-stream error payload's own
+    /// classification (wave 76 audit), booked by the pump
+    /// when the failure lands after first content and
+    /// failover is no longer possible.
+    Failed {
+        timeout: bool,
+        gated: bool,
+        typed: Option<(u16, Option<Duration>)>,
+    },
     /// The client went away mid-stream (a send failed). Not the upstream's
     /// fault: no health verdict is recorded.
     Abandoned,
@@ -4258,6 +4236,31 @@ enum PumpOutcome {
 /// an RAII guard inside the completion, so it is released on every
 /// exit path — including pre-stream failures that never spawn the
 /// pump — and LeastLoaded sees live streams.
+/// What a mid-stream failure does to the serving key
+/// (wave 76 audit): the same marks the rotation loop
+/// applies to the same status pre-stream.
+enum KeyAction {
+    /// 401/403: retire for the long auth cooldown.
+    Auth,
+    /// 429: short backoff, stated wait honoured.
+    RateLimited(Option<Duration>),
+    /// Generic stream death: default-window pacing.
+    Pace,
+    /// Request-scoped 4xx: the key is not at fault.
+    None,
+}
+
+/// A fallback verdict carrying a stated wait as its
+/// cooldown when the error named one; otherwise the
+/// health store's transient default applies.
+fn fallback_with_wait(status: u16, retry_after: Option<Duration>) -> Outcome {
+    let fallback = Fallback::new(status);
+    Outcome::Fallback(match retry_after {
+        Some(wait) => fallback.with_cooldown(wait),
+        None => fallback,
+    })
+}
+
 struct StreamCompletion {
     /// When the attempt started (key selection / execute entry).
     /// Outcome recording is stamped with it so a stream that ends
@@ -4310,35 +4313,79 @@ impl StreamCompletion {
         }
     }
 
-    fn failure(&self, timeout: bool) {
+    fn failure(&self, timeout: bool, typed: Option<(u16, Option<Duration>)>) {
+        // A typed in-stream error after first content books
+        // its own classification (wave 76 audit), mirroring
+        // the classifier's built-in verdict for the same
+        // status pre-stream: auth fails over without cooling
+        // the model (the key below is what retires), 429 and
+        // candidate-scoped statuses fall back with any stated
+        // wait as the cooldown floor, a request-scoped 4xx is
+        // a client error. The pump holds no operator rule
+        // table, so custom rules still apply only where the
+        // driver books the verdict (pre-stream and gate
+        // failures); the built-in shape is the honest floor.
+        let (outcome, key_action) = if timeout {
+            (Outcome::TimedOut, KeyAction::Pace)
+        } else if let Some((status, retry_after)) = typed {
+            match status {
+                401 | 403 => (Outcome::FailoverNoCooldown { status }, KeyAction::Auth),
+                429 => (
+                    fallback_with_wait(status, retry_after),
+                    KeyAction::RateLimited(retry_after),
+                ),
+                402 | 404 | 500..=599 => (fallback_with_wait(status, retry_after), KeyAction::Pace),
+                _ => (Outcome::ClientError { status }, KeyAction::None),
+            }
+        } else {
+            (Outcome::Fallback(Fallback::new(502)), KeyAction::Pace)
+        };
         if let Some(health) = &self.health {
-            health.record_since_claim(
-                &self.model,
-                if timeout {
-                    Outcome::TimedOut
-                } else {
-                    Outcome::Fallback(Fallback::new(502))
-                },
-                Some(self.started),
-                self.probe_claim,
-            );
+            health.record_since_claim(&self.model, outcome, Some(self.started), self.probe_claim);
         }
         if let Some(guard) = &self.guard {
-            // Pace, don't punish: the key cools for the default window
-            // without counting as a 429. No escalation counter here
-            // (unlike 429 backoff): repeated mid-stream deaths pace
-            // the same default window each time, and the circuit
-            // breaker is the escalation mechanism for a provider
-            // that keeps dying. Left as-is deliberately.
-            guard
-                .pool()
-                .mark_proactive_cooldown(guard.idx(), self.failure_cooldown);
-            // A pacing mark like any other: if it leaves the
-            // pool with no healthy keys, that is the
-            // exhaustion transition (no upstream status — the
-            // stream died, it did not answer).
-            if let Some(sink) = &self.provider_events {
-                emit_pool_transition(sink, &self.provider_id, guard.pool(), None, false);
+            let upstream_status = typed.map(|(status, _)| status);
+            let auth_failed = matches!(key_action, KeyAction::Auth);
+            match key_action {
+                KeyAction::Auth => {
+                    // The key died mid-stream: retire it for
+                    // the long auth cooldown exactly as a
+                    // pre-stream 401/403 rotation does, or the
+                    // dead key keeps winning selection.
+                    guard.pool().mark_auth_fault(guard.idx());
+                }
+                KeyAction::RateLimited(hint) => {
+                    // The 429 key path, stated wait honoured,
+                    // exactly as a pre-stream 429 rotation.
+                    guard.pool().mark_cooldown_hinted(guard.idx(), hint);
+                }
+                KeyAction::Pace => {
+                    // Pace, don't punish: the key cools for the default window
+                    // without counting as a 429. No escalation counter here
+                    // (unlike 429 backoff): repeated mid-stream deaths pace
+                    // the same default window each time, and the circuit
+                    // breaker is the escalation mechanism for a provider
+                    // that keeps dying. Left as-is deliberately.
+                    guard
+                        .pool()
+                        .mark_proactive_cooldown(guard.idx(), self.failure_cooldown);
+                }
+                KeyAction::None => {}
+            }
+            if !matches!(key_action, KeyAction::None) {
+                // A mark like any other: auth retirement
+                // reports its transition, and a mark leaving
+                // the pool with no healthy keys is the
+                // exhaustion transition.
+                if let Some(sink) = &self.provider_events {
+                    emit_pool_transition(
+                        sink,
+                        &self.provider_id,
+                        guard.pool(),
+                        upstream_status,
+                        auth_failed,
+                    );
+                }
             }
         }
     }

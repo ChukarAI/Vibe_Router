@@ -1641,6 +1641,90 @@ async fn mid_stream_failure_cools_the_key() {
 }
 
 #[tokio::test]
+async fn typed_mid_stream_error_classifies_health_and_key() {
+    // Wave 76 audit: a typed error after first content used
+    // to book a generic 502 Fallback and a 60s proactive key
+    // pacing, whatever it stated. An auth death must retire
+    // the key for the long auth cooldown without cooling the
+    // model (its other keys are healthy); a rate limit must
+    // cool the key on the 429 path (stated wait honoured)
+    // and book 429, not 502.
+    use vibe_router_health::HealthState;
+    for (error_chunk, status, min_cooldown_secs, model_cools) in [
+        (
+            r#"data: {"error":{"message":"key revoked","type":"authentication_error"}}"#,
+            401u16,
+            600u64,
+            false,
+        ),
+        (
+            r#"data: {"error":{"message":"slow down","type":"rate_limit_error","retry_after":120}}"#,
+            429,
+            100,
+            true,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        ));
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            format!("{error_chunk}\n\n"),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(_)) => {}
+                Some(StreamEvent::Done) => break,
+                other => panic!("expected Done after error chunk, got {other:?}"),
+            }
+        }
+        // The pump books the verdict on its own task; poll.
+        let mut snapshot = Vec::new();
+        for _ in 0..200 {
+            snapshot = health.snapshot();
+            if snapshot
+                .iter()
+                .any(|m| m.model == "mock/m1" && m.last_error.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let entry = snapshot
+            .iter()
+            .find(|m| m.model == "mock/m1")
+            .expect("health entry");
+        assert_eq!(
+            entry.last_error.as_ref().map(|e| e.status),
+            Some(status),
+            "typed {status} must book as itself, not generic 502"
+        );
+        assert_eq!(
+            entry.is_cooling(),
+            model_cools,
+            "model cooldown for typed {status}"
+        );
+        let pool = &registry.provider("mock").expect("provider").key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "exactly the dead key cools");
+        let cooldown = pool.earliest_cooldown().expect("key cooling");
+        assert!(
+            cooldown >= Duration::from_secs(min_cooldown_secs),
+            "typed {status} key cooldown {cooldown:?} must reach {min_cooldown_secs}s"
+        );
+    }
+}
+
+#[tokio::test]
 async fn completed_stream_records_health_success_at_done() {
     use vibe_router_health::HealthState;
     let health = Arc::new(HealthState::new(
