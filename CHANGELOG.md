@@ -54,6 +54,18 @@ such change is called out below.
   id derives from that normalized form, and identical
   canonical bases dedupe to one registration.
 
+- **Wave 66 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced. Numbers
+  (wave 66, batches A-B): binary 13,613,112 bytes
+  (13.61 MB / 12.98 MiB), 1979 tests (1978 pass / 1
+  sandbox UDP fail), 66 waves, sampler 2486 live
+  samples assignment 200, RSS mean 13.99 MiB, median
+  13.57 MiB, demo 12 beats exit 0 in 3.0 s, live catalog
+  52 entries (17 stated tier, 39 latency), recorded live
+  totals 10 succeeded of 171 requests (daily series sums
+  agree: 171/10/161), TTFT/throughput still null/0
+  samples live (no qualifying streamed sample yet).
+
 - **Wave 65 numbers sync** (batch C). README/ARCHITECTURE
   and the introduction brief/demo synced; optional
   wave-65 daily-usage-chart demo beat added. Numbers
