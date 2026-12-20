@@ -1543,9 +1543,15 @@ pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> V
         .and_then(|c| c.get("message"))
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // Trimmed (wave 72 audit, mirroring the wave-71
+    // streaming trim): a padded `" error "` / `" length "`
+    // is the label it states, and exact-matching it beside
+    // a complete call completed as callable.
     let finish = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
         .unwrap_or("stop");
     // `stop` and `tool_calls` both complete (the function_call
     // item is present either way — no label to promote on this
@@ -3567,6 +3573,39 @@ mod tests {
                 "{finish}: {last}"
             );
         }
+    }
+
+    #[test]
+    fn padded_finish_labels_do_not_complete() {
+        // Wave 72 audit: the non-streaming converter
+        // exact-matched finish labels while the streaming
+        // converter trims (wave 71), so `" error "` beside a
+        // complete call completed as callable and
+        // `" length "` hid the truncation.
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "function", "name": "shell"}]
+        }));
+        let body = |finish: &str| {
+            json!({"choices": [{
+                "message": {"role": "assistant", "content": null,
+                            "tool_calls": [{"id": "call_1", "type": "function",
+                                            "function": {"name": "shell",
+                                                         "arguments": "{}"}}]},
+                "finish_reason": finish
+            }]})
+        };
+        let resp = openai_to_responses_response(&body(" error "), &ctx);
+        assert_eq!(resp["status"], "failed", "{resp}");
+        assert!(resp["error"].is_object(), "{resp}");
+        assert_eq!(resp["output"][0]["status"], "incomplete", "{resp}");
+        let resp = openai_to_responses_response(&body(" length "), &ctx);
+        assert_eq!(resp["status"], "incomplete", "{resp}");
+        assert_eq!(
+            resp["incomplete_details"]["reason"], "max_output_tokens",
+            "{resp}"
+        );
+        assert_eq!(resp["output"][0]["status"], "incomplete", "{resp}");
     }
 
     #[test]

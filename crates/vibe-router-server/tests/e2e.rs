@@ -7846,6 +7846,170 @@ async fn truncation_responses_surface_failed_and_502_row() {
     );
 }
 
+/// Content, then `finish_reason: "error"`, then EOF or
+/// `[DONE]`: the upstream stated an error finish. Wave 72
+/// audit: the Anthropic/Responses relays tracked no error
+/// finish (the chat relay does), so EOF was mislabelled
+/// truncation (error-event wording and the usage row's
+/// `stream_truncated`), and `[DONE]` after it carried the
+/// pump's "ended without any content" label over content
+/// that plainly arrived.
+fn error_finish_chunks(done_token: bool) -> Vec<String> {
+    let mut chunks = vec![
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n".to_string(),
+    ];
+    if done_token {
+        chunks.push("data: [DONE]\n\n".to_string());
+    }
+    chunks
+}
+
+#[tokio::test]
+async fn error_finish_anthropic_surface_is_not_truncation() {
+    for done_token in [false, true] {
+        let bad = MockUpstream::sse(error_finish_chunks(done_token)).await;
+        let (base, state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
+        let resp = client()
+            .post(format!("{base}/v1/messages"))
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "done_token={done_token}");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Hel"), "done_token={done_token}: {body}");
+        assert!(
+            body.contains("event: error"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            body.contains("error finish_reason"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            !body.contains("truncated"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            !body.contains("without any content"),
+            "done_token={done_token}: {body}"
+        );
+        let rows = wait_rows(&state, 1).await;
+        assert_eq!(rows.len(), 1, "done_token={done_token}");
+        assert_eq!(rows[0].record.status, 502, "done_token={done_token}");
+        assert_eq!(
+            rows[0].record.error_code, None,
+            "done_token={done_token}: not stream_truncated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn error_finish_responses_surface_is_not_truncation() {
+    for done_token in [false, true] {
+        let bad = MockUpstream::sse(error_finish_chunks(done_token)).await;
+        let (base, state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
+        let resp = client()
+            .post(format!("{base}/v1/responses"))
+            .json(&serde_json::json!({
+                "model": "good/m",
+                "input": "hi",
+                "stream": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "done_token={done_token}");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("Hel"), "done_token={done_token}: {body}");
+        assert!(
+            body.contains("response.failed"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            body.contains("error finish_reason"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            !body.contains("truncated"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            !body.contains("without any content"),
+            "done_token={done_token}: {body}"
+        );
+        assert!(
+            !body.contains("response.completed"),
+            "done_token={done_token}: {body}"
+        );
+        let rows = wait_rows(&state, 1).await;
+        assert_eq!(rows.len(), 1, "done_token={done_token}");
+        assert_eq!(rows[0].record.status, 502, "done_token={done_token}");
+        assert_eq!(
+            rows[0].record.error_code, None,
+            "done_token={done_token}: not stream_truncated"
+        );
+    }
+}
+
+#[tokio::test]
+async fn whitespace_only_answer_is_not_usable_e2e() {
+    // Wave 72 audit: a whitespace-only completion counted as
+    // usable payload, committing the stream gate and
+    // booking a clean success with no answer in it. Both
+    // shapes now fail as shapeless: the stream never
+    // commits, the JSON body is a 502 attempt.
+    let mock = MockUpstream::sse(vec![
+        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"  \\n \"},\"finish_reason\":null}]}\n\n".to_string(),
+        "data: {\"id\":\"s1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        "data: [DONE]\n\n".to_string(),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        200,
+        "whitespace-only stream must not commit as success"
+    );
+
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"c1","choices":[{"message":{"role":"assistant","content":"  \n "},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+    )
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        resp.status(),
+        200,
+        "whitespace-only JSON completion must not succeed"
+    );
+}
+
 #[tokio::test]
 async fn finish_without_done_token_still_succeeds_e2e() {
     // Provider closes after the finish chunk without [DONE]:

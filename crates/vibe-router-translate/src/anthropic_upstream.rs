@@ -1642,10 +1642,21 @@ impl AnthropicToOpenAiStream {
                         if !arguments.is_empty() {
                             self.start_input.insert(block_idx, arguments.clone());
                         }
-                        out.push(self.chunk(
-                            json!({"tool_calls": [{"index": tool_idx, "id": id, "type": "function", "function": {"name": name, "arguments": arguments}}]}),
-                            None,
-                        ));
+                        // A nameless block with no input is a
+                        // header, not a call (wave 72 audit):
+                        // emitting its id alone made the
+                        // converted chunk usable (tool-call id
+                        // counts) where the native block is
+                        // shapeless, committing the gate on an
+                        // empty completion. The index mapping
+                        // stays, so a later input delta still
+                        // lands; it carries the payload then.
+                        if !name.trim().is_empty() || !arguments.is_empty() {
+                            out.push(self.chunk(
+                                json!({"tool_calls": [{"index": tool_idx, "id": id, "type": "function", "function": {"name": name, "arguments": arguments}}]}),
+                                None,
+                            ));
+                        }
                     }
                     "text" => {
                         // Initial text in the block start is content,
@@ -1653,6 +1664,18 @@ impl AnthropicToOpenAiStream {
                         if let Some(t) = block.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
                                 out.push(self.chunk(json!({"content": t}), None));
+                            }
+                        }
+                        // Citations riding the block start are
+                        // payload too (wave 72 audit): dropping
+                        // them made a citations-only block
+                        // native-usable but converted-empty, so
+                        // the commit gate failed an attempt the
+                        // pump booked as success. They ride the
+                        // same carrier as `citations_delta`.
+                        if let Some(citations) = block.get("citations").and_then(Value::as_array) {
+                            for citation in citations {
+                                out.push(self.chunk(json!({"_vibe_citation": citation}), None));
                             }
                         }
                     }

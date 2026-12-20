@@ -970,7 +970,15 @@ fn body_is_cacheable(body: &serde_json::Value) -> bool {
         return true;
     };
     choices.iter().any(|choice| {
-        if choice.get("finish_reason").and_then(|f| f.as_str()) == Some("error") {
+        // Trimmed (wave 72 audit): a padded `" error "` is
+        // the error it states; exact-matching pinned and
+        // replayed the hiccup for the whole TTL.
+        if choice
+            .get("finish_reason")
+            .and_then(|f| f.as_str())
+            .map(str::trim)
+            == Some("error")
+        {
             return false;
         }
         // The shared usable-payload predicate (core): a nameless
@@ -2208,6 +2216,12 @@ mod tests {
         let weak = [
             serde_json::json!({"choices": []}),
             serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": "error"}]}),
+            // Wave 72 audit: a padded error finish is the error
+            // it states; exact-matching pinned and replayed it.
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "x"}, "finish_reason": " error "}]}),
+            // Wave 72 audit: whitespace-only content is not an
+            // answer worth pinning either.
+            serde_json::json!({"choices": [{"message": {"role": "assistant", "content": "  \n "}, "finish_reason": "stop"}]}),
             serde_json::json!({"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]}),
             serde_json::json!({"choices": [{"message": {"role": "assistant"}, "finish_reason": null}]}),
             serde_json::json!({"choices": [{"text": "", "finish_reason": "stop"}]}),

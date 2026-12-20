@@ -2847,6 +2847,160 @@ async fn anthropic_bare_start_stop_is_failure_verdict() {
 }
 
 #[tokio::test]
+async fn anthropic_citations_only_block_commits_gate_once() {
+    // Wave 72 audit (gate/pump disagreement, direction a):
+    // a citations-only text block start is native-usable,
+    // but the converter dropped the citations and emitted
+    // nothing, so the commit gate 502'd and failed over
+    // while the pump booked a health success: two
+    // contradictory verdicts for one attempt. The citations
+    // now ride canonical form, the gate commits on them,
+    // and exactly one (success) verdict books.
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let mock = MockUpstream::sse(vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".into(),
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"citations\":[{\"type\":\"char_location\",\"cited_text\":\"Hel\",\"document_index\":0,\"start_char_index\":0,\"end_char_index\":3}]}}\n\n".into(),
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n".into(),
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+    ])
+    .await;
+    let upstream = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("citations-only block must commit the gate, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            StreamEvent::Chunk(d) if d.contains("_vibe_citation")
+        )),
+        "citations ride canonical form: {seen:?}"
+    );
+    assert!(matches!(seen.last(), Some(StreamEvent::Done)), "{seen:?}");
+    wait_until(
+        || {
+            health
+                .snapshot()
+                .iter()
+                .any(|h| h.model == "mock/m1" && h.last_success_at.is_some())
+        },
+        "pump success verdict",
+    )
+    .await;
+    assert!(
+        health
+            .snapshot()
+            .iter()
+            .all(|h| h.model != "mock/m1" || h.last_error.is_none()),
+        "no contradictory failure booking: {:?}",
+        health.snapshot()
+    );
+}
+
+#[tokio::test]
+async fn gemini_unknown_part_eof_books_pump_failure() {
+    // Wave 72 audit (gate/pump disagreement, direction b):
+    // an unknown Gemini part converts to visible placeholder
+    // text, which is converted-usable, so the gate commits;
+    // but the native predicate counted zero usable chunks,
+    // so the EOF failure was gate-suppressed and booked no
+    // health at all. The pump verdict now judges the same
+    // converted chunks the gate released on: placeholder
+    // then EOF is truncation, booked once by the pump.
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let mock = MockUpstream::sse(vec![
+        "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"executableCode\":{\"language\":\"PYTHON\",\"code\":\"print(1)\"}}]}}]}\n\n".into(),
+    ])
+    .await;
+    let prefix = format!("{}/v1beta", mock_origin(&mock));
+    let upstream =
+        HttpUpstream::new(registry_for(gemini_provider(&prefix))).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("placeholder text must commit the gate, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            StreamEvent::Chunk(d) if d.contains("unsupported Gemini content part")
+        )),
+        "placeholder forwarded: {seen:?}"
+    );
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Truncated(_))),
+        "placeholder then EOF is truncation: {seen:?}"
+    );
+    wait_until(
+        || {
+            health
+                .snapshot()
+                .iter()
+                .any(|h| h.model == "mock/m1" && h.last_error.is_some())
+        },
+        "pump failure verdict",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn anthropic_converter_error_payload_books_pump_failure() {
+    // Wave 72 audit, same alignment: a converter-minted
+    // error payload (the per-stream tool-call cap) is a
+    // failure the client already received; the pump must
+    // not then book the terminal marker as health success.
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let mut chunks = vec![
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n".to_string(),
+    ];
+    for i in 0..257 {
+        chunks.push(format!(
+            "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":{i},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu{i}\",\"name\":\"f\",\"input\":{{}}}}}}\n\n"
+        ));
+    }
+    chunks.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n".to_string());
+    let mock = MockUpstream::sse(chunks).await;
+    let upstream = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("tool blocks must commit the gate, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        seen.iter().any(|e| matches!(
+            e,
+            StreamEvent::Chunk(d) if d.contains("per-stream tool-call limit")
+        )),
+        "cap error payload forwarded: {} events",
+        seen.len()
+    );
+    assert!(
+        matches!(seen.last(), Some(StreamEvent::Error(_))),
+        "terminal after converter error is failure, not Done: {:?}",
+        seen.last()
+    );
+    wait_until(
+        || {
+            health
+                .snapshot()
+                .iter()
+                .any(|h| h.model == "mock/m1" && h.last_error.is_some())
+        },
+        "pump failure verdict",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn anthropic_no_delta_tool_call_eof_is_truncated() {
     // Item 8: a tool_use block with its input in the start and no
     // deltas, then EOF. Wave 69 batch B: tool content forwards,

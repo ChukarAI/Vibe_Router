@@ -1401,9 +1401,15 @@ pub fn openai_to_anthropic_response_with_stops(
         .and_then(|c| c.get("message"))
         .cloned()
         .unwrap_or(json!({}));
+    // Trimmed (wave 72 audit, mirroring the wave-71
+    // streaming trim): a padded `" error "` / `" length "`
+    // is the label it states, and exact-matching it beside
+    // a complete call reported callable `tool_use`.
     let finish_reason = choice
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|f| !f.is_empty())
         .unwrap_or("stop");
     // Wave 60 audit: honor the translator finish lock — a
     // non-allowlisted terminal label mapped to `stop`
@@ -1571,14 +1577,12 @@ pub fn openai_to_anthropic_response_with_stops(
         content_blocks.push(json!({"type": "text", "text": ""}));
     }
 
-    let pause_turn = choice
+    let stated_stop_reason = choice
         .and_then(|c| c.get("stop_reason"))
         .and_then(Value::as_str)
-        == Some("pause_turn");
-    let context_window_exceeded = choice
-        .and_then(|c| c.get("stop_reason"))
-        .and_then(Value::as_str)
-        == Some("model_context_window_exceeded");
+        .map(str::trim);
+    let pause_turn = stated_stop_reason == Some("pause_turn");
+    let context_window_exceeded = stated_stop_reason == Some("model_context_window_exceeded");
     let stop_reason = if context_window_exceeded {
         "model_context_window_exceeded"
     } else if finish_reason == "length" {
@@ -2298,6 +2302,7 @@ pub fn openai_chunk_to_anthropic_events(
         let pause_turn = choice
             .and_then(|c| c.get("stop_reason"))
             .and_then(Value::as_str)
+            .map(str::trim)
             == Some("pause_turn");
         state.stop_reason = match reason {
             // A tool_calls finish with no tool call seen is not a
@@ -3260,6 +3265,29 @@ mod tests {
             json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         ]);
         assert_eq!(reason, "end_turn");
+    }
+
+    #[test]
+    fn padded_finish_labels_are_not_callable_tool_use() {
+        // Wave 72 audit: the non-streaming converter
+        // exact-matched finish labels while the streaming
+        // converter trims (wave 71), so `" error "` beside a
+        // complete call reported callable `tool_use` and
+        // `" length "` hid the truncation. Padded labels are
+        // the labels they state.
+        let tool = json!([{"id": "call_1", "type": "function",
+                           "function": {"name": "f", "arguments": "{}"}}]);
+        for (finish, expected) in [
+            (" error ", "end_turn"),
+            (" length ", "max_tokens"),
+            (" content_filter ", "refusal"),
+        ] {
+            let resp = json!({"choices": [{"message": {
+                "role": "assistant", "content": null, "tool_calls": tool},
+                "finish_reason": finish}]});
+            let out = openai_to_anthropic_response(&resp, "m");
+            assert_eq!(out["stop_reason"], expected, "{finish:?}: {out}");
+        }
     }
 
     #[test]

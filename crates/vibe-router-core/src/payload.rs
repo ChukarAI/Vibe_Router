@@ -7,8 +7,12 @@
 //! because providers, server, and cache all depend downward on
 //! core and on nothing of each other's.
 //!
-//! "Usable" means payload a client can act on: non-empty text /
-//! reasoning / refusal, a tool or function call carrying a name,
+//! "Usable" means payload a client can act on: non-blank text /
+//! reasoning / refusal (wave 72 audit: a whitespace-only answer
+//! is no answer, however clean the finish beside it; the trade
+//! is that a model whose entire genuine reply is whitespace
+//! now fails over instead of succeeding, the same verdict an
+//! empty reply already got), a tool or function call carrying a name,
 //! id, or arguments, audio data, or a verbatim/redacted block with
 //! actual data. Envelope alone is not payload: a role delta, an
 //! empty delta, a bare `finish_reason`, a usage-only chunk, a
@@ -26,11 +30,21 @@ fn non_empty_str(v: Option<&Value>) -> bool {
     v.and_then(Value::as_str).is_some_and(|s| !s.is_empty())
 }
 
-/// A content value: a non-empty string, or a parts array with at
+/// Text / reasoning / refusal carriers: whitespace-only is
+/// absence, not payload (wave 72 audit). Tool-call, audio,
+/// and verbatim carriers keep [`non_empty_str`]: their
+/// payload is opaque, and a whitespace argument fragment
+/// can be a real continuation.
+fn non_blank_str(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// A content value: a non-blank string, or a parts array with at
 /// least one usable part.
 fn content_value_usable(v: Option<&Value>) -> bool {
     match v {
-        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::String(s)) => !s.trim().is_empty(),
         Some(Value::Array(parts)) => parts.iter().any(content_part_usable),
         _ => false,
     }
@@ -41,8 +55,8 @@ fn content_value_usable(v: Option<&Value>) -> bool {
 /// blocks riding in a parts array). A part whose payload fields
 /// are all empty/missing is envelope, not content.
 fn content_part_usable(part: &Value) -> bool {
-    if non_empty_str(part.get("text"))
-        || non_empty_str(part.get("refusal"))
+    if non_blank_str(part.get("text"))
+        || non_blank_str(part.get("refusal"))
         || non_empty_str(part.get("transcript"))
         || non_empty_str(part.get("data"))
     {
@@ -98,8 +112,8 @@ fn tool_calls_usable(v: Option<&Value>) -> bool {
 fn message_like_usable(msg: &Value) -> bool {
     if content_value_usable(msg.get("content"))
         || content_value_usable(msg.get("refusal"))
-        || non_empty_str(msg.get("reasoning_content"))
-        || non_empty_str(msg.get("reasoning"))
+        || non_blank_str(msg.get("reasoning_content"))
+        || non_blank_str(msg.get("reasoning"))
         || tool_calls_usable(msg.get("tool_calls"))
     {
         return true;
@@ -158,7 +172,7 @@ fn message_like_usable(msg: &Value) -> bool {
 /// One OpenAI choice, streaming (`delta`) or complete (`message`,
 /// legacy `text`). `finish_reason` and `role` alone are not payload.
 pub fn openai_choice_usable(choice: &Value) -> bool {
-    if non_empty_str(choice.get("text")) {
+    if non_blank_str(choice.get("text")) {
         return true;
     }
     choice.get("delta").is_some_and(message_like_usable)
@@ -181,13 +195,13 @@ pub fn openai_body_usable(body: &Value) -> bool {
 pub fn anthropic_block_usable(block: &Value) -> bool {
     match block.get("type").and_then(Value::as_str).unwrap_or("") {
         "text" => {
-            non_empty_str(block.get("text"))
+            non_blank_str(block.get("text"))
                 || block
                     .get("citations")
                     .and_then(Value::as_array)
                     .is_some_and(|c| !c.is_empty())
         }
-        "thinking" => non_empty_str(block.get("thinking")),
+        "thinking" => non_blank_str(block.get("thinking")),
         "redacted_thinking" => non_empty_str(block.get("data")),
         "tool_use" | "server_tool_use" => non_empty_str(block.get("name")),
         kind if kind.ends_with("_tool_result") => {
@@ -216,8 +230,8 @@ pub fn anthropic_body_usable(body: &Value) -> bool {
 /// citation. A garbage or empty delta is not content, however the
 /// frame was labelled.
 pub fn anthropic_delta_usable(delta: &Value) -> bool {
-    if non_empty_str(delta.get("text"))
-        || non_empty_str(delta.get("thinking"))
+    if non_blank_str(delta.get("text"))
+        || non_blank_str(delta.get("thinking"))
         || non_empty_str(delta.get("partial_json"))
     {
         return true;
@@ -232,7 +246,7 @@ pub fn anthropic_delta_usable(delta: &Value) -> bool {
 /// `thoughtSignature`, an empty text part, or an unknown part
 /// kind is envelope, not payload.
 fn gemini_part_usable(part: &Value) -> bool {
-    if non_empty_str(part.get("text")) {
+    if non_blank_str(part.get("text")) {
         return true;
     }
     if let Some(call) = part.get("functionCall") {
@@ -287,7 +301,7 @@ pub fn ollama_body_usable(body: &Value) -> bool {
     let Some(message) = body.get("message") else {
         return false;
     };
-    if non_empty_str(message.get("content")) || non_empty_str(message.get("thinking")) {
+    if non_blank_str(message.get("content")) || non_blank_str(message.get("thinking")) {
         return true;
     }
     message
@@ -472,6 +486,70 @@ mod tests {
         ] {
             assert!(!ollama_body_usable(&body), "{body}");
         }
+    }
+
+    #[test]
+    fn whitespace_only_text_reasoning_refusal_are_not_usable() {
+        // Wave 72 audit: non-empty was not non-blank, so a
+        // whitespace-only answer counted as usable payload
+        // and committed streams / booked successes / pinned
+        // cache entries with no answer in them. Text,
+        // reasoning, and refusal carriers must carry
+        // non-whitespace; tool-call, audio, and verbatim
+        // carriers keep the non-empty rule (their payload is
+        // opaque, and a whitespace argument fragment can be
+        // a real continuation).
+        for body in [
+            json!({"choices": [{"delta": {"content": "  \n\t "}}]}),
+            json!({"choices": [{"message": {"content": " "},
+                                "finish_reason": "stop"}]}),
+            json!({"choices": [{"delta": {"content": [
+                {"type": "text", "text": "  "}]}}]}),
+            json!({"choices": [{"delta": {"reasoning_content": " \n"}}]}),
+            json!({"choices": [{"delta": {"reasoning": " "}}]}),
+            json!({"choices": [{"message": {"refusal": "  "}}]}),
+            json!({"choices": [{"text": " \t"}]}),
+        ] {
+            assert!(!openai_body_usable(&body), "{body}");
+        }
+        for body in [
+            json!({"type": "message", "content": [{"type": "text", "text": "  "}]}),
+            json!({"type": "message", "content": [
+                {"type": "thinking", "thinking": " \n"}]}),
+        ] {
+            assert!(!anthropic_body_usable(&body), "{body}");
+        }
+        assert!(!anthropic_delta_usable(
+            &json!({"type": "text_delta", "text": " "})
+        ));
+        assert!(!anthropic_delta_usable(
+            &json!({"type": "thinking_delta", "thinking": "\n"})
+        ));
+        assert!(!gemini_body_usable(&json!({"candidates": [
+            {"content": {"parts": [{"text": "  "}]}, "finishReason": "STOP"}]})));
+        assert!(!gemini_body_usable(&json!({"candidates": [
+            {"content": {"parts": [{"text": " ", "thought": true}]}}]})));
+        assert!(!ollama_body_usable(&json!({
+            "message": {"role": "assistant", "content": " \n"}, "done": true})));
+        assert!(!ollama_body_usable(&json!({
+            "message": {"role": "assistant", "content": "",
+                        "thinking": " "}, "done": true})));
+        // Unchanged carriers: opaque payload, non-empty rule.
+        for body in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "function": {"arguments": " "}}]}}]}),
+            json!({"choices": [{"delta": {"audio": {"data": " "}}}]}),
+            json!({"choices": [{"delta": {"redacted_thinking": " "}}]}),
+        ] {
+            assert!(openai_body_usable(&body), "{body}");
+        }
+        assert!(anthropic_delta_usable(
+            &json!({"type": "input_json_delta", "partial_json": " "})
+        ));
+        // Text with whitespace around real content stays usable.
+        assert!(openai_body_usable(
+            &json!({"choices": [{"delta": {"content": " hi "}}]})
+        ));
     }
 
     #[test]

@@ -6,6 +6,37 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 72 audit fixes** (batch A). Padded finish labels
+  are now trimmed at every non-streaming consumer, as the
+  streaming consumers already did (wave 71): a
+  `" length "` finish no longer lets response healing
+  fabricate completeness, `" error "` / `" length "` beside
+  a complete tool call no longer converts to a callable
+  Anthropic `tool_use` or a completed Responses
+  `function_call`, and a `" error "` answer is no longer
+  pinned in the prompt cache. Content then
+  `finish_reason: "error"` then EOF on the Anthropic and
+  Responses stream surfaces is labelled the error it
+  states (error event / `response.failed`, 502 row with no
+  `stream_truncated` code) instead of truncation, and
+  `[DONE]` after an error finish keeps that label and
+  never completes. Whitespace-only text, reasoning, and
+  refusal no longer count as usable payload (tool-call,
+  audio, and verbatim carriers keep the non-empty rule),
+  so a blank answer fails over instead of committing the
+  stream gate and booking a clean success. The stream
+  pump's usable verdict now judges the converted canonical
+  chunks, the same chunks and predicate the commit gate
+  releases on, ending gate/pump disagreement in both
+  directions (an Anthropic citations-only block start,
+  whose citations now ride canonical form instead of being
+  dropped, gate-failed while the pump booked success; a
+  Gemini unknown part's placeholder text committed the
+  gate while its EOF failure booked no health); a
+  converter-minted error payload likewise books the pump
+  failure it already showed the client. Ten regression
+  tests, each proven failing pre-fix.
+
 - **Wave 71 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 71, batches A-B): binary

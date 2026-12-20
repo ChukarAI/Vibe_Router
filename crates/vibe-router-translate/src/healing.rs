@@ -500,8 +500,15 @@ pub fn heal_json_text(text: &str, require_object: bool, truncated: bool) -> Heal
 /// `length` (the canonical spelling every upstream format
 /// maps to), plus the `max_tokens` / `incomplete` spellings
 /// should one ever reach the canonical body unmapped.
+/// Trimmed (wave 72 audit, mirroring the wave-71 streaming
+/// trim): a padded `" length "` is the truncation it
+/// states, and exact-matching it let missing closers
+/// fabricate completeness.
 fn finish_is_truncation(finish_reason: Option<&str>) -> bool {
-    matches!(finish_reason, Some("length" | "max_tokens" | "incomplete"))
+    matches!(
+        finish_reason.map(str::trim),
+        Some("length" | "max_tokens" | "incomplete")
+    )
 }
 
 /// Heal one eligible string slot in place, booking the
@@ -859,6 +866,34 @@ mod tests {
         assert_eq!(stats.unrepairable, 1);
         assert!(!stats.healed_any());
         assert_eq!(stats.kinds_summary(), "");
+    }
+
+    #[test]
+    fn canonical_padded_length_finish_is_truncation() {
+        // Wave 72 audit: the streaming consumers trim finish
+        // labels (wave 71), but healing exact-matched, so a
+        // padded `" length "` let missing closers fabricate
+        // completeness for a truncated answer. The padded
+        // label is the truncation it states: unrepairable,
+        // byte-identical.
+        let mut body = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "{\"a\":1",
+                            "tool_calls": [{"id": "c1", "type": "function",
+                                "function": {"name": "f",
+                                             "arguments": "{\"x\":1"}}]},
+                "finish_reason": " length "
+            }]
+        });
+        let stats = heal_canonical_response(&mut body, Some(HealingContentMode::JsonObject));
+        assert_eq!(body["choices"][0]["message"]["content"], "{\"a\":1");
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"x\":1"
+        );
+        assert_eq!(stats.attempted, 2);
+        assert_eq!(stats.healed, 0);
+        assert_eq!(stats.unrepairable, 2);
     }
 
     #[test]

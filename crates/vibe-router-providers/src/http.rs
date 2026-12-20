@@ -45,11 +45,11 @@ use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_core::{
-    anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable, gemini_body_usable,
-    ollama_body_usable, openai_body_usable, Auth, ContactSignal, Fallback, HeaderScheme,
-    MultipartPart, Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
-    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    anthropic_body_usable, gemini_body_usable, ollama_body_usable, openai_body_usable, Auth,
+    ContactSignal, Fallback, HeaderScheme, MultipartPart, Outcome, ProviderEvent,
+    ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -2642,9 +2642,11 @@ struct PumpParams {
     first_chunk_timeout: Duration,
     stall_timeout: Duration,
     /// The pre-first-content commit gate holds this stream:
-    /// a failure with zero usable chunks is the gate's to
-    /// return and the driver's to book, so the pump must not
-    /// book its own generic verdict for it.
+    /// a failure with zero usable *converted* chunks (the
+    /// same predicate the gate releases on, wave 72 audit)
+    /// is the gate's to return and the driver's to book, so
+    /// the pump must not book its own generic verdict for
+    /// it.
     gate: bool,
     deadline: StreamDeadline,
     format: WireFormat,
@@ -2717,6 +2719,16 @@ async fn pump_stream(
 /// a dead provider looked perfectly healthy and kept winning
 /// failover. The verdict now requires evidence:
 ///   * an in-stream error event is a failure, whatever follows;
+///   * usable is judged on the *converted* canonical chunks
+///     (wave 72 audit), the same chunks and predicate the
+///     commit gate releases on: judging the native frames
+///     instead let the two disagree in both directions (an
+///     Anthropic citations-only block the converter dropped
+///     gate-failed while the pump booked success; a Gemini
+///     unknown part's placeholder text committed the gate
+///     while its EOF failure was gate-suppressed and booked
+///     no health). Terminal/error evidence stays native,
+///     where the formats state it;
 ///   * zero *usable* payload chunks is a failure, terminal marker
 ///     (`[DONE]` / `message_stop`) or not — envelope is not
 ///     content: `{"choices":[{}]}`, an empty/role delta, a bare
@@ -2745,6 +2757,9 @@ struct StreamVerdict {
     malformed_chunks: usize,
     saw_terminal: bool,
     saw_error: bool,
+    /// The error was stated as an OpenAI `finish_reason:
+    /// "error"` (keeps its own terminal label, wave 72).
+    saw_error_finish: bool,
 }
 
 impl StreamVerdict {
@@ -2785,12 +2800,12 @@ impl StreamVerdict {
                                                 .filter(|f| !f.is_empty())
                                         })
                                     }) {
-                                    Some("error") => self.saw_error = true,
+                                    Some("error") => {
+                                        self.saw_error = true;
+                                        self.saw_error_finish = true;
+                                    }
                                     Some(_) => self.saw_terminal = true,
                                     None => {}
-                                }
-                                if openai_body_usable(&v) {
-                                    self.usable_chunks += 1;
                                 }
                             }
                         }
@@ -2801,9 +2816,9 @@ impl StreamVerdict {
             WireFormat::Gemini => {
                 // A blocked prompt or an error object is a
                 // failure however much preceded it; a
-                // `finishReason` chunk is terminal; only a
-                // candidate with usable parts counts as payload
-                // (a finish/usage-only chunk is envelope).
+                // `finishReason` chunk is terminal. Payload is
+                // judged on the converted chunk (see the
+                // verdict doc), not the native parts.
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
                         if v.get("error").is_some_and(|e| !e.is_null())
@@ -2823,9 +2838,6 @@ impl StreamVerdict {
                             {
                                 self.saw_terminal = true;
                             }
-                            if gemini_body_usable(&v) {
-                                self.usable_chunks += 1;
-                            }
                         }
                     }
                     Err(_) => self.malformed_chunks += 1,
@@ -2833,8 +2845,8 @@ impl StreamVerdict {
             }
             WireFormat::Ollama => {
                 // An `error` line is a failure; `done: true` is
-                // terminal; only a message with payload counts
-                // (the done/usage envelope alone is not content).
+                // terminal. Payload is judged on the converted
+                // chunk (see the verdict doc).
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
                         if v.get("error")
@@ -2845,9 +2857,6 @@ impl StreamVerdict {
                         } else {
                             if v.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
                                 self.saw_terminal = true;
-                            }
-                            if ollama_body_usable(&v) {
-                                self.usable_chunks += 1;
                             }
                         }
                     }
@@ -2898,35 +2907,26 @@ impl StreamVerdict {
             }
             Some("error") => self.saw_error = true,
             Some("content_block_delta") => {
-                // Only a delta carrying actual payload counts:
-                // a garbage/empty delta used to book a shapeless
-                // stream as a health success with a clean empty
-                // Anthropic message and a 200 usage row.
+                // Payload is judged on the converted chunk
+                // (see the verdict doc); a delta carrying no
+                // payload field at all is malformed evidence
+                // for the log line.
                 let usable = payload
                     .as_ref()
                     .and_then(|v| v.get("delta"))
-                    .is_some_and(anthropic_delta_usable);
-                if usable {
-                    self.usable_chunks += 1;
-                } else {
+                    .is_some_and(vibe_router_core::anthropic_delta_usable);
+                if !usable {
                     self.malformed_chunks += 1;
                 }
             }
             Some("content_block_start") => {
-                // A block start counts only when the block
-                // itself carries payload: a named tool_use (the
-                // whole input may ride the start, with no deltas
-                // after it), redacted thinking with data, a
-                // server-tool block, or text/thinking that starts
-                // non-empty. A nameless tool block or an empty
-                // text header alone is not a completion.
-                let usable = payload
-                    .as_ref()
-                    .and_then(|v| v.get("content_block"))
-                    .is_some_and(anthropic_block_usable);
-                if usable {
-                    self.usable_chunks += 1;
-                } else if payload
+                // Payload is judged on the converted chunk
+                // (see the verdict doc): a named tool_use, a
+                // citations-bearing text block, redacted
+                // thinking, and server-tool blocks all convert
+                // to usable canonical carriers, and a header
+                // with none of those converts to nothing.
+                if payload
                     .as_ref()
                     .and_then(|v| v.get("content_block"))
                     .is_none()
@@ -2935,6 +2935,31 @@ impl StreamVerdict {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Count one converted canonical chunk toward usable
+    /// payload: core's predicate, the same one the commit
+    /// gate releases on, so gate and pump cannot disagree
+    /// about whether content arrived (wave 72 audit). An
+    /// error payload is never usable and is failure
+    /// evidence (a converter-minted cap error the client
+    /// already received must not book as health success at
+    /// the terminal marker), and `[DONE]` is terminal
+    /// evidence, not content.
+    fn observe_converted(&mut self, chunk: &str) {
+        if chunk.trim() == "[DONE]" {
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
+            return;
+        };
+        if value.get("error").is_some_and(|e| !e.is_null()) {
+            self.saw_error = true;
+            return;
+        }
+        if openai_body_usable(&value) {
+            self.usable_chunks += 1;
         }
     }
 
@@ -3204,8 +3229,12 @@ async fn pump_stream_inner(
         attempt_started,
         ttft,
     } = params;
-    // A failure before any usable chunk on a gated stream
-    // books no pump verdict (see `gate`).
+    // A failure before any usable converted chunk on a
+    // gated stream books no pump verdict (see `gate`): the
+    // gate never released, so its failure is the driver's
+    // to book, exactly once. Once a converted usable chunk
+    // exists the gate has committed and the pump owns the
+    // verdict.
     let gated = |verdict: &StreamVerdict| gate && verdict.usable_chunks == 0;
     let mut decoder = PumpDecoder::new(format);
     let mut converter = UpstreamStream::new(format, model);
@@ -3274,29 +3303,42 @@ async fn pump_stream_inner(
         for (event, data) in frames {
             verdict.observe(format, event.as_deref(), &data);
             let terminal = frame_terminal(format, event.as_deref(), &data);
+            // Convert before the terminal verdict: usable is
+            // judged on the converted chunks (wave 72 audit),
+            // and a terminal frame may itself carry the
+            // content (a Gemini finishReason beside its text
+            // part, an Ollama done beside its message).
+            let converted = converter.push(&data);
+            for chunk in &converted {
+                verdict.observe_converted(chunk);
+            }
             if terminal == FrameTerminal::Finish && verdict.is_failure() {
                 // Terminal marker over a shapeless stream: the
                 // converted finish/usage chunks (or a bare
                 // `[DONE]`) must not present an empty success
                 // while health books a failure. The client gets
                 // an error instead; garbage already forwarded
-                // stands.
+                // stands. A stated error finish keeps its own
+                // label: `[DONE]` after it is not "without any
+                // content" when content plainly arrived.
                 tracing::warn!(
                     malformed_chunks = verdict.malformed_chunks,
                     "stream ended without any usable content"
                 );
-                send_terminal(
-                    &tx,
-                    StreamEvent::Error("upstream stream ended without any content".to_string()),
-                    deadline,
-                )
-                .await;
+                let message = if verdict.saw_error_finish {
+                    "upstream stream ended with an error finish_reason"
+                } else if verdict.saw_error {
+                    "upstream stream ended with an error"
+                } else {
+                    "upstream stream ended without any content"
+                };
+                send_terminal(&tx, StreamEvent::Error(message.to_string()), deadline).await;
                 return PumpOutcome::Failed {
                     timeout: false,
                     gated: gated(&verdict),
                 };
             }
-            for chunk in converter.push(&data) {
+            for chunk in converted {
                 stamp_ttft(&ttft, attempt_started, &chunk);
                 match forward(&tx, chunk, deadline).await {
                     Ok(()) => {}
@@ -5726,9 +5768,15 @@ mod tests {
     }
 
     fn verdict(format: WireFormat, frames: &[(Option<&str>, &str)]) -> StreamVerdict {
+        // Mirror the pump: native terminal/error evidence,
+        // usable judged on the converted chunks.
         let mut v = StreamVerdict::default();
+        let mut converter = UpstreamStream::new(format, "m".to_string());
         for (event, data) in frames {
             v.observe(format, *event, data);
+            for chunk in converter.push(data) {
+                v.observe_converted(&chunk);
+            }
         }
         v
     }
@@ -5744,13 +5792,13 @@ mod tests {
         v.observe(WireFormat::OpenAi, None, "[DONE]");
         assert!(v.is_failure(), "ping-only stream is not a success");
 
-        let mut v = StreamVerdict::default();
-        v.observe(
+        let v = verdict(
             WireFormat::OpenAi,
-            None,
-            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            &[
+                (None, r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+                (None, "[DONE]"),
+            ],
         );
-        v.observe(WireFormat::OpenAi, None, "[DONE]");
         assert!(!v.is_failure());
 
         let mut v = StreamVerdict::default();
@@ -5828,6 +5876,11 @@ mod tests {
         for delta in [
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}"#,
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"garbage","x":1}}"#,
+            // Orphan input_json delta: no tool block start
+            // preceded it, the converter drops it, and the
+            // converted verdict (wave 72) agrees it delivered
+            // no completion.
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\""}}"#,
             r#"{"type":"content_block_delta","index":0}"#,
             "not-json{{",
         ] {
@@ -5874,10 +5927,6 @@ mod tests {
             ),
             (
                 Some("content_block_delta"),
-                r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\""}}"#,
-            ),
-            (
-                Some("content_block_delta"),
                 r#"{"type":"content_block_delta","index":0,"delta":{"type":"citations_delta","citation":{"type":"char_location"}}}"#,
             ),
             (
@@ -5903,6 +5952,23 @@ mod tests {
             );
             assert!(!v.is_failure(), "usable frame must complete: {}", frame.1);
         }
+        // An input_json delta after its tool block start.
+        let v = verdict(
+            WireFormat::Anthropic,
+            &[
+                (Some("message_start"), start),
+                (
+                    Some("content_block_start"),
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"f","input":{}}}"#,
+                ),
+                (
+                    Some("content_block_delta"),
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":1}"}}"#,
+                ),
+                (Some("message_stop"), stop),
+            ],
+        );
+        assert!(!v.is_failure(), "tool input delta must complete");
     }
     #[test]
     fn gemini_stream_verdict() {

@@ -8750,6 +8750,39 @@ async fn flush_held_terminal(
     true
 }
 
+/// Terminal evidence in one converted chunk, for the
+/// Anthropic/Responses relays: `(clean_terminal, error_finish)`.
+/// `[DONE]` or a non-blank, non-error `finish_reason` is clean
+/// terminal evidence; a trimmed `"error"` finish is terminal
+/// too, but it is a failure the relays must label as itself
+/// (wave 72 audit), never as truncation and never as a clean
+/// completion when `[DONE]` follows it — the chat relay's
+/// `saw_error_finish` rule, mirrored.
+fn chunk_terminal_evidence(chunk_data: &str, parsed: Option<&Value>) -> (bool, bool) {
+    let mut clean = chunk_data.trim() == "[DONE]";
+    let mut error_finish = false;
+    if let Some(choices) = parsed
+        .and_then(|v| v.get("choices"))
+        .and_then(Value::as_array)
+    {
+        for choice in choices {
+            if let Some(finish) = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+            {
+                if finish == "error" {
+                    error_finish = true;
+                } else {
+                    clean = true;
+                }
+            }
+        }
+    }
+    (clean, error_finish)
+}
+
 /// Drive one Anthropic streaming response: translate upstream
 /// OpenAI chunks to Anthropic SSE events into `tx`, with the same
 /// reset-on-send keep-alive heartbeat as the OpenAI relay (shared
@@ -8788,8 +8821,12 @@ pub(crate) async fn anthropic_stream_task(
     let mut saw_usable = false;
     let mut truncated = false;
     // Terminal evidence on the converted chunks: `[DONE]` or a
-    // non-null, non-error finish_reason.
+    // non-null, non-error finish_reason. An error finish is
+    // tracked separately (wave 72 audit): content then an
+    // error finish then EOF is the error it states, not
+    // truncation, and `[DONE]` after it is not a completion.
     let mut saw_terminal_evidence = false;
+    let mut saw_error_finish = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
@@ -8836,24 +8873,10 @@ pub(crate) async fn anthropic_stream_task(
                 {
                     saw_usable = true;
                 }
-                if chunk_data.trim() == "[DONE]"
-                    || parsed
-                        .as_ref()
-                        .and_then(|v| v.get("choices"))
-                        .and_then(Value::as_array)
-                        .is_some_and(|choices| {
-                            choices.iter().any(|c| {
-                                c.get("finish_reason")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|f| {
-                                        let f = f.trim();
-                                        !f.is_empty() && f != "error"
-                                    })
-                            })
-                        })
-                {
-                    saw_terminal_evidence = true;
-                }
+                let (clean_terminal, error_finish) =
+                    chunk_terminal_evidence(&chunk_data, parsed.as_ref());
+                saw_terminal_evidence |= clean_terminal;
+                saw_error_finish |= error_finish;
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
@@ -8887,13 +8910,22 @@ pub(crate) async fn anthropic_stream_task(
                 // is truncation: error event, no end_turn. (An
                 // errored stream already emitted its error event;
                 // error_events is then a no-op.)
-                if saw_usable && !stream_state.errored && !saw_terminal_evidence {
+                if saw_usable
+                    && !stream_state.errored
+                    && !saw_terminal_evidence
+                    && !saw_error_finish
+                {
                     truncated = true;
                 }
                 let done_evs = if truncated {
                     vibe_router_translate::anthropic_stream_error_events(
                         &mut stream_state,
                         "upstream stream truncated: connection closed without a terminal marker",
+                    )
+                } else if saw_error_finish && !stream_state.finished {
+                    vibe_router_translate::anthropic_stream_error_events(
+                        &mut stream_state,
+                        "upstream stream ended with an error finish_reason",
                     )
                 } else if saw_usable || stream_state.errored {
                     vibe_router_translate::openai_chunk_to_anthropic_events(
@@ -8923,7 +8955,10 @@ pub(crate) async fn anthropic_stream_task(
                 // message with an error event: Done after it is not
                 // success. Neither is Done over a shapeless or
                 // truncated stream.
-                completed = saw_usable && !stream_state.errored && saw_terminal_evidence;
+                completed = saw_usable
+                    && !stream_state.errored
+                    && saw_terminal_evidence
+                    && !saw_error_finish;
                 break;
             }
             vibe_router_core::StreamEvent::Truncated(err) => {
@@ -8978,13 +9013,23 @@ pub(crate) async fn anthropic_stream_task(
         // fabricated clean finish over an empty message. Content
         // with no terminal evidence: truncation, error events,
         // no synthesized end_turn.
-        if saw_usable && !stream_state.errored && !saw_terminal_evidence && !client_disconnected {
+        if saw_usable
+            && !stream_state.errored
+            && !saw_terminal_evidence
+            && !saw_error_finish
+            && !client_disconnected
+        {
             truncated = true;
         }
         let terminal_evs = if truncated {
             vibe_router_translate::anthropic_stream_error_events(
                 &mut stream_state,
                 "upstream stream truncated: connection closed without a terminal marker",
+            )
+        } else if saw_error_finish {
+            vibe_router_translate::anthropic_stream_error_events(
+                &mut stream_state,
+                "upstream stream ended with an error finish_reason",
             )
         } else if saw_usable || stream_state.errored {
             vibe_router_translate::anthropic_stream_finish_events(&mut stream_state)
@@ -9053,8 +9098,11 @@ pub(crate) async fn responses_stream_task(
     let mut saw_usable = false;
     let mut truncated = false;
     // Terminal evidence on the converted chunks: `[DONE]` or a
-    // non-null, non-error finish_reason.
+    // non-null, non-error finish_reason; an error finish is
+    // tracked separately (wave 72 audit, as on the Anthropic
+    // relay).
     let mut saw_terminal_evidence = false;
+    let mut saw_error_finish = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     let deadline = sse::send_deadline(heartbeat);
@@ -9097,24 +9145,10 @@ pub(crate) async fn responses_stream_task(
                 {
                     saw_usable = true;
                 }
-                if chunk_data.trim() == "[DONE]"
-                    || parsed
-                        .as_ref()
-                        .and_then(|v| v.get("choices"))
-                        .and_then(Value::as_array)
-                        .is_some_and(|choices| {
-                            choices.iter().any(|c| {
-                                c.get("finish_reason")
-                                    .and_then(Value::as_str)
-                                    .is_some_and(|f| {
-                                        let f = f.trim();
-                                        !f.is_empty() && f != "error"
-                                    })
-                            })
-                        })
-                {
-                    saw_terminal_evidence = true;
-                }
+                let (clean_terminal, error_finish) =
+                    chunk_terminal_evidence(&chunk_data, parsed.as_ref());
+                saw_terminal_evidence |= clean_terminal;
+                saw_error_finish |= error_finish;
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
@@ -9139,13 +9173,22 @@ pub(crate) async fn responses_stream_task(
                 ticker.reset();
             }
             vibe_router_core::StreamEvent::Done => {
-                if saw_usable && !stream_state.errored && !saw_terminal_evidence {
+                if saw_usable
+                    && !stream_state.errored
+                    && !saw_terminal_evidence
+                    && !saw_error_finish
+                {
                     truncated = true;
                 }
                 let done_evs = if truncated {
                     vibe_router_translate::responses_stream_error_events(
                         &mut stream_state,
                         "upstream stream truncated: connection closed without a terminal marker",
+                    )
+                } else if saw_error_finish && !stream_state.finished {
+                    vibe_router_translate::responses_stream_error_events(
+                        &mut stream_state,
+                        "upstream stream ended with an error finish_reason",
                     )
                 } else if saw_usable || stream_state.errored {
                     vibe_router_translate::openai_chunk_to_responses_events(
@@ -9171,7 +9214,10 @@ pub(crate) async fn responses_stream_task(
                     client_disconnected = true;
                     break 'stream;
                 }
-                completed = saw_usable && !stream_state.errored && saw_terminal_evidence;
+                completed = saw_usable
+                    && !stream_state.errored
+                    && saw_terminal_evidence
+                    && !saw_error_finish;
                 break;
             }
             vibe_router_core::StreamEvent::Truncated(err) => {
@@ -9216,13 +9262,23 @@ pub(crate) async fn responses_stream_task(
     // terminated it; `completed` is untouched — an unterminated
     // stream still records 502 (or 499 on client disconnect).
     if !stream_state.finished {
-        if saw_usable && !stream_state.errored && !saw_terminal_evidence && !client_disconnected {
+        if saw_usable
+            && !stream_state.errored
+            && !saw_terminal_evidence
+            && !saw_error_finish
+            && !client_disconnected
+        {
             truncated = true;
         }
         let terminal_evs = if truncated {
             vibe_router_translate::responses_stream_error_events(
                 &mut stream_state,
                 "upstream stream truncated: connection closed without a terminal marker",
+            )
+        } else if saw_error_finish {
+            vibe_router_translate::responses_stream_error_events(
+                &mut stream_state,
+                "upstream stream ended with an error finish_reason",
             )
         } else if saw_usable || stream_state.errored {
             vibe_router_translate::responses_stream_finish_events(&mut stream_state)
