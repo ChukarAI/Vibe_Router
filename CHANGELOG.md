@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 68 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 68, batches A-B): binary
+  13,657,528 bytes (13.66 MB / 13.02 MiB), 1996 tests
+  (1995 pass / 1 sandbox UDP fail), 68 waves, sampler
+  2570 live samples assignment 200, RSS mean
+  14.00 MiB, median 13.58 MiB, demo 12 beats exit 0
+  in 5.0 s, live catalog 49 entries (17 stated tier,
+  37 latency), recorded live totals 10 succeeded of
+  173 requests (daily series sums agree: 173/10/163),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet).
+
 - **Modality proven-capability demotion** (wave 68
   batch B). A chat request carrying pdf, audio, or
   video evidence now prefers candidates whose stated
