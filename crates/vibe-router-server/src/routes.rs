@@ -501,7 +501,10 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
 /// (`overloaded` globally, `client_concurrency_limit` per
 /// key); RPM exhaustion answers `429`
 /// (`client_rate_limit_exceeded`) + `Retry-After` to the
-/// window reset. Requests are never queued. The handler
+/// window reset. Requests are never queued. Every
+/// outcome from here records the key's RPM window into
+/// the ingress `RateLimitReport` cell for the
+/// gateway-own rate-limit headers (wave 73 batch B). The handler
 /// holds the permits until the response finishes — moved
 /// into the stream relay/outcome task for streaming, dropped
 /// at return otherwise (cache hits included), and dropped
@@ -522,19 +525,53 @@ fn acquire_request_permit(
     );
     let key = parts.extensions.get::<ClientKeyId>().and_then(|id| id.0);
     let gate = parts.extensions.get::<PerKeyGateHandle>();
+    // Gateway-own rate-limit headers (wave 73 batch B):
+    // record the presenting key's RPM window into the
+    // ingress cell on every outcome from here on — after
+    // booking on success, as-is on a pre-booking
+    // concurrency rejection (nothing was burned, and the
+    // figures say so), `remaining` 0 on the RPM 429. The
+    // middleware stamps them; an absent cell (direct
+    // handler calls in tests) or no RPM cap records
+    // nothing and no headers ride.
+    let report = parts
+        .extensions
+        .get::<crate::request_id::RateLimitReport>()
+        .cloned();
+    let record = |gate: Option<&PerKeyGateHandle>| {
+        if let Some(report) = &report {
+            report.record(gate.and_then(|handle| handle.0.rpm_snapshot(key)));
+        }
+    };
     // 1. Per-key concurrency (no-op in open mode / no caps
     //    still tracks the slot for reload preservation).
     let per_key = match gate {
-        Some(handle) => handle.0.try_acquire_concurrency(key, weight)?,
+        Some(handle) => match handle.0.try_acquire_concurrency(key, weight) {
+            Ok(permit) => permit,
+            Err(err) => {
+                record(gate);
+                return Err(err);
+            }
+        },
         None => None,
     };
     // 2. Global gate. On rejection `per_key` drops here.
-    let global = state.concurrency.try_acquire_weighted(weight)?;
+    let global = match state.concurrency.try_acquire_weighted(weight) {
+        Ok(permit) => permit,
+        Err(err) => {
+            record(gate);
+            return Err(err);
+        }
+    };
     // 3. Per-key RPM, only once admitted by both gates. On
     //    rejection both permits drop here.
     if let Some(handle) = gate {
-        handle.0.check_rpm(key)?;
+        if let Err(err) = handle.0.check_rpm(key) {
+            record(gate);
+            return Err(err);
+        }
     }
+    record(gate);
     Ok(RequestPermit::new(global, per_key))
 }
 

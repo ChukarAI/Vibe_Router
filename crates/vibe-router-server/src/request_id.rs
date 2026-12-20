@@ -71,6 +71,43 @@
 //! headers book the status counters here, once, at
 //! ingress.
 //!
+//! The same ingress also stamps the gateway-own
+//! rate-limit headers (wave 73 batch B): when
+//! `limits.per_api_key.requests_per_minute` is configured,
+//! an authenticated inference response carries the
+//! presenting key's exact fixed-window state in the
+//! surface's conventional spelling —
+//! `x-ratelimit-limit-requests` /
+//! `x-ratelimit-remaining-requests` /
+//! `x-ratelimit-reset-requests` (a duration, OpenAI-style)
+//! on the OpenAI surfaces, `anthropic-ratelimit-requests-
+//! limit` / `-remaining` / `-reset` (an RFC 3339 instant)
+//! on `/v1/messages` and `count_tokens`. The snapshot is
+//! taken by the permit extractor (after this request is
+//! booked, or as-is on a pre-booking concurrency
+//! rejection; `remaining` 0 on the RPM 429 itself) and
+//! handed here through a [`RateLimitReport`] cell, so
+//! success, stream, early-commit, cache hit, routed
+//! error, and permit rejections all carry it, while an
+//! unauthenticated request (identity never verified), open
+//! mode, an unconfigured cap, a wrong method, and a
+//! preflight carry none — absent means no gateway per-key
+//! cap applies to this caller, never zero and never
+//! infinite. There are deliberately no token headers: no
+//! per-key TPM cap exists to report, and inventing one
+//! from upstream quota would mix scopes. For the same
+//! reason every rate-limit name (both spellings, requests
+//! and tokens, plus the generic trio) is stripped or
+//! overwritten here on every inference outcome: the
+//! numbers a client reads always describe this gateway's
+//! own per-key cap, never a relayed upstream quota (which
+//! under failover may belong to a model the next request
+//! never touches, and is shared with other clients
+//! besides). `remaining` is the state at response-header
+//! time; concurrent requests on the same key may consume
+//! more before the client acts, and the fixed window
+//! refills in full at the reset, not gradually.
+//!
 //! Generation is zero-dependency: a per-process seed
 //! (32 bytes from `/dev/urandom` where available, mixed
 //! with the process start time and pid) hashed once with
@@ -95,7 +132,7 @@ use axum::response::Response;
 use sha2::{Digest, Sha256};
 use vibe_router_core::{ClientDeadline, TraceContext};
 
-use crate::state::AppState;
+use crate::state::{AppState, ClientRateLimit};
 
 /// The correlation id minted for one inference request,
 /// inserted as a request extension by [`request_id_layer`]
@@ -209,6 +246,163 @@ pub struct InferenceTrace(pub TraceContext);
 #[derive(Debug, Clone)]
 pub struct InferenceDeadline(pub Result<Option<ClientDeadline>, String>);
 
+/// The gateway-own rate-limit report cell for one
+/// inference request (wave 73 batch B), inserted empty by
+/// [`request_id_layer`] and filled by the permit
+/// extractor once the presenting key is authenticated and
+/// its RPM window is known (booked, or read as-is on a
+/// pre-booking rejection). The middleware stamps the
+/// headers from it after the handler returns, so every
+/// outcome the permit stage reached carries them —
+/// including extractor rejections, which never reach a
+/// handler. Still empty (unauthenticated, open mode, no
+/// RPM cap configured, wrong method) means no headers:
+/// the absence is the honest signal, and the middleware
+/// strips the names so nothing downstream can invent
+/// them.
+#[derive(Debug, Clone, Default)]
+pub struct RateLimitReport(pub Arc<parking_lot::Mutex<Option<ClientRateLimit>>>);
+
+impl RateLimitReport {
+    /// Record the presenting key's window state. Called
+    /// once, by the permit extractor.
+    pub fn record(&self, snapshot: Option<ClientRateLimit>) {
+        *self.0.lock() = snapshot;
+    }
+
+    fn snapshot(&self) -> Option<ClientRateLimit> {
+        *self.0.lock()
+    }
+}
+
+/// Every rate-limit header name this gateway owns on
+/// inference responses, both surface spellings, requests
+/// and tokens, plus the generic trio some providers send.
+/// All are stripped or overwritten by the middleware on
+/// every inference outcome (see module docs): a client
+/// must never read an upstream quota, a token figure this
+/// gateway does not cap, or another scope's numbers as
+/// its own gateway cap.
+const RATE_LIMIT_HEADER_NAMES: [&str; 21] = [
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens",
+    "x-ratelimit-limit",
+    "x-ratelimit-remaining",
+    "x-ratelimit-reset",
+    "anthropic-ratelimit-requests-limit",
+    "anthropic-ratelimit-requests-remaining",
+    "anthropic-ratelimit-requests-reset",
+    "anthropic-ratelimit-tokens-limit",
+    "anthropic-ratelimit-tokens-remaining",
+    "anthropic-ratelimit-tokens-reset",
+    "anthropic-ratelimit-input-tokens-limit",
+    "anthropic-ratelimit-input-tokens-remaining",
+    "anthropic-ratelimit-input-tokens-reset",
+    "anthropic-ratelimit-output-tokens-limit",
+    "anthropic-ratelimit-output-tokens-remaining",
+    "anthropic-ratelimit-output-tokens-reset",
+];
+
+/// The Anthropic-spelled surfaces; every other inference
+/// path takes the OpenAI spelling, mirroring the error
+/// envelopes.
+fn is_anthropic_path(path: &str) -> bool {
+    matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
+}
+
+/// OpenAI-style reset duration (`59s`, `1m0s`): whole
+/// seconds, rounded up, so the stated wait never promises
+/// a refill before the window actually rolls. The window
+/// is 60 s, so this never exceeds `1m0s` in practice; the
+/// minute form exists for exactness at the boundary.
+fn format_reset_duration(reset_after: std::time::Duration) -> String {
+    let secs = reset_after.as_secs() + u64::from(reset_after.subsec_nanos() > 0);
+    let secs = secs.max(1);
+    if secs >= 60 {
+        format!("{}m{}s", secs / 60, secs % 60)
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Anthropic-style reset instant: RFC 3339 UTC for
+/// `now + reset_after`, rounded up to whole seconds for
+/// the same never-early reason as
+/// [`format_reset_duration`]. Civil-from-days conversion
+/// inline — no date crate for one header.
+fn format_reset_rfc3339(now: SystemTime, reset_after: std::time::Duration) -> Option<String> {
+    let target = now.checked_add(reset_after)?;
+    let epoch = target.duration_since(UNIX_EPOCH).ok()?;
+    let secs = epoch.as_secs() + u64::from(epoch.subsec_nanos() > 0);
+    let days = i64::try_from(secs / 86_400).ok()?;
+    let day_secs = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    Some(format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        day_secs / 3600,
+        (day_secs % 3600) / 60,
+        day_secs % 60
+    ))
+}
+
+/// Stamp (or strip) the gateway-own rate-limit headers on
+/// one inference response. A snapshot stamps the surface
+/// spelling and strips every other name; no snapshot
+/// strips all of them. The reset header rides only while
+/// a window is running — an idle window has no reset
+/// phase to state.
+fn stamp_rate_limit_headers(resp: &mut Response, path: &str, snapshot: Option<ClientRateLimit>) {
+    for name in RATE_LIMIT_HEADER_NAMES {
+        resp.headers_mut().remove(name);
+    }
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+    let (limit_name, remaining_name, reset_name, reset_value) = if is_anthropic_path(path) {
+        (
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-requests-remaining",
+            "anthropic-ratelimit-requests-reset",
+            snapshot
+                .reset_after
+                .and_then(|d| format_reset_rfc3339(SystemTime::now(), d)),
+        )
+    } else {
+        (
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+            snapshot.reset_after.map(format_reset_duration),
+        )
+    };
+    for (name, value) in [
+        (limit_name, snapshot.limit.to_string()),
+        (remaining_name, snapshot.remaining.to_string()),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            resp.headers_mut().insert(name, value);
+        }
+    }
+    if let Some(reset) = reset_value {
+        if let Ok(value) = HeaderValue::from_str(&reset) {
+            resp.headers_mut().insert(reset_name, value);
+        }
+    }
+}
+
 /// Derive this hop's gateway span id from the minted
 /// request id: first 8 bytes of SHA-256(domain || request
 /// id), hex. One span per client request, reused on every
@@ -276,7 +470,13 @@ pub async fn request_id_layer(
         req.headers_mut().remove("x-vibe-request-id");
         strip_trace_headers(&mut req);
         req.headers_mut().remove("x-vibe-deadline-ms");
-        return next.run(req).await;
+        let path = req.uri().path().to_string();
+        let mut resp = next.run(req).await;
+        // A preflight books nothing and verifies no
+        // identity: no rate-limit headers, and none may be
+        // invented downstream either.
+        stamp_rate_limit_headers(&mut resp, &path, None);
+        return resp;
     }
     let id = generate();
     // Never adopt or forward a client-minted id.
@@ -383,7 +583,16 @@ pub async fn request_id_layer(
         req.extensions_mut()
             .insert(InferenceDeadline(deadline.clone()));
     }
+    // Gateway-own rate-limit headers (wave 73 batch B):
+    // the permit extractor fills this cell once the key is
+    // authenticated and booked (or rejected); the stamp
+    // below runs on whatever comes back, extractor
+    // rejections included.
+    let rate_limit_report = RateLimitReport::default();
+    req.extensions_mut().insert(rate_limit_report.clone());
+    let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
+    stamp_rate_limit_headers(&mut resp, &path, rate_limit_report.snapshot());
     if let Ok(value) = HeaderValue::from_str(&id) {
         resp.headers_mut()
             .insert("x-vibe-request-id", value.clone());
@@ -488,6 +697,113 @@ mod tests {
             let span = derive_gateway_span_id(&generate());
             assert!(span.bytes().any(|c| c != b'0'), "{span}");
         }
+    }
+
+    #[test]
+    fn reset_duration_rounds_up_never_early() {
+        use std::time::Duration;
+        assert_eq!(format_reset_duration(Duration::from_millis(1)), "1s");
+        assert_eq!(format_reset_duration(Duration::from_secs(59)), "59s");
+        assert_eq!(
+            format_reset_duration(Duration::from_millis(59_001)),
+            "1m0s",
+            "ceil, never a refill promised early"
+        );
+        assert_eq!(format_reset_duration(Duration::from_secs(60)), "1m0s");
+    }
+
+    #[test]
+    fn reset_rfc3339_is_exact_and_rounds_up() {
+        use std::time::Duration;
+        // 2026-12-20T00:00:00Z = 1797724800.
+        let now = UNIX_EPOCH + Duration::from_secs(1_797_724_800);
+        assert_eq!(
+            format_reset_rfc3339(now, Duration::from_secs(90)).unwrap(),
+            "2026-12-20T00:01:30Z"
+        );
+        assert_eq!(
+            format_reset_rfc3339(now, Duration::from_millis(1)).unwrap(),
+            "2026-12-20T00:00:01Z",
+            "sub-second remainder ceils to the next second"
+        );
+        // Leap day + year rollover through the civil math.
+        let leap = UNIX_EPOCH + Duration::from_secs(1_709_164_800); // 2024-02-29T00:00:00Z
+        assert_eq!(
+            format_reset_rfc3339(leap, Duration::from_secs(86_400)).unwrap(),
+            "2024-03-01T00:00:00Z"
+        );
+        let year_end = UNIX_EPOCH + Duration::from_secs(1_798_761_599); // 2026-12-31T23:59:59Z
+        assert_eq!(
+            format_reset_rfc3339(year_end, Duration::from_secs(1)).unwrap(),
+            "2027-01-01T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn stamp_uses_surface_spelling_and_strips_everything_else() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        let snapshot = ClientRateLimit {
+            limit: 10,
+            remaining: 7,
+            reset_after: Some(std::time::Duration::from_secs(42)),
+        };
+        // OpenAI surface: x-ratelimit-* stamped, planted
+        // upstream/token/anthropic values stripped.
+        let mut resp = StatusCode::OK.into_response();
+        for name in RATE_LIMIT_HEADER_NAMES {
+            resp.headers_mut()
+                .insert(name, HeaderValue::from_static("999"));
+        }
+        stamp_rate_limit_headers(&mut resp, "/v1/chat/completions", Some(snapshot));
+        let h = resp.headers();
+        assert_eq!(h["x-ratelimit-limit-requests"], "10");
+        assert_eq!(h["x-ratelimit-remaining-requests"], "7");
+        assert_eq!(h["x-ratelimit-reset-requests"], "42s");
+        for name in [
+            "x-ratelimit-limit-tokens",
+            "x-ratelimit-remaining-tokens",
+            "x-ratelimit-reset-tokens",
+            "x-ratelimit-limit",
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-input-tokens-remaining",
+        ] {
+            assert!(!h.contains_key(name), "{name} must be stripped");
+        }
+        // Anthropic surface: anthropic-* stamped with an
+        // RFC 3339 reset, OpenAI spelling stripped.
+        let mut resp = StatusCode::OK.into_response();
+        resp.headers_mut().insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("999"),
+        );
+        stamp_rate_limit_headers(&mut resp, "/v1/messages", Some(snapshot));
+        let h = resp.headers();
+        assert_eq!(h["anthropic-ratelimit-requests-limit"], "10");
+        assert_eq!(h["anthropic-ratelimit-requests-remaining"], "7");
+        let reset = h["anthropic-ratelimit-requests-reset"].to_str().unwrap();
+        assert!(
+            reset.len() == 20 && reset.ends_with('Z') && reset.contains('T'),
+            "RFC 3339 instant: {reset}"
+        );
+        assert!(!h.contains_key("x-ratelimit-remaining-requests"));
+        // Idle window: limit + remaining, no reset phase
+        // invented. No snapshot: everything stripped.
+        let idle = ClientRateLimit {
+            reset_after: None,
+            ..snapshot
+        };
+        let mut resp = StatusCode::OK.into_response();
+        stamp_rate_limit_headers(&mut resp, "/v1/responses", Some(idle));
+        assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "7");
+        assert!(!resp.headers().contains_key("x-ratelimit-reset-requests"));
+        let mut resp = StatusCode::OK.into_response();
+        resp.headers_mut().insert(
+            "x-ratelimit-remaining-requests",
+            HeaderValue::from_static("999"),
+        );
+        stamp_rate_limit_headers(&mut resp, "/v1/responses", None);
+        assert!(resp.headers().is_empty(), "no snapshot, no headers");
     }
 
     #[test]

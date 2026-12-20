@@ -677,6 +677,25 @@ pub struct PerKeyGate {
     rejected: Arc<AtomicU64>,
 }
 
+/// One key's exact RPM window at snapshot time, for the
+/// gateway-own rate-limit response headers (wave 73 batch
+/// B). See [`PerKeyGate::rpm_snapshot`] for when each
+/// figure exists and when the whole snapshot is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientRateLimit {
+    /// The configured `requests_per_minute`, exact (100%
+    /// margin: the operator's fairness policy).
+    pub limit: u32,
+    /// Requests still admissible in the current fixed
+    /// window, this request included in the count when it
+    /// was booked.
+    pub remaining: u32,
+    /// Time until the window rolls over and `remaining`
+    /// refills to `limit` in full (fixed window, not a
+    /// sliding refill). `None` = no window running.
+    pub reset_after: Option<Duration>,
+}
+
 struct PerKeySlot {
     gate: Arc<ConcurrencyGate>,
     rpm: Mutex<Option<FixedWindowRpm>>,
@@ -830,6 +849,31 @@ impl PerKeyGate {
                 })
             }
         }
+    }
+
+    /// The presenting key's RPM window as the client may be
+    /// told it (wave 73 batch B, gateway-own rate-limit
+    /// headers): the exact configured limit, what remains
+    /// of it right now, and how long until the fixed window
+    /// rolls over. `None` when no per-key RPM cap applies
+    /// (open mode, or the cap unconfigured) — the caller
+    /// then sends no headers at all, because "unbounded"
+    /// has no honest number and an absent header is the
+    /// unknown, never a fabricated zero or infinity.
+    /// `reset_after` is `None` while no window is running
+    /// (nothing booked yet, or the window already elapsed):
+    /// there is no phase to report. A reload that shrank
+    /// the limit below the booked count reports
+    /// `remaining` 0, not a wrapped or negative figure.
+    pub fn rpm_snapshot(&self, key: Option<usize>) -> Option<ClientRateLimit> {
+        let slot = self.slots.get(key?)?;
+        let rpm = slot.rpm.lock();
+        let window = rpm.as_ref()?;
+        Some(ClientRateLimit {
+            limit: window.limit(),
+            remaining: window.limit().saturating_sub(window.used()),
+            reset_after: window.reset_after(),
+        })
     }
 
     /// The limit figure a concurrency rejection reports: the
@@ -3796,6 +3840,44 @@ mod tests {
         gate.check_rpm(Some(1)).unwrap();
         gate.check_rpm(None).unwrap();
         assert_eq!(gate.snapshot().1, 1);
+    }
+
+    #[test]
+    fn per_key_rpm_snapshot_is_exact_or_absent() {
+        // No RPM cap configured: no snapshot, whatever the
+        // key — absence is the signal, never a number.
+        let gate = PerKeyGate::new(per_key_caps(Some(1), None, None), 1);
+        assert_eq!(gate.rpm_snapshot(Some(0)), None);
+        assert_eq!(gate.rpm_snapshot(None), None, "open mode");
+        let gate = PerKeyGate::new(None, 0);
+        assert_eq!(gate.rpm_snapshot(Some(0)), None, "no slots");
+
+        let gate = PerKeyGate::new(per_key_caps(None, None, Some(3)), 2);
+        // Idle window: full remaining, no reset phase.
+        let snap = gate.rpm_snapshot(Some(0)).expect("cap configured");
+        assert_eq!((snap.limit, snap.remaining), (3, 3));
+        assert_eq!(snap.reset_after, None, "nothing booked yet");
+        gate.check_rpm(Some(0)).unwrap();
+        let snap = gate.rpm_snapshot(Some(0)).unwrap();
+        assert_eq!((snap.limit, snap.remaining), (3, 2), "booking counted");
+        assert!(
+            snap.reset_after
+                .is_some_and(|d| d <= Duration::from_secs(60) && d > Duration::from_secs(59)),
+            "window anchored on the booking: {:?}",
+            snap.reset_after
+        );
+        // Other key untouched; exhausting reports 0, and a
+        // shrink below the booked count stays 0.
+        assert_eq!(gate.rpm_snapshot(Some(1)).unwrap().remaining, 3);
+        gate.check_rpm(Some(0)).unwrap();
+        gate.check_rpm(Some(0)).unwrap();
+        assert_eq!(gate.rpm_snapshot(Some(0)).unwrap().remaining, 0);
+        let shrunk = gate.resized(per_key_caps(None, None, Some(1)), 2);
+        let snap = shrunk.rpm_snapshot(Some(0)).unwrap();
+        assert_eq!((snap.limit, snap.remaining), (1, 0), "never negative");
+        // Removing the cap removes the snapshot.
+        let uncapped = gate.resized(per_key_caps(Some(1), None, None), 2);
+        assert_eq!(uncapped.rpm_snapshot(Some(0)), None);
     }
 
     #[test]

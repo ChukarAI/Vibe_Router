@@ -6,6 +6,27 @@ such change is called out below.
 
 ## Unreleased
 
+- **Gateway-own rate-limit headers** (wave 73 batch B).
+  With `limits.per_api_key.requests_per_minute`
+  configured, authenticated inference responses carry
+  the presenting key's exact fixed-window state in the
+  surface spelling: `x-ratelimit-limit-requests` /
+  `-remaining-requests` / `-reset-requests` (duration)
+  on the OpenAI surfaces,
+  `anthropic-ratelimit-requests-limit` / `-remaining` /
+  `-reset` (RFC 3339) on `/v1/messages` and
+  `count_tokens`, CORS-exposed. Snapshot after booking
+  (success, stream, early-commit, cache hit, routed
+  error, pre-routing rejection; `remaining` 0 on the
+  RPM 429, unburned figures on a concurrency
+  rejection). Absent when no per-key RPM cap applies
+  (open mode, unconfigured, unauthenticated) — never
+  zero/infinite; no token headers (no per-key TPM cap
+  exists); upstream/handler values under any
+  rate-limit name are stripped or overwritten so the
+  numbers always describe the gateway's own per-key
+  cap, never a relayed upstream quota.
+
 - **Wave 72 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 72, batches A-B): binary

@@ -371,6 +371,14 @@ provider_events = true
 # Excess: 429 client_rate_limit_exceeded (Anthropic
 # rate_limit_error) + Retry-After to the window reset.
 # requests_per_minute = 120
+# With requests_per_minute set, authenticated responses
+# carry the key's window state: x-ratelimit-limit-requests /
+# -remaining-requests / -reset-requests (duration) on the
+# OpenAI surfaces, anthropic-ratelimit-requests-limit /
+# -remaining / -reset (RFC 3339) on /v1/messages and
+# count_tokens. Absent when unset; no token headers (no
+# per-key TPM cap); upstream rate-limit headers are never
+# relayed as the gateway's own.
 # GET /api/status reports per_api_key caps + aggregate
 # rejected_total only (no per-key breakdown). Hot-reloadable:
 # resizing preserves held permits and the current RPM window.

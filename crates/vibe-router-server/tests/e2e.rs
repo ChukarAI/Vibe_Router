@@ -21551,3 +21551,283 @@ async fn client_deadline_opt_out_and_hot_reload_e2e() {
     assert_eq!(status["deadline"]["allow_client"], false, "{status}");
     assert_eq!(status["deadline"]["client_set_total"], 1, "{status}");
 }
+
+// ------------------------------------- gateway-own rate-limit headers (wave 73 batch B)
+
+fn assert_no_rate_limit_headers(resp: &reqwest::Response) {
+    for name in [
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-remaining-tokens",
+        "anthropic-ratelimit-requests-limit",
+        "anthropic-ratelimit-requests-remaining",
+        "anthropic-ratelimit-requests-reset",
+    ] {
+        assert!(
+            resp.headers().get(name).is_none(),
+            "{name} must be absent: {:?}",
+            resp.headers()
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_headers_openai_spelling_lifecycle_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&per_key_cfg(&mock.url(), &mock.url(), None, Some(3))).await;
+
+    // Unauthenticated: identity never verified, so no
+    // window state leaks — and nothing is booked.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_no_rate_limit_headers(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // First booked request: remaining counts this request,
+    // reset is an OpenAI-style duration inside the window,
+    // and no token headers are invented (no TPM cap).
+    let resp = chat_with_key(&base, "sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-limit-requests"], "3");
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "2");
+    let reset = resp.headers()["x-ratelimit-reset-requests"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        reset == "1m0s" || reset.ends_with('s'),
+        "duration reset: {reset}"
+    );
+    assert!(resp.headers().get("x-ratelimit-remaining-tokens").is_none());
+    assert!(resp
+        .headers()
+        .get("anthropic-ratelimit-requests-remaining")
+        .is_none());
+    let _ = resp.text().await.unwrap();
+
+    // A pre-routing rejection after the permit stage (bad
+    // JSON body) was still booked, and says so.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer sk-a")
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "1");
+    let _ = resp.text().await.unwrap();
+
+    // Third admitted request exhausts the window; the
+    // fourth is the RPM 429 itself, remaining 0 beside
+    // the existing Retry-After.
+    let resp = chat_with_key(&base, "sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "0");
+    let _ = resp.text().await.unwrap();
+    let resp = chat_with_key(&base, "sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 429);
+    assert_eq!(resp.headers()["x-ratelimit-limit-requests"], "3");
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "0");
+    assert!(resp.headers().get("x-ratelimit-reset-requests").is_some());
+    assert!(resp.headers().get("retry-after").is_some());
+    let _ = resp.text().await.unwrap();
+
+    // The other key's window is its own.
+    let resp = chat_with_key(&base, "sk-b").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "2");
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn rate_limit_headers_anthropic_spelling_and_count_tokens_e2e() {
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&per_key_cfg(&mock.url(), &mock.url(), None, Some(2))).await;
+    let c = client();
+
+    // count_tokens takes the same permit, so it books and
+    // reports in the Anthropic spelling with an RFC 3339
+    // reset; the OpenAI spelling never rides this surface.
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-api-key", "sk-a")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["anthropic-ratelimit-requests-limit"], "2");
+    assert_eq!(
+        resp.headers()["anthropic-ratelimit-requests-remaining"],
+        "1"
+    );
+    let reset = resp.headers()["anthropic-ratelimit-requests-reset"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        reset.len() == 20 && reset.ends_with('Z') && reset.contains('T'),
+        "RFC 3339 reset: {reset}"
+    );
+    assert!(resp
+        .headers()
+        .get("x-ratelimit-remaining-requests")
+        .is_none());
+    let _ = resp.text().await.unwrap();
+
+    // /v1/messages success, then the exhausted 429, both
+    // in the Anthropic spelling.
+    let messages = |key: &str| {
+        c.post(format!("{base}/v1/messages"))
+            .header("x-api-key", key.to_string())
+            .json(&serde_json::json!({
+                "model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+    };
+    let resp = messages("sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["anthropic-ratelimit-requests-remaining"],
+        "0"
+    );
+    let _ = resp.text().await.unwrap();
+    let resp = messages("sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 429);
+    assert_eq!(
+        resp.headers()["anthropic-ratelimit-requests-remaining"],
+        "0"
+    );
+    assert!(resp.headers().get("retry-after").is_some());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["type"], "rate_limit_error", "{v}");
+}
+
+#[tokio::test]
+async fn rate_limit_headers_absent_without_cap_and_cors_exposed_e2e() {
+    // Open mode, no caps: absent, never a fabricated
+    // zero/infinity.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_rate_limit_headers(&resp);
+    let _ = resp.text().await.unwrap();
+
+    // Keyed with a concurrency cap but no RPM cap: still
+    // absent (concurrency is not a rate), and with CORS
+    // on, an RPM-capped response exposes the trio to
+    // browser JS.
+    let mut cfg = per_key_cfg(&mock.url(), &mock.url(), Some(4), None);
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = chat_with_key(&base, "sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_rate_limit_headers(&resp);
+    let _ = resp.text().await.unwrap();
+
+    cfg = per_key_cfg(&mock.url(), &mock.url(), None, Some(5));
+    cfg.server.cors_allowed_origins = vec!["https://app.example.com".into()];
+    cfg.router.server.cors_allowed_origins = cfg.server.cors_allowed_origins.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = chat_with_key(&base, "sk-a")
+        .header("Origin", "https://app.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "4");
+    let exposed = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    for name in [
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-reset-requests",
+        "anthropic-ratelimit-requests-limit",
+        "anthropic-ratelimit-requests-remaining",
+        "anthropic-ratelimit-requests-reset",
+    ] {
+        assert!(exposed.contains(name), "{name} exposed: {exposed}");
+    }
+    let _ = resp.text().await.unwrap();
+
+    // Streaming carries the snapshot on the committed
+    // headers (booked at the permit extractor, before
+    // routing resolves).
+    let sse = MockUpstream::sse(sse_chunks()).await;
+    let (base, _state) = spawn_server(&per_key_cfg(&sse.url(), &sse.url(), None, Some(5))).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer sk-a")
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "4");
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn rate_limit_headers_concurrency_rejection_burns_nothing_e2e() {
+    // Count cap 1 AND rpm 5: the concurrency rejection
+    // happens before RPM booking, and its headers say so
+    // (remaining reflects only the in-flight request).
+    let mock = MockUpstream::sequence(vec![
+        Reply::DelayedJson {
+            status: 200,
+            body: OK_BODY.into(),
+            header_delay: Duration::from_millis(800),
+            body_delay: Duration::ZERO,
+        },
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) =
+        spawn_server(&per_key_cfg(&mock.url(), &mock.url(), Some(1), Some(5))).await;
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move { chat_with_key(&base, "sk-a").send().await.unwrap() })
+    };
+    wait_in_flight_keyed(&base, 1).await;
+    let resp = chat_with_key(&base, "sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    assert_eq!(resp.headers()["x-ratelimit-limit-requests"], "5");
+    assert_eq!(
+        resp.headers()["x-ratelimit-remaining-requests"],
+        "4",
+        "only the in-flight request is booked"
+    );
+    let _ = resp.text().await.unwrap();
+    let resp = first.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "4");
+    let _ = resp.text().await.unwrap();
+}

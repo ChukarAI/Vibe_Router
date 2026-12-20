@@ -2958,7 +2958,15 @@ pub struct PerApiKeyConfig {
     /// at the permit extractor, so cache hits count too — the
     /// cap bounds client request rate, not upstream spend.
     /// Excess answers `429` (`client_rate_limit_exceeded`) +
-    /// `Retry-After` to the window reset.
+    /// `Retry-After` to the window reset. While set,
+    /// authenticated inference responses also carry the
+    /// presenting key's window state (wave 73 batch B):
+    /// `x-ratelimit-limit-requests` /
+    /// `-remaining-requests` / `-reset-requests` on the
+    /// OpenAI surfaces, `anthropic-ratelimit-requests-*`
+    /// on `/v1/messages` and `count_tokens`; absent when
+    /// unset, and no token headers ever (no per-key TPM
+    /// cap exists to report).
     #[serde(default)]
     pub requests_per_minute: Option<u32>,
 }

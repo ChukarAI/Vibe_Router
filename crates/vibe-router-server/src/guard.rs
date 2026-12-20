@@ -173,13 +173,20 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
 /// `tracestate` is never echoed, so it is not exposed),
 /// the client-deadline echo (`x-vibe-deadline-ms`, wave
 /// 72 batch B — a browser client must read the effective
-/// cap it was clamped to), the
+/// cap it was clamped to), the gateway-own rate-limit
+/// trio in both surface spellings (wave 73 batch B — a
+/// browser client paces itself from `remaining` exactly
+/// like an SDK client), the
 /// router's own transparency headers (long names, the short
 /// `x-vr-` aliases, and the guardrails trio) plus
 /// `Retry-After` (wave 37 audit: the aliases and guardrails
 /// headers were set but unreadable cross-origin).
 const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-request-id, \
     x-request-id, x-vibe-trace-id, traceparent, x-vibe-deadline-ms, \
+    x-ratelimit-limit-requests, x-ratelimit-remaining-requests, \
+    x-ratelimit-reset-requests, anthropic-ratelimit-requests-limit, \
+    anthropic-ratelimit-requests-remaining, \
+    anthropic-ratelimit-requests-reset, \
     x-vibe-router-provider, \
     x-vibe-router-served-model, x-vibe-router-failovers, \
     x-vibe-router-latency-ms, x-vibe-router-cache, \
@@ -694,7 +701,17 @@ mod tests {
             );
         }
         let exposed: Vec<&str> = CORS_EXPOSE_HEADERS.split(',').map(|h| h.trim()).collect();
-        for header in ["x-vibe-trace-id", "traceparent", "x-vibe-deadline-ms"] {
+        for header in [
+            "x-vibe-trace-id",
+            "traceparent",
+            "x-vibe-deadline-ms",
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-requests",
+            "x-ratelimit-reset-requests",
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-requests-remaining",
+            "anthropic-ratelimit-requests-reset",
+        ] {
             assert!(
                 exposed.contains(&header),
                 "{header} must be readable cross-origin"

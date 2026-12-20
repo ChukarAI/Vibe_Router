@@ -808,6 +808,35 @@ off a presented header is a loud `400` naming the switch;
 cumulative counters (accepted headers counted once at
 ingress; rejected ones count nothing), rendered as a
 dashboard status strip (fa/en).
+Gateway-own rate-limit headers (wave 73 batch B): when
+`limits.per_api_key.requests_per_minute` is configured, the
+permit extractor records the presenting key's exact
+fixed-window snapshot (limit, remaining, reset phase) into
+a `RateLimitReport` cell the ingress middleware inserted,
+after booking on success, as-is on a pre-booking
+concurrency rejection, `remaining` 0 on the RPM `429`
+itself; the middleware stamps it on whatever returns —
+success, stream, early-commit, cache hit, routed error,
+permit rejection — in the surface spelling
+(`x-ratelimit-limit-requests` / `-remaining-requests` /
+`-reset-requests` as a ceil-seconds duration on the OpenAI
+surfaces, `anthropic-ratelimit-requests-limit` /
+`-remaining` / `-reset` as an RFC 3339 instant on
+`/v1/messages` and `count_tokens`), CORS-exposed both
+ways. No snapshot (unauthenticated, open mode, cap
+unconfigured, wrong method, preflight) stamps nothing,
+and every rate-limit name in either spelling — requests,
+tokens, generic trio, Anthropic input/output token names
+— is stripped or overwritten on every inference outcome,
+so a client never reads a relayed upstream quota (shared
+with other clients, and under failover possibly a model
+the next request never touches) or a token figure this
+gateway does not cap as its own cap. There are no token
+headers: no per-key TPM cap exists to report. The reset
+header rides only while a window is running, `remaining`
+is the state at response-header time (concurrent requests
+on the same key may consume more), and the fixed window
+refills in full at the reset.
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 Usage aggregates carry the prompt-cache subsets under the same names
 everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`
