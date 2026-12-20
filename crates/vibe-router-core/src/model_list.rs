@@ -43,6 +43,8 @@
 
 use serde_json::Value;
 
+use crate::capped_echo;
+
 /// Cap on `models[]` entries. 16 matches the design doc's
 /// proposal (the dropped-fields cap discipline): a fallback
 /// list longer than that is a catalog, not a ranking, and
@@ -137,8 +139,9 @@ impl ModelList {
                 if !model.trim().is_empty() && model.trim() != entries[0] {
                     return Err(format!(
                         "`model` must equal `models[0]` when both are sent \
-                         (`model` is `{model}`, `models[0]` is `{}`)",
-                        entries[0]
+                         (`model` is `{}`, `models[0]` is `{}`)",
+                        capped_echo(model),
+                        capped_echo(&entries[0])
                     ));
                 }
             }
@@ -216,8 +219,9 @@ impl ModelList {
             for key in obj.keys() {
                 if key != "model" {
                     return Err(format!(
-                        "`fallbacks[{i}]` key `{key}` is not supported: a fallback \
-                         entry carries only `model`"
+                        "`fallbacks[{i}]` key `{}` is not supported: a fallback \
+                         entry carries only `model`",
+                        capped_echo(key)
                     ));
                 }
             }
@@ -514,5 +518,35 @@ mod tests {
         assert_eq!(ModelList::parse_canonical("[]"), None);
         assert_eq!(ModelList::parse_canonical("not json"), None);
         assert_eq!(ModelList::parse_canonical("\"a/m\""), None);
+    }
+
+    #[test]
+    fn fallbacks_unknown_key_and_mismatch_echoes_are_capped() {
+        // Wave 77 batch B: a `fallbacks[i]` unknown key and
+        // the `model` / `models[0]` mismatch pair were
+        // echoed whole into the error body.
+        let long_key = "k".repeat(500);
+        let mut entry = json!({"model": "b/n"});
+        entry[&long_key] = json!(1);
+        let err =
+            ModelList::parse_anthropic_fallbacks(&json!({"model": "a/m", "fallbacks": [entry]}))
+                .unwrap_err();
+        assert!(err.contains("fallbacks[0]"), "{err}");
+        assert!(err.contains('…'), "ellipsis marker: {err}");
+        assert!(
+            err.chars().count() < 300,
+            "bounded: {} chars",
+            err.chars().count()
+        );
+
+        let long_model = "m".repeat(500);
+        let err = parse(json!({"model": long_model, "models": ["a/m"]})).unwrap_err();
+        assert!(err.contains("models[0]"), "{err}");
+        assert!(err.contains('…'), "ellipsis marker: {err}");
+        assert!(
+            err.chars().count() < 300,
+            "bounded: {} chars",
+            err.chars().count()
+        );
     }
 }

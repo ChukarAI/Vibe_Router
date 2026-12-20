@@ -8,6 +8,24 @@
 
 use std::time::Duration;
 
+/// A client-supplied string echoed into an error message,
+/// bounded (wave 77 batch B): at most 64 chars, control
+/// characters neutralised, with an ellipsis marker when
+/// anything was cut — a giant key / slug / field name must
+/// not mint a giant error body. Short strings pass
+/// through unchanged (bar control characters).
+pub fn capped_echo(value: &str) -> String {
+    let mut out: String = value
+        .chars()
+        .take(64)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if value.chars().count() > 64 {
+        out.push('…');
+    }
+    out
+}
+
 /// Every error the router can surface to a client or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterError {

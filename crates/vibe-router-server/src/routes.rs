@@ -24,7 +24,7 @@ use axum::routing::{delete, get, post};
 use axum::{middleware, Json, Router};
 use serde_json::{json, Value};
 use vibe_router_core::{
-    Candidate, ModelInfo, ModelRegistry, PriceMicros, RouterError, UpstreamResponse,
+    capped_echo, Candidate, ModelInfo, ModelRegistry, PriceMicros, RouterError, UpstreamResponse,
 };
 
 use crate::assignment::get_assignment;
@@ -108,19 +108,22 @@ fn admin_error(status: StatusCode, message: &str, err_type: &str, code: &str) ->
 /// call this: orchestrator and cache-busting queries
 /// there change no meaning. An empty query (`?`) states
 /// no parameter and passes.
-pub(crate) fn reject_unknown_query(uri: &Uri, admin_surface: bool) -> Option<Response> {
+fn unknown_query_message(uri: &Uri) -> Option<String> {
     let query = uri.query()?;
     let segment = query.split('&').find(|segment| !segment.is_empty())?;
     let raw_key = segment.split('=').next().unwrap_or_default();
     let decoded = percent_decode_segment(raw_key);
-    let mut name = String::from_utf8_lossy(&decoded).into_owned();
+    let name = String::from_utf8_lossy(&decoded).into_owned();
     // The name echoes back to its sender only; cap it so a
     // giant key cannot mint a giant error body.
-    if name.chars().count() > 64 {
-        name = name.chars().take(64).collect();
-    }
-    let message =
-        format!("unknown query parameter: `{name}` (this endpoint takes no query parameters)");
+    Some(format!(
+        "unknown query parameter: `{}` (this endpoint takes no query parameters)",
+        capped_echo(&name)
+    ))
+}
+
+pub(crate) fn reject_unknown_query(uri: &Uri, admin_surface: bool) -> Option<Response> {
+    let message = unknown_query_message(uri)?;
     Some(if admin_surface {
         admin_error(
             StatusCode::BAD_REQUEST,
@@ -131,6 +134,20 @@ pub(crate) fn reject_unknown_query(uri: &Uri, admin_surface: bool) -> Option<Res
     } else {
         openai_error(StatusCode::BAD_REQUEST, &message)
     })
+}
+
+/// The Anthropic-envelope spelling of
+/// [`reject_unknown_query`] for `/v1/messages` and
+/// `/v1/messages/count_tokens` (wave 77 batch B: the POST
+/// inference surfaces take no query parameters either,
+/// and a garbage one routed as if it meant something).
+fn reject_unknown_query_anthropic(uri: &Uri) -> Option<Response> {
+    let message = unknown_query_message(uri)?;
+    Some(anthropic_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &message,
+    ))
 }
 
 /// Anthropic-shaped error body: Claude Code parses `error.type` /
@@ -849,29 +866,54 @@ fn ensure_created(body: &mut Value) {
 const MAX_MODEL_NAME_BYTES: usize = 512;
 const MAX_ROLE_BYTES: usize = 128;
 
-/// The `x-vibe-role` header, length-capped: `Ok(None)` when
-/// absent or not valid UTF-8 (as before), `Err(())` when present
-/// but over [`MAX_ROLE_BYTES`] — the caller answers its surface's
-/// 400 envelope instead of silently truncating a key.
-fn capped_role(headers: &axum::http::HeaderMap) -> Result<Option<String>, ()> {
-    match headers.get("x-vibe-role").and_then(|v| v.to_str().ok()) {
-        Some(role) if role.len() > MAX_ROLE_BYTES => Err(()),
-        other => Ok(other.map(str::to_string)),
+/// The `x-vibe-role` header, length-capped: `Ok(None)`
+/// when absent, `Err(message)` on a duplicate, a
+/// non-UTF-8 or whitespace-only value, or a value over
+/// [`MAX_ROLE_BYTES`] — the caller answers its surface's
+/// 400 envelope instead of silently truncating a key,
+/// first-winning a duplicate, or recording a role named
+/// "" (wave 77 batch B).
+fn capped_role(headers: &axum::http::HeaderMap) -> Result<Option<String>, String> {
+    let Some(value) = single_header_value(headers, "x-vibe-role")? else {
+        return Ok(None);
+    };
+    let role = value
+        .to_str()
+        .map_err(|_| "`x-vibe-role` header must be valid UTF-8".to_string())?;
+    if role.trim().is_empty() {
+        return Err("`x-vibe-role` header must not be empty".to_string());
     }
+    if role.len() > MAX_ROLE_BYTES {
+        return Err(format!(
+            "`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"
+        ));
+    }
+    Ok(Some(role.to_string()))
 }
 
-/// Judge-retry ordinal from `x-vibe-retry`: `"1"`/`"true"` mean
-/// rotate by one (the original boolean form); a larger number
-/// rotates by that many, so successive judge retries advance
-/// past candidate 2 instead of re-trying it. Absent, `"0"`,
-/// `"false"`, or garbage means no rotation.
-fn retry_ordinal(headers: &axum::http::HeaderMap) -> Option<usize> {
-    let raw = headers.get("x-vibe-retry")?.to_str().ok()?.trim();
+/// Judge-retry ordinal from `x-vibe-retry`: `"1"`/`"true"`
+/// mean rotate by one (the original boolean form); a
+/// larger number rotates by that many, so successive
+/// judge retries advance past candidate 2 instead of
+/// re-trying it. Absent, `"0"`, or `"false"` means no
+/// rotation. Garbage, a negative or overflowing number,
+/// or a duplicate header is `Err(message)` for the
+/// caller's surface 400 (wave 77 batch B: each silently
+/// meant no rotation, so a judge retry re-tried the
+/// candidate it asked to skip).
+fn retry_ordinal(headers: &axum::http::HeaderMap) -> Result<Option<usize>, String> {
+    let Some(value) = single_header_value(headers, "x-vibe-retry")? else {
+        return Ok(None);
+    };
+    let invalid =
+        || "`x-vibe-retry` header must be `true`, `false`, or a non-negative integer".to_string();
+    let raw = value.to_str().map_err(|_| invalid())?.trim();
     let ordinal = match raw {
         "true" => 1,
-        other => other.parse::<usize>().ok()?,
+        "false" => 0,
+        other => other.parse::<usize>().map_err(|_| invalid())?,
     };
-    (ordinal > 0).then_some(ordinal)
+    Ok((ordinal > 0).then_some(ordinal))
 }
 
 /// Cache key for one request, or `None` when this request must
@@ -1204,6 +1246,36 @@ fn valid_anthropic_beta(value: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         })
+}
+
+/// The client's `anthropic-beta` flags, merged across
+/// every header line (wave 77 batch B: it is a list
+/// header, and first-wins silently dropped the flags a
+/// second line stated). Each line must pass
+/// [`valid_anthropic_beta`] on its own — an invalid line
+/// drops exactly as an invalid single header did — flags
+/// dedupe in first-stated order, and the merged list
+/// still respects the same length cap.
+fn merged_anthropic_beta(headers: &axum::http::HeaderMap) -> Option<String> {
+    let mut flags: Vec<&str> = Vec::new();
+    for value in headers.get_all("anthropic-beta") {
+        let Ok(raw) = value.to_str() else { continue };
+        let raw = raw.trim();
+        if !valid_anthropic_beta(raw) {
+            continue;
+        }
+        for flag in raw.split(',') {
+            let flag = flag.trim();
+            if !flags.contains(&flag) {
+                flags.push(flag);
+            }
+        }
+    }
+    if flags.is_empty() {
+        return None;
+    }
+    let merged = flags.join(",");
+    valid_anthropic_beta(&merged).then_some(merged)
 }
 
 fn apply_guardrails_config(
@@ -1700,6 +1772,13 @@ fn resolve_affinity_marker(
     client_salt: Option<&[u8; 16]>,
     exempt: bool,
 ) -> Result<Option<String>, String> {
+    // Duplicate affinity/session headers are loud even
+    // when affinity cannot engage on this request (wave
+    // 77 batch B: first-wins silently dropped the second
+    // stated value). A single garbage affinity *value*
+    // stays inert while the feature is off, as before.
+    single_header_value(headers, "x-vibe-affinity")?;
+    single_header_value(headers, "x-vibe-session")?;
     let exempt = exempt || matches!(effective_model, "auto/cheap" | "auto/tiered");
     // Affinity could engage on this request at all: the
     // operator enabled it, or permits the header to.
@@ -2325,16 +2404,18 @@ fn attach_affinity_headers(
 /// NOT a judge retry: it must not rotate candidates past the
 /// primary.
 fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| {
+    // Cache-Control is a list header: every line counts
+    // (wave 77 batch B — first-wins meant a `no-store`
+    // in a second line never bypassed).
+    headers.get_all(header::CACHE_CONTROL).iter().any(|value| {
+        value.to_str().is_ok_and(|s| {
             s.split(',').any(|directive| {
                 let directive = directive.trim();
                 directive.eq_ignore_ascii_case("no-cache")
                     || directive.eq_ignore_ascii_case("no-store")
             })
         })
+    })
 }
 
 /// Local shape check for an OpenAI chat body, before routing: the
@@ -2731,7 +2812,11 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
             Some(_) => {}
         }
     }
-    if let Some(system) = body.get("system") {
+    // `system: null` spells unset, like `tools: null`
+    // (wave 77 batch B: the two surfaces disagreed, and
+    // this one rejected the null the translator reads
+    // as absent).
+    if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
         if !system.is_string() && !system.is_array() {
             return Some("`system` must be a string or an array of content blocks".into());
         }
@@ -3215,8 +3300,14 @@ pub async fn chat_completions(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
+    // No query parameters on this POST (wave 77 batch
+    // B); auth already ran in the extractor.
+    if let Some(err) = reject_unknown_query(&uri, false) {
+        return err;
+    }
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
     // Client-stated request tags (wave 74 batch B):
@@ -3375,16 +3466,15 @@ pub async fn chat_completions(
     // Vibe-Link context headers
     let role = match capped_role(&headers) {
         Ok(role) => role,
-        Err(()) => {
-            return error_response(&RouterError::BadRequest(format!(
-                "`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"
-            )));
-        }
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
     // Judge retry (rotate candidates) and cache bypass are
     // separate signals: a retry also bypasses the cache, but
     // Cache-Control alone never rotates.
-    let retry_ordinal = retry_ordinal(&headers);
+    let retry_ordinal = match retry_ordinal(&headers) {
+        Ok(ordinal) => ordinal,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
 
     // Transparent virtual model alias resolution:
     // e.g. "gpt-4o" resolves to "openai/gpt-4o-mini" or a combo chain.
@@ -4096,8 +4186,12 @@ pub async fn anthropic_messages(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
+    if let Some(err) = reject_unknown_query_anthropic(&uri) {
+        return err;
+    }
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
     // Client-stated request tags (wave 74 batch B): loud
@@ -4148,12 +4242,8 @@ pub async fn anthropic_messages(
     }
     let role = match capped_role(&headers) {
         Ok(role) => role,
-        Err(()) => {
-            return anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &format!("`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"),
-            );
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
     if let Some(message) = validate_anthropic_shape(&body) {
@@ -4294,13 +4384,8 @@ pub async fn anthropic_messages(
     if let Some(obj) = routed_body.as_object_mut() {
         obj.remove("_vibe_anthropic_beta");
     }
-    if let Some(beta) = headers
-        .get("anthropic-beta")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| valid_anthropic_beta(v))
-    {
-        routed_body["_vibe_anthropic_beta"] = Value::String(beta.to_string());
+    if let Some(beta) = merged_anthropic_beta(&headers) {
+        routed_body["_vibe_anthropic_beta"] = Value::String(beta);
     }
     // Guardrails on the canonical body (verbatim blocks
     // dual-redacted), before the cache key. A block refuses
@@ -4345,10 +4430,14 @@ pub async fn anthropic_messages(
     let prewarm = routed_body.get("_vibe_prewarm").and_then(Value::as_bool) == Some(true);
     // Judge retry (rotate) vs cache bypass: separate signals,
     // as on the OpenAI route.
-    let retry_ordinal = if prewarm {
-        None
-    } else {
-        retry_ordinal(&headers)
+    // A garbage retry header is loud even on a pre-warm
+    // (which then ignores a valid ordinal, as before).
+    let retry_ordinal = match retry_ordinal(&headers) {
+        Ok(ordinal) if !prewarm => ordinal,
+        Ok(_) => None,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
     };
     // Session affinity on the canonical body (after
     // Caveman/RTK/guardrails), as on the OpenAI route.
@@ -4940,8 +5029,12 @@ pub async fn anthropic_count_tokens(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
+    if let Some(err) = reject_unknown_query_anthropic(&uri) {
+        return err;
+    }
     // Client-stated request tags (wave 74 batch B):
     // validated and echoed exactly like a generating
     // request, but a count books no usage row and stores
@@ -4994,27 +5087,36 @@ pub async fn anthropic_count_tokens(
         );
     }
     if body
-        .get("system")
-        .is_some_and(|system| !system.is_string() && !system.is_array())
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| messages.is_empty())
     {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "`system` must be a string or an array of content blocks",
+            "`messages` in Anthropic request must not be empty",
         );
     }
-    if body.get("tools").is_some_and(|tools| !tools.is_array()) {
-        return anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "`tools` must be an array",
-        );
-    }
-    // Nested shapes get the same loud validation as a
-    // generating request (wave 75 batch A): a bogus role or
-    // bad text block is never counted as an empty turn.
-    if let Some(message) = validate_anthropic_nested(&body) {
+    // The same shape validation as a generating request
+    // (wave 77 batch B, widening wave 75 batch A's nested
+    // parity): a string `stream` / `max_tokens` /
+    // `temperature`, a bogus `tool_choice`, or a bad
+    // `stop_sequences` counted here described a request
+    // `/v1/messages` would reject, so the count lied
+    // about a request that can never be sent.
+    // `tools: null` / `system: null` spell unset on both
+    // surfaces and leave the body here, so a native count
+    // forward never carries a null the generating
+    // translation would have dropped.
+    if let Some(message) = validate_anthropic_shape(&body) {
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
+    if let Some(obj) = body.as_object_mut() {
+        for field in ["tools", "system"] {
+            if obj.get(field).is_some_and(Value::is_null) {
+                obj.remove(field);
+            }
+        }
     }
     // Provider preference binds selection here as on every
     // other surface (wave 46 audit): parse it loud before
@@ -5117,12 +5219,7 @@ pub async fn anthropic_count_tokens(
         .as_deref()
         .and_then(vibe_router_core::DataPolicyRequirement::parse_canonical)
         .unwrap_or_default();
-    let anthropic_beta = headers
-        .get("anthropic-beta")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|v| valid_anthropic_beta(v))
-        .map(str::to_string);
+    let anthropic_beta = merged_anthropic_beta(&headers);
     // Combo strategy header (wave 53 audit): a direct
     // round-robin combo count follows the rotation cursor,
     // so it states the strategy like a routed serve / cache
@@ -5206,8 +5303,12 @@ pub async fn responses(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(mut body): OpenAiJson,
 ) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, false) {
+        return err;
+    }
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
     // Client-stated request tags (wave 74 batch B): loud
@@ -5248,12 +5349,7 @@ pub async fn responses(
     }
     let role = match capped_role(&headers) {
         Ok(role) => role,
-        Err(()) => {
-            return openai_error(
-                StatusCode::BAD_REQUEST,
-                &format!("`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"),
-            );
-        }
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
     // Price ceiling from the original body (the translator
     // drops `provider`) and/or the header; malformed is a
@@ -5392,7 +5488,10 @@ pub async fn responses(
     }
     // Judge retry (rotate) vs cache bypass: separate signals,
     // as on the OpenAI route.
-    let retry_ordinal = retry_ordinal(&headers);
+    let retry_ordinal = match retry_ordinal(&headers) {
+        Ok(ordinal) => ordinal,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
     // Session affinity on the canonical body (after
     // Caveman/RTK/guardrails), as on the other surfaces.
     // `prompt_cache_key` rides the canonical body from the
@@ -5985,10 +6084,24 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
         }
     }
     match operation {
-        UpstreamOperation::Embeddings | UpstreamOperation::Moderations => {
+        UpstreamOperation::Embeddings => {
             let Some(input) = body.get("input") else {
                 return Some("`input` is required".into());
             };
+            // Token ids are non-negative integers (wave 77
+            // batch B): a float or negative id forwarded
+            // for an upstream to reject in its own words,
+            // or worse, reinterpret.
+            fn bad_token_id(value: &Value) -> bool {
+                match value {
+                    Value::Number(_) => value.as_u64().is_none(),
+                    Value::Array(items) => items.iter().any(bad_token_id),
+                    _ => false,
+                }
+            }
+            if bad_token_id(input) {
+                return Some("`input` token ids must be non-negative integers".into());
+            }
             // Top level is a string or an array (of strings /
             // token ids); a bare number is not an input.
             let counted = match input {
@@ -6003,6 +6116,92 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                     Some(format!("`input` exceeds {MAX_SIDE_INPUT_CHARS} characters"))
                 }
                 Some(_) => None,
+            }
+        }
+        UpstreamOperation::Moderations => {
+            let Some(input) = body.get("input") else {
+                return Some("`input` is required".into());
+            };
+            // The multimodal shape (wave 77 batch B): an
+            // array of parts — `{"type": "text", "text":
+            // …}` / `{"type": "image_url", "image_url":
+            // {"url": …}}` — is a valid OpenAI moderations
+            // input and routes verbatim (the capability
+            // gate still decides who may serve it). A
+            // known part with a wrong-typed known field,
+            // or an unknown part type, is loud instead of
+            // forwarded for an upstream to reinterpret.
+            // Text and URL characters count toward the
+            // same cap as a plain string input.
+            fn moderations_len(input: &Value) -> Result<usize, String> {
+                match input {
+                    Value::String(text) => Ok(text.chars().count()),
+                    Value::Array(items) => {
+                        let mut total = 0usize;
+                        for (i, item) in items.iter().enumerate() {
+                            let counted = match item {
+                                Value::String(text) => text.chars().count(),
+                                // A bare number counted as one
+                                // before the multimodal shape
+                                // existed; keep accepting it.
+                                Value::Number(_) => 1,
+                                Value::Object(_) => {
+                                    match item.get("type").and_then(Value::as_str) {
+                                        Some("text") => item
+                                            .get("text")
+                                            .and_then(Value::as_str)
+                                            .map(|text| text.chars().count())
+                                            .ok_or_else(|| {
+                                                format!("`input[{i}].text` must be a string")
+                                            })?,
+                                        Some("image_url") => item
+                                            .get("image_url")
+                                            .and_then(|image| image.get("url"))
+                                            .and_then(Value::as_str)
+                                            .filter(|url| !url.is_empty())
+                                            .map(|url| url.chars().count())
+                                            .ok_or_else(|| {
+                                                format!(
+                                                    "`input[{i}].image_url.url` must be \
+                                                     a non-empty string"
+                                                )
+                                            })?,
+                                        other => {
+                                            return Err(format!(
+                                                "`input[{i}].type` value `{}` is not \
+                                                 supported: moderations parts are \
+                                                 `text` or `image_url`",
+                                                capped_echo(other.unwrap_or_default())
+                                            ));
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    return Err("`input` must be a non-empty string or array \
+                                         of strings or text/image_url parts"
+                                        .into());
+                                }
+                            };
+                            total = total.saturating_add(counted);
+                        }
+                        Ok(total)
+                    }
+                    _ => Err("`input` must be a non-empty string or array of strings \
+                         or text/image_url parts"
+                        .into()),
+                }
+            }
+            match moderations_len(input) {
+                Err(message) => Some(message),
+                Ok(0) => Some(
+                    "`input` must be a non-empty string or array of strings \
+                     or text/image_url parts"
+                        .into(),
+                ),
+                Ok(n) if n > MAX_SIDE_INPUT_CHARS => {
+                    Some(format!("`input` exceeds {MAX_SIDE_INPUT_CHARS} characters"))
+                }
+                Ok(_) => None,
             }
         }
         UpstreamOperation::Rerank => {
@@ -6216,10 +6415,8 @@ async fn side_route(
         .flatten();
     let role = match capped_role(headers) {
         Ok(role) => role,
-        Err(()) => {
-            let mut resp = side_bad_request(format!(
-                "`x-vibe-role` header exceeds {MAX_ROLE_BYTES} bytes"
-            ));
+        Err(message) => {
+            let mut resp = side_bad_request(message);
             attach_guardrails_headers(&mut resp, guardrails_stats);
             return resp;
         }
@@ -6476,6 +6673,7 @@ async fn side_json(
     state: Arc<AppState>,
     permit: RequestPermit,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     body: Value,
     operation: UpstreamOperation,
     request_id: String,
@@ -6483,6 +6681,9 @@ async fn side_json(
     deadline: Result<Option<vibe_router_core::ClientDeadline>, String>,
     tags: crate::request_id::InferenceTags,
 ) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, false) {
+        return err;
+    }
     // Client-stated request tags (wave 74 batch B): loud
     // 400 before shape checks; header wins over body
     // `metadata.tags`, body forwarded exactly as it
@@ -6546,12 +6747,14 @@ pub async fn embeddings(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     side_json(
         state,
         permit,
         headers,
+        uri,
         body,
         UpstreamOperation::Embeddings,
         request_id,
@@ -6572,12 +6775,14 @@ pub async fn rerank(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     side_json(
         state,
         permit,
         headers,
+        uri,
         body,
         UpstreamOperation::Rerank,
         request_id,
@@ -6598,12 +6803,14 @@ pub async fn moderations(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     side_json(
         state,
         permit,
         headers,
+        uri,
         body,
         UpstreamOperation::Moderations,
         request_id,
@@ -6624,12 +6831,14 @@ pub async fn audio_speech(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     side_json(
         state,
         permit,
         headers,
+        uri,
         body,
         UpstreamOperation::AudioSpeech,
         request_id,
@@ -6650,12 +6859,14 @@ pub async fn images_generations(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     side_json(
         state,
         permit,
         headers,
+        uri,
         body,
         UpstreamOperation::ImagesGenerations,
         request_id,
@@ -6684,6 +6895,7 @@ async fn side_multipart(
     state: Arc<AppState>,
     permit: RequestPermit,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     req: Request,
     operation: UpstreamOperation,
     request_id: String,
@@ -6691,6 +6903,9 @@ async fn side_multipart(
     deadline: Result<Option<vibe_router_core::ClientDeadline>, String>,
     tags: crate::request_id::InferenceTags,
 ) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, false) {
+        return err;
+    }
     // Client-stated request tags (wave 74 batch B):
     // header spelling only on multipart surfaces; loud
     // 400 before the form is read, zero upstream
@@ -7165,12 +7380,14 @@ pub async fn audio_transcriptions(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     req: Request,
 ) -> Response {
     side_multipart(
         state,
         permit,
         headers,
+        uri,
         req,
         UpstreamOperation::AudioTranscriptions,
         request_id,
@@ -7191,12 +7408,14 @@ pub async fn audio_translations(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     req: Request,
 ) -> Response {
     side_multipart(
         state,
         permit,
         headers,
+        uri,
         req,
         UpstreamOperation::AudioTranslations,
         request_id,
@@ -7217,12 +7436,14 @@ pub async fn images_edits(
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
+    uri: Uri,
     req: Request,
 ) -> Response {
     side_multipart(
         state,
         permit,
         headers,
+        uri,
         req,
         UpstreamOperation::ImagesEdits,
         request_id,
@@ -15939,6 +16160,19 @@ fn percent_decode_segment(segment: &str) -> Vec<u8> {
     out
 }
 
+/// Whether a path belongs to the Anthropic surface,
+/// trailing-slash spellings included (wave 77 batch B:
+/// `POST /v1/messages/` answered in the OpenAI envelope).
+fn is_anthropic_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/messages"
+            | "/v1/messages/"
+            | "/v1/messages/count_tokens"
+            | "/v1/messages/count_tokens/"
+    )
+}
+
 /// `GET /*path` — embedded static assets. Unknown `/v1/*` GETs
 /// land here (the wildcard wins over the fallback), so they
 /// answer with the OpenAI JSON 404 envelope instead of the asset
@@ -15968,6 +16202,11 @@ pub async fn asset(
                 "not_found",
             )
         }
+        Surface::OpenAi if is_anthropic_path(&format!("/{path}")) => anthropic_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            &format!("no such endpoint: /{path}"),
+        ),
         Surface::OpenAi => openai_error_code(
             StatusCode::NOT_FOUND,
             &format!("no such endpoint: /{path}"),
@@ -16017,7 +16256,7 @@ fn serve_asset(data: impl AsRef<[u8]>, mime: &'static str) -> Response {
 async fn method_not_allowed(uri: Uri, method: Method) -> Response {
     let path = uri.path();
     let message = format!("method not allowed: {method} {path}");
-    if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+    if is_anthropic_path(path) {
         anthropic_error(
             StatusCode::METHOD_NOT_ALLOWED,
             "invalid_request_error",
@@ -16102,6 +16341,11 @@ async fn unknown_path(
                 "not_found",
             )
         }
+        Surface::OpenAi if is_anthropic_path(path) => anthropic_error(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            &format!("no such endpoint: {path}"),
+        ),
         Surface::OpenAi => openai_error_code(
             StatusCode::NOT_FOUND,
             &format!("no such endpoint: {path}"),
@@ -16193,7 +16437,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
 /// precisely when something already went wrong.
 fn internal_error_response(path: &str) -> Response {
     let message = "internal error";
-    if path == "/v1/messages" || path == "/v1/messages/count_tokens" {
+    if is_anthropic_path(path) {
         anthropic_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             anthropic_error_type(500),
@@ -16314,7 +16558,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         // The wildcard asset route is registered after this on
         // purpose: unknown paths are 404s, not 405s.)
         .method_not_allowed_fallback(method_not_allowed)
-        .route("/*path", get(asset).fallback(unknown_path))
+        // Explicit non-GET methods beside the asset GET:
+        // through a method-router fallback axum advertised
+        // `Allow: GET, HEAD` on the unknown-path 404 for a
+        // path that does not exist (wave 77 batch B). A
+        // known asset hit with a wrong method still earns
+        // its 405 + Allow inside `unknown_path`.
+        .route(
+            "/*path",
+            get(asset)
+                .post(unknown_path)
+                .put(unknown_path)
+                .patch(unknown_path)
+                .delete(unknown_path),
+        )
         .fallback(unknown_path);
     outer_layers(app, &state).with_state(state)
 }
@@ -21281,5 +21538,466 @@ mod wave77_batch_a_tests {
                 "{message}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wave77_batch_b_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn open_state() -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1");
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        };
+        let mut req = req.body(body).unwrap();
+        for (name, value) in headers {
+            req.headers_mut().append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        router(state).oneshot(req).await.unwrap()
+    }
+
+    async fn request_raw(
+        state: Arc<AppState>,
+        path: &str,
+        content_type: &str,
+        body: String,
+    ) -> Response {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap();
+        router(state).oneshot(req).await.unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn garbage_query_params_on_post_inference_are_loud() {
+        // Wave 77 batch B: POST inference endpoints silently
+        // ignored query parameters (`?bogus=1` routed as if
+        // it meant something). Every JSON and multipart
+        // POST surface now names the unknown parameter in
+        // its own envelope, after auth; an empty `?` passes.
+        let state = open_state().await;
+        let chat = json!({"model": "a/m",
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let anthropic = json!({"model": "a/m", "max_tokens": 16,
+                               "messages": [{"role": "user", "content": "hi"}]});
+        for (path, body, anthropic_envelope) in [
+            ("/v1/chat/completions?bogus=1", chat.clone(), false),
+            ("/v1/messages?bogus=1", anthropic.clone(), true),
+            ("/v1/messages/count_tokens?bogus=1", anthropic.clone(), true),
+            (
+                "/v1/responses?bogus=1",
+                json!({"model": "a/m", "input": "hi"}),
+                false,
+            ),
+            (
+                "/v1/embeddings?bogus=1",
+                json!({"model": "a/m", "input": "hi"}),
+                false,
+            ),
+            (
+                "/v1/rerank?bogus=1",
+                json!({"model": "a/m", "query": "q", "documents": ["d"]}),
+                false,
+            ),
+            (
+                "/v1/moderations?bogus=1",
+                json!({"model": "a/m", "input": "hi"}),
+                false,
+            ),
+            (
+                "/v1/audio/speech?bogus=1",
+                json!({"model": "a/m", "input": "hi", "voice": "alloy"}),
+                false,
+            ),
+            (
+                "/v1/images/generations?bogus=1",
+                json!({"model": "a/m", "prompt": "a cat"}),
+                false,
+            ),
+        ] {
+            let resp = request(state.clone(), "POST", path, &[], body).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("unknown query parameter") && message.contains("bogus"),
+                "{path}: {body}"
+            );
+            if anthropic_envelope {
+                assert_eq!(body["type"], "error", "{path}: {body}");
+            } else {
+                assert!(body["error"]["param"].is_null(), "{path}: {body}");
+            }
+        }
+        // Multipart POSTs reject the same way, before the
+        // form is read.
+        let boundary = "----wave77-boundary";
+        let form = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\na/m\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; \
+             filename=\"a.mp3\"\r\n\r\nBYTES\r\n--{boundary}--\r\n"
+        );
+        for path in [
+            "/v1/audio/transcriptions?bogus=1",
+            "/v1/audio/translations?bogus=1",
+            "/v1/images/edits?bogus=1",
+        ] {
+            let resp = request_raw(
+                state.clone(),
+                path,
+                &format!("multipart/form-data; boundary={boundary}"),
+                form.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = body_json(resp).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("unknown query parameter"),
+                "{path}: {body}"
+            );
+        }
+        // An empty query states no parameter and passes the
+        // check (the unknown model then answers as usual).
+        let resp = request(state, "POST", "/v1/chat/completions?", &[], chat.clone()).await;
+        assert_ne!(resp.status(), StatusCode::BAD_REQUEST, "empty query passes");
+
+        // Auth still answers first: 401 before the query 400.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        cfg.server.api_keys = vec!["sk-test".into()];
+        let keyed = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let resp = request(
+            keyed.clone(),
+            "POST",
+            "/v1/chat/completions?bogus=1",
+            &[],
+            chat.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "401 first");
+        let resp = request(
+            keyed,
+            "POST",
+            "/v1/chat/completions?bogus=1",
+            &[("authorization", "Bearer sk-test")],
+            chat,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "then the query 400");
+    }
+
+    #[tokio::test]
+    async fn count_tokens_shape_parity_with_messages() {
+        // Wave 77 batch B: count_tokens accepted shapes
+        // /v1/messages rejects (a string `stream` /
+        // `max_tokens` / `temperature`, a bogus
+        // `tool_choice`, empty `messages`), so the count
+        // described a request the generating surface would
+        // never send. `tools: null` / `system: null` spell
+        // unset on both surfaces.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"127.0.0.1\"\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let plain = json!({"model": "p/m", "max_tokens": 16,
+                           "messages": [{"role": "user", "content": "hi"}]});
+        for (mut body, needle) in [
+            (plain.clone(), "stream"),
+            (plain.clone(), "max_tokens"),
+            (plain.clone(), "temperature"),
+            (plain.clone(), "top_p"),
+            (plain.clone(), "top_k"),
+            (plain.clone(), "stop_sequences"),
+            (plain.clone(), "tool_choice"),
+            (plain.clone(), "messages"),
+        ] {
+            match needle {
+                "stream" => body["stream"] = json!("yes"),
+                "max_tokens" => body["max_tokens"] = json!("16"),
+                "temperature" => body["temperature"] = json!("hot"),
+                "top_p" => body["top_p"] = json!("high"),
+                "top_k" => body["top_k"] = json!("many"),
+                "stop_sequences" => body["stop_sequences"] = json!("STOP"),
+                "tool_choice" => body["tool_choice"] = json!({"type": "bogus"}),
+                "messages" => body["messages"] = json!([]),
+                _ => unreachable!(),
+            }
+            // The generating surface rejects it...
+            assert!(
+                validate_anthropic_shape(&body).is_some() || needle == "messages",
+                "{needle} fixture must fail the messages shape"
+            );
+            // ...and so does the count.
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &[],
+                body,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{needle}");
+            let body = body_json(resp).await;
+            assert_eq!(body["type"], "error", "{needle}: {body}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{needle}: {body}"
+            );
+        }
+        // Null tools/system are unset on both surfaces.
+        let mut nulls = plain.clone();
+        nulls["tools"] = Value::Null;
+        nulls["system"] = Value::Null;
+        assert_eq!(validate_anthropic_shape(&nulls), None, "{nulls}");
+        let resp = request(state, "POST", "/v1/messages/count_tokens", &[], nulls).await;
+        assert_eq!(resp.status(), StatusCode::OK, "null tools/system count");
+    }
+
+    #[test]
+    fn side_moderations_multimodal_and_embeddings_token_ids() {
+        // Wave 77 batch B: the OpenAI multimodal
+        // moderations input (an array of text / image_url
+        // parts) was rejected locally, while embeddings
+        // accepted float / negative token ids no upstream
+        // defines.
+        let multimodal = json!({"model": "a/m", "input": [
+            {"type": "text", "text": "hello"},
+            {"type": "image_url",
+             "image_url": {"url": "https://example.test/i.png"}}
+        ]});
+        assert_eq!(
+            validate_side_shape(UpstreamOperation::Moderations, &multimodal),
+            None,
+            "{multimodal}"
+        );
+        for bad in [
+            json!({"model": "a/m", "input": [{"type": "text"}]}),
+            json!({"model": "a/m", "input": [{"type": "text", "text": 42}]}),
+            json!({"model": "a/m", "input": [{"type": "image_url"}]}),
+            json!({"model": "a/m", "input": [
+                {"type": "image_url", "image_url": {"url": 42}}]}),
+            json!({"model": "a/m", "input": [{"type": "audio", "data": "AA"}]}),
+            json!({"model": "a/m", "input": []}),
+        ] {
+            assert!(
+                validate_side_shape(UpstreamOperation::Moderations, &bad).is_some(),
+                "moderations {bad} must be loud"
+            );
+        }
+        for good in [
+            json!({"model": "a/m", "input": [1, 2, 3]}),
+            json!({"model": "a/m", "input": [[1, 2], [3]]}),
+            json!({"model": "a/m", "input": ["hello", "world"]}),
+            json!({"model": "a/m", "input": [0]}),
+        ] {
+            assert_eq!(
+                validate_side_shape(UpstreamOperation::Embeddings, &good),
+                None,
+                "{good}"
+            );
+        }
+        for bad in [
+            json!({"model": "a/m", "input": [1.5, 2]}),
+            json!({"model": "a/m", "input": [-1]}),
+            json!({"model": "a/m", "input": [[1], [-2]]}),
+            json!({"model": "a/m", "input": [[1.0]]}),
+        ] {
+            let message = validate_side_shape(UpstreamOperation::Embeddings, &bad)
+                .unwrap_or_else(|| panic!("embeddings {bad} accepted"));
+            assert!(message.contains("token"), "{bad}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn header_duplicates_and_garbage_are_loud() {
+        // Wave 77 batch B: duplicate Cache-Control lines
+        // were first-wins (a `no-store` in a later line
+        // never bypassed), garbage / negative / overflowing
+        // / duplicate `x-vibe-retry` silently meant no
+        // rotation, and duplicate role / affinity / session
+        // headers were first-wins. A whitespace-only role
+        // was a role named "".
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("max-age=60"),
+        );
+        headers.append(
+            header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        assert!(
+            cache_bypass_requested(&headers),
+            "no-store in any Cache-Control line bypasses"
+        );
+
+        let state = open_state().await;
+        let chat = json!({"model": "a/m",
+                          "messages": [{"role": "user", "content": "hi"}]});
+        for (case_headers, needle) in [
+            (vec![("x-vibe-retry", "banana")], "x-vibe-retry"),
+            (vec![("x-vibe-retry", "-1")], "x-vibe-retry"),
+            (
+                vec![("x-vibe-retry", "99999999999999999999999999999")],
+                "x-vibe-retry",
+            ),
+            (vec![("x-vibe-retry", "")], "x-vibe-retry"),
+            (
+                vec![("x-vibe-retry", "1"), ("x-vibe-retry", "2")],
+                "x-vibe-retry",
+            ),
+            (
+                vec![("x-vibe-role", "boss"), ("x-vibe-role", "code")],
+                "x-vibe-role",
+            ),
+            (vec![("x-vibe-role", "   ")], "x-vibe-role"),
+            (
+                vec![("x-vibe-affinity", "on"), ("x-vibe-affinity", "off")],
+                "x-vibe-affinity",
+            ),
+            (
+                vec![("x-vibe-session", "a"), ("x-vibe-session", "b")],
+                "x-vibe-session",
+            ),
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/chat/completions",
+                &case_headers,
+                chat.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{case_headers:?}");
+            let body = body_json(resp).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "{case_headers:?}: {body}"
+            );
+        }
+        // Valid single headers behave exactly as before
+        // (the unknown model answers, not a header 400).
+        for case_headers in [
+            vec![("x-vibe-retry", "1")],
+            vec![("x-vibe-retry", "0")],
+            vec![("x-vibe-retry", "false")],
+            vec![("x-vibe-retry", "true")],
+            vec![("x-vibe-role", "boss")],
+            vec![("x-vibe-session", "sess-1")],
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/chat/completions",
+                &case_headers,
+                chat.clone(),
+            )
+            .await;
+            assert_ne!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "{case_headers:?} stays valid"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trailing_slash_messages_envelope_and_unknown_allow() {
+        // Wave 77 batch B: `POST /v1/messages/` answered in
+        // the OpenAI envelope, and an unknown `/v1/*` POST
+        // 404 advertised `Allow: GET, HEAD` for a path that
+        // does not exist.
+        let state = open_state().await;
+        for path in ["/v1/messages/", "/v1/messages/count_tokens/"] {
+            let resp = request(state.clone(), "POST", path, &[], Value::Null).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            assert!(resp.headers().get(header::ALLOW).is_none(), "{path} Allow");
+            let body = body_json(resp).await;
+            assert_eq!(body["type"], "error", "{path}: {body}");
+            assert_eq!(body["error"]["type"], "not_found_error", "{path}: {body}");
+        }
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let resp = request(state.clone(), method, "/v1/nope", &[], Value::Null).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} /v1/nope");
+            assert!(
+                resp.headers().get(header::ALLOW).is_none(),
+                "{method} /v1/nope must not advertise Allow"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "not_found", "{method}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_provider_key_echo_is_capped() {
+        // Wave 77 batch B: an unknown `provider.<key>` was
+        // echoed whole into the error body, so a giant key
+        // minted a giant error.
+        let state = open_state().await;
+        let long_key = "k".repeat(500);
+        let mut body = json!({"model": "a/m",
+                              "messages": [{"role": "user", "content": "hi"}],
+                              "provider": {}});
+        body["provider"][&long_key] = json!(1);
+        let resp = request(state, "POST", "/v1/chat/completions", &[], body).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(resp).await;
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("provider."), "{message}");
+        assert!(message.contains('…'), "ellipsis marker: {message}");
+        assert!(
+            message.chars().count() < 300,
+            "bounded echo: {} chars",
+            message.chars().count()
+        );
     }
 }

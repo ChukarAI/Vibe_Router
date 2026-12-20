@@ -129,7 +129,9 @@
 
 use serde_json::Value;
 
-use crate::{judged_price, Candidate, DataPolicyRequirement, MeasuredStats, Retention};
+use crate::{
+    capped_echo, judged_price, Candidate, DataPolicyRequirement, MeasuredStats, Retention,
+};
 
 /// Bounds on client-supplied preference lists.
 pub const MAX_PREFERENCE_SLUGS: usize = 64;
@@ -345,7 +347,7 @@ impl ProviderPreference {
                 return Err(format!(
                     "`model` suffix `:{}` conflicts with `provider.sort` \
                      (\"{}\"{}): the suffix already states the sort; \
-                     drop one of them (model `{model}`)",
+                     drop one of them (model `{}`)",
                     suffix.as_str(),
                     sort.by.as_str(),
                     if sort.partition == ProviderSortPartition::Model {
@@ -353,6 +355,7 @@ impl ProviderPreference {
                     } else {
                         ""
                     },
+                    capped_echo(model)
                 ));
             }
         }
@@ -434,10 +437,11 @@ impl ProviderPreference {
                 }
                 other => {
                     return Err(format!(
-                        "`provider.{other}` is not supported (supported: order, only, \
+                        "`provider.{}` is not supported (supported: order, only, \
                          ignore, allow_fallbacks, sort, require_parameters, \
                          data_collection, zdr, quantizations, \
-                         preferred_max_latency, preferred_min_throughput, max_price)"
+                         preferred_max_latency, preferred_min_throughput, max_price)",
+                        capped_echo(other)
                     ));
                 }
             }
@@ -451,7 +455,8 @@ impl ProviderPreference {
             if self.only.contains(slug) || self.order.contains(slug) {
                 return Err(format!(
                     "`provider.ignore` contradicts `provider.only`/`provider.order` \
-                     for provider `{slug}`"
+                     for provider `{}`",
+                    capped_echo(slug)
                 ));
             }
         }
@@ -527,8 +532,9 @@ impl ProviderPreference {
         for slug in self.only.iter().chain(&self.order) {
             if !items.iter().any(|item| slug_of(item) == slug) {
                 return Err(format!(
-                    "no eligible candidate from provider `{slug}` named in \
-                     `provider.only`/`provider.order`"
+                    "no eligible candidate from provider `{}` named in \
+                     `provider.only`/`provider.order`",
+                    capped_echo(slug)
                 ));
             }
         }
@@ -1006,7 +1012,10 @@ fn parse_slugs(field: &str, value: &Value) -> Result<Vec<String>, String> {
                 .chars()
                 .any(|c| c.is_whitespace() || c.is_control() || c == '/')
         {
-            return Err(format!("`{field}` entry `{raw}` is not a provider slug"));
+            return Err(format!(
+                "`{field}` entry `{}` is not a provider slug",
+                capped_echo(raw)
+            ));
         }
         if !slugs.iter().any(|s| s == slug) {
             slugs.push(slug.to_string());
@@ -1652,5 +1661,35 @@ mod tests {
             ]
         );
         assert!(apply_preferred_min_throughput(1, Vec::new(), stats).is_empty());
+    }
+
+    #[test]
+    fn unknown_key_and_slug_entry_echoes_are_capped() {
+        // Wave 77 batch B: an unknown `provider.<key>` and
+        // a malformed slug entry were echoed whole into
+        // the error, so a giant client string minted a
+        // giant error body.
+        let long_key = "k".repeat(500);
+        let mut body = json!({"provider": {}});
+        body["provider"][&long_key] = json!(1);
+        let err = ProviderPreference::parse_body_field(&body).unwrap_err();
+        assert!(err.contains("provider."), "{err}");
+        assert!(err.contains('…'), "ellipsis marker: {err}");
+        assert!(
+            err.chars().count() < 400,
+            "bounded: {} chars",
+            err.chars().count()
+        );
+
+        let long_slug = "s".repeat(500);
+        let err = ProviderPreference::parse_body_field(&json!({"provider": {"only": [long_slug]}}))
+            .unwrap_err();
+        assert!(err.contains("provider.only"), "{err}");
+        assert!(err.contains('…'), "ellipsis marker: {err}");
+        assert!(
+            err.chars().count() < 300,
+            "bounded: {} chars",
+            err.chars().count()
+        );
     }
 }

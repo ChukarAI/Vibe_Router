@@ -23060,3 +23060,144 @@ async fn request_tags_side_multipart_config_off_and_cors_e2e() {
     assert!(exposed.contains("x-vibe-router-tags"), "{exposed}");
     let _ = resp.text().await.unwrap();
 }
+
+// ---------------------------------------------------------------- wave 77 batch B
+
+#[tokio::test]
+async fn moderations_multimodal_input_routes_and_embeddings_token_ids_validate() {
+    // Wave 77 batch B: the OpenAI multimodal moderations
+    // shape (text + image_url parts) was rejected locally
+    // before the capability gate; embeddings accepted
+    // float / negative token ids.
+    let mut mod_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"mod1","model":"m","results":[{"flagged":false,"categories":{},"category_scores":{}}]}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("mod", &mod_mock.url(), &["moderations"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/moderations"))
+        .json(&serde_json::json!({
+            "model": "mod/m",
+            "input": [
+                {"type": "text", "text": "hello"},
+                {"type": "image_url",
+                 "image_url": {"url": "https://example.test/i.png"}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "multimodal moderations routes");
+    let sent = mod_mock.request_text(0).await;
+    assert!(sent.starts_with("POST /v1/moderations "), "{sent}");
+    assert!(sent.contains("image_url"), "parts verbatim: {sent}");
+    assert!(sent.contains("https://example.test/i.png"), "{sent}");
+
+    let emb_mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &emb_mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    for bad in [
+        serde_json::json!({"model": "emb/m", "input": [1.5, 2]}),
+        serde_json::json!({"model": "emb/m", "input": [-1]}),
+        serde_json::json!({"model": "emb/m", "input": [[1], [-2]]}),
+    ] {
+        let resp = client()
+            .post(format!("{base}/v1/embeddings"))
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{bad}");
+    }
+    assert_eq!(emb_mock.request_count(), 0, "bad token ids never route");
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "emb/m", "input": [[1, 2], [3]]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "valid token ids route");
+    assert_eq!(emb_mock.request_count(), 1);
+}
+
+#[tokio::test]
+async fn duplicate_cache_control_and_anthropic_beta_headers_merge() {
+    // Wave 77 batch B: list headers were first-wins. A
+    // `no-store` in a second Cache-Control line must
+    // bypass, and beta flags split across two
+    // anthropic-beta lines must both forward.
+    let bad = MockUpstream::json(200, "OK", &ok_body_content("from primary")).await;
+    let good = MockUpstream::json(200, "OK", &ok_body_content("from fallback")).await;
+    let (base, _state) = spawn_server(&cached_cfg(&good.url(), &bad.url())).await;
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("cache-control", "max-age=60")
+        .header("cache-control", "no-store")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "no-store in the second Cache-Control line bypasses"
+    );
+    let _ = resp.text().await.unwrap();
+
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let mut mock = MockUpstream::json(200, "OK", anthropic_body).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .header("anthropic-beta", "flag-alpha-2025-01-01")
+        .header("anthropic-beta", "flag-beta-2025-02-02")
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await;
+    let beta_line = sent
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("anthropic-beta:"))
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        beta_line.contains("flag-alpha-2025-01-01") && beta_line.contains("flag-beta-2025-02-02"),
+        "both beta lines merge upstream: {beta_line:?} in {sent}"
+    );
+}

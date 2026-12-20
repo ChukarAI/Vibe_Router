@@ -40,6 +40,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Value};
+use vibe_router_core::capped_echo;
 
 use crate::anthropic::{
     ensure_object_schema, reasoning_text, MAX_TOOL_CALLS_PER_STREAM, MAX_TOOL_ID_BYTES,
@@ -220,10 +221,11 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         if !KNOWN_FIELDS.contains(&field.as_str()) {
             return Err(ResponsesError::new(
                 format!(
-                    "unknown field `{field}` is not supported on this surface; \
-                     remove it rather than having it silently ignored"
+                    "unknown field `{}` is not supported on this surface; \
+                     remove it rather than having it silently ignored",
+                    capped_echo(field)
                 ),
-                field.clone(),
+                capped_echo(field),
             ));
         }
     }
@@ -392,6 +394,25 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
     }
 
     translate_input(obj, &mut messages)?;
+    // Wave 77 batch B: a canonical body with no
+    // user/assistant/tool message routed anyway
+    // (instructions-only, an encrypted-reasoning-only
+    // history, `input: ""`, a role with no content).
+    // That is the loud 400 `input: []` already gave: the
+    // client believes it sent a turn and nothing here
+    // can answer it.
+    if !messages.iter().any(canonical_message_counts) {
+        return Err(ResponsesError::new(
+            if obj.get("input").is_none_or(Value::is_null) {
+                "`input` is required and must be a string or an array of items: \
+                 `instructions` alone is not a turn"
+            } else {
+                "`input` must contain at least one user, assistant, or tool \
+                 message with content"
+            },
+            "input",
+        ));
+    }
 
     let mut canonical = json!({"model": model, "messages": messages});
     if let Some(stream) = obj.get("stream").filter(|v| !v.is_null()) {
@@ -811,6 +832,57 @@ fn translate_tool_choice(
     }
 }
 
+/// An unknown nested key (`reasoning.bogus`,
+/// `text.format.schema` on a text format, …): loud,
+/// naming its param, with the echoed key capped (wave
+/// 77 batch B — these were silently dropped, and the
+/// text-format echo then claimed a constraint nothing
+/// applied).
+fn unknown_nested_key(parent: &str, key: &str) -> ResponsesError {
+    ResponsesError::new(
+        format!(
+            "unknown field `{parent}.{}` is not supported on this surface; \
+             remove it rather than having it silently ignored",
+            capped_echo(key)
+        ),
+        format!("{parent}.{}", capped_echo(key)),
+    )
+}
+
+/// Whether one canonical message is a real turn for the
+/// zero-message check: a user/assistant message with
+/// content (or reasoning, or tool calls), or any tool
+/// message (an empty tool output is still an output).
+/// System/developer messages and empty-content turns do
+/// not count.
+fn canonical_message_counts(message: &Value) -> bool {
+    match message.get("role").and_then(Value::as_str) {
+        Some("tool") => true,
+        Some("user" | "assistant") => {
+            message
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+                || message
+                    .get("reasoning_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+                || match message.get("content") {
+                    Some(Value::String(text)) => !text.is_empty(),
+                    Some(Value::Array(parts)) => parts.iter().any(|part| {
+                        part.get("type").and_then(Value::as_str) != Some("text")
+                            || part
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .is_some_and(|text| !text.is_empty())
+                    }),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
 fn translate_reasoning(
     obj: &serde_json::Map<String, Value>,
     ctx: &mut ResponsesContext,
@@ -822,6 +894,27 @@ fn translate_reasoning(
     let reasoning = reasoning
         .as_object()
         .ok_or_else(|| ResponsesError::new("`reasoning` must be an object", "reasoning"))?;
+    // Nested allowlist (wave 77 batch B): an unknown key
+    // here was silently dropped while the client
+    // believed it took effect. `context` is a real
+    // Responses field this surface cannot honour (the
+    // Router keeps no server-side reasoning context to
+    // scope), so it refuses by name; `null` spells unset.
+    for (key, value) in reasoning {
+        match key.as_str() {
+            "effort" | "summary" | "generate_summary" => {}
+            "context" if value.is_null() => {}
+            "context" => {
+                return Err(ResponsesError::new(
+                    "`reasoning.context` is not supported: Vibe Router keeps no \
+                     server-side reasoning context, so send the full input \
+                     history instead",
+                    "reasoning.context",
+                ));
+            }
+            other => return Err(unknown_nested_key("reasoning", other)),
+        }
+    }
     let mut echo = json!({"effort": null, "summary": null});
     if let Some(effort) = reasoning.get("effort").filter(|v| !v.is_null()) {
         let effort = effort.as_str().ok_or_else(|| {
@@ -899,6 +992,12 @@ fn translate_text(
     let text = text
         .as_object()
         .ok_or_else(|| ResponsesError::new("`text` must be an object", "text"))?;
+    // Nested allowlist, as on `reasoning` above.
+    for key in text.keys() {
+        if !matches!(key.as_str(), "format" | "verbosity") {
+            return Err(unknown_nested_key("text", key));
+        }
+    }
     let mut echo = ctx.text.clone();
     if let Some(format) = text.get("format").filter(|v| !v.is_null()) {
         if !format.is_object() {
@@ -908,6 +1007,26 @@ fn translate_text(
             ));
         }
         let kind = format.get("type").and_then(Value::as_str).unwrap_or("");
+        // Extra keys per format type (wave 77 batch B): a
+        // `schema` / `strict` / `name` riding a text or
+        // json_object format was dropped from the
+        // canonical body but echoed whole, claiming a
+        // constraint nothing applied. Only json_schema
+        // carries those keys.
+        let format_keys: &[&str] = match kind {
+            "text" | "json_object" => &["type"],
+            "json_schema" => &["type", "name", "schema", "strict", "description"],
+            _ => &[],
+        };
+        if !format_keys.is_empty() {
+            if let Some(format_obj) = format.as_object() {
+                for key in format_obj.keys() {
+                    if !format_keys.contains(&key.as_str()) {
+                        return Err(unknown_nested_key("text.format", key));
+                    }
+                }
+            }
+        }
         match kind {
             // Plain text is the canonical default; sending an
             // explicit response_format for it only risks an
@@ -976,7 +1095,10 @@ fn translate_text(
             }
             other => {
                 return Err(ResponsesError::new(
-                    format!("`text.format` type `{other}` is not supported"),
+                    format!(
+                        "`text.format` type `{}` is not supported",
+                        capped_echo(other)
+                    ),
                     "text.format.type",
                 ));
             }
@@ -1038,12 +1160,8 @@ impl PendingAssistant {
 
 fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Value>) -> Result<()> {
     let Some(input) = obj.get("input").filter(|v| !v.is_null()) else {
-        if messages.is_empty() {
-            return Err(ResponsesError::new(
-                "`input` is required and must be a string or an array of items",
-                "input",
-            ));
-        }
+        // Absent input: the caller's zero-message check
+        // decides (instructions alone do not count).
         return Ok(());
     };
     if let Some(text) = input.as_str() {
@@ -1060,6 +1178,10 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
     // would earn an upstream 400 in the upstream's words, or worse,
     // attach the output to nothing.
     let mut seen_calls: HashSet<String> = HashSet::new();
+    // Call ids already answered by an output item: a
+    // second output for one call is a duplicate history,
+    // not two results (wave 77 batch B).
+    let mut seen_outputs: HashSet<String> = HashSet::new();
 
     for (i, item) in items.iter().enumerate() {
         let param = format!("input[{i}]");
@@ -1176,6 +1298,20 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                 }
             }
             "function_call" | "custom_tool_call" => {
+                // A wrong-typed `call_id` beside a valid
+                // `id` (or the reverse) is loud, never a
+                // silent fallback to the other spelling
+                // (wave 77 batch B).
+                for field in ["call_id", "id"] {
+                    if let Some(value) = item_obj.get(field).filter(|v| !v.is_null()) {
+                        if !value.as_str().is_some_and(|id| !id.is_empty()) {
+                            return Err(ResponsesError::new(
+                                format!("`input[{i}].{field}` must be a non-empty string"),
+                                format!("input[{i}].{field}"),
+                            ));
+                        }
+                    }
+                }
                 let call_id = item_obj
                     .get("call_id")
                     .and_then(Value::as_str)
@@ -1192,6 +1328,16 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                             format!("input[{i}].call_id"),
                         )
                     })?;
+                if seen_calls.contains(call_id) {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "duplicate `call_id` `{}` in `input`: each call \
+                             may be declared once",
+                            capped_echo(call_id)
+                        ),
+                        format!("input[{i}].call_id"),
+                    ));
+                }
                 let name = item_obj
                     .get("name")
                     .and_then(Value::as_str)
@@ -1248,8 +1394,19 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                 if !seen_calls.contains(call_id) {
                     return Err(ResponsesError::new(
                         format!(
-                            "`input[{i}]` is an output for call `{call_id}`, which \
-                             no earlier input item declared"
+                            "`input[{i}]` is an output for call `{}`, which \
+                             no earlier input item declared",
+                            capped_echo(call_id)
+                        ),
+                        format!("input[{i}].call_id"),
+                    ));
+                }
+                if !seen_outputs.insert(call_id.to_string()) {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "duplicate output for `call_id` `{}` in `input`: \
+                             each call may be answered once",
+                            capped_echo(call_id)
                         ),
                         format!("input[{i}].call_id"),
                     ));
@@ -4289,5 +4446,206 @@ mod tests {
             let rendered = &canonical["messages"][0]["tool_calls"][0]["function"]["arguments"];
             assert!(rendered.is_string(), "{canonical}");
         }
+    }
+
+    #[test]
+    fn unknown_nested_reasoning_text_keys_are_loud() {
+        // Wave 77 batch B: unknown keys inside `reasoning`
+        // / `text` / `text.format` were silently dropped
+        // (and the format echoed whole, claiming a
+        // constraint nothing applied). Each is a loud
+        // error naming its param; `reasoning.context`, a
+        // real field this surface cannot honour, refuses
+        // by name instead of dropping.
+        for (body, param) in [
+            (
+                json!({"model": "m", "input": "hi",
+                       "reasoning": {"effort": "low", "bogus": 1}}),
+                "reasoning.bogus",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "reasoning": {"context": "all_turns"}}),
+                "reasoning.context",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"verbosity": "low", "bogus": 1}}),
+                "text.bogus",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "text",
+                                           "schema": {"type": "object"}}}}),
+                "text.format.schema",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "text", "strict": true}}}),
+                "text.format.strict",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "json_object",
+                                           "name": "out"}}}),
+                "text.format.name",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "json_schema",
+                                           "name": "out",
+                                           "schema": {"type": "object"},
+                                           "bogus": 1}}}),
+                "text.format.bogus",
+            ),
+        ] {
+            let err = reject(body);
+            assert_eq!(err.param.as_deref(), Some(param), "{}", err.message);
+        }
+        // The known shapes still translate, and the echo
+        // states only what was applied.
+        let (canonical, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "reasoning": {"effort": "low", "summary": "auto"},
+            "text": {"format": {"type": "json_schema", "name": "out",
+                                "schema": {"type": "object"},
+                                "strict": true, "description": "d"},
+                     "verbosity": "high"}
+        }));
+        assert_eq!(ctx.text["format"]["type"], "json_schema");
+        assert_eq!(canonical["response_format"]["json_schema"]["strict"], true);
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "text": {"format": {"type": "json_object"}}
+        }));
+        assert_eq!(ctx.text["format"], json!({"type": "json_object"}));
+    }
+
+    #[test]
+    fn zero_message_canonical_bodies_are_loud() {
+        // Wave 77 batch B: instructions-only, an
+        // encrypted-reasoning-only history, `input: ""`,
+        // and a role with no content all routed a
+        // canonical body with no user/assistant/tool
+        // message. Each is the loud 400 `input: []`
+        // already gave.
+        for body in [
+            json!({"model": "m", "instructions": "be terse"}),
+            json!({"model": "m", "instructions": "be terse", "input": ""}),
+            json!({"model": "m", "input": ""}),
+            json!({"model": "m", "input": [
+                {"type": "reasoning", "encrypted_content": "opaque",
+                 "summary": []}]}),
+            json!({"model": "m", "instructions": "be terse", "input": [
+                {"type": "reasoning", "encrypted_content": "opaque"}]}),
+            json!({"model": "m", "input": [{"role": "user"}]}),
+            json!({"model": "m", "input": [
+                {"type": "message", "role": "system", "content": "sys"}]}),
+        ] {
+            let err = reject(body.clone());
+            assert_eq!(
+                err.param.as_deref(),
+                Some("input"),
+                "{body}: {}",
+                err.message
+            );
+        }
+        // A real message beside the empty carriers still
+        // translates (the encrypted-only item drops whole,
+        // as before).
+        let (canonical, _) = translate(json!({
+            "model": "m", "instructions": "be terse",
+            "input": [
+                {"type": "reasoning", "encrypted_content": "opaque"},
+                {"role": "user", "content": "hi"}
+            ]
+        }));
+        assert_eq!(canonical["messages"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_and_wrong_typed_call_ids_are_loud() {
+        // Wave 77 batch B: a duplicate `call_id` in the
+        // history merged two calls under one id, and a
+        // wrong-typed `call_id` beside a valid `id`
+        // silently fell back to the id.
+        let err = reject(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "call_1",
+             "name": "f", "arguments": "{}"},
+            {"type": "function_call", "call_id": "call_1",
+             "name": "g", "arguments": "{}"},
+            {"role": "user", "content": "hi"}
+        ]}));
+        assert_eq!(
+            err.param.as_deref(),
+            Some("input[1].call_id"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("duplicate"), "{}", err.message);
+
+        let err = reject(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "call_1",
+             "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1",
+             "output": "one"},
+            {"type": "function_call_output", "call_id": "call_1",
+             "output": "two"},
+            {"role": "user", "content": "hi"}
+        ]}));
+        assert_eq!(
+            err.param.as_deref(),
+            Some("input[2].call_id"),
+            "{}",
+            err.message
+        );
+
+        for bad_call in [
+            json!({"type": "function_call", "call_id": 42, "id": "call_1",
+                   "name": "f", "arguments": "{}"}),
+            json!({"type": "custom_tool_call", "call_id": 42, "id": "call_1",
+                   "name": "f", "input": "x"}),
+            json!({"type": "function_call", "call_id": "", "id": "call_1",
+                   "name": "f", "arguments": "{}"}),
+        ] {
+            let err = reject(json!({"model": "m", "input": [
+                bad_call,
+                {"role": "user", "content": "hi"}
+            ]}));
+            assert_eq!(
+                err.param.as_deref(),
+                Some("input[0].call_id"),
+                "{}",
+                err.message
+            );
+        }
+        // The id-only spelling still works.
+        let (canonical, _) = translate(json!({"model": "m", "input": [
+            {"type": "function_call", "id": "call_1",
+             "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1",
+             "output": "ok"},
+            {"role": "user", "content": "hi"}
+        ]}));
+        assert_eq!(canonical["messages"][0]["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn unknown_field_echo_is_capped() {
+        // Wave 77 batch B: an unknown top-level field was
+        // echoed whole in both the message and the param.
+        let long_field = "f".repeat(500);
+        let mut body = json!({"model": "m", "input": "hi"});
+        body[&long_field] = json!(1);
+        let err = reject(body);
+        assert!(err.message.contains('…'), "{}", err.message);
+        assert!(
+            err.message.chars().count() < 300,
+            "bounded message: {} chars",
+            err.message.chars().count()
+        );
+        let param = err.param.expect("param names the field");
+        assert!(param.contains('…'), "{param}");
+        assert!(param.chars().count() <= 65, "bounded param: {param}");
     }
 }

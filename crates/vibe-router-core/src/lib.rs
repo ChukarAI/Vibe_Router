@@ -46,7 +46,7 @@ pub use combo::{
 pub use data_policy::{
     combo_data_policy, DataPolicy, DataPolicyExclusion, DataPolicyRequirement, Retention,
 };
-pub use error::{Fallback, Outcome, RouterError, RouterResult};
+pub use error::{capped_echo, Fallback, Outcome, RouterError, RouterResult};
 pub use format::{gemini_effective_url, validate_gemini_base_url, WireFormat};
 pub use identity::canonical_model_identity;
 pub use model::{
