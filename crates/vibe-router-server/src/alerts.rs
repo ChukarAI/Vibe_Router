@@ -60,6 +60,16 @@ const QUEUE_CAPACITY: usize = 64;
 /// real budget alerts. One ping per 5s is plenty to verify a
 /// receiver.
 const TEST_PING_MIN_INTERVAL: Duration = Duration::from_secs(5);
+/// Negative cooldown after a budget alert drops at enqueue
+/// (wave 56 audit): the day cooldown rolls back on a drop
+/// (wave 55 A1) so the event is not lost for the day, but
+/// without a floor every later budget check re-attempted the
+/// enqueue — one warn log and one `dropped_total` increment
+/// per request while the cause persisted. Sixty seconds
+/// bounds the retry/log/count rate; the day cooldown itself
+/// stays unconsumed, and a config change (the operator
+/// fixing the secret) clears the window at once.
+const DROP_NEGATIVE_COOLDOWN: Duration = Duration::from_secs(60);
 /// Total delivery attempts per event (1 initial + 3 retries).
 const MAX_ATTEMPTS: u32 = 4;
 /// Per-attempt wall-clock bound (connect + send + capped read).
@@ -147,6 +157,11 @@ pub struct AlertSink {
     /// once per UTC day (the 24h cooldown and the day reset
     /// coincide); entries from past days are pruned on insert.
     cooldowns: Mutex<HashMap<(String, String), Instant>>,
+    /// (event, scope) -> last enqueue drop, for the negative
+    /// cooldown (see `DROP_NEGATIVE_COOLDOWN`). Distinct from
+    /// the day cooldowns above: a drop never consumes the
+    /// day, it only paces the retry.
+    drop_cooldowns: Mutex<HashMap<(String, String), Instant>>,
     /// Last successfully queued `test.ping` (rate limit,
     /// see `TEST_PING_MIN_INTERVAL`). Recorded only on a
     /// successful queue, like the budget cooldowns.
@@ -168,6 +183,7 @@ impl AlertSink {
             receiver: Mutex::new(Some(receiver)),
             worker_started: Mutex::new(false),
             cooldowns: Mutex::new(HashMap::new()),
+            drop_cooldowns: Mutex::new(HashMap::new()),
             last_test_ping: Mutex::new(None),
             next_id: AtomicU64::new(1),
             queued_total: AtomicU64::new(0),
@@ -179,9 +195,25 @@ impl AlertSink {
     }
 
     /// Hot-reload: swap the config snapshot. Already-queued
-    /// jobs keep the snapshot they were emitted under.
+    /// jobs keep the snapshot they were emitted under. A
+    /// changed config clears the drop negative cooldowns:
+    /// the operator fixing the secret/target is exactly the
+    /// cause clearing, and the event should fire on the next
+    /// check, not up to a minute later. An unchanged reload
+    /// (same values re-applied) keeps the pacing.
     pub fn set_config(&self, config: AlertsConfig) {
+        let changed = {
+            let current = self.config.read();
+            current.webhook_url != config.webhook_url
+                || current.webhook_secret != config.webhook_secret
+                || current.allow_private_targets != config.allow_private_targets
+                || current.budget_threshold_pct != config.budget_threshold_pct
+                || current.budget_events != config.budget_events
+        };
         *self.config.write() = config;
+        if changed {
+            self.drop_cooldowns.lock().clear();
+        }
     }
 
     pub fn config_snapshot(&self) -> AlertsConfig {
@@ -246,8 +278,25 @@ impl AlertSink {
         }
     }
 
+    /// True (counted as suppressed) when this event dropped
+    /// at enqueue within the negative-cooldown window: the
+    /// check does not re-attempt, log, or count another drop.
+    fn drop_cooldown_active(&self, event: &str, scope: &str) -> bool {
+        let now = Instant::now();
+        let mut table = self.drop_cooldowns.lock();
+        table.retain(|_, at| now.duration_since(*at) < DROP_NEGATIVE_COOLDOWN);
+        if table.contains_key(&(event.to_string(), scope.to_string())) {
+            self.suppressed_total.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
     /// Reserve-then-enqueue for one budget event: the day
     /// cooldown is consumed only by an alert that queued.
+    /// A drop rolls the day reservation back and starts the
+    /// negative cooldown instead (recorded before the
+    /// rollback, so no instant has neither gate held).
     fn enqueue_budget_event(
         self: &Arc<Self>,
         event: &'static str,
@@ -256,11 +305,17 @@ impl AlertSink {
         data: Value,
         scope: &str,
     ) {
+        if self.drop_cooldown_active(event, scope) {
+            return;
+        }
         let Some(reserved_at) = self.cooldown_reserve(event, scope, Duration::from_secs(24 * 3600))
         else {
             return;
         };
         if self.enqueue(event, severity, message, data).is_none() {
+            self.drop_cooldowns
+                .lock()
+                .insert((event.to_string(), scope.to_string()), Instant::now());
             self.cooldown_rollback(event, scope, reserved_at);
         }
     }
@@ -344,7 +399,7 @@ impl AlertSink {
             if elapsed < TEST_PING_MIN_INTERVAL {
                 let remaining = TEST_PING_MIN_INTERVAL - elapsed;
                 return TestPingOutcome::RateLimited {
-                    retry_after_secs: remaining.as_secs().max(1),
+                    retry_after_secs: retry_after_secs(remaining),
                 };
             }
         }
@@ -502,7 +557,7 @@ impl AlertSink {
         };
         let client = match build_pinned_client(&parsed, job.allow_private).await {
             Ok(client) => client,
-            Err(reason) => return AttemptOutcome::Permanent(reason),
+            Err(outcome) => return outcome,
         };
         let timestamp = now_unix_secs();
         let mut request = client
@@ -558,6 +613,15 @@ fn classify_status(status: u16) -> AttemptOutcome {
     }
 }
 
+/// `Retry-After` seconds for a remaining rate-limit window:
+/// the ceiling, never the truncation (wave 56 audit — 4.9s
+/// remaining answered `4`, so a client honouring the header
+/// retried inside the window and was refused again), and
+/// never zero.
+fn retry_after_secs(remaining: Duration) -> u64 {
+    (remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)).max(1)
+}
+
 fn transport_reason(e: &reqwest::Error) -> &'static str {
     if e.is_timeout() {
         "attempt timed out"
@@ -582,21 +646,70 @@ fn retry_backoff(attempt: u32, event_id: &str) -> Duration {
     Duration::from_millis(base_ms + hash % 250)
 }
 
+/// Why resolving the webhook hostname produced no usable
+/// answers. Every variant is transient (wave 56 audit): a
+/// resolution timeout, a lookup failure (NXDOMAIN, SERVFAIL,
+/// a resolver hiccup), or an empty answer says nothing about
+/// the next attempt a second later, so the delivery retries
+/// instead of failing the alert permanently on first sight.
+/// What stays permanent is an answer that *did* arrive and
+/// is refused by policy (see `check_resolved_addrs`): a
+/// retry must never eventually succeed through a different
+/// answer to a name that resolves private/metadata.
+enum ResolutionFailure {
+    Timeout,
+    Lookup,
+    Empty,
+}
+
+impl ResolutionFailure {
+    fn outcome(self) -> AttemptOutcome {
+        let reason = match self {
+            ResolutionFailure::Timeout => "webhook host resolution timed out",
+            ResolutionFailure::Lookup => "webhook host could not be resolved",
+            ResolutionFailure::Empty => "webhook host resolved to no addresses",
+        };
+        AttemptOutcome::Retryable(reason.to_string())
+    }
+}
+
+/// Policy check over one resolution's answers: any
+/// always-blocked address, or (without `allow_private`) any
+/// non-public one, refuses the attempt permanently — the
+/// name answered, and the answer is the problem, not the
+/// moment.
+fn check_resolved_addrs(addrs: &[SocketAddr], allow_private: bool) -> Result<(), AttemptOutcome> {
+    for addr in addrs {
+        if alert_ip_always_blocked(addr.ip()) {
+            return Err(AttemptOutcome::Permanent(
+                "webhook host resolves to a link-local/metadata address".to_string(),
+            ));
+        }
+        // DNS answers, not literals: fake-IP placeholder
+        // ranges are exempt exactly as in the upstream guard
+        // (wave 55 audit A2); the always-blocked check above
+        // still refuses metadata/link-local answers.
+        if !allow_private && alert_ip_non_public_resolved(addr.ip()) {
+            return Err(AttemptOutcome::Permanent(
+                "webhook host resolves to a loopback/private address".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Build the per-attempt HTTP client: no redirects, no
 /// environment proxies, bounded timeouts, and — for hostname
 /// targets — DNS answers validated then pinned, so the
 /// checked address is the dialed address. Literal-IP targets
-/// need no pinning (the literal was validated). A hostname
-/// that resolves to any always-blocked address, or (without
-/// `allow_private`) any non-public address, is refused; an
-/// unresolvable hostname fails closed for this attempt
-/// (permanent: retrying a name that resolves private must
-/// not eventually succeed through a different answer —
-/// the next *event* re-resolves from scratch).
+/// need no pinning (the literal was validated). Errors carry
+/// their retry classification (see `ResolutionFailure` /
+/// `check_resolved_addrs`); a hostless URL and a client that
+/// cannot build are permanent misconfiguration.
 async fn build_pinned_client(
     url: &url::Url,
     allow_private: bool,
-) -> Result<reqwest::Client, String> {
+) -> Result<reqwest::Client, AttemptOutcome> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -611,34 +724,24 @@ async fn build_pinned_client(
                 tokio::net::lookup_host((host, port)),
             )
             .await
-            .map_err(|_| "webhook host resolution timed out".to_string())?
-            .map_err(|_| "webhook host could not be resolved".to_string())?
+            .map_err(|_| ResolutionFailure::Timeout.outcome())?
+            .map_err(|_| ResolutionFailure::Lookup.outcome())?
             .collect();
             if addrs.is_empty() {
-                return Err("webhook host resolved to no addresses".to_string());
+                return Err(ResolutionFailure::Empty.outcome());
             }
-            for addr in &addrs {
-                if alert_ip_always_blocked(addr.ip()) {
-                    return Err(
-                        "webhook host resolves to a link-local/metadata address".to_string()
-                    );
-                }
-                // DNS answers, not literals: fake-IP
-                // placeholder ranges are exempt exactly as
-                // in the upstream guard (wave 55 audit A2);
-                // the always-blocked check above still
-                // refuses metadata/link-local answers.
-                if !allow_private && alert_ip_non_public_resolved(addr.ip()) {
-                    return Err("webhook host resolves to a loopback/private address".to_string());
-                }
-            }
+            check_resolved_addrs(&addrs, allow_private)?;
             builder = builder.resolve_to_addrs(host, &addrs);
         }
-        None => return Err("webhook URL has no host".to_string()),
+        None => {
+            return Err(AttemptOutcome::Permanent(
+                "webhook URL has no host".to_string(),
+            ))
+        }
     }
-    builder
-        .build()
-        .map_err(|_| "webhook HTTP client could not be built".to_string())
+    builder.build().map_err(|_| {
+        AttemptOutcome::Permanent("webhook HTTP client could not be built".to_string())
+    })
 }
 
 /// Resolve `alerts.webhook_secret`: literal, `env:NAME`, or
@@ -787,6 +890,60 @@ mod tests {
             )
             .is_some());
         assert_eq!(sink.counters().suppressed_total, 1);
+    }
+
+    #[test]
+    fn dns_resolution_failures_retry_policy_answers_do_not() {
+        // Wave 56 audit: every build_pinned_client error was
+        // permanent, so a transient DNS timeout/NXDOMAIN
+        // killed the alert on the first attempt. Resolution
+        // failures retry; answers refused by policy (private
+        // or metadata, embedded forms included) stay
+        // permanent even when allow_private is set.
+        for failure in [
+            ResolutionFailure::Timeout,
+            ResolutionFailure::Lookup,
+            ResolutionFailure::Empty,
+        ] {
+            assert!(
+                matches!(failure.outcome(), AttemptOutcome::Retryable(_)),
+                "resolution failure must retry"
+            );
+        }
+        let addr = |s: &str| s.parse::<SocketAddr>().expect("socket addr");
+        for (addrs, allow_private) in [
+            (vec![addr("169.254.169.254:443")], true),
+            (vec![addr("[64:ff9b::a9fe:a9fe]:443")], true),
+            (vec![addr("[2002:a9fe:a9fe::1]:443")], true),
+            (vec![addr("127.0.0.1:443")], false),
+            (vec![addr("192.168.1.10:443")], false),
+            // One bad answer among good ones still refuses.
+            (vec![addr("8.8.8.8:443"), addr("10.0.0.1:443")], false),
+        ] {
+            assert!(
+                matches!(
+                    check_resolved_addrs(&addrs, allow_private),
+                    Err(AttemptOutcome::Permanent(_))
+                ),
+                "{addrs:?} allow_private={allow_private} must be permanent"
+            );
+        }
+        // Public answers pass; loopback passes only opted in;
+        // a fake-IP placeholder answer passes resolved.
+        assert!(check_resolved_addrs(&[addr("8.8.8.8:443")], false).is_ok());
+        assert!(check_resolved_addrs(&[addr("127.0.0.1:443")], true).is_ok());
+        assert!(check_resolved_addrs(&[addr("198.18.0.1:443")], false).is_ok());
+    }
+
+    #[test]
+    fn retry_after_is_the_ceiling_never_zero() {
+        // Wave 56 audit: truncation told a client to retry
+        // inside the window.
+        assert_eq!(retry_after_secs(Duration::from_millis(4_900)), 5);
+        assert_eq!(retry_after_secs(Duration::from_millis(4_100)), 5);
+        assert_eq!(retry_after_secs(Duration::from_secs(4)), 4);
+        assert_eq!(retry_after_secs(Duration::from_millis(100)), 1);
+        assert_eq!(retry_after_secs(Duration::ZERO), 1);
     }
 
     fn alerts_cfg(url: String) -> AlertsConfig {
@@ -971,6 +1128,35 @@ mod tests {
         // And once queued, the day cooldown holds as before.
         sink.check_budget(1_000_000, 1_000_000, 86_400);
         assert_eq!(sink.counters().queued_total, 1);
+    }
+
+    #[tokio::test]
+    async fn dropped_budget_alert_retries_are_negative_cooled_down() {
+        // Wave 56 audit: rolling the day cooldown back on a
+        // drop (wave 55 A1) made every later budget check
+        // re-attempt the enqueue — a warn log and a
+        // dropped_total increment per request while the cause
+        // (unresolvable secret) persisted. A short negative
+        // cooldown bounds that to one counted drop per
+        // window; dropped_total counts alerts, not attempts.
+        let mut cfg = alerts_cfg("https://hooks.example.com/x".to_string());
+        cfg.webhook_secret = Some("env:VIBE_ROUTER_TEST_UNSET_SECRET_56".to_string());
+        cfg.allow_private_targets = false;
+        let sink = AlertSink::new(cfg);
+        for _ in 0..100 {
+            sink.check_budget(1_000_000, 1_000_000, 86_400);
+        }
+        assert_eq!(sink.counters().dropped_total, 1);
+        assert_eq!(sink.counters().queued_total, 0);
+        // The day cooldown is still not consumed: fixing the
+        // secret (a config change) lets the event fire at
+        // once, inside the negative window.
+        let (url, receiver) = mock_receiver(200).await;
+        sink.set_config(alerts_cfg(url));
+        sink.check_budget(1_000_000, 1_000_000, 86_400);
+        assert_eq!(sink.counters().queued_total, 1);
+        let raw = receiver.await.expect("receiver task");
+        assert!(raw.contains("budget.exhausted"), "{raw}");
     }
 
     #[tokio::test]

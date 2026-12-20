@@ -2516,8 +2516,12 @@ pub fn alert_ip_always_blocked(ip: std::net::IpAddr) -> bool {
             v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
         }
         IpAddr::V6(v6) => {
-            // Unwrap IPv4-embedding forms first so a mapped
-            // metadata address cannot dress as IPv6.
+            // Unwrap IPv4-embedding forms first so an embedded
+            // metadata address cannot dress as IPv6 (wave 56
+            // audit: mapped/compatible were unwrapped, NAT64
+            // and 6to4 were not, so allow_private waived the
+            // only table that judged them). Mirrors the
+            // upstream guard's embedding table.
             if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
                 if v6.is_loopback() {
                     return false;
@@ -2525,6 +2529,45 @@ pub fn alert_ip_always_blocked(ip: std::net::IpAddr) -> bool {
                 return alert_ip_always_blocked(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    hi as u8,
+                    (lo >> 8) as u8,
+                    lo as u8,
+                ))
+            };
+            if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                // 64:ff9b::/96 NAT64 well-known: embedded
+                // IPv4 is the low 32 bits.
+                return alert_ip_always_blocked(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                // 64:ff9b:1::/48 local-use NAT64: a translation
+                // prefix for local networks whose embedded
+                // layout varies, so the prefix is refused
+                // outright, like the upstream guard.
+                return true;
+            }
+            if seg[0] == 0x2002 {
+                // 2002::/16 6to4: embedded IPv4 is segments
+                // 1..3.
+                return alert_ip_always_blocked(embedded(seg[1], seg[2]));
+            }
+            if seg[0] == 0x2001 && seg[1] == 0 {
+                // 2001::/32 Teredo: server IPv4 in segments
+                // 2..4, client IPv4 the bitwise NOT of the low
+                // 32 bits; either endpoint always-blocked
+                // refuses the tunnel.
+                let server = embedded(seg[2], seg[3]);
+                let client = IpAddr::V4(std::net::Ipv4Addr::new(
+                    !((seg[6] >> 8) as u8),
+                    !(seg[6] as u8),
+                    !((seg[7] >> 8) as u8),
+                    !(seg[7] as u8),
+                ));
+                return alert_ip_always_blocked(server) || alert_ip_always_blocked(client);
+            }
             v6.is_unspecified()
                 || v6.is_multicast()
                 || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
@@ -4512,6 +4555,18 @@ id = "gpt-plain:free"
             ),
             ("https://[fd00:ec2::254]/", true, false),
             ("https://[fe80::1]/hook", true, false),
+            // Wave 56 audit: IPv4-embedding forms dress the
+            // metadata address as IPv6; unwrapping must apply
+            // to the always-blocked table too, not only the
+            // non-public one allow_private waives.
+            ("https://[64:ff9b::a9fe:a9fe]/", true, false),
+            ("https://[64:ff9b::a9fe:a9fe]/", false, false),
+            ("https://[2002:a9fe:a9fe::1]/", true, false),
+            ("https://[2002:a9fe:a9fe::1]/", false, false),
+            ("https://[64:ff9b:1::a9fe:a9fe]/", true, false),
+            // Embeddings of a public address stay public.
+            ("https://[64:ff9b::808:808]/hook", false, true),
+            ("https://[2002:808:808::1]/hook", false, true),
             // Credentials, fragments, other schemes.
             ("https://user:pass@hooks.example.com/hook", false, false),
             ("https://hooks.example.com/hook#frag", false, false),
@@ -4584,6 +4639,33 @@ id = "gpt-plain:free"
                 "resolved {blocked} still blocked"
             );
         }
+        // Wave 56 audit: a DNS answer embedding the metadata
+        // address is always-blocked (the delivery check that
+        // allow_private cannot waive), in every embedding
+        // form the upstream guard unwraps.
+        for metadata in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "64:ff9b::a9fe:a9fe",   // NAT64 well-known
+            "64:ff9b:1::a9fe:a9fe", // NAT64 local-use
+            "2002:a9fe:a9fe::1",    // 6to4
+        ] {
+            assert!(
+                alert_ip_always_blocked(ip(metadata)),
+                "resolved {metadata} always blocked"
+            );
+            assert!(
+                alert_ip_non_public_resolved(ip(metadata)),
+                "resolved {metadata} non-public"
+            );
+        }
+        // Embeddings of public / loopback addresses are not
+        // always-blocked: loopback stays an allow_private
+        // decision, exactly like the literal.
+        assert!(!alert_ip_always_blocked(ip("64:ff9b::808:808")));
+        assert!(!alert_ip_always_blocked(ip("2002:808:808::1")));
+        assert!(!alert_ip_always_blocked(ip("64:ff9b::7f00:1")));
+        assert!(!alert_ip_always_blocked(ip("2002:7f00:1::1")));
         assert!(!alert_ip_non_public_resolved(ip("8.8.8.8")));
         // The literal URL table is unchanged: a placeholder
         // written in the URL still needs allow_private.

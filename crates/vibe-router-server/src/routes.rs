@@ -941,8 +941,8 @@ fn merge_guardrails_stats(
 /// carrier (transcriptions, translations, image edits): part name, filename, and content-type
 /// (re-emitted upstream), and the data of every part but the
 /// `model` field (its value scans once as the body's
-/// `model`, PII-only — wave 39 audit L5), the `file`
-/// audio bytes, and the edits `image`/`image[]`/`mask`
+/// `model`, PII-only — wave 39 audit L5), the audio
+/// operations' `file` bytes, and the edits `image`/`image[]`/`mask`
 /// image bytes (the edits `prompt` scans). A text part carrying a
 /// filename is still a text part, and non-UTF-8 data scans
 /// by ASCII projection (wave 34 audit M4). The injection
@@ -978,16 +978,25 @@ fn apply_side_guardrails(
                 if part.name == "model" && part.filename.is_none() {
                     seen_model = true;
                 }
-                // Only the first `file` part is audio bytes;
-                // ingress rejects duplicates outright (wave 37
-                // audit), and a duplicate reaching here scans
-                // like any other text part. Image-edit parts
+                // Only the first `file` part is audio bytes,
+                // and only on the audio operations: ingress
+                // rejects duplicates outright (wave 37 audit),
+                // and a duplicate reaching here scans like any
+                // other text part. On image edits a `file` part
+                // is undefined-but-forwarded, so it scans like
+                // any other text part (wave 56 audit — the
+                // exemption was operation-blind and let PII
+                // ride it unscanned). Image-edit parts
                 // (`image`, `image[]`, `mask`) are image bytes
                 // — every one of them, since edits legitimately
                 // carry several — while the edits `prompt` part
                 // is outbound text and scans like any other
                 // field (wave 55 batch B).
-                let is_file = part.name == "file" && !seen_file;
+                let is_file = matches!(
+                    operation,
+                    UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations
+                ) && part.name == "file"
+                    && !seen_file;
                 if part.name == "file" {
                     seen_file = true;
                 }
@@ -4852,6 +4861,34 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// Split a `Content-Disposition` value on `;` outside quoted
+/// strings (wave 56 audit): `filename="a;b.png"` is one
+/// parameter, not two. A backslash inside quotes escapes the
+/// next character, so `\"` does not end the value. An
+/// unterminated quote runs to the end of the header — the
+/// parameter then fails the caller's shape checks as before,
+/// never silently splits.
+fn split_disposition_segments(value: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if in_quotes && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            segments.push(&value[start..idx]);
+            start = idx + 1;
+        }
+    }
+    segments.push(&value[start..]);
+    segments
+}
+
 /// One part's headers: `Content-Disposition: form-data;
 /// name="…"; filename="…"` plus an optional `Content-Type`.
 /// Unknown headers are ignored; a missing disposition or name
@@ -4866,7 +4903,7 @@ fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPar
         };
         let value = value.trim();
         if field.trim().eq_ignore_ascii_case("content-disposition") {
-            let mut segments = value.split(';');
+            let mut segments = split_disposition_segments(value).into_iter();
             if !segments
                 .next()
                 .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("form-data"))
@@ -4910,6 +4947,42 @@ fn parse_multipart_part(header_text: &str, data: Vec<u8>) -> Result<MultipartPar
         content_type,
         data,
     })
+}
+
+#[cfg(test)]
+mod multipart_part_tests {
+    use super::parse_multipart_part;
+
+    #[test]
+    fn quoted_semicolon_in_filename_and_name_survives() {
+        // Wave 56 audit: the disposition split on every `;`,
+        // so a quoted `filename="a;b.png"` was mangled to
+        // `a` (and the tail read as a bogus parameter).
+        let part = parse_multipart_part(
+            "Content-Disposition: form-data; name=\"image\"; filename=\"a;b.png\"\r\n\
+             Content-Type: image/png",
+            b"PNG".to_vec(),
+        )
+        .expect("quoted-semicolon filename parses");
+        assert_eq!(part.name, "image");
+        assert_eq!(part.filename.as_deref(), Some("a;b.png"));
+        assert_eq!(part.content_type.as_deref(), Some("image/png"));
+        // Same for a quoted name, with parameters after it.
+        let part = parse_multipart_part(
+            "Content-Disposition: form-data; name=\"a;b\"; filename=\"c.png\"",
+            b"PNG".to_vec(),
+        )
+        .expect("quoted-semicolon name parses");
+        assert_eq!(part.name, "a;b");
+        assert_eq!(part.filename.as_deref(), Some("c.png"));
+        // An escaped quote inside the value does not end it.
+        let part = parse_multipart_part(
+            "Content-Disposition: form-data; name=\"image\"; filename=\"a\\\";b.png\"",
+            b"PNG".to_vec(),
+        )
+        .expect("escaped-quote filename parses");
+        assert_eq!(part.filename.as_deref(), Some("a\";b.png"));
+    }
 }
 
 // ------------------------------------------------- early commit (opt-in)

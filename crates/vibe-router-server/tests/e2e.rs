@@ -11791,6 +11791,26 @@ async fn guardrails_block_edits_prompt_but_not_image_bytes() {
     assert_eq!(resp.status(), 400, "edits prompt PII blocks");
     assert_eq!(resp.headers()["x-vibe-guardrails-action"], "block");
     assert_eq!(mock.request_count(), 0);
+    // Wave 56 audit: an undefined `file` part on edits is
+    // forwarded verbatim, so it is outbound text like any
+    // other part — the audio-bytes exemption belongs to
+    // transcriptions/translations only. PII in it blocks.
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "img/m"),
+        ("image", Some("a.png"), "PNG"),
+        ("prompt", None, "make it blue"),
+        ("file", Some("notes.txt"), "mail jane.doe@company.co.uk"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/images/edits"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "edits file-part PII blocks");
+    assert_eq!(resp.headers()["x-vibe-guardrails-action"], "block");
+    assert_eq!(mock.request_count(), 0, "no upstream contact");
     // The same string inside image bytes is not text: passes.
     let (content_type, body) = multipart_form(&[
         ("model", None, "img/m"),

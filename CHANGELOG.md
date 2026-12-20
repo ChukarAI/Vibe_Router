@@ -6,6 +6,32 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 56 audit fixes** (batch A). Guardrails: the
+  multipart `file` audio-bytes exemption is scoped to
+  transcriptions/translations, so an undefined `file` part
+  on image edits (forwarded verbatim) PII-scans like any
+  other part instead of riding unscanned. Alert webhooks:
+  the always-blocked address table unwraps NAT64
+  (`64:ff9b::/96`), local-use NAT64 (`64:ff9b:1::/48`,
+  refused outright), 6to4 (`2002::/16`), and Teredo
+  embeddings, so a metadata address dressed as IPv6 is
+  rejected even with `allow_private_targets`, as a literal
+  and as a DNS answer. A dropped budget alert now starts a
+  60s negative cooldown (distinct from the day cooldown,
+  which stays unconsumed; a config change clears it), so
+  `dropped_total` and the warn log count alerts, not
+  per-request attempts. Webhook delivery retries transient
+  DNS resolution failures (timeout, lookup failure, empty
+  answer) instead of failing permanently; private/metadata
+  answers stay permanent. Usage extraction: a stated token
+  field in a float/string/negative/boolean spelling is
+  unpriced on every operation, chat included, not only
+  rerank (provably-zero spellings stay zero). Multipart
+  `Content-Disposition` splitting is quote-aware, so
+  `filename="a;b.png"` survives intact. Test-ping
+  `Retry-After` is the ceiling of the remaining window,
+  never a truncation into it.
+
 - **Wave 55 numbers sync** (batch C). README/ARCHITECTURE
   numbers sync to wave 55; introduction brief/demo numbers
   updated to match. Numbers (wave 55, batches A–C): binary

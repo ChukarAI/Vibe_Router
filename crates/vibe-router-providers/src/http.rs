@@ -3089,7 +3089,8 @@ fn rerank_search_units_billed(body: &serde_json::Value) -> bool {
     }
 }
 
-/// Wave 55 audit R1: a stated rerank token field in a
+/// Wave 55 audit R1 (rerank), widened wave 56 to every
+/// operation: a stated token field in a
 /// spelling `as_u64` cannot read — float (`40.0`), string
 /// (`"40"`), negative, boolean — is a stated bill, not an
 /// absent one. Reading it as unstated priced the other side
@@ -3098,7 +3099,7 @@ fn rerank_search_units_billed(body: &serde_json::Value) -> bool {
 /// (`0.0`, `"0"`) is zero; anything else stated-but-
 /// unreadable makes the whole bill unpriced (`None`).
 /// Absent and `null` state nothing.
-fn rerank_token_field_unreadable(field: Option<&serde_json::Value>) -> bool {
+fn token_field_unreadable(field: Option<&serde_json::Value>) -> bool {
     match field {
         None | Some(serde_json::Value::Null) => false,
         Some(value) if value.as_u64().is_some() => false,
@@ -3108,13 +3109,13 @@ fn rerank_token_field_unreadable(field: Option<&serde_json::Value>) -> bool {
     }
 }
 
-/// Any stated-but-unreadable token field in a rerank
-/// top-level `usage` object (prompt/input, completion/
-/// output, total, and the cache spellings the extractor
-/// reads). The meta bill is checked in
-/// `extract_rerank_meta_usage`, where billed-vs-tokens
-/// precedence lives.
-fn rerank_usage_tokens_unreadable(usage: &serde_json::Value) -> bool {
+/// Any stated-but-unreadable token field in a top-level
+/// `usage` object (prompt/input, completion/output, total,
+/// and the cache spellings the extractor reads), for every
+/// operation (wave 56 audit). The rerank meta bill is
+/// checked in `extract_rerank_meta_usage`, where
+/// billed-vs-tokens precedence lives.
+fn usage_tokens_unreadable(usage: &serde_json::Value) -> bool {
     [
         "prompt_tokens",
         "input_tokens",
@@ -3126,13 +3127,13 @@ fn rerank_usage_tokens_unreadable(usage: &serde_json::Value) -> bool {
         "cache_write_tokens",
     ]
     .iter()
-    .any(|field| rerank_token_field_unreadable(usage.get(field)))
+    .any(|field| token_field_unreadable(usage.get(field)))
         || ["prompt_tokens_details", "input_tokens_details"]
             .iter()
             .any(|details| {
                 usage.get(details).is_some_and(|d| {
-                    rerank_token_field_unreadable(d.get("cached_tokens"))
-                        || rerank_token_field_unreadable(d.get("cache_write_tokens"))
+                    token_field_unreadable(d.get("cached_tokens"))
+                        || token_field_unreadable(d.get("cache_write_tokens"))
                 })
             })
 }
@@ -3141,8 +3142,8 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
     let meta = body.get("meta")?;
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     if let Some(units) = meta.get("billed_units") {
-        if rerank_token_field_unreadable(units.get("input_tokens"))
-            || rerank_token_field_unreadable(units.get("output_tokens"))
+        if token_field_unreadable(units.get("input_tokens"))
+            || token_field_unreadable(units.get("output_tokens"))
         {
             return None;
         }
@@ -3161,8 +3162,8 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
         return Some(Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0))));
     }
     let units = meta.get("tokens")?;
-    if rerank_token_field_unreadable(units.get("input_tokens"))
-        || rerank_token_field_unreadable(units.get("output_tokens"))
+    if token_field_unreadable(units.get("input_tokens"))
+        || token_field_unreadable(units.get("output_tokens"))
     {
         return None;
     }
@@ -3191,15 +3192,15 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
     if operation == UpstreamOperation::Rerank && rerank_search_units_billed(body) {
         return None;
     }
-    // Wave 55 audit R1: a stated-but-unreadable token field
-    // in the top-level `usage` (float/string spelling) is
-    // the same mixed bill — unpriced, never the readable
-    // side alone with the stated side zeroed.
-    if operation == UpstreamOperation::Rerank
-        && body
-            .get("usage")
-            .is_some_and(rerank_usage_tokens_unreadable)
-    {
+    // Wave 55 audit R1, widened wave 56: a stated-but-
+    // unreadable token field in the top-level `usage`
+    // (float/string/negative/boolean spelling) is the same
+    // mixed bill on every operation, chat included —
+    // unpriced, never the readable side alone with the
+    // stated side zeroed. Provably-zero spellings (`0.0`,
+    // `"0"`) and `null` are not unreadable (see
+    // `token_field_unreadable`).
+    if body.get("usage").is_some_and(usage_tokens_unreadable) {
         return None;
     }
     // Rerank upstreams in the Cohere shape state usage only
@@ -4106,6 +4107,82 @@ mod tests {
             Some((10, 0)),
             "chat does not derive"
         );
+    }
+
+    #[test]
+    fn unreadable_stated_usage_tokens_unpriced_for_every_operation() {
+        // Wave 56 audit: wave 55 fixed the stated-but-
+        // unreadable token spelling for rerank only; every
+        // other operation still read it through `as_u64` as
+        // unstated and priced the readable side with the
+        // stated side zeroed. The honesty rule is the
+        // extractor's, not rerank's: chat and every side
+        // operation alike.
+        let ops = [
+            UpstreamOperation::Chat,
+            UpstreamOperation::Embeddings,
+            UpstreamOperation::Moderations,
+            UpstreamOperation::AudioSpeech,
+            UpstreamOperation::AudioTranscriptions,
+            UpstreamOperation::AudioTranslations,
+            UpstreamOperation::ImagesGenerations,
+            UpstreamOperation::ImagesEdits,
+        ];
+        for spelled in [
+            serde_json::json!(40.0),
+            serde_json::json!(40.5),
+            serde_json::json!("40"),
+            serde_json::json!(-40),
+            serde_json::json!(true),
+        ] {
+            for usage in [
+                serde_json::json!({"prompt_tokens": spelled, "completion_tokens": 2}),
+                serde_json::json!({"input_tokens": 40, "output_tokens": spelled}),
+                serde_json::json!({"prompt_tokens": 40, "total_tokens": spelled}),
+                serde_json::json!({
+                    "prompt_tokens": 40, "completion_tokens": 2,
+                    "cache_read_input_tokens": spelled
+                }),
+                serde_json::json!({
+                    "prompt_tokens": 40, "completion_tokens": 2,
+                    "prompt_tokens_details": {"cached_tokens": spelled}
+                }),
+            ] {
+                for op in ops {
+                    assert!(
+                        extract_usage_for(op, &serde_json::json!({"usage": usage})).is_none(),
+                        "{op:?} spelling {spelled} unpriced: {usage}"
+                    );
+                }
+            }
+        }
+        // Provably-zero spellings are zero on every operation:
+        // the readable side still prices, the zero side is a
+        // stated zero, not an invented one.
+        for zero in [serde_json::json!(0.0), serde_json::json!("0")] {
+            for op in ops {
+                let body = serde_json::json!({"usage": {
+                    "prompt_tokens": zero, "completion_tokens": 2
+                }});
+                let usage = extract_usage_for(op, &body)
+                    .unwrap_or_else(|| panic!("{op:?} zero spelling prices"));
+                assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 2));
+            }
+        }
+        // Null states nothing, and a plain readable bill is
+        // untouched on chat and side operations alike.
+        for op in ops {
+            let body = serde_json::json!({"usage": {
+                "prompt_tokens": null, "completion_tokens": 2
+            }});
+            let usage = extract_usage_for(op, &body).unwrap();
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (0, 2));
+            let body = serde_json::json!({"usage": {
+                "prompt_tokens": 40, "completion_tokens": 2, "total_tokens": 42
+            }});
+            let usage = extract_usage_for(op, &body).unwrap();
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
+        }
     }
 
     #[test]
