@@ -1617,17 +1617,41 @@ impl Auth {
 /// bracketed loopback IPv6. Anything else — `0.0.0.0`, `::`, a LAN
 /// address, or a hostname that could resolve anywhere — counts as
 /// network-exposed for the auth-downgrade guard.
+///
+/// Mirrors the request-side `host_is_loopback` spellings
+/// (wave 63 audit): a trailing dot (`localhost.`,
+/// `127.0.0.1.`) and the IPv4-mapped IPv6 form
+/// (`::ffff:127.0.0.1`, bracketed or bare with the port
+/// appended) are loopback here too — missing them turned
+/// the DNS-rebinding host guard fully off on a
+/// loopback-only bind spelled either way.
 pub(crate) fn bind_is_loopback(bind_addr: &str) -> bool {
-    let host = bind_addr
-        .rsplit_once(':')
-        .map_or(bind_addr, |(h, _port)| h)
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+    let bind_addr = bind_addr.trim();
+    // Bracketed IPv6 keeps its brackets through the port
+    // split; anything else splits at the last colon, which
+    // also recovers a bare IPv6 host with the port appended
+    // (`::ffff:127.0.0.1:20128`).
+    let host = if let Some(rest) = bind_addr.strip_prefix('[') {
+        rest.split_once(']').map_or(rest, |(inside, _)| inside)
+    } else {
+        bind_addr.rsplit_once(':').map_or(bind_addr, |(h, _port)| h)
+    };
+    // A trailing dot is insignificant in DNS.
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback()
+                || v6
+                    .to_ipv4_mapped()
+                    .or_else(|| v6.to_ipv4())
+                    .is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {

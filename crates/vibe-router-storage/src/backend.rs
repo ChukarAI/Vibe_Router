@@ -53,10 +53,10 @@ pub trait StorageBackend: Send + Sync {
     /// answer now. The default delegates to
     /// [`Self::get_rates`], a small read every backend
     /// implements; the SQLite backend overrides it with a
-    /// writer-liveness check plus `SELECT 1` under a bounded
-    /// lock wait, so a long scan holding the connection
-    /// mutex makes readiness fail fast instead of queueing
-    /// behind it. Never a scan, never a write.
+    /// writer-liveness check plus `SELECT 1` under a
+    /// fail-fast lock attempt, so a long scan holding the
+    /// connection mutex makes readiness fail fast instead
+    /// of queueing behind it. Never a scan, never a write.
     async fn ping(&self) -> BackendResult<()> {
         self.get_rates().await.map(|_| ())
     }

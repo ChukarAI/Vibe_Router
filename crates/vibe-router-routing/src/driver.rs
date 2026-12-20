@@ -848,11 +848,18 @@ fn resolve_model_list<R: ModelRegistry>(
                 "`models[{rank}]` entry `{entry}` does not resolve: combo is empty"
             )));
         }
-        for cand in chain {
+        for mut cand in chain {
             if entry_rank.contains_key(&cand.model) {
                 continue;
             }
             entry_rank.insert(cand.model.clone(), rank);
+            // Global position in the concatenated chain
+            // (wave 63 audit): each entry resolves with its
+            // own per-entry indices (direct entries all at
+            // 0), and `fell_back_past` accounting compares
+            // candidate indices — colliding indices would
+            // undercount candidates passed over.
+            cand.index = candidates.len();
             candidates.push(cand);
         }
     }
@@ -2146,9 +2153,13 @@ where
         }
         // Side-endpoint capability gate (see `route_operation`):
         // keep only candidates whose declaration states the
-        // capability. Indices are restamped so `fell_back_past`
-        // counts eligible candidates passed over, not ineligible
-        // members that were never candidates for this surface.
+        // capability. Indices keep their original global
+        // positions (wave 63 audit): ineligible members are
+        // never recorded in `pre_skipped`, so they do not
+        // count toward `fell_back_past`, while candidates an
+        // earlier gate skipped ahead of the server still do.
+        // Restamping the eligible remainder to 0.. collided
+        // with those recorded indices and undercounted.
         if let Some(required) = operation.required_capability() {
             let (eligible, ineligible): (Vec<Candidate>, Vec<Candidate>) = candidates
                 .into_iter()
@@ -2166,9 +2177,6 @@ where
                         operation.name(),
                     ),
                 });
-            }
-            for (i, cand) in candidates.iter_mut().enumerate() {
-                cand.index = i;
             }
         }
         // Capability filter: a request that carries tools (or image

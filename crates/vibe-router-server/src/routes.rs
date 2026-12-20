@@ -8979,11 +8979,17 @@ async fn models_data(
         let keys = vibe_router_storage::price_keys_for(&info.owned_by, &info.id);
         let rate = keys.iter().find_map(|k| rates.get(k));
         if let Some(rate) = rate {
+            // Wave 63 audit: judge every side of the rate,
+            // like the budget/ceiling gates — a unit-only
+            // rate (per image/character/second) is not free,
+            // and the advertised prompt price is the
+            // effective input rate (cache sides included),
+            // the figure the price filters then judge.
             info.price_micros = Some(PriceMicros {
-                prompt: rate.prompt_micros,
+                prompt: rate.effective_input_micros(),
                 completion: rate.completion_micros,
             });
-            info.free = Some(rate.prompt_micros == 0 && rate.completion_micros == 0);
+            info.free = Some(!rate.is_nonzero());
         }
     }
 
@@ -9301,10 +9307,10 @@ fn readiness(draining: bool, storage_ok: bool) -> Result<(), NotReady> {
 }
 
 /// Bound on the readiness storage ping. The SQLite ping
-/// already bounds its lock wait at 500 ms; this caps any
-/// backend whose ping waits longer, so the probe answers
-/// inside ordinary orchestrator timeouts instead of
-/// hanging behind storage.
+/// fails fast when its connection mutex is held (wave 63
+/// audit); this caps any backend whose ping waits longer,
+/// so the probe answers inside ordinary orchestrator
+/// timeouts instead of hanging behind storage.
 const READINESS_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `GET /health/ready` (alias `/readyz`) — readiness:
@@ -14045,6 +14051,21 @@ mod host_guard_tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    /// Wave 63 audit: loopback binds spelled `localhost.`
+    /// or as IPv4-mapped IPv6 keep the rebinding guard —
+    /// before the fix `bind_is_loopback` missed both and an
+    /// evil Host was served on the open surface.
+    #[tokio::test]
+    async fn open_loopback_spellings_reject_rebound_host() {
+        for host in ["localhost.", "::ffff:127.0.0.1"] {
+            let state = state_with(host, Vec::new()).await;
+            let resp = get(state.clone(), "/api/status", Some("evil.example")).await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "bind {host}");
+            let resp = get(state, "/api/status", Some("localhost:20140")).await;
+            assert_eq!(resp.status(), StatusCode::OK, "bind {host} loopback Host");
+        }
+    }
+
     /// Dashboard assets revalidate instead of heuristically
     /// caching a stale dashboard against a newer binary.
     #[tokio::test]
@@ -14602,6 +14623,81 @@ mod health_probe_tests {
         assert!(
             dockerfile.contains("ca-certificates curl"),
             "curl must stay installed in the runtime image"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave63_models_rate_tests {
+    use super::*;
+
+    /// Wave 63 audit: the persisted-rate overlay judged
+    /// `free` and the advertised prompt price from the raw
+    /// token sides only. A unit-only rate (per-image) read
+    /// free and passed `?free=true`; a stated cache-creation
+    /// side above the prompt rate was hidden from the
+    /// advertised price the filters judge.
+    #[tokio::test]
+    async fn persisted_unit_and_cache_sides_advertise_honestly() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers.models]]\nid = \"n\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state
+            .backend
+            .set_rate(
+                "p/m",
+                vibe_router_storage::Rates {
+                    image_micros: Some(40_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .backend
+            .set_rate(
+                "p/n",
+                vibe_router_storage::Rates {
+                    prompt_micros: 1_000_000,
+                    completion_micros: 2_000_000,
+                    cache_creation_micros: Some(3_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let data = models_data(&state, &ModelFilters::default())
+            .await
+            .expect("listing builds");
+        let entry = |id: &str| {
+            data.iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("{id} listed in {data:?}"))
+                .clone()
+        };
+        assert_eq!(entry("p/m")["free"], false, "unit-only rate is not free");
+        assert_eq!(
+            entry("p/n")["price_micros"]["prompt"],
+            3_000_000,
+            "cache-creation side is the effective input price"
+        );
+        assert_eq!(entry("p/n")["price_micros"]["completion"], 2_000_000);
+        assert_eq!(entry("p/n")["free"], false);
+
+        let free_only = ModelFilters::parse(Some("free=true")).unwrap();
+        let data = models_data(&state, &free_only)
+            .await
+            .expect("listing builds");
+        assert!(
+            !data.iter().any(|m| m["id"] == "p/m"),
+            "unit-priced model excluded by free=true: {data:?}"
         );
     }
 }

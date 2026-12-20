@@ -7516,6 +7516,74 @@ async fn model_list_gates_apply_per_candidate() {
 }
 
 #[tokio::test]
+async fn wave63_model_list_budget_skipped_primary_counts_fell_back_past() {
+    // Wave 63 audit: direct entries each resolve at index 0;
+    // the concatenated chain must account globally or the
+    // budget-skipped paid primary vanishes from
+    // `fell_back_past` and the free fallback answer caches
+    // as the primary's.
+    let mut metadata = HashMap::new();
+    metadata.insert("paid/model-a".to_string(), (None, None, Some(false)));
+    metadata.insert("free/model-b".to_string(), (None, None, Some(true)));
+    let registry = Arc::new(MapRegistry::new(HashMap::new()).with_metadata(metadata));
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["model-a", "model-b"])));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        list_policy(),
+    )
+    .with_budget_gate(Arc::new(FixedBudget(true)));
+    let routed = r
+        .route(list_body(&["paid/model-a", "free/model-b"]))
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "free/model-b");
+    assert_eq!(routed.fell_back_past, 1, "budget-skipped primary counts");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn wave63_model_list_side_gate_preserves_pre_skipped_accounting() {
+    // Wave 63 audit, side-operation half: a candidate
+    // skipped by an earlier gate (provider preference here)
+    // stood ahead of the server, so it counts toward
+    // `fell_back_past` even though the side-endpoint
+    // capability gate then filters the chain. Restamping
+    // the eligible remainder to 0.. collided with the
+    // recorded pre-skip index and undercounted to 0.
+    use vibe_router_core::Capability;
+    let mut capabilities = HashMap::new();
+    capabilities.insert("paid/model-a".to_string(), vec![Capability::Embeddings]);
+    capabilities.insert("free/model-b".to_string(), vec![Capability::Embeddings]);
+    let registry = Arc::new(MapRegistry::new(HashMap::new()).with_capabilities(capabilities));
+    let upstream = Arc::new(ScriptedUpstream::new(ok_scripts(&["model-a", "model-b"])));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        list_policy(),
+    );
+    let mut body = list_body(&["paid/model-a", "free/model-b"]);
+    body["_vibe_provider_pref"] =
+        serde_json::Value::String(pref_marker(serde_json::json!({"only": ["free"]})));
+    body["input"] = serde_json::json!("hi");
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, UpstreamOperation::Embeddings, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.candidate.model, "free/model-b");
+    assert_eq!(
+        routed.fell_back_past, 1,
+        "preference-skipped primary counts past the side gate"
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn model_list_order_beats_sort_latency_and_affinity_across_entries() {
     // provider.sort: price must not pull a cheaper later
     // entry ahead of the client's primary; it still sorts

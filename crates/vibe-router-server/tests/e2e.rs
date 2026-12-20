@@ -250,7 +250,10 @@ async fn models_advertise_intelligence_fields_known_and_null_e2e() {
     assert_eq!(good["rpm_used"], 0);
 
     let bad = model_entry(&v, "bad/m");
-    assert_eq!(bad["price_micros"]["prompt"], 300);
+    // Wave 63 audit: advertised prompt is the effective
+    // input rate — unstated cache creation prices at
+    // ceil(1.25x prompt), so 300 advertises as 375.
+    assert_eq!(bad["price_micros"]["prompt"], 375);
     assert_eq!(bad["free"], false, "non-zero persisted rate means paid");
 
     let combo = model_entry(&v, "resilient");

@@ -785,6 +785,39 @@ mod tests {
     }
 
     #[test]
+    fn bind_loopback_mirrors_host_spellings() {
+        // Wave 63 audit: the bind side missed spellings the
+        // request side already treats as loopback, turning
+        // the DNS-rebinding host guard fully off on a
+        // loopback-only bind.
+        for good in [
+            "localhost:20128",
+            "localhost.:20128",
+            "LOCALHOST.:20128",
+            "app.localhost:20128",
+            "127.0.0.1:20128",
+            "127.0.0.1.:20128",
+            "::1:20128",
+            "[::1]:20128",
+            "::ffff:127.0.0.1:20128",
+            "[::ffff:127.0.0.1]:20128",
+        ] {
+            assert!(bind_is_loopback(good), "{good} is loopback");
+        }
+        for bad in [
+            "0.0.0.0:20128",
+            "[::]:20128",
+            "192.168.1.10:20128",
+            "::ffff:192.168.1.1:20128",
+            "[::ffff:192.168.1.1]:20128",
+            "localhost.evil.example:20128",
+            "evil.example:20128",
+        ] {
+            assert!(!bind_is_loopback(bad), "{bad} is not loopback");
+        }
+    }
+
+    #[test]
     fn ssrf_blocked_ranges_table() {
         // Second-pass audit: ranges beyond loopback/private/link-local
         // that must never be runtime-authored upstream targets, and

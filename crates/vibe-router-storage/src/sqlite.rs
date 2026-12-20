@@ -3024,22 +3024,21 @@ impl ProviderStore for SqliteStore {
 impl StorageBackend for SqliteStore {
     /// Readiness ping: the writer must be alive (a dead
     /// writer means accepted usage rows may not commit) and
-    /// the connection must answer `SELECT 1` within a
-    /// bounded lock wait. `try_lock_for`, not `lock`: a
-    /// dashboard scan holding the connection mutex must make
-    /// the probe fail fast (storage not answering cheaply
-    /// right now) rather than queue the probe behind the
-    /// scan and stall the orchestrator's health check.
+    /// the connection must answer `SELECT 1` without
+    /// waiting for its mutex. `try_lock`, never a timed
+    /// wait (wave 63 audit): this runs on a tokio worker
+    /// behind the unauthenticated `/health/ready`, so
+    /// blocking on the lock — even bounded — is a
+    /// worker-exhaustion lever a handler timeout cannot
+    /// undo. A dashboard scan holding the connection mutex
+    /// makes the probe fail fast (storage not answering
+    /// cheaply right now) rather than queue behind it.
     async fn ping(&self) -> BackendResult<()> {
         self.check_writer_alive()?;
         let conn = self
             .conn
-            .try_lock_for(Duration::from_millis(500))
-            .ok_or_else(|| {
-                BackendError::Unavailable(
-                    "storage connection busy beyond the readiness ping bound".into(),
-                )
-            })?;
+            .try_lock()
+            .ok_or_else(|| BackendError::Unavailable("storage connection busy".into()))?;
         conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
             .map_err(|e| BackendError::Query(e.to_string()))?;
         Ok(())
@@ -5095,6 +5094,43 @@ mod tests {
         store.ping().await.expect("live store pings");
         store.ping().await.expect("ping is repeatable");
         assert_eq!(store.totals().unwrap().requests, 0, "ping wrote nothing");
+    }
+
+    /// Wave 63 audit: the readiness ping must fail fast
+    /// when the connection mutex is held, never block a
+    /// tokio worker waiting for it — `/health/ready` is
+    /// unauthenticated, so a bounded wait there is a
+    /// worker-exhaustion lever.
+    // Multi-thread: on a current-thread runtime the
+    // pre-fix blocking wait would stall the timeout timer
+    // itself and hide the block.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ping_fails_fast_while_connection_lock_held() {
+        let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
+        // Hold the connection mutex on a side thread (never
+        // across an await in this task) until released.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let ping_store = store.clone();
+        let ping = tokio::spawn(async move { ping_store.ping().await });
+        let verdict = tokio::time::timeout(Duration::from_millis(100), ping).await;
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let verdict = verdict
+            .expect("ping answers promptly while the lock is held")
+            .expect("ping task completes");
+        assert!(
+            verdict.is_err(),
+            "busy connection is not ready: {verdict:?}"
+        );
+        store.ping().await.expect("ping recovers once released");
     }
 
     #[tokio::test]
