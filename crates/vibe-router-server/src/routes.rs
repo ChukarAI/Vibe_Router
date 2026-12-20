@@ -628,7 +628,18 @@ fn retry_ordinal(headers: &axum::http::HeaderMap) -> Option<usize> {
 }
 
 /// Cache key for one request, or `None` when this request must
-/// not touch the cache. Combo resolutions key on the ordered
+/// not touch the cache. Caller partition (wave 57 batch C,
+/// `[cache] partition_by_client_key`, opt-in default off):
+/// while on, the key carries the presenting client key's
+/// affinity salt (truncated hash of the key material; the raw
+/// key never travels), so each caller gets its own entries on
+/// every caching surface (chat JSON, chat stream, Anthropic,
+/// Responses — the four call sites of this helper; side
+/// endpoints do not cache). While off, `caller` is `None` and
+/// the key is byte-identical to the shared cache. Open mode
+/// has no salt and stays shared even while on. The
+/// self-asserted `x-vibe-role` is not a partition axis (any
+/// caller can claim any role). Combo resolutions key on the ordered
 /// member list (the serving member is part of the answer's
 /// identity; a reorder — auto-combo regeneration does this
 /// without a purge — must miss, not replay the old first
@@ -644,7 +655,13 @@ fn request_cache_key(
     effective_model: &str,
     requested_model: &str,
     body: &Value,
+    identity: &InferenceIdentity,
 ) -> Option<String> {
+    let caller = if state.cache_partition_by_client_key() {
+        identity.affinity_salt.as_ref()
+    } else {
+        None
+    };
     match state.registry.combo(effective_model) {
         Some(combo) => {
             if combo_latency_ordering && !matches!(effective_model, "auto/cheap" | "auto/tiered") {
@@ -655,6 +672,7 @@ fn request_cache_key(
                     requested_model,
                     body,
                     &combo.models,
+                    caller,
                 ))
             }
         }
@@ -662,6 +680,7 @@ fn request_cache_key(
             effective_model,
             requested_model,
             body,
+            caller,
         )),
     }
 }
@@ -2038,6 +2057,7 @@ pub async fn chat_completions(
             &effective_model,
             &requested_model,
             &body,
+            &auth.0,
         )
     } else {
         None
@@ -2051,6 +2071,7 @@ pub async fn chat_completions(
                 &effective_model,
                 &requested_model,
                 &body,
+                &auth.0,
             )
         } else {
             None
@@ -2833,6 +2854,7 @@ pub async fn anthropic_messages(
             &effective_model,
             &requested_model,
             &routed_body,
+            &auth.0,
         )
     } else {
         None
@@ -3608,6 +3630,7 @@ pub async fn responses(
             &effective_model,
             &requested_model,
             &routed_body,
+            &auth.0,
         )
     } else {
         None

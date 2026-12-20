@@ -12,7 +12,10 @@
 //!
 //! Semantics worth knowing: combo answers key on the ordered
 //! member list (a reorder misses; latency-ordered combos skip
-//! the cache in the server), streams cache only with a real
+//! the cache in the server), an opt-in caller partition
+//! (`cache.partition_by_client_key`, default off) keys entries
+//! per presenting client key so one caller's answer never
+//! replays to another, streams cache only with a real
 //! terminal marker (`[DONE]` / finish_reason — content-then-EOF
 //! may be truncated), and weak 200s (empty/error-finished
 //! choices) are refused. Known residuals, accepted: the
@@ -112,12 +115,34 @@ fn hash_canonical(hasher: &mut Sha256, value: &serde_json::Value) {
 /// directly (identical body) would be served the alias's name
 /// verbatim. Entries still share across surfaces when both the
 /// effective model and the echo agree.
+///
+/// `caller` is the opt-in caller partition
+/// (`cache.partition_by_client_key`, wave 57 batch C): `None`
+/// (the default, partition off, and open mode) hashes exactly
+/// as before this parameter existed, byte-identical, so the
+/// shared cache is unchanged. `Some(salt)` domain-prefixes
+/// `caller:<salt hex>` into the hash, so each presenting
+/// client key gets its own entries and one caller's answer
+/// never replays to another. The salt is the truncated hash
+/// of the presented key material ([`affinity_client_salt`]);
+/// the raw key never enters the hash or any stored state.
+/// Key material is an interim identity, not a named client:
+/// rotating a key cold-starts that caller's cache (the new
+/// material is a new partition; the old entries expire
+/// unused), duplicate configured keys share one partition
+/// (same material), and a key-list reorder keeps partitions
+/// (material, not slot). When named clients land, the
+/// partition migrates to the client name and rotation stops
+/// cold-starting. The self-asserted `x-vibe-role` header is
+/// deliberately NOT a partition axis: any caller can claim
+/// any role, so it separates nothing.
 pub fn compute_request_cache_key(
     model_id: &str,
     echo_model: &str,
     body: &serde_json::Value,
+    caller: Option<&[u8; 16]>,
 ) -> String {
-    compute_request_cache_key_inner(model_id, echo_model, body, None)
+    compute_request_cache_key_inner(model_id, echo_model, body, None, caller)
 }
 
 /// Cache key for a combo resolution: additionally hashes the
@@ -136,8 +161,9 @@ pub fn compute_combo_request_cache_key(
     echo_model: &str,
     body: &serde_json::Value,
     ordered_members: &[String],
+    caller: Option<&[u8; 16]>,
 ) -> String {
-    compute_request_cache_key_inner(model_id, echo_model, body, Some(ordered_members))
+    compute_request_cache_key_inner(model_id, echo_model, body, Some(ordered_members), caller)
 }
 
 fn compute_request_cache_key_inner(
@@ -145,6 +171,7 @@ fn compute_request_cache_key_inner(
     echo_model: &str,
     body: &serde_json::Value,
     ordered_members: Option<&[String]>,
+    caller: Option<&[u8; 16]>,
 ) -> String {
     let mut hasher = Sha256::new();
     // JSON-quoted so a `|` inside either name cannot shift the
@@ -161,6 +188,22 @@ fn compute_request_cache_key_inner(
             .as_bytes(),
     );
     hasher.update(b"|");
+    if let Some(salt) = caller {
+        // Caller partition (see `compute_request_cache_key`):
+        // domain-prefixed salt hex. `None` writes nothing, so
+        // the unpartitioned key is byte-identical to the
+        // pre-partition hash; a partitioned key can never
+        // collide with a shared or combo key (`caller:` vs
+        // `{` / `combo:` after the echo boundary).
+        hasher.update(b"caller:");
+        for byte in salt {
+            use std::fmt::Write;
+            let mut hex = String::with_capacity(2);
+            let _ = write!(hex, "{byte:02x}");
+            hasher.update(hex.as_bytes());
+        }
+        hasher.update(b"|");
+    }
     if let Some(members) = ordered_members {
         // Ordered member fingerprint (see
         // `compute_combo_request_cache_key`); JSON-quoted so
@@ -1288,11 +1331,11 @@ mod tests {
                 "temperature": temperature
             })
         };
-        let k1 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.7));
-        let k2 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.7));
-        let k3 = compute_request_cache_key("gpt-4", "gpt-4", &body("world", 0.7));
-        let k4 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.0));
-        let k5 = compute_request_cache_key("gpt-3.5", "gpt-3.5", &body("hello", 0.7));
+        let k1 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.7), None);
+        let k2 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.7), None);
+        let k3 = compute_request_cache_key("gpt-4", "gpt-4", &body("world", 0.7), None);
+        let k4 = compute_request_cache_key("gpt-4", "gpt-4", &body("hello", 0.0), None);
+        let k5 = compute_request_cache_key("gpt-3.5", "gpt-3.5", &body("hello", 0.7), None);
 
         assert_eq!(k1, k2, "identical inputs produce identical hash");
         assert_ne!(k1, k3, "different messages produce different hash");
@@ -1313,10 +1356,12 @@ mod tests {
             }
             b
         };
-        let k_plain = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, None));
-        let k_tools1 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, Some(tools1)));
-        let k_tools2 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, Some(tools2)));
-        let k_top_p2 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.95, None));
+        let k_plain = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, None), None);
+        let k_tools1 =
+            compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, Some(tools1)), None);
+        let k_tools2 =
+            compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.9, Some(tools2)), None);
+        let k_top_p2 = compute_request_cache_key("gpt-4o", "gpt-4o", &body(0.95, None), None);
 
         assert_ne!(
             k_plain, k_tools1,
@@ -1336,26 +1381,101 @@ mod tests {
         let body = serde_json::json!({"messages": [{"role": "user", "content": "hi"}]});
         let ab = vec!["a/m".to_string(), "b/m".to_string()];
         let ba = vec!["b/m".to_string(), "a/m".to_string()];
-        let k_ab = compute_combo_request_cache_key("combo", "combo", &body, &ab);
+        let k_ab = compute_combo_request_cache_key("combo", "combo", &body, &ab, None);
         assert_eq!(
             k_ab,
-            compute_combo_request_cache_key("combo", "combo", &body, &ab.clone())
+            compute_combo_request_cache_key("combo", "combo", &body, &ab.clone(), None)
         );
         assert_ne!(
             k_ab,
-            compute_combo_request_cache_key("combo", "combo", &body, &ba),
+            compute_combo_request_cache_key("combo", "combo", &body, &ba, None),
             "member reorder must miss, not replay the old first member"
         );
         assert_ne!(
             k_ab,
-            compute_request_cache_key("combo", "combo", &body),
+            compute_request_cache_key("combo", "combo", &body, None),
             "combo and non-combo keys must not collide"
         );
         // Membership change (not just order) also rekeys.
         let abc = vec!["a/m".to_string(), "b/m".to_string(), "c/m".to_string()];
         assert_ne!(
             k_ab,
-            compute_combo_request_cache_key("combo", "combo", &body, &abc)
+            compute_combo_request_cache_key("combo", "combo", &body, &abc, None)
+        );
+    }
+
+    #[test]
+    fn caller_partition_keys_per_client_key() {
+        // Wave 57 batch C: opt-in caller partition. `None`
+        // (partition off / open mode) is byte-identical to the
+        // pre-partition key — pinned to the exact hash the old
+        // three-argument function produced for this body, so
+        // enabling the parameter cannot silently rekey the
+        // shared cache.
+        let body = serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 64
+        });
+        let shared = compute_request_cache_key("good/m", "good/m", &body, None);
+        assert_eq!(
+            shared, "7d010accd7c92ecb855041a2e9775d8ffaeaba9d0ed7efe605c484ea65d3c692",
+            "None caller must hash byte-identically to before the partition existed"
+        );
+        // Same key material, same partition; different
+        // material, different partition; neither equals the
+        // shared key, so other-partition entries miss and
+        // toggling needs no purge for correctness (toggling
+        // back to `None` recomputes the shared key above, so
+        // a still-live shared entry would hit again — the
+        // server's reload purge is what starts a toggle cold,
+        // not the key space).
+        let alice = affinity_client_salt("sk-alice");
+        let bob = affinity_client_salt("sk-bob");
+        let k_alice = compute_request_cache_key("good/m", "good/m", &body, Some(&alice));
+        assert_eq!(
+            k_alice,
+            compute_request_cache_key("good/m", "good/m", &body, Some(&alice)),
+            "same key material keeps its partition (reorder/duplicate keys share)"
+        );
+        assert_ne!(
+            k_alice,
+            compute_request_cache_key("good/m", "good/m", &body, Some(&bob)),
+            "different client keys must not share an entry"
+        );
+        assert_ne!(k_alice, shared, "partitioned never equals shared");
+        // Rotation is a new partition: the rotated key
+        // cold-starts (interim key-material identity).
+        let rotated = affinity_client_salt("sk-alice-rotated");
+        assert_ne!(
+            k_alice,
+            compute_request_cache_key("good/m", "good/m", &body, Some(&rotated)),
+            "a rotated key cold-starts its caller's cache"
+        );
+        // Combo keys partition the same way, and a partitioned
+        // combo key collides with neither the shared combo key
+        // nor a partitioned plain key.
+        let members = vec!["a/m".to_string(), "b/m".to_string()];
+        let combo_alice =
+            compute_combo_request_cache_key("combo", "combo", &body, &members, Some(&alice));
+        assert_eq!(
+            combo_alice,
+            compute_combo_request_cache_key("combo", "combo", &body, &members, Some(&alice))
+        );
+        assert_ne!(
+            combo_alice,
+            compute_combo_request_cache_key("combo", "combo", &body, &members, Some(&bob)),
+            "combo entries partition per caller too"
+        );
+        assert_ne!(
+            combo_alice,
+            compute_combo_request_cache_key("combo", "combo", &body, &members, None),
+            "partitioned combo never equals shared combo"
+        );
+        assert_ne!(
+            combo_alice,
+            compute_request_cache_key("combo", "combo", &body, Some(&alice)),
+            "partitioned combo and plain keys must not collide"
         );
     }
 
@@ -1460,10 +1580,13 @@ mod tests {
             "messages": [{"role":"user","content":"hi"}],
             "max_tokens": 5
         });
-        let k_base = compute_request_cache_key("m", "m", &base);
+        let k_base = compute_request_cache_key("m", "m", &base, None);
 
         // Identical body -> identical key.
-        assert_eq!(k_base, compute_request_cache_key("m", "m", &base.clone()));
+        assert_eq!(
+            k_base,
+            compute_request_cache_key("m", "m", &base.clone(), None)
+        );
 
         // Each response-shaping field changes the key.
         let variants = [
@@ -1478,7 +1601,7 @@ mod tests {
         for v in variants {
             assert_ne!(
                 k_base,
-                compute_request_cache_key("m", "m", &v),
+                compute_request_cache_key("m", "m", &v, None),
                 "field must affect key: {v}"
             );
         }
@@ -1487,8 +1610,8 @@ mod tests {
         let a = serde_json::json!({"messages":[{"role":"user","content":"hi"}],"temperature":0.2,"top_p":0.9});
         let b = serde_json::json!({"top_p":0.9,"temperature":0.2,"messages":[{"content":"hi","role":"user"}]});
         assert_eq!(
-            compute_request_cache_key("m", "m", &a),
-            compute_request_cache_key("m", "m", &b)
+            compute_request_cache_key("m", "m", &a, None),
+            compute_request_cache_key("m", "m", &b, None)
         );
     }
 
@@ -1502,23 +1625,23 @@ mod tests {
         let low = serde_json::json!({"messages": msgs, "reasoning_effort": "low"});
         let high = serde_json::json!({"messages": msgs, "reasoning_effort": "high"});
         assert_ne!(
-            compute_request_cache_key("m", "m", &low),
-            compute_request_cache_key("m", "m", &high),
+            compute_request_cache_key("m", "m", &low, None),
+            compute_request_cache_key("m", "m", &high, None),
             "reasoning_effort must affect the cache key"
         );
         let plain = serde_json::json!({"messages": msgs});
         let with_logprobs =
             serde_json::json!({"messages": msgs, "logprobs": true, "top_logprobs": 3});
         assert_ne!(
-            compute_request_cache_key("m", "m", &plain),
-            compute_request_cache_key("m", "m", &with_logprobs),
+            compute_request_cache_key("m", "m", &plain, None),
+            compute_request_cache_key("m", "m", &with_logprobs, None),
             "logprobs must affect the cache key"
         );
         let serial = serde_json::json!({"messages": msgs, "parallel_tool_calls": true});
         let parallel = serde_json::json!({"messages": msgs, "parallel_tool_calls": false});
         assert_ne!(
-            compute_request_cache_key("m", "m", &serial),
-            compute_request_cache_key("m", "m", &parallel),
+            compute_request_cache_key("m", "m", &serial, None),
+            compute_request_cache_key("m", "m", &parallel, None),
             "parallel_tool_calls must affect the cache key"
         );
     }
@@ -1600,11 +1723,13 @@ mod tests {
             "m1",
             "m1",
             &serde_json::json!({"messages": [{"role":"user","content":"A"}]}),
+            None,
         );
         let k2 = compute_request_cache_key(
             "m1",
             "m1",
             &serde_json::json!({"messages": [{"role":"user","content":"B"}]}),
+            None,
         );
 
         cache.put(k1.clone(), test_body("answer A"), None);
@@ -1744,7 +1869,7 @@ mod tests {
             "model": "m",
             "messages": [{"role": "user", "content": "hi"}]
         });
-        let k_base = compute_request_cache_key("m", "m", &base);
+        let k_base = compute_request_cache_key("m", "m", &base, None);
         let shaping_variants = [
             serde_json::json!({"modalities": ["text", "audio"]}),
             serde_json::json!({"audio": {"voice": "alloy", "format": "mp3"}}),
@@ -1769,7 +1894,7 @@ mod tests {
             }
             assert_ne!(
                 k_base,
-                compute_request_cache_key("m", "m", &variant),
+                compute_request_cache_key("m", "m", &variant, None),
                 "field must affect key: {extra}"
             );
         }
@@ -1780,8 +1905,8 @@ mod tests {
         let mut with_usage = base.clone();
         with_usage["stream_options"] = serde_json::json!({"include_usage": true});
         assert_ne!(
-            compute_request_cache_key("m", "m", &no_usage),
-            compute_request_cache_key("m", "m", &with_usage)
+            compute_request_cache_key("m", "m", &no_usage, None),
+            compute_request_cache_key("m", "m", &with_usage, None)
         );
 
         // Cosmetic / identity-only fields do not shape the answer:
@@ -1803,7 +1928,7 @@ mod tests {
             }
             assert_eq!(
                 k_base,
-                compute_request_cache_key("m", "m", &variant),
+                compute_request_cache_key("m", "m", &variant, None),
                 "cosmetic field must not affect key: {extra}"
             );
         }
@@ -1815,21 +1940,21 @@ mod tests {
         let absent = serde_json::json!({"messages": msgs});
         let null_temp = serde_json::json!({"messages": msgs, "temperature": null});
         assert_ne!(
-            compute_request_cache_key("m", "m", &absent),
-            compute_request_cache_key("m", "m", &null_temp),
+            compute_request_cache_key("m", "m", &absent, None),
+            compute_request_cache_key("m", "m", &null_temp, None),
             "absent field and explicit null must not collide"
         );
         let low = serde_json::json!({"messages": msgs, "verbosity": "low"});
         let high = serde_json::json!({"messages": msgs, "verbosity": "high"});
         assert_ne!(
-            compute_request_cache_key("m", "m", &low),
-            compute_request_cache_key("m", "m", &high),
+            compute_request_cache_key("m", "m", &low, None),
+            compute_request_cache_key("m", "m", &high, None),
             "verbosity must affect the cache key"
         );
         let reasoning = serde_json::json!({"messages": msgs, "reasoning": {"effort": "high"}});
         assert_ne!(
-            compute_request_cache_key("m", "m", &absent),
-            compute_request_cache_key("m", "m", &reasoning),
+            compute_request_cache_key("m", "m", &absent, None),
+            compute_request_cache_key("m", "m", &reasoning, None),
             "reasoning object must affect the cache key"
         );
     }
@@ -1847,8 +1972,8 @@ mod tests {
             "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 100
         });
-        let anthropic_key = compute_request_cache_key("prov/m", "claude-x", &body);
-        let openai_key = compute_request_cache_key("prov/m", "prov/m", &body);
+        let anthropic_key = compute_request_cache_key("prov/m", "claude-x", &body, None);
+        let openai_key = compute_request_cache_key("prov/m", "prov/m", &body, None);
         assert_ne!(
             anthropic_key, openai_key,
             "entries echoing different model names must not share a key"
@@ -1858,7 +1983,7 @@ mod tests {
         // name during translation, so sharing is sound there).
         assert_eq!(
             anthropic_key,
-            compute_request_cache_key("prov/m", "claude-x", &body)
+            compute_request_cache_key("prov/m", "claude-x", &body, None)
         );
     }
 
@@ -1928,8 +2053,8 @@ mod tests {
             })
         };
         assert_ne!(
-            compute_request_cache_key("m", "m", &body(0.70001)),
-            compute_request_cache_key("m", "m", &body(0.70004)),
+            compute_request_cache_key("m", "m", &body(0.70001), None),
+            compute_request_cache_key("m", "m", &body(0.70004), None),
             "distinct temperatures must not share a key"
         );
     }
@@ -2332,14 +2457,14 @@ mod tests {
         let mut constrained = base.clone();
         constrained["_vibe_data_policy"] = serde_json::json!("no-train;retention<=zero");
         assert_ne!(
-            compute_request_cache_key("m", "m", &base),
-            compute_request_cache_key("m", "m", &constrained)
+            compute_request_cache_key("m", "m", &base, None),
+            compute_request_cache_key("m", "m", &constrained, None)
         );
         let mut other = base.clone();
         other["_vibe_data_policy"] = serde_json::json!("no-train");
         assert_ne!(
-            compute_request_cache_key("m", "m", &constrained),
-            compute_request_cache_key("m", "m", &other)
+            compute_request_cache_key("m", "m", &constrained, None),
+            compute_request_cache_key("m", "m", &other, None)
         );
     }
 
@@ -2353,14 +2478,14 @@ mod tests {
         let mut capped = base.clone();
         capped["_vibe_max_price"] = serde_json::json!("input<=1500000;output<=6000000");
         assert_ne!(
-            compute_request_cache_key("m", "m", &base),
-            compute_request_cache_key("m", "m", &capped)
+            compute_request_cache_key("m", "m", &base, None),
+            compute_request_cache_key("m", "m", &capped, None)
         );
         let mut tighter = base.clone();
         tighter["_vibe_max_price"] = serde_json::json!("input<=1000000;output<=6000000");
         assert_ne!(
-            compute_request_cache_key("m", "m", &capped),
-            compute_request_cache_key("m", "m", &tighter)
+            compute_request_cache_key("m", "m", &capped, None),
+            compute_request_cache_key("m", "m", &tighter, None)
         );
     }
 
@@ -2370,8 +2495,8 @@ mod tests {
         let mut marked = base.clone();
         marked["_vibe_affinity"] = serde_json::json!("00:prefix:chain");
         assert_eq!(
-            compute_request_cache_key("m", "m", &base),
-            compute_request_cache_key("m", "m", &marked)
+            compute_request_cache_key("m", "m", &base, None),
+            compute_request_cache_key("m", "m", &marked, None)
         );
     }
 }

@@ -16801,10 +16801,12 @@ async fn exact_cache_semantics_are_pinned() {
     //    gets the same call, never a second upstream
     //    generation);
     //  - `Cache-Control: no-cache` bypasses the replay.
-    // The cache is shared across client keys/roles: keys
-    // are anonymous slots in a single-operator deployment,
-    // and the key carries no caller identity (documented
-    // in README; partition before multi-tenancy).
+    // The cache is shared across client keys/roles by
+    // default: keys are anonymous slots in a
+    // single-operator deployment, and the key carries no
+    // caller identity unless the operator opts in to
+    // `cache.partition_by_client_key` (wave 57 batch C,
+    // pinned by the partition e2e tests below).
     let tool_body = r#"{"id":"c2","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{\"q\":\"x\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#;
     let mock = MockUpstream::json(200, "OK", tool_body).await;
     let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
@@ -17011,5 +17013,325 @@ async fn provider_webhook_events_end_to_end_with_hot_reload_toggle() {
             ("provider.auth_failed".to_string(), 0),
             ("provider.exhausted".to_string(), 0),
         ]
+    );
+}
+
+// ---------------------------------------------------------------- cache caller partition (wave 57 batch C)
+
+/// One inference call returning its `x-vr-cache` verdict.
+async fn partition_verdict(
+    base: &str,
+    path: &str,
+    key: Option<&str>,
+    role: Option<&str>,
+    payload: &serde_json::Value,
+) -> String {
+    let mut req = client().post(format!("{base}{path}")).json(payload);
+    if let Some(key) = key {
+        req = req.bearer_auth(key);
+    }
+    if let Some(role) = role {
+        req = req.header("x-vibe-role", role);
+    }
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status(), 200, "{path} must serve");
+    let verdict = resp
+        .headers()
+        .get("x-vr-cache")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let _ = resp.text().await.unwrap();
+    verdict
+}
+
+fn partitioned_cfg(url: &str) -> AppConfig {
+    let mut cfg = cached_cfg(url, url);
+    cfg.cache.partition_by_client_key = true;
+    cfg.router.cache.partition_by_client_key = true;
+    cfg
+}
+
+#[tokio::test]
+async fn cache_partition_by_client_key_isolates_callers_e2e() {
+    // Wave 57 batch C: with the opt-in partition on, one
+    // caller's cached answer never replays to another client
+    // key. Duplicate configured keys share one partition
+    // (same material), a rotated key cold-starts, and the
+    // self-asserted role is not a partition axis.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = partitioned_cfg(&mock.url());
+    cfg.server.api_keys = vec![
+        "sk-alice".into(),
+        "sk-bob".into(),
+        "sk-alice".into(),
+        "sk-alice-rotated".into(),
+    ];
+    let (base, _state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "partition me"}]
+    });
+    let chat = "/v1/chat/completions";
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-alice"), Some("boss"), &payload).await,
+        "MISS"
+    );
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-bob"), Some("boss"), &payload).await,
+        "MISS",
+        "a different client key must not replay alice's answer, same role or not"
+    );
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-alice"), Some("code"), &payload).await,
+        "HIT",
+        "same key under a different self-asserted role still hits: role is not an axis"
+    );
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-alice-rotated"), None, &payload).await,
+        "MISS",
+        "rotation cold-starts the caller's partition (key-material identity)"
+    );
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-bob"), None, &payload).await,
+        "HIT",
+        "bob's own entry is warm"
+    );
+    assert_eq!(
+        mock.request_count(),
+        3,
+        "alice + bob + rotated reached upstream"
+    );
+}
+
+#[tokio::test]
+async fn cache_partition_by_client_key_covers_stream_cache_e2e() {
+    // The stream cache partitions through the same key helper:
+    // bob's identical stream misses alice's recording, alice's
+    // repeat replays it.
+    let mock = MockUpstream::sse(sse_chunks()).await;
+    let mut cfg = partitioned_cfg(&mock.url());
+    cfg.cache.stream_cache = true;
+    cfg.router.cache.stream_cache = true;
+    cfg.server.api_keys = vec!["sk-alice".into(), "sk-bob".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "stream": true,
+        "messages": [{"role": "user", "content": "stream partition"}]
+    });
+    let chat = "/v1/chat/completions";
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-alice"), None, &payload).await,
+        "MISS"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-bob"), None, &payload).await,
+        "MISS",
+        "bob must not replay alice's recorded stream"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-alice"), None, &payload).await,
+        "HIT",
+        "alice replays her own recording"
+    );
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn cache_partition_default_off_shared_and_open_mode_unchanged_e2e() {
+    // Default off: the shared cache is unchanged — bob hits
+    // alice's entry. Partition on but open mode (no client
+    // keys, no caller identity): still shared, unchanged.
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "shared by default"}]
+    });
+    let chat = "/v1/chat/completions";
+
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-alice".into(), "sk-bob".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-alice"), None, &payload).await,
+        "MISS"
+    );
+    assert_eq!(
+        partition_verdict(&base, chat, Some("sk-bob"), None, &payload).await,
+        "HIT",
+        "partition off (the default) keeps the shared cache"
+    );
+    assert_eq!(mock.request_count(), 1);
+
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = partitioned_cfg(&mock.url());
+    let (base, _state) = spawn_server(&cfg).await;
+    assert_eq!(
+        partition_verdict(&base, chat, None, None, &payload).await,
+        "MISS"
+    );
+    assert_eq!(
+        partition_verdict(&base, chat, None, None, &payload).await,
+        "HIT",
+        "open mode has no caller identity and stays shared even with the flag on"
+    );
+    assert_eq!(mock.request_count(), 1);
+}
+
+#[tokio::test]
+async fn cache_partition_cross_surface_and_hot_reload_toggle_e2e() {
+    // Same key shares across surfaces (chat -> Anthropic, the
+    // canonical body and echo agree); a different key misses
+    // on Anthropic and Responses alike. The flag hot-reloads:
+    // toggling it in a swap applies live. A successful reload
+    // purges the cache as it always has (routing may have
+    // changed under every entry), so each toggle starts cold
+    // — the partition needs no purge of its own, and no
+    // cross-partition entry can ever hit after a toggle.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = partitioned_cfg(&mock.url());
+    cfg.server.api_keys = vec!["sk-alice".into(), "sk-bob".into()];
+    let (base, state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "cross surface"}]
+    });
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/chat/completions",
+            Some("sk-alice"),
+            None,
+            &payload
+        )
+        .await,
+        "MISS"
+    );
+    assert_eq!(
+        partition_verdict(&base, "/v1/messages", Some("sk-alice"), None, &payload).await,
+        "HIT",
+        "same caller, same canonical request: Anthropic hits the chat entry"
+    );
+    assert_eq!(
+        partition_verdict(&base, "/v1/messages", Some("sk-bob"), None, &payload).await,
+        "MISS",
+        "bob misses on the Anthropic surface too"
+    );
+    let responses_payload = serde_json::json!({"model": "good/m", "input": "cross surface"});
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/responses",
+            Some("sk-alice"),
+            None,
+            &responses_payload
+        )
+        .await,
+        "MISS"
+    );
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/responses",
+            Some("sk-bob"),
+            None,
+            &responses_payload
+        )
+        .await,
+        "MISS",
+        "bob misses on the Responses surface too"
+    );
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/responses",
+            Some("sk-alice"),
+            None,
+            &responses_payload
+        )
+        .await,
+        "HIT"
+    );
+
+    // Hot-reload the partition off: live, and shared again
+    // (first call cold from the reload purge).
+    let mut off = cfg.clone();
+    off.cache.partition_by_client_key = false;
+    off.router.cache.partition_by_client_key = false;
+    off.storage.sqlite_path = String::new();
+    off.server.auto_discover_proxies = false;
+    state.swap_config(&off).expect("swap off applies");
+    assert!(!state.cache_partition_by_client_key());
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/chat/completions",
+            Some("sk-alice"),
+            None,
+            &payload
+        )
+        .await,
+        "MISS",
+        "reload purge starts the toggle cold"
+    );
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/chat/completions",
+            Some("sk-bob"),
+            None,
+            &payload
+        )
+        .await,
+        "HIT",
+        "partition off on reload: bob shares alice's entry again, no restart"
+    );
+
+    // Hot-reload it back on: partitioned again, cold from the
+    // purge, bob misses alice's fresh entry.
+    let mut on = cfg.clone();
+    on.storage.sqlite_path = String::new();
+    on.server.auto_discover_proxies = false;
+    state.swap_config(&on).expect("swap on applies");
+    assert!(state.cache_partition_by_client_key());
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/chat/completions",
+            Some("sk-alice"),
+            None,
+            &payload
+        )
+        .await,
+        "MISS"
+    );
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/chat/completions",
+            Some("sk-bob"),
+            None,
+            &payload
+        )
+        .await,
+        "MISS",
+        "partition back on via reload: bob is isolated again"
+    );
+    assert_eq!(
+        partition_verdict(
+            &base,
+            "/v1/chat/completions",
+            Some("sk-alice"),
+            None,
+            &payload
+        )
+        .await,
+        "HIT"
     );
 }

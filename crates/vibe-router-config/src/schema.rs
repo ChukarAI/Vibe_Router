@@ -2093,6 +2093,17 @@ pub struct CacheConfig {
     pub ttl_seconds: u64,
     #[serde(default)]
     pub stream_cache: bool,
+    /// Opt-in caller partition (wave 57 batch C): key cache
+    /// entries per presenting client key (truncated hash of
+    /// the key material), so one caller's cached answer never
+    /// replays to another. Default `false` = the shared
+    /// cache, byte-identical keys, zero behaviour change.
+    /// Hot-reloadable like `stream_cache`. Open mode (no
+    /// client keys) has no caller identity and stays shared
+    /// even when this is on. Rotating a key cold-starts that
+    /// caller's partition; duplicate keys share one.
+    #[serde(default)]
+    pub partition_by_client_key: bool,
 }
 
 fn default_cache_ttl_secs() -> u64 {
@@ -2106,6 +2117,7 @@ impl Default for CacheConfig {
             max_memory_mb: None,
             ttl_seconds: default_cache_ttl_secs(),
             stream_cache: false,
+            partition_by_client_key: false,
         }
     }
 }
@@ -5481,6 +5493,38 @@ id = "gpt-x"
             "[server]\nremote_catalog_url = \"https://example.test/feed.json\"\n[cache]\nmax_memory_mb = 1\nttl_seconds = 1\n[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 100\n[strategy.retry.by_status.503]\nattempts = 10\ndelay_ms = 0\n{MINIMAL_PROVIDER}"
         );
         RouterConfig::parse_str(&ok).expect("boundary values are valid");
+    }
+
+    #[test]
+    fn cache_partition_by_client_key_defaults_off_and_parses() {
+        // Wave 57 batch C: opt-in, default off (shared cache,
+        // zero behaviour change); explicit true parses; an
+        // unknown [cache] key stays a loud parse error, never
+        // a silently ignored partition the operator believes
+        // is on.
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(
+            !cfg.cache.partition_by_client_key,
+            "absent [cache] defaults the partition off"
+        );
+        let cfg = RouterConfig::parse_str(&format!(
+            "[cache]\npartition_by_client_key = true\n{MINIMAL_PROVIDER}"
+        ))
+        .expect("explicit true parses");
+        assert!(cfg.cache.partition_by_client_key);
+        let cfg = RouterConfig::parse_str(&format!(
+            "[cache]\npartition_by_client_key = false\n{MINIMAL_PROVIDER}"
+        ))
+        .expect("explicit false parses");
+        assert!(!cfg.cache.partition_by_client_key);
+        let err = RouterConfig::parse_str(&format!(
+            "[cache]\npartition_by_client = true\n{MINIMAL_PROVIDER}"
+        ))
+        .expect_err("unknown [cache] key must be loud");
+        assert!(
+            err.to_string().contains("partition_by_client"),
+            "error names the unknown key: {err}"
+        );
     }
 
     #[test]

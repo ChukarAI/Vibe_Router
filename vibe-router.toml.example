@@ -193,6 +193,15 @@ enabled = true
 ttl_seconds = 1800
 # Also cache complete streamed responses for replay. Default false.
 stream_cache = false
+# Partition cache entries per presenting client key, so one
+# caller's cached answer never replays to another (chat, stream,
+# Anthropic, and Responses surfaces). Default false = the shared
+# cache, unchanged. Hot-reload applies live (a reload purges the
+# cache as usual, so toggling starts cold). Open mode (no client
+# keys) stays shared; duplicate keys share one partition; rotating
+# a key cold-starts that caller's partition. The self-asserted
+# x-vibe-role header is not a partition axis.
+partition_by_client_key = false
 
 [caveman]
 # Opt-in terse-style system directive appended to chat/messages

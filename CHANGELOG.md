@@ -6,6 +6,32 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 57 cache caller partition** (batch C). New opt-in
+  `[cache] partition_by_client_key = true` (default `false`,
+  hot-reloadable) partitions prompt/stream cache entries per
+  presenting client key, closing the wave 52 residual that
+  the cache was shared across client keys: one caller's
+  cached answer no longer replays to another on the chat
+  (JSON and stream), Anthropic, or Responses surfaces,
+  while the same caller still shares across surfaces. The
+  partition keys on the affinity salt (truncated hash of
+  the presented key material; the raw key never enters the
+  cache key or any stored state), domain-prefixed into the
+  existing SHA-256 key. Default off passes no caller and
+  the key is byte-identical to before (pinned by hash), so
+  the shared cache is unchanged; open mode has no caller
+  identity and stays shared even with the flag on.
+  Duplicate configured keys share one partition and a
+  key-list reorder keeps partitions (material, not slot);
+  rotating a key cold-starts that caller's partition, key
+  material being the interim identity until named clients
+  land. The self-asserted `x-vibe-role` header is not a
+  partition axis. Toggling needs no purge of its own
+  (other-partition entries simply miss), but a successful
+  hot reload purges the cache as it always has, so a
+  toggle starts cold either way and no cross-partition
+  entry can hit after it.
+
 - **Wave 57 tool-call finish-reason normalization** (batch B).
   Free OpenAI-compatible providers that stream complete tool
   calls but end `finish_reason: "stop"` no longer stall

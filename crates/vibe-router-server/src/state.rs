@@ -106,6 +106,15 @@ pub struct AppState {
     cache_enabled: AtomicBool,
     /// Whether streaming responses may be cached (`[cache] stream_cache = true`).
     stream_cache_enabled: AtomicBool,
+    /// Whether cache entries partition per presenting client
+    /// key (`[cache] partition_by_client_key = true`, opt-in,
+    /// default off). Atomic like the flags above: a reload
+    /// updates it in place. Off = shared cache, byte-identical
+    /// keys. The partition itself needs no purge for
+    /// correctness (other-partition entries simply miss under
+    /// their different keys); a successful reload still purges
+    /// as it always has, so toggling starts cold either way.
+    cache_partition_by_client_key: AtomicBool,
     /// Caveman mode (`[caveman]`), reload-updated. Enabled flag and
     /// level pack into one atomic (level code 0/1/2 = light/medium/
     /// full, plus bit 2 for enabled) so a request can never pair a
@@ -1891,6 +1900,7 @@ impl AppState {
             rotation,
             cache_enabled: AtomicBool::new(cfg.cache.enabled),
             stream_cache_enabled: AtomicBool::new(cfg.cache.stream_cache),
+            cache_partition_by_client_key: AtomicBool::new(cfg.cache.partition_by_client_key),
             caveman_state: AtomicU8::new(pack_caveman(&cfg.caveman)),
             caveman_prompt: RwLock::new(cfg.caveman.prompt.clone()),
             rtk: RwLock::new(cfg.rtk.clone()),
@@ -2126,6 +2136,12 @@ impl AppState {
     /// (`[cache] stream_cache`, reload-updated).
     pub fn stream_cache_enabled(&self) -> bool {
         self.stream_cache_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Whether cache entries partition per presenting client
+    /// key (`[cache] partition_by_client_key`, reload-updated).
+    pub fn cache_partition_by_client_key(&self) -> bool {
+        self.cache_partition_by_client_key.load(Ordering::Relaxed)
     }
 
     /// `(enabled, level)` from `[caveman]`, one atomic load so the
@@ -2806,6 +2822,8 @@ impl AppState {
             .store(cfg.cache.enabled, Ordering::Relaxed);
         self.stream_cache_enabled
             .store(cfg.cache.stream_cache, Ordering::Relaxed);
+        self.cache_partition_by_client_key
+            .store(cfg.cache.partition_by_client_key, Ordering::Relaxed);
         // Caveman applies on reload like the cache flags: toggling
         // `[caveman]` in the TOML takes effect without a restart.
         // Prompt first, then the packed enabled+level, so a request
