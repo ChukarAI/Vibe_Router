@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 55 numbers sync** (batch C). README/ARCHITECTURE
+  numbers sync to wave 55; introduction brief/demo numbers
+  updated to match. Numbers (wave 55, batches A–C): binary
+  13,239,576 bytes (13.24 MB / 12.63 MiB), 1859 tests
+  (1858 pass / 1 sandbox UDP fail), 55 waves, sampler 1900
+  assignment-200 one-minute samples (mean RSS 13.87 MiB,
+  median 13.48 MiB, range 7.6–20.6 MiB,
+  2026-12-18T15:05Z–2026-12-20T00:56Z; 2 redeploy-moment
+  000 rows, 16 pid-0 rows), live models 55 entries (17
+  with stated tier, 38 with a latency figure,
+  feed-dependent), assignment 200.
+
 - **Wave 55 media parity** (batch B). `POST /v1/images/edits`
   and `POST /v1/audio/translations` join the side surfaces,
   OpenAI-shaped passthrough gated on the stated

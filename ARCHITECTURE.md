@@ -857,7 +857,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
 - Webhook alerts (opt-in `[alerts]`): operator webhook for `budget.threshold_crossed` / `budget.exhausted` (once per UTC day each) and `test.ping` (`POST /api/alerts/test`); HMAC-SHA256 signed, bounded queue (64, drop+count), 4 attempts, no redirects, at-least-once in-process; SSRF policy — public `https` by default, private/loopback only with `allow_private_targets`, metadata/link-local/credentialed/fragment URLs always rejected, DNS answers checked and pinned at delivery; `GET /api/status` reports delivery counters (never URL/secret)
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.21 MB / 12.60 MiB (13,211,384 bytes) stripped x86_64 as measured 2026-12-20 (wave 54), ~14 MiB typical live RSS — mean 13.87 MiB, median 13.48 MiB, range 7.6–20.6 MiB over 1875 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T00:31Z (2 redeploy-moment 000 rows, 16 further pid-0 rows))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.24 MB / 12.63 MiB (13,239,576 bytes) stripped x86_64 as measured 2026-12-20 (wave 55), ~14 MiB typical live RSS — mean 13.87 MiB, median 13.48 MiB, range 7.6–20.6 MiB over 1900 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T00:56Z (2 redeploy-moment 000 rows, 16 further pid-0 rows))
 
 ### Explicitly postponed (and why)
 
