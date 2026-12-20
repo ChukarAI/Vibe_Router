@@ -6,6 +6,24 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 72 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 72, batches A-B): binary
+  13,851,640 bytes (13.85 MB / 13.21 MiB), 2089 tests
+  (2088 pass / 1 sandbox UDP fail), 72 waves, sampler
+  2757 live samples assignment 200, RSS mean
+  14.11 MiB, median 13.68 MiB, demo 12 beats exit 0
+  in 1.6 s, live catalog 49 entries (17 stated tier,
+  41 latency, all 49 free), recorded live totals 10
+  succeeded of 176 requests (daily series sums agree:
+  176/10/166; cost_micros 0 with 90 unpriced rows),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet), `/api/status`
+  `deadline` allow_client true with client_set 1 /
+  clamped 0 / exhausted 0 and `trace_context` enabled
+  with valid 0 / invalid 0 (counters reset on the
+  wave-72 redeploy).
+
 - **Client deadline header** (wave 72 batch B).
   `x-vibe-deadline-ms: <integer>` on every inference
   surface (chat, Anthropic messages, `count_tokens`,
