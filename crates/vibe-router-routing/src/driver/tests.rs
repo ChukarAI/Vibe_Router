@@ -8898,3 +8898,341 @@ async fn round_robin_count_tokens_head_follows_cursor_without_moving_it() {
     // still starts on b/y.
     assert_eq!(r.route(rr_body()).await.unwrap().candidate.model, "b/y");
 }
+
+// -- modality proven-capability demotion (wave 68 batch B) ----------------
+
+fn modality_router(
+    members: &[&str],
+    capabilities: HashMap<String, Vec<vibe_router_core::Capability>>,
+) -> (
+    Router<MapRegistry, NoopHealth, TestClassifier, ScriptedUpstream>,
+    Arc<ScriptedUpstream>,
+) {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        members.iter().map(|m| m.to_string()).collect(),
+    );
+    let mut scripts = HashMap::new();
+    for m in members {
+        let upstream = m.split_once('/').unwrap().1;
+        scripts.insert(
+            upstream.to_string(),
+            vec![Script::Json(200, ok_body(upstream))],
+        );
+    }
+    let registry = Arc::new(MapRegistry::new(chains).with_capabilities(capabilities));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let router = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    (router, upstream)
+}
+
+fn pdf_body() -> serde_json::Value {
+    serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "summarize"},
+            {"type": "file", "file": {"filename": "report.pdf",
+             "file_data": "data:application/pdf;base64,AA=="}},
+        ]}],
+    })
+}
+
+#[test]
+fn modality_detection_is_evidence_only() {
+    use super::request_required_modalities;
+    use vibe_router_core::Capability;
+    let required = |part: serde_json::Value| {
+        request_required_modalities(&serde_json::json!({
+            "messages": [{"role": "user", "content": [part]}],
+        }))
+    };
+    // PDF evidence: data URI, stated media type (nested
+    // source), filename (flat and nested).
+    for part in [
+        serde_json::json!({"type": "input_file",
+            "file_data": "data:application/pdf;base64,AA=="}),
+        serde_json::json!({"type": "document", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": "AA=="}}),
+        serde_json::json!({"type": "file", "file": {"filename": "a.PDF"}}),
+        serde_json::json!({"type": "input_file", "filename": "a.pdf",
+            "file_url": "https://example.test/a"}),
+    ] {
+        assert_eq!(required(part), [Capability::Pdf]);
+    }
+    // No evidence, no claim: bare file_id, other types,
+    // empty payloads.
+    for part in [
+        serde_json::json!({"type": "input_file", "file_id": "file_1"}),
+        serde_json::json!({"type": "document", "source": {
+            "type": "file", "file_id": "file_1"}}),
+        serde_json::json!({"type": "file", "file": {"filename": "a.txt",
+            "file_data": "data:text/plain;base64,AA=="}}),
+        serde_json::json!({"type": "input_audio", "input_audio": {"data": ""}}),
+        serde_json::json!({"type": "input_audio"}),
+        serde_json::json!({"type": "video_url", "video_url": {"url": ""}}),
+        serde_json::json!({"type": "text", "text": "a.pdf and video_url"}),
+    ] {
+        assert_eq!(required(part), [], "no evidence claims nothing");
+    }
+    // Audio / video evidence shapes.
+    assert_eq!(
+        required(serde_json::json!({"type": "input_audio",
+            "input_audio": {"data": "AAAA", "format": "wav"}})),
+        [Capability::AudioInput]
+    );
+    assert_eq!(
+        required(serde_json::json!({"type": "input_audio", "data": "AAAA"})),
+        [Capability::AudioInput]
+    );
+    for part in [
+        serde_json::json!({"type": "video_url",
+            "video_url": {"url": "https://example.test/v.mp4"}}),
+        serde_json::json!({"type": "input_video", "data": "AAAA"}),
+        serde_json::json!({"type": "video", "url": "https://example.test/v"}),
+        serde_json::json!({"type": "video_url",
+            "video_url": "https://example.test/v.mp4"}),
+    ] {
+        assert_eq!(required(part), [Capability::VideoInput]);
+    }
+    // Whole history: an earlier turn and a nested
+    // tool_result part both count; combined set is
+    // deterministic.
+    let body = serde_json::json!({"messages": [
+        {"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": "AAAA"}}]},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [
+            {"type": "tool_result", "content": [
+                {"type": "document", "title": "q3.pdf",
+                 "source": {"type": "text", "media_type": "text/plain",
+                            "data": "x"}}]}]},
+    ]});
+    assert_eq!(
+        request_required_modalities(&body),
+        [Capability::Pdf, Capability::AudioInput]
+    );
+}
+
+#[tokio::test]
+async fn modality_unproven_demotes_behind_proven_never_excluded() {
+    use vibe_router_core::Capability;
+    // a/x + c/z state nothing (unknown, kept), b/y proves
+    // pdf: b serves first, demoted entries explain the
+    // pass-over, and fell_back_past counts only the
+    // demoted candidate ahead of the server.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    let (r, upstream) = modality_router(&["a/x", "b/y", "c/z"], capabilities);
+    let mut explain = None;
+    let routed = r
+        .route_operation(pdf_body(), AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(routed.fell_back_past, 1);
+    let e = explain.unwrap();
+    assert_eq!(
+        outcomes(&e),
+        ["demoted_capability", "demoted_capability", "served"]
+    );
+    assert_eq!(e.fell_back_past, Some(1));
+}
+
+#[tokio::test]
+async fn modality_inert_when_none_or_all_proven_or_no_evidence() {
+    use vibe_router_core::Capability;
+    // None proven: original order stands (unknown is not
+    // incapability, nobody is demoted).
+    let (r, _u) = modality_router(&["a/x", "b/y"], HashMap::new());
+    let routed = r.route(pdf_body()).await.unwrap();
+    assert_eq!(routed.provider, "a", "none proven: order unchanged");
+    // All proven: order unchanged.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("a/x".to_string(), vec![Capability::Pdf]);
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    let (r, _u) = modality_router(&["a/x", "b/y"], capabilities);
+    let routed = r.route(pdf_body()).await.unwrap();
+    assert_eq!(routed.provider, "a", "all proven: order unchanged");
+    // Partial proof is unproven: pdf+audio required, b/y
+    // proves only pdf, c/z proves both.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    capabilities.insert(
+        "c/z".to_string(),
+        vec![Capability::Pdf, Capability::AudioInput],
+    );
+    let (r, _u) = modality_router(&["a/x", "b/y", "c/z"], capabilities);
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": [
+            {"type": "input_file", "filename": "a.pdf",
+             "file_data": "data:application/pdf;base64,AA=="},
+            {"type": "input_audio", "input_audio": {"data": "AAAA"}},
+        ]}],
+    });
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(
+        routed.provider, "c",
+        "only the fully proven candidate leads"
+    );
+    // No modality evidence: stated capabilities do not
+    // reorder a plain request.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    let (r, _u) = modality_router(&["a/x", "b/y"], capabilities);
+    let body = serde_json::json!({"model": "chain",
+        "messages": [{"role": "user", "content": "hi"}]});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "a");
+}
+
+#[tokio::test]
+async fn modality_tier_is_least_significant_demotion_bit() {
+    use vibe_router_core::Capability;
+    // Tier = too_small*4 + incapable*2 + modality_unproven:
+    // d/w proven+capable+fits (0), a/x unproven (1),
+    // b/y proven but tool-incapable (2), c/z proven but
+    // too-small (4). Fail d and a so the attempt order
+    // proves a before b before c.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "a/x".to_string(),
+            "b/y".to_string(),
+            "c/z".to_string(),
+            "d/w".to_string(),
+        ],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(500, err_body("down"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    scripts.insert("w".to_string(), vec![Script::Json(500, err_body("down"))]);
+    let mut capabilities = HashMap::new();
+    for model in ["b/y", "c/z", "d/w"] {
+        capabilities.insert(model.to_string(), vec![Capability::Pdf]);
+    }
+    let mut metadata = HashMap::new();
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    let mut contexts = HashMap::new();
+    contexts.insert("c/z".to_string(), 1u32);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_capabilities(capabilities)
+            .with_metadata(metadata)
+            .with_contexts(contexts),
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let mut body = pdf_body();
+    body["tools"] = serde_json::json!([{"type": "function", "function": {"name": "f"}}]);
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b");
+    let attempted: Vec<String> = upstream
+        .seen_bodies
+        .lock()
+        .iter()
+        .map(|b| b["model"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(attempted, ["w", "x", "y"], "tier order 0 < 1 < 2 < 4");
+}
+
+#[tokio::test]
+async fn modality_pin_is_not_promoted_across_the_tier() {
+    use vibe_router_core::Capability;
+    // Affinity pin a/x is modality-unproven, b/y proven:
+    // the pin stays in its tier, b serves.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    let (r, _u) = modality_router(&["a/x", "b/y"], capabilities);
+    let store = affinity_store_with(Some("a/x"));
+    let r = r.with_affinity_store(store);
+    let mut body = pdf_body();
+    body["_vibe_affinity"] = serde_json::json!(format!("{}:session_header:chain", "07".repeat(16)));
+    let mut explain = None;
+    let routed = r
+        .route_operation(body, AffinityOp::Chat, None, &mut explain)
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b", "pin never crosses the modality tier");
+}
+
+#[tokio::test]
+async fn modality_side_endpoint_is_inert() {
+    use vibe_router_core::{Capability, UpstreamOperation};
+    // Side endpoints keep the strict stated-capability
+    // gate; chat modality evidence in the body does not
+    // demote an embeddings-proven head that lacks pdf.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("a/x".to_string(), vec![Capability::Embeddings]);
+    capabilities.insert(
+        "b/y".to_string(),
+        vec![Capability::Embeddings, Capability::Pdf],
+    );
+    let (r, _u) = modality_router(&["a/x", "b/y"], capabilities);
+    let mut explain = None;
+    let routed = r
+        .route_operation(
+            serde_json::json!({"model": "chain", "input": "hi",
+                "messages": [{"role": "user", "content": [
+                    {"type": "input_file", "filename": "a.pdf",
+                     "file_data": "data:application/pdf;base64,AA=="}]}]}),
+            UpstreamOperation::Embeddings,
+            None,
+            &mut explain,
+        )
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "a", "side order unchanged by modality");
+}
+
+#[tokio::test]
+async fn modality_count_tokens_head_mirrors_the_walk() {
+    use super::CountTokensOutcome;
+    use vibe_router_core::Capability;
+    // Anthropic-shaped count body with a pdf document:
+    // the proven candidate is the head, as in the walk.
+    let mut capabilities = HashMap::new();
+    capabilities.insert("b/y".to_string(), vec![Capability::Pdf]);
+    let (r, _u) = modality_router(&["a/x", "b/y"], capabilities);
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": [
+            {"type": "document", "source": {"type": "base64",
+             "media_type": "application/pdf", "data": "AA=="}},
+            {"type": "text", "text": "summarize"},
+        ]}],
+    });
+    let outcome = r
+        .count_tokens(
+            body,
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted { candidate, .. } => {
+            assert_eq!(candidate, "b/y", "count head is the proven candidate");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+}

@@ -6,6 +6,36 @@ such change is called out below.
 
 ## Unreleased
 
+- **Modality proven-capability demotion** (wave 68
+  batch B). A chat request carrying pdf, audio, or
+  video evidence now prefers candidates whose stated
+  `capabilities` prove every required modality
+  (`pdf` / `audio_input` / `video_input`). Detection
+  is evidence-only over the whole history, mirroring
+  image detection: `input_audio` with data; a
+  `file`/`input_file`/`document` part with a
+  `data:application/pdf` payload, a stated
+  `application/pdf` media type, or a `.pdf` filename
+  (a bare `file_id` claims nothing);
+  `video_url`/`input_video`/`video` with a url or
+  data. Proven means the stated set contains the
+  whole required set; absence is unknown, never
+  stated incapability, so unproven candidates demote
+  behind proven ones and nobody is excluded — none
+  or all proven, or no evidence, leaves the order
+  unchanged. The demotion is the least significant
+  bit of the demotion tier (`too_small*4 +
+  incapable*2 + modality_unproven`): sort, latency
+  ordering, affinity, and `provider.order` stay
+  inside tiers, a pin never crosses the modality
+  boundary, `require_parameters`/data-policy/price/
+  budget/cache key are untouched, side endpoints are
+  inert, and the `count_tokens` head mirrors the
+  walk (`demoted_capability` explanation and
+  `fell_back_past` accounting as for the other
+  demotions). This closes the postponed
+  PDF/audio/video filtering line in ARCHITECTURE.
+
 - **Wave 68 audit fixes** (batch A). Three proven
   findings: (1) RTK compression scanned every message
   for a verbatim Anthropic counterpart per tool result

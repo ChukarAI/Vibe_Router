@@ -1246,6 +1246,28 @@ where
                 }
             }
         }
+        // Modality proven-capability partition (wave 68
+        // batch B), before the capability/context partitions
+        // as in the generating walk: candidates whose stated
+        // capabilities prove every modality the body carries
+        // (pdf / audio_input / video_input) go first;
+        // unproven candidates demote behind them, nobody is
+        // excluded, and no proven candidate (or all proven)
+        // leaves the order unchanged — absence of a stated
+        // capability is unknown, never incapability.
+        let required_modalities = request_required_modalities(&body);
+        let mut modality_demoted_active = false;
+        if !required_modalities.is_empty() {
+            let proven = |c: &Candidate| modality_proven(c, &required_modalities);
+            let (proven_cands, unproven): (Vec<Candidate>, Vec<Candidate>) =
+                eligible.into_iter().partition(|c| proven(c));
+            if proven_cands.is_empty() || unproven.is_empty() {
+                eligible = proven_cands.into_iter().chain(unproven).collect();
+            } else {
+                modality_demoted_active = true;
+                eligible = proven_cands.into_iter().chain(unproven).collect();
+            }
+        }
         // Capability partition: stated-incapable candidates
         // demote behind capable ones (all-incapable keeps
         // the original order), as in the generating walk.
@@ -1333,7 +1355,9 @@ where
                 let incapable = capability_demoted_active
                     && ((needs_tools && c.supports_tools == Some(false))
                         || (has_image && c.supports_vision == Some(false)));
-                u8::from(too_small) * 2 + u8::from(incapable)
+                let modality_unproven =
+                    modality_demoted_active && !modality_proven(c, &required_modalities);
+                u8::from(too_small) * 4 + u8::from(incapable) * 2 + u8::from(modality_unproven)
             };
             let pref_order: &[String] = provider_pref
                 .as_ref()
@@ -2217,6 +2241,52 @@ where
         // context-demoted candidates ahead of fits).
         let mut capability_demoted_active = false;
         let mut context_needed: Option<u64> = None;
+        // Modality proven-capability demotion (wave 68 batch
+        // B): a chat request carrying pdf / audio / video
+        // evidence prefers candidates whose *stated*
+        // capabilities prove every required modality.
+        // Unproven candidates (absence is unknown, never
+        // stated incapability) demote behind proven ones —
+        // nobody is excluded, and when none or all are
+        // proven the order is unchanged. Chat only: side
+        // endpoints keep their strict stated-capability gate
+        // above and carry no chat content to judge. Runs
+        // before the capability/context partitions so the
+        // chain stays monotonic in the demotion tier
+        // (too_small*4 + incapable*2 + modality_unproven):
+        // sort, latency, affinity, and `provider.order`
+        // reorder only inside a tier, so an affinity pin is
+        // never promoted across the modality boundary.
+        // `require_parameters`, data policy, price, and
+        // budget above/below are untouched, and the
+        // modality set is a pure function of the body the
+        // cache key already covers.
+        let required_modalities = if operation == UpstreamOperation::Chat {
+            request_required_modalities(&body)
+        } else {
+            Vec::new()
+        };
+        let mut modality_demoted_active = false;
+        if !required_modalities.is_empty() {
+            let proven = |c: &Candidate| modality_proven(c, &required_modalities);
+            let (proven_cands, unproven): (Vec<Candidate>, Vec<Candidate>) =
+                candidates.into_iter().partition(|c| proven(c));
+            if proven_cands.is_empty() || unproven.is_empty() {
+                candidates = proven_cands.into_iter().chain(unproven).collect();
+            } else {
+                modality_demoted_active = true;
+                tracing::info!(
+                    model = %requested,
+                    demoted = unproven.len(),
+                    "modality filter demoted unproven candidates behind proven ones"
+                );
+                for cand in &unproven {
+                    explain_push!(explain_entry(cand, AttemptOutcomeCode::DemotedCapability));
+                }
+                pre_skipped.extend(unproven.iter().map(|c| (c.index, c.model.clone())));
+                candidates = proven_cands.into_iter().chain(unproven).collect();
+            }
+        }
         if needs_tools || has_image {
             let incapable = |c: &Candidate| {
                 (needs_tools && c.supports_tools == Some(false))
@@ -2365,10 +2435,12 @@ where
         // gate above still apply to them; only the latency
         // reorder does not.
         //
-        // Demotion tier of a candidate, in the order the two
-        // partitions above produced: capable+fits, then
-        // incapable+fits, then capable+too-small, then
-        // incapable+too-small. A demotion whose safety valve
+        // Demotion tier of a candidate, in the order the
+        // partitions above produced (wave 68 batch B adds
+        // the modality bit): too_small*4 + incapable*2 +
+        // modality_unproven, so proven+capable+fits first
+        // and unproven+incapable+too-small last. A demotion
+        // whose safety valve
         // kept the original list creates no tier. The chain
         // is tier-monotonic here (stable partitions, budget
         // gate only removes), and latency ordering / affinity
@@ -2385,7 +2457,9 @@ where
             let incapable = capability_demoted_active
                 && ((needs_tools && c.supports_tools == Some(false))
                     || (has_image && c.supports_vision == Some(false)));
-            u8::from(too_small) * 2 + u8::from(incapable)
+            let modality_unproven =
+                modality_demoted_active && !modality_proven(c, &required_modalities);
+            u8::from(too_small) * 4 + u8::from(incapable) * 2 + u8::from(modality_unproven)
         };
         // Explicit provider-order rank (wave 46 audit): like
         // the demotion tier, a segment boundary — latency
@@ -4988,6 +5062,174 @@ fn request_has_image(body: &serde_json::Value) -> bool {
             .and_then(|v| v.as_array())
             .is_some_and(|parts| parts.iter().any(part_has_image))
     })
+}
+
+/// True when the candidate's *stated* capabilities prove
+/// every required modality (wave 68 batch B). Absence of a
+/// stated capability is unknown, never incapability: an
+/// unproven candidate demotes behind proven ones, it is
+/// never excluded.
+fn modality_proven(cand: &Candidate, required: &[vibe_router_core::Capability]) -> bool {
+    required.iter().all(|cap| cand.capabilities.contains(cap))
+}
+
+/// Modalities a chat body provably carries, evidence-only,
+/// mirroring [`request_has_image`]: the whole history is
+/// scanned (a modality part in an earlier turn still rides
+/// every later request), including verbatim Anthropic
+/// blocks and the Anthropic `system` blocks a
+/// `count_tokens` body carries untranslated.
+///
+/// - `audio_input`: an `input_audio` part with non-empty
+///   `data` (flat or nested under `input_audio`).
+/// - `pdf`: a `file` / `input_file` / `document` part whose
+///   evidence says PDF — a `data:application/pdf` payload,
+///   a stated `application/pdf` media/mime/content type, or
+///   a `.pdf` filename (Anthropic `title` included), on the
+///   part or its nested `file`/`source` object. A bare
+///   `file_id` states nothing and claims nothing.
+/// - `video_input`: a `video_url` / `input_video` / `video`
+///   part with a non-empty `url` or `data` (flat, nested
+///   under the type-named object, or a bare string value).
+///
+/// Empty strings are not evidence. Anything else — a part
+/// type alone, a filename with another extension, a
+/// `file_id` — requires nothing, so the demotion stays
+/// inert rather than guessing.
+fn request_required_modalities(body: &serde_json::Value) -> Vec<vibe_router_core::Capability> {
+    use vibe_router_core::Capability;
+    fn non_empty_str(value: Option<&serde_json::Value>) -> bool {
+        value
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| !text.is_empty())
+    }
+    fn pdf_evidence(obj: &serde_json::Value) -> bool {
+        let data_uri = ["file_data", "data", "url", "file_url"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
+            .any(|text| {
+                let lower = text.to_ascii_lowercase();
+                lower
+                    .strip_prefix("data:application/pdf")
+                    .is_some_and(|rest| rest.starts_with(';') || rest.starts_with(','))
+            });
+        let media_type = ["media_type", "mime_type", "content_type"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
+            .any(|mime| {
+                mime.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/pdf")
+            });
+        let filename = ["filename", "name", "title"]
+            .iter()
+            .filter_map(|key| obj.get(key).and_then(serde_json::Value::as_str))
+            .any(|name| name.to_ascii_lowercase().ends_with(".pdf"));
+        data_uri || media_type || filename
+    }
+    fn part_modalities(part: &serde_json::Value, found: &mut Vec<Capability>) {
+        let push = |cap: Capability, found: &mut Vec<Capability>| {
+            if !found.contains(&cap) {
+                found.push(cap);
+            }
+        };
+        match part.get("type").and_then(serde_json::Value::as_str) {
+            Some("input_audio") => {
+                if non_empty_str(part.get("data"))
+                    || part
+                        .get("input_audio")
+                        .is_some_and(|audio| non_empty_str(audio.get("data")))
+                {
+                    push(Capability::AudioInput, found);
+                }
+            }
+            Some("file" | "input_file" | "document") => {
+                if pdf_evidence(part)
+                    || part.get("file").is_some_and(pdf_evidence)
+                    || part.get("source").is_some_and(pdf_evidence)
+                {
+                    push(Capability::Pdf, found);
+                }
+            }
+            Some(kind @ ("video_url" | "input_video" | "video")) => {
+                let nested = part.get(kind);
+                let evidence = non_empty_str(part.get("url"))
+                    || non_empty_str(part.get("data"))
+                    || non_empty_str(nested)
+                    || nested.is_some_and(|obj| {
+                        non_empty_str(obj.get("url")) || non_empty_str(obj.get("data"))
+                    })
+                    || part.get("source").is_some_and(|obj| {
+                        non_empty_str(obj.get("url")) || non_empty_str(obj.get("data"))
+                    });
+                if evidence {
+                    push(Capability::VideoInput, found);
+                }
+            }
+            _ => {}
+        }
+        // Nested carriers: tool_result content, a content-
+        // source document's blocks, any part wrapping parts.
+        if let Some(parts) = part.get("content").and_then(serde_json::Value::as_array) {
+            for nested in parts {
+                part_modalities(nested, found);
+            }
+        }
+        if let Some(parts) = part
+            .get("source")
+            .and_then(|source| source.get("content"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for nested in parts {
+                part_modalities(nested, found);
+            }
+        }
+    }
+    let mut found: Vec<Capability> = Vec::new();
+    let scan_parts = |parts: Option<&Vec<serde_json::Value>>, found: &mut Vec<Capability>| {
+        if let Some(parts) = parts {
+            for part in parts {
+                part_modalities(part, found);
+            }
+        }
+    };
+    if let Some(messages) = body.get("messages").and_then(serde_json::Value::as_array) {
+        for message in messages {
+            scan_parts(
+                message.get("content").and_then(serde_json::Value::as_array),
+                &mut found,
+            );
+            scan_parts(
+                message
+                    .get("_vibe_anthropic_blocks")
+                    .and_then(serde_json::Value::as_array),
+                &mut found,
+            );
+        }
+    }
+    scan_parts(
+        body.get("system").and_then(serde_json::Value::as_array),
+        &mut found,
+    );
+    scan_parts(
+        body.get("_vibe_system_blocks")
+            .and_then(serde_json::Value::as_array),
+        &mut found,
+    );
+    // Deterministic order regardless of part order.
+    let mut required = Vec::new();
+    for cap in [
+        Capability::Pdf,
+        Capability::AudioInput,
+        Capability::VideoInput,
+    ] {
+        if found.contains(&cap) {
+            required.push(cap);
+        }
+    }
+    required
 }
 
 /// Minimum measured *success* samples before a candidate's p50
