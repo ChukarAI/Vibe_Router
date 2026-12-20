@@ -6,6 +6,20 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 67 audit: discovery trailing-dot / mapped-host
+  canonicalization** (batch A). Wave 66 canonicalized
+  claimed node bases through URL parsing, but a trailing
+  dot (`localhost.`, `pocket.lan.` — insignificant in
+  DNS) and an IPv4-mapped IPv6 literal
+  (`[::ffff:127.0.0.1]`) still serialized as distinct
+  hosts: the same node registered twice under a second
+  provider id, `localhost.` was not judged loopback (the
+  node token was withheld and its UDP claim rejected),
+  and duplicate spellings filled discovery cap slots.
+  Claimed bases now fold both spellings to the one
+  canonical host, and base selection dedupes on that
+  canonical form before the cap.
+
 - **Model sort suffixes `:nitro` / `:floor`** (wave 66
   batch B). A trailing `:nitro` or `:floor` on the
   requested model is the OpenRouter slug shorthand for

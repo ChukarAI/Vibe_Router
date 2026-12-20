@@ -68,7 +68,7 @@ fn fnv1a_16(bytes: &[u8]) -> u64 {
 }
 
 fn parse_claimed_base(base: &str) -> Option<reqwest::Url> {
-    let url = reqwest::Url::parse(base).ok()?;
+    let mut url = reqwest::Url::parse(base).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
@@ -78,7 +78,31 @@ fn parse_claimed_base(base: &str) -> Option<reqwest::Url> {
     if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
         return None;
     }
-    url.host_str()?;
+    let host = url.host_str()?.to_string();
+    // Canonical host (wave 67 audit, extending wave 66):
+    // the URL parser lowercases and normalizes IPv4/IPv6
+    // spellings, but a trailing dot (`localhost.`,
+    // `pocket.lan.` — insignificant in DNS) and an
+    // IPv4-mapped IPv6 literal (`[::ffff:127.0.0.1]`) still
+    // serialized as distinct hosts, so one node registered
+    // twice and `localhost.` was not judged loopback (node
+    // token withheld, UDP claim rejected). Fold both to the
+    // one spelling every downstream verdict keys on.
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(&host);
+    if let Ok(std::net::IpAddr::V6(v6)) = bare.parse::<std::net::IpAddr>() {
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            url.set_host(Some(&v4.to_string())).ok()?;
+        }
+    } else if bare.ends_with('.') {
+        let trimmed = bare.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return None;
+        }
+        url.set_host(Some(trimmed)).ok()?;
+    }
     Some(url)
 }
 
@@ -205,27 +229,37 @@ fn node_token(token_env: &str, warn: bool) -> Option<String> {
 /// evict the operator's configured node), then distinct UDP claims,
 /// deduplicated *before* the cap so duplicates cannot fill it.
 fn select_bases(udp_bases: Vec<String>, http_fallbacks: &[String], cap: usize) -> Vec<String> {
+    // Dedupe on the canonical serialization (wave 67
+    // audit): duplicate spellings of one endpoint
+    // (`localhost.` beside `localhost`, a mapped literal
+    // beside its IPv4 form) must not fill cap slots or
+    // fetch twice — the same canonical form `fetch_node`
+    // registers.
+    let canonical = |base: &str| {
+        parse_claimed_base(base.trim()).map(|url| url.as_str().trim_end_matches('/').to_string())
+    };
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<String> = Vec::new();
     for base in http_fallbacks {
-        let base = base.trim().trim_end_matches('/');
-        if parse_claimed_base(base).is_none() {
+        let Some(base) = canonical(base) else {
             tracing::warn!(
-                base,
+                base = base.trim(),
                 "discovery HTTP fallback is not a valid node base; skipping"
             );
             continue;
-        }
-        if out.len() < cap && seen.insert(base.to_string()) {
-            out.push(base.to_string());
+        };
+        if out.len() < cap && seen.insert(base.clone()) {
+            out.push(base);
         }
     }
     for base in udp_bases {
         if out.len() >= cap {
             break;
         }
-        if seen.insert(base.clone()) {
-            out.push(base);
+        if let Some(base) = canonical(&base) {
+            if seen.insert(base.clone()) {
+                out.push(base);
+            }
         }
     }
     out
@@ -926,6 +960,72 @@ mod tests {
         assert_eq!(
             provider_id_for("https://192.168.1.50"),
             "vibe-local-192-168-1-50-443"
+        );
+    }
+
+    #[test]
+    fn trailing_dot_and_mapped_spellings_are_the_same_node() {
+        // Wave 67 audit: a trailing dot is insignificant in
+        // DNS and an IPv4-mapped IPv6 literal names the same
+        // address, but neither spelling canonicalized — the
+        // same node registered under a second provider id,
+        // `localhost.` was not judged loopback (node token
+        // withheld, no SSRF exemption, UDP claim rejected),
+        // and duplicate spellings filled discovery slots.
+        for base in [
+            "http://localhost.:20129",
+            "http://LOCALHOST.:20129",
+            "http://[::ffff:127.0.0.1]:20129",
+            "http://[::ffff:7f00:1]:20129",
+        ] {
+            assert_eq!(provider_id_for(base), "vibe-local", "{base}");
+            assert!(claimed_base_is_loopback(base), "{base} is loopback");
+        }
+        assert_eq!(
+            provider_id_for("http://pocket.worker.lan.:20129"),
+            "vibe-local-pocket-worker-lan"
+        );
+        assert_eq!(
+            provider_id_for("http://[::ffff:192.168.1.50]:20129"),
+            "vibe-local-192-168-1-50"
+        );
+        // The canonical serialization itself drops the dot /
+        // mapped form, so dedupe sees one base.
+        assert_eq!(
+            parse_claimed_base("http://localhost.:20129")
+                .unwrap()
+                .as_str(),
+            "http://localhost:20129/"
+        );
+        assert_eq!(
+            parse_claimed_base("http://[::ffff:127.0.0.1]:20129")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:20129/"
+        );
+        // A UDP claim spelled `localhost.` from a loopback
+        // peer is the local node, like `localhost`.
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(claimed_base_is_local_peer("http://localhost.:20129", lo));
+        // Duplicate spellings dedupe before the cap, in
+        // canonical form.
+        let selected = select_bases(
+            vec![
+                "http://localhost.:20129".to_string(),
+                "http://[::ffff:192.168.1.50]:20129".to_string(),
+            ],
+            &[
+                "http://localhost:20129".to_string(),
+                "http://192.168.1.50:20129".to_string(),
+            ],
+            8,
+        );
+        assert_eq!(
+            selected,
+            [
+                "http://localhost:20129".to_string(),
+                "http://192.168.1.50:20129".to_string()
+            ]
         );
     }
 
