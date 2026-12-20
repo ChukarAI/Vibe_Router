@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 71 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 71, batches A-B): binary
+  13,816,248 bytes (13.82 MB / 13.18 MiB), 2060 tests
+  (2059 pass / 1 sandbox UDP fail), 71 waves, sampler
+  2710 live samples assignment 200, RSS mean
+  14.05 MiB, median 13.65 MiB, demo 12 beats exit 0
+  in 2.3 s, live catalog 49 entries (17 stated tier,
+  41 latency), recorded live totals 10 succeeded of
+  175 requests (daily series sums agree: 175/10/165;
+  cost_micros 0 with 90 unpriced rows),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet), `/api/status`
+  `trace_context` enabled with valid 1 / invalid 0.
+
 - **W3C trace-context propagation** (wave 71 batch B).
   A valid inbound `traceparent` on any inference surface
   (chat, Anthropic messages, `count_tokens`, Responses,
