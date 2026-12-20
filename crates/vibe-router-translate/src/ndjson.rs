@@ -35,6 +35,10 @@ const DEFAULT_MAX_BUFFER: usize = 4 << 20; // 4 MiB
 #[derive(Debug)]
 pub struct NdjsonDecoder {
     buf: Vec<u8>,
+    /// Bytes at the head of `buf` already known to hold no
+    /// `\n`, so an incomplete line fed in many chunks is
+    /// scanned once, not per chunk (wave 68 audit).
+    scanned: usize,
     /// No bytes consumed yet: a leading UTF-8 BOM is stripped.
     at_start: bool,
     max_buffer: usize,
@@ -52,6 +56,7 @@ impl NdjsonDecoder {
     pub fn new(max_buffer: usize) -> Self {
         Self {
             buf: Vec::new(),
+            scanned: 0,
             at_start: true,
             max_buffer,
             overflow: false,
@@ -107,6 +112,7 @@ impl NdjsonDecoder {
             const BOM: &[u8] = b"\xef\xbb\xbf";
             if self.buf.starts_with(BOM) {
                 self.buf.drain(..BOM.len());
+                self.scanned = 0;
                 self.at_start = false;
             } else if BOM.starts_with(&self.buf) {
                 // A split BOM: wait for the rest before deciding.
@@ -115,12 +121,16 @@ impl NdjsonDecoder {
                 self.at_start = false;
             }
         }
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+        while let Some(rel) = self.buf[self.scanned..].iter().position(|&b| b == b'\n') {
+            let pos = self.scanned + rel;
             let line: Vec<u8> = self.buf.drain(..=pos).collect();
+            // The remainder past the newline is unscanned.
+            self.scanned = 0;
             if !self.emit(&line[..line.len() - 1], out) {
                 return false;
             }
         }
+        self.scanned = self.buf.len();
         if self.buf.len() > self.max_buffer {
             self.fail(NdjsonFailure::Overflow);
             return false;
@@ -161,6 +171,7 @@ impl NdjsonDecoder {
         }
         if self.at_start && b"\xef\xbb\xbf".starts_with(&self.buf) {
             self.buf.clear();
+            self.scanned = 0;
             self.at_start = false;
         }
         if !self.buf.is_empty() {
@@ -230,6 +241,25 @@ mod tests {
         assert_eq!(
             d.push(b"\xbb\xbf{\"a\":1}\n"),
             vec!["{\"a\":1}".to_string()]
+        );
+    }
+    #[test]
+    fn split_incomplete_line_stays_linear_and_exact() {
+        // Wave 68 audit: the incomplete line was rescanned
+        // for `\n` on every chunk. 3k chunks of one line
+        // must stay fast and reassemble exactly (CRLF end).
+        let mut d = NdjsonDecoder::default();
+        let started = std::time::Instant::now();
+        for _ in 0..3_000 {
+            assert!(d.push(b"abcdefghij").is_empty());
+        }
+        let out = d.push(b"\r\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 3_000 * 10);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "decoder took {:?} (quadratic rescan?)",
+            started.elapsed()
         );
     }
 }

@@ -61,6 +61,18 @@ pub struct SseDecoder {
     /// Current event being assembled.
     event: Option<String>,
     data_lines: Vec<String>,
+    /// Incremental charged bytes of `event` + `data_lines`
+    /// (payload + per-line overhead), maintained on every
+    /// mutation so the cap check is O(1) per line instead of
+    /// re-summing every assembled line (wave 68 audit: a
+    /// many-`data:`-line event was quadratic).
+    assembled_bytes: usize,
+    /// Bytes at the head of `buf` already known to hold no
+    /// complete line terminator, so an incomplete line fed
+    /// in many chunks is scanned once, not per chunk. A
+    /// trailing `\r` is never counted as scanned: the next
+    /// byte decides `\r\n` vs lone `\r`.
+    scanned: usize,
     max_buffer: usize,
     overflow: bool,
     failure: Option<SseFailure>,
@@ -81,6 +93,8 @@ impl SseDecoder {
             at_start: true,
             event: None,
             data_lines: Vec::new(),
+            assembled_bytes: 0,
+            scanned: 0,
             max_buffer,
             overflow: false,
             failure: None,
@@ -107,17 +121,19 @@ impl SseDecoder {
     /// let a `data: a\n` flood retain millions of tiny Strings under a
     /// 4 MiB cap. The assembled `event:` field is charged the same way.
     fn buffered_bytes(&self) -> usize {
+        self.buf.len() + self.assembled_bytes
+    }
+
+    /// Charge one retained line (payload + overhead).
+    fn charge(&mut self, payload_len: usize) {
         const PER_LINE_OVERHEAD: usize = 48;
-        self.buf.len()
-            + self
-                .event
-                .as_ref()
-                .map_or(0, |e| e.len() + PER_LINE_OVERHEAD)
-            + self
-                .data_lines
-                .iter()
-                .map(|l| l.len() + PER_LINE_OVERHEAD)
-                .sum::<usize>()
+        self.assembled_bytes += payload_len + PER_LINE_OVERHEAD;
+    }
+
+    /// Release one retained line's charge.
+    fn release(&mut self, payload_len: usize) {
+        const PER_LINE_OVERHEAD: usize = 48;
+        self.assembled_bytes -= payload_len + PER_LINE_OVERHEAD;
     }
 
     fn fail(&mut self, kind: SseFailure) {
@@ -166,6 +182,7 @@ impl SseDecoder {
             const BOM: &[u8] = b"\xef\xbb\xbf";
             if self.buf.starts_with(BOM) {
                 self.buf.drain(..BOM.len());
+                self.scanned = 0;
                 self.at_start = false;
             } else if BOM.starts_with(&self.buf) {
                 // A split BOM: wait for the rest before deciding.
@@ -176,9 +193,11 @@ impl SseDecoder {
         }
         // Split on complete lines only; the remainder stays buffered. SSE
         // line terminators may be \n, \r\n, or a lone \r.
-        while let Some((line_len, consumed)) = find_line_end(&self.buf) {
+        while let Some((line_len, consumed)) = find_line_end(&self.buf, self.scanned) {
             let line = self.buf[..line_len].to_vec();
             self.buf.drain(..consumed);
+            // The remainder past the terminator is unscanned.
+            self.scanned = 0;
             if let Err(kind) = self.consume_line(&line, out) {
                 self.fail(kind);
                 return false;
@@ -188,6 +207,9 @@ impl SseDecoder {
                 return false;
             }
         }
+        // No complete line: everything buffered is scanned
+        // except a trailing `\r` awaiting its deciding byte.
+        self.scanned = self.buf.len() - usize::from(self.buf.last() == Some(&b'\r'));
         if self.buffered_bytes() > self.max_buffer {
             self.fail(SseFailure::Overflow);
             return false;
@@ -209,6 +231,7 @@ impl SseDecoder {
         if self.at_start && b"\xef\xbb\xbf".starts_with(&self.buf) {
             // Nothing but a (partial) BOM ever arrived.
             self.buf.clear();
+            self.scanned = 0;
             self.at_start = false;
         }
         if !self.buf.is_empty() {
@@ -217,6 +240,7 @@ impl SseDecoder {
                 self.fail(kind);
                 self.event = None;
                 self.data_lines.clear();
+                self.assembled_bytes = 0;
                 return out;
             }
         }
@@ -251,8 +275,18 @@ impl SseDecoder {
             None => (text, ""),
         };
         match field {
-            "event" => self.event = Some(value.to_string()),
-            "data" => self.data_lines.push(value.to_string()),
+            "event" => {
+                if let Some(old) = &self.event {
+                    let old_len = old.len();
+                    self.release(old_len);
+                }
+                self.charge(value.len());
+                self.event = Some(value.to_string());
+            }
+            "data" => {
+                self.charge(value.len());
+                self.data_lines.push(value.to_string());
+            }
             "id" | "retry" => {} // not used for LLM streams
             _ => {}
         }
@@ -261,6 +295,10 @@ impl SseDecoder {
 
     fn take_event(&mut self) -> Option<SseEvent> {
         let event = self.event.take();
+        // Event and (when dispatched) data lines all leave
+        // the assembled state here; an event-only frame's
+        // data set is empty by definition.
+        self.assembled_bytes = 0;
         if self.data_lines.is_empty() {
             // An event-only frame (keepalive `event: ping` with no
             // data) is not dispatched, per the SSE spec. Forwarding
@@ -275,8 +313,8 @@ impl SseDecoder {
 
 /// Find the end of the first complete line. Returns `(line_len, bytes_consumed)`
 /// where bytes_consumed includes the terminator.
-fn find_line_end(buf: &[u8]) -> Option<(usize, usize)> {
-    for (i, &b) in buf.iter().enumerate() {
+fn find_line_end(buf: &[u8], scanned: usize) -> Option<(usize, usize)> {
+    for (i, &b) in buf.iter().enumerate().skip(scanned) {
         if b == b'\n' {
             return Some((i, i + 1));
         }
@@ -888,6 +926,43 @@ mod tests {
         }
         // Single-line framing is byte-identical to before.
         assert_eq!(encode_frame("x"), b"data: x\n\n");
+    }
+
+    #[test]
+    fn many_data_lines_and_split_incomplete_line_stay_linear() {
+        // Wave 68 audit regression: buffered_bytes re-summed
+        // every assembled data line per line (quadratic in a
+        // many-line event), and an incomplete line was
+        // rescanned per chunk. Generous bound: the old code
+        // needs seconds in debug at this size, the new code
+        // milliseconds. Cap semantics unchanged (the event
+        // below fits the default cap and dispatches whole).
+        let mut d = SseDecoder::default();
+        let started = std::time::Instant::now();
+        for _ in 0..30_000 {
+            assert!(d.push(b"data: x\n").is_empty());
+        }
+        let out = d.push(b"\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data.matches('x').count(), 30_000);
+        // One long incomplete line in many small chunks,
+        // ending in a split CRLF: the trailing `\r` must
+        // not be marked scanned (the `\n` completes it as
+        // one terminator, not a blank line).
+        let mut d = SseDecoder::default();
+        assert!(d.push(b"data: ").is_empty());
+        for _ in 0..3_000 {
+            assert!(d.push(b"abcdefghij").is_empty());
+        }
+        assert!(d.push(b"\r").is_empty());
+        let out = d.push(b"\n\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data.len(), 3_000 * 10);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "decoder took {:?} (quadratic rescan?)",
+            started.elapsed()
+        );
     }
 
     #[test]

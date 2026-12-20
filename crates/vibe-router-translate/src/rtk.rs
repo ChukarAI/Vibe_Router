@@ -54,6 +54,7 @@
 //! bytes are what was measured.
 
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 
 /// Minimum line count for a tool-result text to be eligible.
 /// Below this, head/tail truncation would remove a large share
@@ -130,6 +131,12 @@ pub fn apply_rtk(body: &mut Value, cfg: &RtkConfig) -> RtkStats {
     // apply: verbatim lookup reads the whole body while the
     // canonical rewrite mutates one message.
     let mut plans: Vec<Plan> = Vec::new();
+    // Verbatim index built lazily on the first eligible result
+    // (wave 68 audit): eligibility is decided before any
+    // verbatim lookup, and the lookup itself is one index
+    // build per call, not a whole-body scan per tool message
+    // (that scan made many-tiny-tool histories quadratic).
+    let mut verbatim_index: Option<VerbatimIndex> = None;
     for (index, msg) in messages.iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
         if role != "tool" && role != "function" {
@@ -141,7 +148,7 @@ pub fn apply_rtk(body: &mut Value, cfg: &RtkConfig) -> RtkStats {
         if msg.get("cache_control").is_some() {
             continue;
         }
-        let Some(plan) = plan_message(body, index, msg, cfg) else {
+        let Some(plan) = plan_message(body, index, msg, cfg, &mut verbatim_index) else {
             continue;
         };
         plans.push(plan);
@@ -172,82 +179,98 @@ struct Plan {
     compressed_bytes: usize,
 }
 
-fn plan_message(body: &Value, index: usize, msg: &Value, cfg: &RtkConfig) -> Option<Plan> {
+fn plan_message(
+    body: &Value,
+    index: usize,
+    msg: &Value,
+    cfg: &RtkConfig,
+    verbatim_index: &mut Option<VerbatimIndex>,
+) -> Option<Plan> {
+    // Eligibility first (wave 68 audit): compress the
+    // canonical content before any verbatim work, so an
+    // ineligible (tiny / single-line / already-marked) result
+    // costs O(its own size), never a whole-body scan.
+    let (content, verbatim_text, original_bytes, compressed_bytes, has_non_text) =
+        match msg.get("content") {
+            Some(Value::String(text)) => {
+                let compressed = compress_text(text, cfg)?;
+                (
+                    Value::String(compressed.clone()),
+                    compressed.clone(),
+                    text.len(),
+                    compressed.len(),
+                    false,
+                )
+            }
+            Some(Value::Array(parts)) => {
+                let has_non_text = parts
+                    .iter()
+                    .any(|p| p.get("type").and_then(Value::as_str) != Some("text"));
+                let mut new_parts = parts.clone();
+                let mut original_bytes = 0usize;
+                let mut compressed_bytes = 0usize;
+                let mut changed = false;
+                let mut texts: Vec<String> = Vec::new();
+                for part in new_parts.iter_mut() {
+                    if part.get("type").and_then(Value::as_str) != Some("text") {
+                        continue;
+                    }
+                    let Some(text) = part.get("text").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    // A cache breakpoint on this part protects
+                    // this part only; siblings still compress.
+                    if part.get("cache_control").is_some() {
+                        texts.push(text.to_string());
+                        continue;
+                    }
+                    match compress_text(text, cfg) {
+                        Some(compressed) => {
+                            original_bytes += text.len();
+                            compressed_bytes += compressed.len();
+                            changed = true;
+                            texts.push(compressed.clone());
+                            part["text"] = Value::String(compressed);
+                        }
+                        None => texts.push(text.to_string()),
+                    }
+                }
+                if !changed {
+                    return None;
+                }
+                (
+                    Value::Array(new_parts),
+                    texts.join("\n"),
+                    original_bytes,
+                    compressed_bytes,
+                    has_non_text,
+                )
+            }
+            _ => return None,
+        };
     // Verbatim counterpart(s), when this result rides in a
-    // preserved Anthropic turn. A complex verbatim result skips
-    // the whole result: the copies must not diverge.
-    let verbatim = verbatim_matches(body, msg);
-    let verbatim = match verbatim {
+    // preserved Anthropic turn. A complex verbatim result
+    // skips the whole result: the copies must not diverge.
+    let verbatim_index = verbatim_index.get_or_insert_with(|| VerbatimIndex::build(body));
+    let verbatim = match verbatim_index.lookup(msg) {
         Verbatim::None => Vec::new(),
         Verbatim::Simple(matches) => matches,
         Verbatim::Complex => return None,
     };
-    match msg.get("content") {
-        Some(Value::String(text)) => {
-            let compressed = compress_text(text, cfg)?;
-            Some(Plan {
-                index,
-                verbatim_text: compressed.clone(),
-                content: Value::String(compressed.clone()),
-                verbatim,
-                original_bytes: text.len(),
-                compressed_bytes: compressed.len(),
-            })
-        }
-        Some(Value::Array(parts)) => {
-            // A verbatim counterpart is all-text (checked above);
-            // a canonical array with non-text parts cannot be
-            // dual-written faithfully, so skip the result.
-            if !verbatim.is_empty()
-                && parts
-                    .iter()
-                    .any(|p| p.get("type").and_then(Value::as_str) != Some("text"))
-            {
-                return None;
-            }
-            let mut new_parts = parts.clone();
-            let mut original_bytes = 0usize;
-            let mut compressed_bytes = 0usize;
-            let mut changed = false;
-            let mut texts: Vec<String> = Vec::new();
-            for part in new_parts.iter_mut() {
-                if part.get("type").and_then(Value::as_str) != Some("text") {
-                    continue;
-                }
-                let Some(text) = part.get("text").and_then(Value::as_str) else {
-                    continue;
-                };
-                // A cache breakpoint on this part protects this
-                // part only; sibling parts still compress.
-                if part.get("cache_control").is_some() {
-                    texts.push(text.to_string());
-                    continue;
-                }
-                match compress_text(text, cfg) {
-                    Some(compressed) => {
-                        original_bytes += text.len();
-                        compressed_bytes += compressed.len();
-                        changed = true;
-                        texts.push(compressed.clone());
-                        part["text"] = Value::String(compressed);
-                    }
-                    None => texts.push(text.to_string()),
-                }
-            }
-            if !changed {
-                return None;
-            }
-            Some(Plan {
-                index,
-                content: Value::Array(new_parts),
-                verbatim_text: texts.join("\n"),
-                verbatim,
-                original_bytes,
-                compressed_bytes,
-            })
-        }
-        _ => None,
+    // A verbatim counterpart is all-text (checked in the
+    // index); a canonical array with non-text parts cannot be
+    // dual-written faithfully, so skip the result.
+    if !verbatim.is_empty() && has_non_text {
+        return None;
     }
+    Some(Plan {
+        index,
+        content,
+        verbatim_text,
+        verbatim,
+        original_bytes,
+        compressed_bytes,
+    })
 }
 
 enum Verbatim {
@@ -256,56 +279,122 @@ enum Verbatim {
     /// Matching `tool_result` blocks, all simple enough to
     /// dual-write.
     Simple(Vec<(usize, usize)>),
-    /// A counterpart exists but is complex (or a preserved turn
-    /// carries no matching block): skip the result entirely.
+    /// A counterpart exists but is complex (or a preserved
+    /// turn carries no matching block): skip the result
+    /// entirely.
     Complex,
 }
 
-fn verbatim_matches(body: &Value, msg: &Value) -> Verbatim {
-    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
-        return Verbatim::None;
-    };
-    let tool_call_id = msg.get("tool_call_id").and_then(Value::as_str);
-    let mut matches = Vec::new();
-    for (mi, carrier) in messages.iter().enumerate() {
-        let Some(blocks) = carrier
-            .get("_vibe_anthropic_blocks")
-            .and_then(Value::as_array)
-        else {
-            continue;
+/// Whole-body verbatim lookup, indexed once per
+/// [`apply_rtk`] call (wave 68 audit): `tool_use_id` -> its
+/// matching blocks (or complex), plus the set of preserved
+/// turns. Semantics identical to the former per-message
+/// scan; cost O(messages + blocks + eligible results).
+struct VerbatimIndex {
+    by_tool_use_id: HashMap<String, Verbatim>,
+    preserved_turns: HashSet<String>,
+}
+
+/// Canonical key for a `_vibe_turn` value: object keys sorted
+/// recursively, so key equality matches `Value` equality
+/// (object order does not matter) for every JSON shape.
+fn turn_key(value: &Value) -> String {
+    match value {
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(turn_key).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let inner: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("{}:{}", Value::String((*k).clone()), turn_key(v)))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+impl VerbatimIndex {
+    fn build(body: &Value) -> Self {
+        let mut by_tool_use_id: HashMap<String, Verbatim> = HashMap::new();
+        let mut preserved_turns: HashSet<String> = HashSet::new();
+        let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+            return Self {
+                by_tool_use_id,
+                preserved_turns,
+            };
         };
-        for (bi, block) in blocks.iter().enumerate() {
-            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-                continue;
-            }
-            if block.get("tool_use_id").and_then(Value::as_str) == tool_call_id
-                && tool_call_id.is_some_and(|id| !id.is_empty())
-            {
-                if !verbatim_block_is_simple(block) {
-                    return Verbatim::Complex;
+        for (mi, carrier) in messages.iter().enumerate() {
+            if carrier.get("_vibe_anthropic_blocks").is_some() {
+                if let Some(turn) = carrier.get("_vibe_turn") {
+                    preserved_turns.insert(turn_key(turn));
                 }
-                matches.push((mi, bi));
+            }
+            let Some(blocks) = carrier
+                .get("_vibe_anthropic_blocks")
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for (bi, block) in blocks.iter().enumerate() {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(id) = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                if !verbatim_block_is_simple(block) {
+                    by_tool_use_id.insert(id.to_string(), Verbatim::Complex);
+                    continue;
+                }
+                // Already complex stays complex.
+                if let Verbatim::Simple(matches) = by_tool_use_id
+                    .entry(id.to_string())
+                    .or_insert_with(|| Verbatim::Simple(Vec::new()))
+                {
+                    matches.push((mi, bi));
+                }
             }
         }
-    }
-    if !matches.is_empty() {
-        return Verbatim::Simple(matches);
-    }
-    // No match. If this message belongs to a preserved turn (it
-    // carries `_vibe_turn` and some message carries verbatim
-    // blocks for that turn), its counterpart should exist;
-    // compressing canonical-only would diverge from what an
-    // Anthropic upstream replays, so skip. A tool result in an
-    // unpreserved turn has no verbatim copy at all.
-    if let Some(turn) = msg.get("_vibe_turn") {
-        let preserved = messages.iter().any(|m| {
-            m.get("_vibe_turn") == Some(turn) && m.get("_vibe_anthropic_blocks").is_some()
-        });
-        if preserved {
-            return Verbatim::Complex;
+        Self {
+            by_tool_use_id,
+            preserved_turns,
         }
     }
-    Verbatim::None
+
+    fn lookup(&self, msg: &Value) -> Verbatim {
+        if let Some(id) = msg
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            match self.by_tool_use_id.get(id) {
+                Some(Verbatim::Simple(matches)) => {
+                    return Verbatim::Simple(matches.clone());
+                }
+                Some(_) => return Verbatim::Complex,
+                None => {}
+            }
+        }
+        // No match. If this message belongs to a preserved
+        // turn, its counterpart should exist; compressing
+        // canonical-only would diverge from what an Anthropic
+        // upstream replays, so skip. A tool result in an
+        // unpreserved turn has no verbatim copy at all.
+        if let Some(turn) = msg.get("_vibe_turn") {
+            if self.preserved_turns.contains(&turn_key(turn)) {
+                return Verbatim::Complex;
+            }
+        }
+        Verbatim::None
+    }
 }
 
 /// A verbatim `tool_result` block dual-writes only when replacing
@@ -862,6 +951,33 @@ mod tests {
                 .unwrap()
                 .len(),
             4_000
+        );
+    }
+
+    #[test]
+    fn many_tiny_tool_results_stay_linear() {
+        // Wave 68 audit regression: verbatim lookup used to
+        // scan every message per tool result before checking
+        // eligibility, so 30k tiny tool results cost ~10^9
+        // message visits. Eligibility-first + one index
+        // build is linear; the bound is generous (the old
+        // code needs many seconds in a debug build, the new
+        // code milliseconds).
+        let mut messages: Vec<Value> = (0..30_000)
+            .map(|i| {
+                json!({"role": "tool", "tool_call_id": format!("c{i}"),
+                       "content": "tiny"})
+            })
+            .collect();
+        messages.push(json!({"role": "assistant", "content": "done"}));
+        let mut body = json!({"messages": messages});
+        let started = std::time::Instant::now();
+        let stats = apply_rtk(&mut body, &cfg());
+        let elapsed = started.elapsed();
+        assert_eq!(stats, RtkStats::default());
+        assert!(
+            elapsed < std::time::Duration::from_secs(3),
+            "30k tiny tool results took {elapsed:?} (quadratic verbatim scan?)"
         );
     }
 

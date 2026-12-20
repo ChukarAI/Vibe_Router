@@ -6,6 +6,28 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 68 audit fixes** (batch A). Three proven
+  findings: (1) RTK compression scanned every message
+  for a verbatim Anthropic counterpart per tool result
+  before checking eligibility — many-tiny-tool histories
+  were quadratic; eligibility is now decided first and
+  the verbatim lookup is one index built per request,
+  with identical compression output. (2) `fallbacks`
+  (wave 67) was parsed only on the Anthropic surfaces
+  and forwarded verbatim on chat, Responses, and JSON
+  side endpoints, bypassing the
+  `allow_client_model_lists` opt-in; it is now a router
+  routing field on every JSON surface — parsed and
+  enforced exactly like `models[]` under the same
+  opt-in, stripped at ingress, guardrails-exempt like
+  `models`/`provider` — and a multipart `fallbacks`
+  part is a loud `400`. (3) The SSE decoder re-summed
+  every assembled `data:` line for its buffer-cap check
+  per line, and both SSE and NDJSON rescanned an
+  incomplete line per chunk; the cap charge is now
+  incremental and the scanned offset remembered
+  (trailing `\r` excluded), cap semantics unchanged.
+
 - **Anthropic `fallbacks` fallback list** (wave 67
   batch B). The OpenRouter Messages spelling —
   `model` plus `fallbacks: [{"model": "b/n"}]`, at most

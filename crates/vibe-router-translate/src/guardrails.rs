@@ -411,7 +411,7 @@ enum TopClass {
     /// forwarding; neither key nor value goes upstream.
     Internal,
     /// A top-level router-enforced routing field
-    /// (`provider` / `models`, wave 62 audit): parsed and
+    /// (`provider` / `models` / `fallbacks`, wave 62 audit, `fallbacks` wave 68): parsed and
     /// enforced by the router, stripped before any
     /// upstream send on every surface (chat, Anthropic,
     /// Responses, side) — neither key nor value goes
@@ -431,7 +431,7 @@ fn top_class(key: &str) -> TopClass {
         // A beta flag list is not instruction text; PII only.
         "_vibe_anthropic_beta" => TopClass::Carrier { injection: false },
         "model" => TopClass::Model,
-        "provider" | "models" => TopClass::Routing,
+        "provider" | "models" | "fallbacks" => TopClass::Routing,
         "stop" | "user" | "safety_identifier" | "prompt_cache_key" => {
             TopClass::Carrier { injection: false }
         }
@@ -479,7 +479,7 @@ fn scan_model_value(value: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found
 /// text, unknown fields) plus the restored Anthropic
 /// carriers and the preserved-fields bag. Only
 /// router-internal `_vibe_*` markers and the top-level
-/// routing fields (`provider` / `models`, stripped before
+/// routing fields (`provider` / `models` / `fallbacks`, stripped before
 /// forwarding) are exempt from the counted scan; the
 /// model value scans PII-only (see
 /// [`scan_model_value`]). Identifier-shaped fields (`user`, `stop`,
@@ -697,7 +697,7 @@ fn redact_message(msg: &mut Value, cfg: &GuardrailsConfig) -> usize {
 /// speech / images / transcriptions): scan the **whole
 /// forwarded body** (wave 33 audit H1 — `side_route` forwards
 /// every field but `_vibe_*` and the routing fields
-/// (`provider` / `models`), so unknown fields and
+/// (`provider` / `models` / `fallbacks`), so unknown fields and
 /// `metadata` are outbound exactly like `input`; top-level
 /// keys included, wave 34 audit H2), **PII only** — the
 /// injection scanner never runs here, whatever `cfg` says.
@@ -723,7 +723,9 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
     let mut model_pii = false;
     if let Some(obj) = body.as_object() {
         for (key, value) in obj {
-            if key.starts_with("_vibe_") || matches!(key.as_str(), "provider" | "models") {
+            if key.starts_with("_vibe_")
+                || matches!(key.as_str(), "provider" | "models" | "fallbacks")
+            {
                 continue;
             }
             if key == "model" {
@@ -754,7 +756,7 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
             for (key, value) in obj.iter_mut() {
                 if key == "model"
                     || key.starts_with("_vibe_")
-                    || matches!(key.as_str(), "provider" | "models")
+                    || matches!(key.as_str(), "provider" | "models" | "fallbacks")
                 {
                     continue;
                 }
@@ -763,7 +765,7 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
             redacted += rename_redacted_keys(obj, cfg, |key| {
                 key != "model"
                     && !key.starts_with("_vibe_")
-                    && !matches!(key, "provider" | "models")
+                    && !matches!(key, "provider" | "models" | "fallbacks")
             });
             stats.redacted = redacted;
         }
@@ -2674,7 +2676,8 @@ mod tests {
                 "messages": [{"role": "user", "content": "hi"}],
                 "provider": {"only": ["jane@company.com"],
                              "ignore": ["bob@company.com"]},
-                "models": ["jane@company.com/m", "good/m"]
+                "models": ["jane@company.com/m", "good/m"],
+                "fallbacks": [{"model": "jane@company.com/m"}]
             });
             let before = body.clone();
             let stats = apply_guardrails(&mut body, &cfg(action, InjectionAction::Block));
@@ -2686,7 +2689,8 @@ mod tests {
                 "model": "emb-combo",
                 "input": "hello",
                 "provider": {"only": ["jane@company.com"]},
-                "models": ["jane@company.com/m"]
+                "models": ["jane@company.com/m"],
+                "fallbacks": [{"model": "jane@company.com/m"}]
             });
             let before = body.clone();
             let stats = apply_guardrails_side(&mut body, &cfg(action, InjectionAction::Warn));

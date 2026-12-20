@@ -1524,6 +1524,21 @@ fn inject_provider_pref_marker(
 fn parse_model_list_ingress(
     body: &Value,
 ) -> Result<(String, Option<vibe_router_core::ModelList>), String> {
+    // `fallbacks` is a router routing field on every JSON
+    // surface (wave 68 audit: it was parsed only on the
+    // Anthropic surfaces and forwarded verbatim on chat /
+    // Responses / JSON side endpoints, bypassing the
+    // opt-in). It parses to exactly the `models[]` list it
+    // ranks — `[model, ...fallbacks]` — so it is enforced
+    // under the same opt-in, gates, and cache marker here,
+    // and stripped by `apply_model_list_ingress`; malformed
+    // shapes and the two-rankings conflict are loud errors
+    // in the caller's surface envelope, never forwarded or
+    // silently dropped. Unset (`null`/`[]`/absent) falls
+    // through to the `models[]` parse.
+    if let Some(list) = vibe_router_core::ModelList::parse_anthropic_fallbacks(body)? {
+        return Ok((list.primary().to_string(), Some(list)));
+    }
     let list = vibe_router_core::ModelList::parse_body_field(body)?;
     let requested = match body.get("model").and_then(Value::as_str) {
         // Trimmed like list entries and the multipart model
@@ -1537,44 +1552,22 @@ fn parse_model_list_ingress(
     Ok((requested, list))
 }
 
-/// Anthropic-surface ingress (wave 67 batch B): the
-/// OpenRouter Messages `fallbacks` spelling beside (never
-/// combined with) `models[]`. A non-empty `fallbacks`
-/// parses to exactly the `models[]` list it ranks —
-/// `[model, ...fallbacks]` — so resolution, the operator
-/// opt-in, the cache marker, suffix rules, and the route
-/// explanation are the list machinery's, unchanged. Unset
-/// (`null`/`[]`/absent) falls through to the `models[]`
-/// parse. Malformed shapes and the two-rankings conflict
-/// are loud errors for the Anthropic envelope, before any
-/// cache lookup or upstream contact: the field is
-/// router-enforced here and stripped from the body by
-/// [`apply_anthropic_model_ingress`], so it never rides
-/// the preserved-fields carrier to an Anthropic upstream
-/// (which defines no such field) and never restricts the
-/// request to Anthropic-format candidates.
+/// Anthropic-surface ingress: the same list parse as every
+/// JSON surface ([`parse_model_list_ingress`] handles both
+/// the `models[]` and `fallbacks` spellings since the wave
+/// 68 audit); kept as the named entry the Anthropic
+/// handlers call.
 fn parse_anthropic_model_ingress(
     body: &Value,
 ) -> Result<(String, Option<vibe_router_core::ModelList>), String> {
-    match vibe_router_core::ModelList::parse_anthropic_fallbacks(body)? {
-        Some(list) => Ok((list.primary().to_string(), Some(list))),
-        None => parse_model_list_ingress(body),
-    }
+    parse_model_list_ingress(body)
 }
 
 /// Apply a parsed Anthropic-surface list to the ingress
-/// body: [`apply_model_list_ingress`], plus removing the
-/// client's `fallbacks` field (router-enforced, like
-/// `models`; forwarding it would let an upstream apply
-/// its own reading, and toward the translator it would
-/// ride the preserved-fields carrier). An unset spelling
-/// (`null`/`[]`) leaves with it: it asked for nothing,
-/// and no upstream defines the field either way.
+/// body: exactly [`apply_model_list_ingress`] (which strips
+/// both `models` and `fallbacks` since wave 68).
 fn apply_anthropic_model_ingress(body: &mut Value, list: &Option<vibe_router_core::ModelList>) {
     apply_model_list_ingress(body, list);
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("fallbacks");
-    }
 }
 
 /// Apply a parsed `models[]` list to the ingress body:
@@ -1590,6 +1583,12 @@ fn apply_anthropic_model_ingress(body: &mut Value, list: &Option<vibe_router_cor
 fn apply_model_list_ingress(body: &mut Value, list: &Option<vibe_router_core::ModelList>) {
     if let Some(obj) = body.as_object_mut() {
         obj.remove("models");
+        // `fallbacks` likewise (wave 68 audit): router-
+        // enforced on every JSON surface, so the client's
+        // field (including an unset `null`/`[]` spelling,
+        // which asked for nothing) never forwards for an
+        // upstream to reinterpret.
+        obj.remove("fallbacks");
         // A client-supplied internal marker never survives
         // ingress either (the `_vibe_*` strip covers chat;
         // the translated surfaces rebuild the body, and side
@@ -5068,8 +5067,9 @@ async fn side_multipart(
         Err(message) => return side_bad_request(message),
     };
     // Router-enforced routing fields have no multipart
-    // spelling (wave 50 audit L2): a part named `models` or
-    // `provider` used to forward verbatim, where an upstream
+    // spelling (wave 50 audit L2; `fallbacks` wave 68): a
+    // part named `models`, `provider`, or `fallbacks` used
+    // to forward verbatim, where an upstream
     // could read it as a fallback list / provider preference
     // the router never enforced. The router-internal
     // `_vibe_*` namespace forwarded the same way (wave 57
@@ -5138,7 +5138,7 @@ async fn side_multipart(
 /// the bracket-index forms).
 fn is_multipart_routing_part(name: &str) -> bool {
     name.starts_with("_vibe_")
-        || ["models", "provider"].iter().any(|field| {
+        || ["models", "provider", "fallbacks"].iter().any(|field| {
             name == *field
                 || name
                     .strip_prefix(field)
@@ -14244,6 +14244,59 @@ mod panic_guard_tests {
         }))
         .unwrap_err();
         assert!(err.contains("fallbacks") && err.contains("models"), "{err}");
+    }
+
+    #[test]
+    fn fallbacks_enforced_on_every_json_surface_ingress() {
+        // Wave 68 audit regression: `fallbacks` was parsed
+        // only on the Anthropic surfaces; on chat /
+        // Responses / JSON side endpoints (all of which call
+        // `parse_model_list_ingress` + `apply_model_list_ingress`)
+        // it forwarded verbatim, bypassing the opt-in. Now
+        // the generic ingress parses it to the same list and
+        // strips it, unset spellings included, and malformed
+        // shapes are loud.
+        let mut body = json!({
+            "model": "bad/m",
+            "fallbacks": [{"model": "good/m"}],
+            "messages": [],
+        });
+        let (requested, list) = parse_model_list_ingress(&body).unwrap();
+        assert_eq!(requested, "bad/m");
+        assert_eq!(list.as_ref().unwrap().entries(), ["bad/m", "good/m"]);
+        apply_model_list_ingress(&mut body, &list);
+        assert!(body.get("fallbacks").is_none(), "{body}");
+
+        let mut body = json!({"model": "bad/m", "fallbacks": null, "messages": []});
+        let (_, list) = parse_model_list_ingress(&body).unwrap();
+        assert!(list.is_none());
+        apply_model_list_ingress(&mut body, &list);
+        assert!(
+            body.get("fallbacks").is_none(),
+            "unset spelling stripped: {body}"
+        );
+
+        for bad in [
+            json!({"model": "bad/m", "fallbacks": "good/m"}),
+            json!({"model": "bad/m", "models": ["bad/m"],
+                   "fallbacks": [{"model": "good/m"}]}),
+            json!({"fallbacks": [{"model": "good/m"}]}),
+        ] {
+            let err = parse_model_list_ingress(&bad).unwrap_err();
+            assert!(err.contains("fallbacks"), "{err}");
+        }
+
+        // Multipart has no spelling for it either: loud 400
+        // part, bracket spellings included, like `models`.
+        for name in [
+            "fallbacks",
+            "fallbacks[]",
+            "fallbacks[0]",
+            "fallbacks[0][model]",
+        ] {
+            assert!(is_multipart_routing_part(name), "{name}");
+        }
+        assert!(!is_multipart_routing_part("fallback"));
     }
 
     #[tokio::test]
