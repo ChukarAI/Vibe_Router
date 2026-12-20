@@ -747,7 +747,9 @@ enum Role {
 /// * Code: tool support class (stated-true, unknown, stated-false),
 ///   then as Boss.
 /// * Chat: standard tier first (then weak, strong, unknown), ready,
-///   decent measured success, lowest measured p50 latency.
+///   decent measured success, then measured speed by class (the
+///   wave-63 `auto/fast` tiering): TTFT p50 first, total-duration
+///   p50 behind every TTFT-measured candidate, unknown last.
 ///
 /// Measured evidence needs a sample floor
 /// ([`MIN_EVIDENCE_SAMPLES`], the same 5 the latency ordering
@@ -810,6 +812,15 @@ fn ranked_pick(
             .filter(|a| a.success_samples >= MIN_EVIDENCE_SAMPLES)
             .and_then(|a| a.latency_p50_ms)
     };
+    // TTFT evidence counts TTFT samples (streamed successes
+    // that produced a first token), the same floor the
+    // wave-63 combo / `auto/fast` ordering applies.
+    let ttft_evidence = |m: &ModelInfo| {
+        aggregates
+            .get(&m.id)
+            .filter(|a| a.ttft_samples >= MIN_EVIDENCE_SAMPLES)
+            .and_then(|a| a.ttft_p50_ms)
+    };
     let has_quality_evidence = candidates
         .iter()
         .any(|m| m.tier.is_some() || m.quality_score_milli.is_some() || evidence(m).is_some());
@@ -818,9 +829,9 @@ fn ranked_pick(
         Role::Code => {
             has_quality_evidence || candidates.iter().any(|m| m.supports_tools == Some(true))
         }
-        Role::Chat => candidates
-            .iter()
-            .any(|m| m.tier.is_some() || latency_evidence(m).is_some()),
+        Role::Chat => candidates.iter().any(|m| {
+            m.tier.is_some() || latency_evidence(m).is_some() || ttft_evidence(m).is_some()
+        }),
     };
     if !usable {
         return None;
@@ -882,11 +893,29 @@ fn ranked_pick(
                     Some(a) if a.success_rate < 0.5 => 1,
                     _ => 0,
                 };
-                let latency_asc = match latency_evidence(m) {
-                    Some(p50) => p50 as i64,
-                    None => i64::MAX / 2,
+                // Speed class (wave 63 tiering, as in
+                // `auto/fast`): a proven TTFT p50 orders
+                // ahead of every total-duration p50 — chat
+                // feels first-token latency, and a model
+                // that thinks long after a fast first token
+                // is still the fast chat pick. Below either
+                // sample floor the figure is anecdote and
+                // the candidate falls to the next class.
+                let (speed_class, speed_p50) = match ttft_evidence(m) {
+                    Some(p50) => (0, p50 as i64),
+                    None => match latency_evidence(m) {
+                        Some(p50) => (1, p50 as i64),
+                        None => (2, i64::MAX / 2),
+                    },
                 };
-                vec![tier_pref, ready_key, success_ok, latency_asc, heuristic_key]
+                vec![
+                    tier_pref,
+                    ready_key,
+                    success_ok,
+                    speed_class,
+                    speed_p50,
+                    heuristic_key,
+                ]
             }
         }
     };
@@ -1299,6 +1328,91 @@ mod tests {
             .success_rate = 1.0;
         let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/steady");
         assert_eq!(pick.as_deref(), Some("vendor/lucky-fast"));
+    }
+
+    #[test]
+    fn ranked_chat_ttft_class_beats_measured_total() {
+        // Mirrors auto_fast_ttft_class_beats_measured_total
+        // (wave 63): b thinks long (total p50 5000) but its
+        // TTFT p50 50 on 5 samples is the chat pick ahead of
+        // a's proven total p50 100. c's TTFT 10 on 4 samples
+        // is below the floor, so c ranks on total p50.
+        // d is known-bad with a fast proven TTFT and stays
+        // demoted ahead of any latency class.
+        let infos = vec![
+            info("vendor/a"),
+            info("vendor/b"),
+            info("vendor/c"),
+            info("vendor/d"),
+        ];
+        let with_ttft = |total: u64, ttft: u64, ttft_samples: u64| {
+            let mut a = agg(Some(total), 1.0);
+            a.ttft_p50_ms = Some(ttft);
+            a.ttft_samples = ttft_samples;
+            a
+        };
+        let mut bad = with_ttft(5000, 10, 8);
+        bad.success_rate = 0.2;
+        bad.success_samples = 2;
+        let mut aggregates = HashMap::new();
+        aggregates.insert("vendor/a".to_string(), agg(Some(100), 1.0));
+        aggregates.insert("vendor/b".to_string(), with_ttft(5000, 50, 5));
+        aggregates.insert("vendor/c".to_string(), with_ttft(60, 10, 4));
+        aggregates.insert("vendor/d".to_string(), bad);
+        let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/a");
+        assert_eq!(
+            pick.as_deref(),
+            Some("vendor/b"),
+            "TTFT class beats a faster measured total"
+        );
+
+        // Without b, c's 4-sample TTFT is anecdote: c falls
+        // back to the total class and wins there (60 < 100),
+        // it does not win on the unproven TTFT 10.
+        let pick = ranked_pick(
+            Role::Chat,
+            &infos[..1]
+                .iter()
+                .chain(&infos[2..3])
+                .cloned()
+                .collect::<Vec<_>>(),
+            &aggregates,
+            &|_| true,
+            "vendor/a",
+        );
+        assert_eq!(pick.as_deref(), Some("vendor/c"));
+
+        // Known-bad demotes ahead of latency: d's proven
+        // TTFT class does not rescue it against a.
+        let pick = ranked_pick(
+            Role::Chat,
+            &[info("vendor/a"), info("vendor/d")],
+            &aggregates,
+            &|_| true,
+            "vendor/d",
+        );
+        assert_eq!(pick.as_deref(), Some("vendor/a"));
+
+        // TTFT evidence alone activates Chat ranking: no
+        // tier, no total-latency evidence (2 success
+        // samples), only a proven TTFT p50.
+        let mut ttft_only = with_ttft(5000, 50, 5);
+        ttft_only.latency_p50_ms = None;
+        ttft_only.success_samples = 2;
+        let mut aggregates = HashMap::new();
+        aggregates.insert("vendor/b".to_string(), ttft_only);
+        let pick = ranked_pick(
+            Role::Chat,
+            &[info("vendor/a"), info("vendor/b")],
+            &aggregates,
+            &|_| true,
+            "vendor/a",
+        );
+        assert_eq!(
+            pick.as_deref(),
+            Some("vendor/b"),
+            "proven TTFT activates ranking and beats unknown"
+        );
     }
 
     #[test]

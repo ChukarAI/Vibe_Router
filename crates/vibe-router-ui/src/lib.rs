@@ -189,6 +189,23 @@ mod tests {
             // row's correlation id with a copy affordance.
             "r.request_id",
             "copy_request_id",
+            // Wave 64 batch B: measured TTFT / decode-speed
+            // display. Null averages render n/a with the
+            // sample count always shown; per-model speed
+            // rides the provider measured line; usage rows
+            // carry a TTFT sub-line (n/a when null).
+            "avg_ttft_ms",
+            "avg_throughput_tps_milli",
+            "ttft_samples",
+            "throughput_samples",
+            "renderSpeedCards",
+            "measured_speed_line",
+            "measured_speed_none",
+            "ttft_p50_ms",
+            "throughput_p50_tps_milli",
+            "r.ttft_ms",
+            "usage_ttft",
+            "TTFT n/a",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }

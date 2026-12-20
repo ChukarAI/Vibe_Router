@@ -114,6 +114,9 @@ const I18N_EN = {
   stat_total_spend: "Total Spend",
   stat_avg_latency: "Average Latency",
   stat_percentiles: "p50 / p95 / p99 Latency",
+  stat_avg_ttft: "Avg TTFT (first token)",
+  stat_avg_throughput: "Avg Decode Speed",
+  samples_n: "{n} samples",
   token_accounting: "Live Token Accounting",
   recorded_tokens: "Recorded Tokens (incl. estimates & cache hits)",
   prompt_label: "Prompt:",
@@ -279,6 +282,7 @@ const I18N_EN = {
   th_served_by: "Served By",
   th_tokens_pc: "Tokens (Prompt / Comp)",
   th_latency: "Latency",
+  usage_ttft: "TTFT {n} ms",
   no_requests: "No requests recorded yet.",
   failovers_badge: "{n} failovers",
   cached_badge: "cached",
@@ -403,6 +407,8 @@ const I18N_EN = {
   measured_none: "No measured traffic in 24h — unknown",
   measured_line: "Measured 24h: {rate}% success · {samples} samples{extra}",
   p50_unknown: " · p50 unknown (no successes)",
+  measured_speed_line: "Speed 24h: {parts}",
+  measured_speed_none: "Speed 24h: TTFT / decode n/a — no samples yet",
   n_providers: "{n} providers",
   ready_untested: "ready (untested)",
   ready_unverified: "ready (unverified)",
@@ -582,6 +588,9 @@ const I18N_FA = {
   stat_total_spend: "کل هزینه",
   stat_avg_latency: "میانگین تأخیر",
   stat_percentiles: "تأخیر p50 / p95 / p99",
+  stat_avg_ttft: "میانگین TTFT (اولین توکن)",
+  stat_avg_throughput: "میانگین سرعت تولید",
+  samples_n: "{n} نمونه",
   token_accounting: "حساب توکن‌ها (زنده)",
   recorded_tokens: "توکن‌های ثبت‌شده (شامل برآوردها و کش)",
   prompt_label: "پرامپت:",
@@ -747,6 +756,7 @@ const I18N_FA = {
   th_served_by: "ارائه‌شده توسط",
   th_tokens_pc: "توکن (پرامپت / پاسخ)",
   th_latency: "تأخیر",
+  usage_ttft: "TTFT ‏{n} میلی‌ثانیه",
   no_requests: "هنوز درخواستی ثبت نشده است.",
   failovers_badge: "{n} جایگزینی",
   cached_badge: "کش",
@@ -871,6 +881,8 @@ const I18N_FA = {
   measured_none: "در ۲۴ ساعت گذشته ترافیک اندازه‌گیری‌شده‌ای نیست — نامعلوم",
   measured_line: "اندازه‌گیری ۲۴ ساعته: {rate}٪ موفقیت · {samples} نمونه{extra}",
   p50_unknown: " · p50 نامعلوم (موفقیتی نیست)",
+  measured_speed_line: "سرعت ۲۴ ساعته: {parts}",
+  measured_speed_none: "سرعت ۲۴ ساعته: TTFT / تولید نامعلوم — هنوز نمونه‌ای نیست",
   n_providers: "{n} ارائه‌دهنده",
   ready_untested: "آماده (تست‌نشده)",
   ready_unverified: "آماده (تأییدنشده)",
@@ -1275,6 +1287,36 @@ function fmtTokens(n) {
       : String(n);
 }
 
+// Measured TTFT / decode-speed cards (Status + Costs, fed by
+// /api/costs metrics). Honesty: a null average is "n/a",
+// never 0, and the sample count behind each average always
+// shows — an average over 1 sample must not read like one
+// over 1,000. Throughput arrives in milli-tokens/sec.
+function renderSpeedCards(prefix, m) {
+  $(prefix + "-avg-ttft").textContent =
+    m.avg_ttft_ms != null ? `${m.avg_ttft_ms} ms` : "n/a";
+  $(prefix + "-avg-ttft-samples").textContent = t("samples_n", {
+    n: m.ttft_samples || 0,
+  });
+  $(prefix + "-avg-throughput").textContent =
+    m.avg_throughput_tps_milli != null
+      ? `${(m.avg_throughput_tps_milli / 1000).toFixed(1)} tok/s`
+      : "n/a";
+  $(prefix + "-avg-throughput-samples").textContent = t("samples_n", {
+    n: m.throughput_samples || 0,
+  });
+}
+
+function speedCardsUnavailable(prefix) {
+  for (const suffix of [
+    "-avg-ttft", "-avg-ttft-samples",
+    "-avg-throughput", "-avg-throughput-samples",
+  ]) {
+    const node = $(prefix + suffix);
+    if (node) node.textContent = t("unavailable");
+  }
+}
+
 function fmtUsd(micros) {
   if (!micros) return "$0.0000";
   // Non-zero spend under $0.00005 would round to "$0.0000" at 4dp,
@@ -1553,6 +1595,7 @@ async function loadStatus() {
         m.requests > 0
           ? `${m.p50_latency_ms || 0} / ${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms`
           : "n/a";
+      renderSpeedCards("stat", m);
       const unpriced = costsData.breakdown?.unpriced_rows || 0;
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = unpriced === 0;
@@ -1566,6 +1609,7 @@ async function loadStatus() {
       $("stat-total-spend").textContent = t("unavailable");
       $("stat-avg-latency").textContent = t("unavailable");
       $("stat-percentiles").textContent = t("unavailable");
+      speedCardsUnavailable("stat");
       const unpricedBadge = $("unpriced-badge");
       unpricedBadge.hidden = false;
       unpricedBadge.textContent = t("costs_unavailable");
@@ -1686,6 +1730,8 @@ async function loadStatus() {
       "stat-tokens-prompt", "stat-tokens-completion",
       "stat-tokens-reported-total", "stat-estimated-rows",
       "stat-total-spend", "stat-avg-latency", "stat-percentiles",
+      "stat-avg-ttft", "stat-avg-ttft-samples",
+      "stat-avg-throughput", "stat-avg-throughput-samples",
       "stat-cache-rate", "stat-cache-count", "stat-cache-mem",
       "stat-guardrails-scanned", "stat-guardrails-matches",
       "stat-guardrails-blocked", "stat-guardrails-redacted",
@@ -2000,6 +2046,47 @@ function renderQuotaCard(p, models, healthData, fetchedAt) {
         "div",
         "quota-line",
         t("measured_line", { rate: (p.measured.success_rate * 100).toFixed(1), samples: p.measured.samples, extra: p50Part })
+      )
+    );
+    // Per-model measured TTFT p50 / decode tok/s on a second
+    // line (portrait: the success line is already long).
+    // Sample counts ride along; a model with only one of the
+    // two figures shows only that one, and no speed samples
+    // at all reads n/a rather than vanishing.
+    const speed = models
+      .filter(
+        (m) =>
+          m.measured &&
+          (m.measured.ttft_p50_ms != null ||
+            m.measured.throughput_p50_tps_milli != null)
+      )
+      .sort(
+        (a, b) =>
+          Math.max(b.measured.ttft_samples || 0, b.measured.throughput_samples || 0) -
+          Math.max(a.measured.ttft_samples || 0, a.measured.throughput_samples || 0)
+      )
+      .slice(0, 3)
+      .map((m) => {
+        const parts = [];
+        if (m.measured.ttft_p50_ms != null) {
+          parts.push(
+            `TTFT p50 ${m.measured.ttft_p50_ms}ms (${t("samples_n", { n: m.measured.ttft_samples || 0 })})`
+          );
+        }
+        if (m.measured.throughput_p50_tps_milli != null) {
+          parts.push(
+            `${(m.measured.throughput_p50_tps_milli / 1000).toFixed(1)} tok/s (${t("samples_n", { n: m.measured.throughput_samples || 0 })})`
+          );
+        }
+        return `${ltr(bareModel(p.id, m.model))} ${parts.join(" · ")}`;
+      });
+    card.appendChild(
+      el(
+        "div",
+        "quota-line",
+        speed.length
+          ? t("measured_speed_line", { parts: speed.join(" · ") })
+          : t("measured_speed_none")
       )
     );
   }
@@ -2770,6 +2857,7 @@ async function loadCosts() {
     $("costs-p50").textContent = m.requests > 0 ? `${m.p50_latency_ms || 0} ms` : "n/a";
     $("costs-p95-p99").textContent =
       m.requests > 0 ? `${m.p95_latency_ms || 0} / ${m.p99_latency_ms || 0} ms` : "n/a";
+    renderSpeedCards("costs", m);
 
     const fillSpend = (tbodyId, entries) => {
       const tbody = $(tbodyId);
@@ -2802,6 +2890,7 @@ async function loadCosts() {
     $("costs-avg-lat").textContent = t("unavailable");
     $("costs-p50").textContent = t("unavailable");
     $("costs-p95-p99").textContent = t("unavailable");
+    speedCardsUnavailable("costs");
     // The spend tables must not keep the previous load's rows
     // standing as current figures.
     $("costs-provider-rows").replaceChildren();
@@ -3308,7 +3397,18 @@ async function loadUsage() {
       }
       tr.appendChild(statusCell);
       tr.appendChild(tokenCell);
-      tr.appendChild(td("mono right muted font-xs", `${r.latency_ms} ms`));
+      // TTFT sub-line under total latency: null (non-streaming,
+      // cache, failed, pre-v8 rows) reads n/a, never 0 and
+      // never the total dressed up as TTFT.
+      const latencyCell = td("mono right muted font-xs", `${r.latency_ms} ms`);
+      latencyCell.appendChild(
+        el(
+          "div",
+          "muted font-xs",
+          r.ttft_ms != null ? t("usage_ttft", { n: r.ttft_ms }) : "TTFT n/a"
+        )
+      );
+      tr.appendChild(latencyCell);
       tbody.appendChild(tr);
 
       if (route && route.attempts.length > 0) {

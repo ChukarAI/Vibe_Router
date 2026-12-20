@@ -262,6 +262,15 @@ h3 {
   letter-spacing: -0.02em;
 }
 
+/* Sample-count sub-line under a stat value (TTFT / decode
+   speed cards): the count is part of the figure's honesty,
+   so it is always rendered, muted and small. */
+.card .sub {
+  color: var(--text-muted);
+  font-size: 11px;
+  unicode-bidi: plaintext;
+}
+
 .value.ok { color: var(--ok); }
 .value.err { color: var(--err); }
 
