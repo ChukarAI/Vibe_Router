@@ -3613,10 +3613,10 @@ fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Res
         let g = |k: &str| body.get(k).cloned().unwrap_or(serde_json::Value::Null);
         let hits = g("hits").as_u64().unwrap_or(0);
         let misses = g("misses").as_u64().unwrap_or(0);
-        let rate = g("hit_rate").as_f64().unwrap_or(0.0) * 100.0;
+        let rate = fmt_cache_hit_rate(hits, misses, g("hit_rate").as_f64().unwrap_or(0.0));
         emit(&format!(
             "Cache statistics ({shown})\n  Hits:          {hits}\n  Misses:        {misses}\n  \
-             Hit rate:      {rate:.1}%\n  Evictions:     {}\n  Cached prompts:{}\n  \
+             Hit rate:      {rate}\n  Evictions:     {}\n  Cached prompts:{}\n  \
              Memory:        {:.2} MB / {:.2} MB\n",
             g("evictions").as_u64().unwrap_or(0),
             g("cached_prompts").as_u64().unwrap_or(0),
@@ -3639,6 +3639,88 @@ fn fmt_cost_floor(micros: u64, unpriced_rows: u64) -> String {
     }
 }
 
+/// Cache hit-rate display: zero lookups is no evidence, not a
+/// measured 0.0% (the dashboard stays neutral there too).
+fn fmt_cache_hit_rate(hits: u64, misses: u64, hit_rate: f64) -> String {
+    if hits + misses == 0 {
+        "n/a (no cache traffic yet)".to_string()
+    } else {
+        format!("{:.1}%", hit_rate * 100.0)
+    }
+}
+
+/// `costs` latency line: zero recorded requests means the
+/// stored avg/percentiles are 0 by construction, not measured
+/// 0ms latencies (the TUI, MCP costs tool, and dashboard all
+/// say n/a for this state; wave 65 audit found `costs` was
+/// the outlier printing 0ms).
+fn fmt_costs_latency_line(metrics: &vibe_router_storage::UsageMetricsSummary) -> String {
+    if metrics.requests == 0 {
+        "n/a (no requests yet)".to_string()
+    } else {
+        format!(
+            "avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms",
+            metrics.avg_latency_ms,
+            metrics.p50_latency_ms,
+            metrics.p95_latency_ms,
+            metrics.p99_latency_ms
+        )
+    }
+}
+
+/// `costs` TTFT/decode line, always present with sample
+/// counts (mirroring the dashboard cards): an unmeasured half
+/// reads n/a instead of vanishing, never zero.
+fn fmt_costs_ttft_line(metrics: &vibe_router_storage::UsageMetricsSummary) -> String {
+    let ttft = match metrics.avg_ttft_ms {
+        Some(ms) => format!("avg {ms}ms ({} samples)", metrics.ttft_samples),
+        None => format!("avg n/a ({} samples)", metrics.ttft_samples),
+    };
+    let decode = match metrics.avg_throughput_tps_milli {
+        Some(milli) => format!(
+            "decode avg {}.{:03} tok/s ({} samples)",
+            milli / 1000,
+            milli % 1000,
+            metrics.throughput_samples
+        ),
+        None => format!("decode avg n/a ({} samples)", metrics.throughput_samples),
+    };
+    format!("{ttft} | {decode}")
+}
+
+/// The `costs --json` metrics object. Latency figures are
+/// null while no request is recorded (unknown, never 0ms),
+/// matching the TUI JSON; TTFT/decode averages are already
+/// null without a qualifying sample.
+fn costs_metrics_json(metrics: &vibe_router_storage::UsageMetricsSummary) -> serde_json::Value {
+    let latency = |value: u64| {
+        if metrics.requests == 0 {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(value)
+        }
+    };
+    serde_json::json!({
+        "requests": metrics.requests,
+        "succeeded": metrics.succeeded,
+        "failed": metrics.failed,
+        "prompt_tokens": metrics.prompt_tokens,
+        "completion_tokens": metrics.completion_tokens,
+        "total_tokens": metrics.total_tokens(),
+        "avg_latency_ms": latency(metrics.avg_latency_ms),
+        "p50_latency_ms": latency(metrics.p50_latency_ms),
+        "p95_latency_ms": latency(metrics.p95_latency_ms),
+        "p99_latency_ms": latency(metrics.p99_latency_ms),
+        // Measured TTFT/decode throughput (wave 63
+        // batch B): null means no qualifying sample.
+        "ttft_samples": metrics.ttft_samples,
+        "avg_ttft_ms": metrics.avg_ttft_ms,
+        "throughput_samples": metrics.throughput_samples,
+        "avg_throughput_tps_milli": metrics.avg_throughput_tps_milli,
+        "estimated_rows": metrics.estimated_rows,
+    })
+}
+
 fn cmd_costs(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "read costs")?;
@@ -3654,25 +3736,7 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
             "database": cfg.storage.sqlite_path,
             "total_cost_usd": (breakdown.total_micros as f64) / 1_000_000.0,
             "total_cost_micros": breakdown.total_micros,
-            "metrics": {
-                "requests": metrics.requests,
-                "succeeded": metrics.succeeded,
-                "failed": metrics.failed,
-                "prompt_tokens": metrics.prompt_tokens,
-                "completion_tokens": metrics.completion_tokens,
-                "total_tokens": metrics.total_tokens(),
-                "avg_latency_ms": metrics.avg_latency_ms,
-                "p50_latency_ms": metrics.p50_latency_ms,
-                "p95_latency_ms": metrics.p95_latency_ms,
-                "p99_latency_ms": metrics.p99_latency_ms,
-                // Measured TTFT/decode throughput (wave 63
-                // batch B): null means no qualifying sample.
-                "ttft_samples": metrics.ttft_samples,
-                "avg_ttft_ms": metrics.avg_ttft_ms,
-                "throughput_samples": metrics.throughput_samples,
-                "avg_throughput_tps_milli": metrics.avg_throughput_tps_milli,
-                "estimated_rows": metrics.estimated_rows,
-            },
+            "metrics": costs_metrics_json(&metrics),
             "by_provider": breakdown.by_provider,
             "by_model": breakdown.by_model,
             "unpriced_rows": breakdown.unpriced_rows,
@@ -3701,27 +3765,10 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
         metrics.completion_tokens
     ));
     out.push_str(&format!(
-        "Latency:    avg {}ms | p50: {}ms | p95: {}ms | p99: {}ms\n",
-        metrics.avg_latency_ms,
-        metrics.p50_latency_ms,
-        metrics.p95_latency_ms,
-        metrics.p99_latency_ms
+        "Latency:    {}\n",
+        fmt_costs_latency_line(&metrics)
     ));
-    if let (Some(ttft), Some(tps_milli)) = (metrics.avg_ttft_ms, metrics.avg_throughput_tps_milli) {
-        out.push_str(&format!(
-            "TTFT:       avg {}ms ({} samples) | decode avg {}.{:03} tok/s ({} samples)\n",
-            ttft,
-            metrics.ttft_samples,
-            tps_milli / 1000,
-            tps_milli % 1000,
-            metrics.throughput_samples
-        ));
-    } else if let Some(ttft) = metrics.avg_ttft_ms {
-        out.push_str(&format!(
-            "TTFT:       avg {}ms ({} samples)\n",
-            ttft, metrics.ttft_samples
-        ));
-    }
+    out.push_str(&format!("TTFT:       {}\n", fmt_costs_ttft_line(&metrics)));
     if breakdown.unpriced_rows > 0 {
         out.push_str(&format!(
             "Unpriced:   {} requests served without declared pricing rate\n",
@@ -7216,6 +7263,56 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(json["providers_source"], "config-only");
         assert_eq!(json["interval_secs"], 1);
         assert_eq!(json["aliases"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn costs_latency_and_ttft_lines_state_unknown_honestly() {
+        // Wave 65 audit: `costs` on an empty database printed
+        // "avg 0ms | p50: 0ms ..." and omitted the TTFT line,
+        // while the TUI, MCP costs tool, and dashboard all say
+        // n/a for the same zero-evidence state. Unknown is
+        // never a measured-looking zero.
+        let empty = vibe_router_storage::UsageMetricsSummary::default();
+        assert_eq!(fmt_costs_latency_line(&empty), "n/a (no requests yet)");
+        assert_eq!(
+            fmt_costs_ttft_line(&empty),
+            "avg n/a (0 samples) | decode avg n/a (0 samples)"
+        );
+        let json = costs_metrics_json(&empty);
+        assert!(json["avg_latency_ms"].is_null(), "{json}");
+        assert!(json["p50_latency_ms"].is_null(), "{json}");
+        assert!(json["p95_latency_ms"].is_null(), "{json}");
+        assert!(json["p99_latency_ms"].is_null(), "{json}");
+
+        let measured = vibe_router_storage::UsageMetricsSummary {
+            requests: 3,
+            avg_latency_ms: 120,
+            p50_latency_ms: 100,
+            p95_latency_ms: 200,
+            p99_latency_ms: 300,
+            ttft_samples: 2,
+            avg_ttft_ms: Some(40),
+            ..Default::default()
+        };
+        assert_eq!(
+            fmt_costs_latency_line(&measured),
+            "avg 120ms | p50: 100ms | p95: 200ms | p99: 300ms"
+        );
+        // TTFT measured, decode not: the decode half says n/a
+        // with its sample count instead of vanishing.
+        assert_eq!(
+            fmt_costs_ttft_line(&measured),
+            "avg 40ms (2 samples) | decode avg n/a (0 samples)"
+        );
+        let json = costs_metrics_json(&measured);
+        assert_eq!(json["avg_latency_ms"], 120);
+        assert_eq!(json["p99_latency_ms"], 300);
+
+        // Same class on the cache surface: zero lookups is no
+        // evidence, not a measured 0.0% hit rate (the
+        // dashboard already stays neutral there).
+        assert_eq!(fmt_cache_hit_rate(0, 0, 0.0), "n/a (no cache traffic yet)");
+        assert_eq!(fmt_cache_hit_rate(1, 3, 0.25), "25.0%");
     }
 
     #[test]

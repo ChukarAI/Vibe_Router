@@ -6,6 +6,20 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 65 audit: CLI zero-evidence honesty** (batch A).
+  `vibe-router costs` on an empty database printed
+  `avg 0ms | p50: 0ms | p95: 0ms | p99: 0ms` (and JSON
+  latency zeros) and omitted the TTFT line entirely,
+  while the TUI, MCP costs tool, and dashboard all say
+  n/a for the same state. Costs text now reads
+  `Latency: n/a (no requests yet)`, `--json` latency
+  fields are null until a request is recorded, and the
+  TTFT/decode line always shows with sample counts
+  (`avg n/a (0 samples)` when unmeasured). The CLI cache
+  stats likewise read `Hit rate: n/a (no cache traffic
+  yet)` instead of a measured-looking 0.0% on zero
+  lookups.
+
 - **Wave 64 numbers sync** (batch D). README/ARCHITECTURE
   and the introduction brief/demo synced; dashboard
   TTFT/decode display and assignment chat TTFT ranking
