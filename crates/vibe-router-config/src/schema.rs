@@ -70,6 +70,16 @@ pub struct RouterConfig {
     /// nothing.
     #[serde(default)]
     pub trace_context: TraceContextConfig,
+    /// Client-stated request tags (`[usage]`): record the
+    /// `x-vibe-tags` / `x-litellm-tags` header or body
+    /// `metadata.tags` labels on the usage row for
+    /// cost/usage attribution. On by default (the client
+    /// explicitly stated the labels);
+    /// `record_request_tags = false` refuses a tagged
+    /// request with a loud 400 naming the switch, never
+    /// silently drops the labels.
+    #[serde(default)]
+    pub usage: UsageConfig,
     /// Operator webhook alerts (`[alerts]`): opt-in, off by
     /// default (no `webhook_url` = no alerts, no worker).
     #[serde(default)]
@@ -100,6 +110,7 @@ impl Default for RouterConfig {
             guardrails: GuardrailsConfig::default(),
             response_healing: ResponseHealingConfig::default(),
             trace_context: TraceContextConfig::default(),
+            usage: UsageConfig::default(),
             alerts: AlertsConfig::default(),
             replace_default_error_rules: false,
         }
@@ -264,6 +275,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("guardrails", &self.guardrails)
             .field("response_healing", &self.response_healing)
             .field("trace_context", &self.trace_context)
+            .field("usage", &self.usage)
             .field("alerts", &self.alerts)
             .field(
                 "replace_default_error_rules",
@@ -2499,6 +2511,42 @@ pub struct TraceContextConfig {
 impl Default for TraceContextConfig {
     fn default() -> Self {
         Self { enabled: true }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Usage: client-stated request tags (wave 74 batch B)
+// ---------------------------------------------------------------------------
+
+/// `[usage]`: recorded-usage labelling. One switch for
+/// now: whether client-stated request tags
+/// (`x-vibe-tags` / `x-litellm-tags` header, or body
+/// `metadata.tags`) are recorded on the usage row for
+/// cost/usage attribution. On by default: a client that
+/// states tags explicitly asked for the attribution, and
+/// recording needs no opt-in. While off, a request
+/// carrying tags in either spelling is a loud 400 naming
+/// this switch, never silently dropped (the
+/// `strategy.allow_client_deadline` precedent); untagged
+/// requests serve normally either way. Tags are
+/// self-asserted and untrusted: an attribution label,
+/// never an identity, and never used for auth, routing,
+/// affinity, rate limiting, budgets, or the cache key.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageConfig {
+    /// Record client-stated request tags on the usage
+    /// row. Default `true`. Hot-reloadable: toggling
+    /// applies to the next request.
+    #[serde(default = "default_true")]
+    pub record_request_tags: bool,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            record_request_tags: true,
+        }
     }
 }
 
@@ -5231,6 +5279,23 @@ id = "gpt-x"
         assert!(cfg.trace_context.enabled, "bare section keeps the default");
         // Unknown keys are parse errors, never silent.
         assert!(RouterConfig::parse_str("[trace_context]\nstrict = true\n").is_err());
+    }
+
+    #[test]
+    fn usage_record_request_tags_defaults_on_and_parse() {
+        let cfg = RouterConfig::parse_str("").unwrap();
+        assert!(cfg.usage.record_request_tags, "on by default");
+        let cfg = RouterConfig::parse_str("[usage]\nrecord_request_tags = false\n").unwrap();
+        assert!(!cfg.usage.record_request_tags);
+        let cfg = RouterConfig::parse_str("[usage]\n").unwrap();
+        assert!(
+            cfg.usage.record_request_tags,
+            "bare section keeps the default"
+        );
+        // Unknown keys and non-bool values are parse
+        // errors, never silent.
+        assert!(RouterConfig::parse_str("[usage]\nstrict = true\n").is_err());
+        assert!(RouterConfig::parse_str("[usage]\nrecord_request_tags = \"yes\"\n").is_err());
     }
 
     #[test]

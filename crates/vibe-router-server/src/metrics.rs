@@ -53,7 +53,11 @@
 //! newest rows by that TTL) and survive restarts for as long as
 //! the store retains history. A storage failure degrades instead
 //! of erroring: process metrics and gauges still render,
-//! `vibe_router_usage_metrics_available` reads 0, and the
+//! Client-stated request tags (wave 74 batch B) are never
+//! a label either: the only tag series is the unlabelled
+//! `vibe_router_tagged_requests_total` counter, because a
+//! self-asserted label has unbounded cardinality and no
+//! identity behind it. `vibe_router_usage_metrics_available` reads 0, and the
 //! `recorded_*` families are omitted entirely — unknown is never
 //! rendered as zero traffic.
 
@@ -346,6 +350,14 @@ async fn render(state: &Arc<AppState>) -> String {
             (&[("kind", "entry")], health.entry_ephemeral_refusals),
             (&[("kind", "circuit")], health.circuit_ephemeral_refusals),
         ],
+    );
+
+    enc.counter(
+        "vibe_router_tagged_requests_total",
+        "Authenticated inference outcomes that carried valid recorded \
+         client-stated request tags since process start. Unlabelled by \
+         design: a tag value is self-asserted and never a label.",
+        &[(&[], state.tagged_requests_total())],
     );
 
     enc.counter(

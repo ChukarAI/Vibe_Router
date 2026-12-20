@@ -195,6 +195,13 @@ mod tests {
             "r.trace_id",
             "copy_trace_id",
             "trace_id_label",
+            // Wave 74 batch B: tag chips in the Recent log
+            // and the by-tag costs table with its overlap
+            // caveat key.
+            "r.tags",
+            "by_tag",
+            "tag_overlap_note",
+            "costs-tag-rows",
             // Wave 64 batch B: measured TTFT / decode-speed
             // display. Null averages render n/a with the
             // sample count always shown; per-model speed

@@ -719,6 +719,40 @@ where
     }
 }
 
+/// The client-stated request tags for one inference
+/// request (wave 74 batch B), read from the extension the
+/// ingress middleware inserted on every inference
+/// request: validated header spelling, the ingress
+/// snapshot of `usage.record_request_tags`, and the echo
+/// report cell. Handlers resolve header/body spellings
+/// through it before any cache lookup or upstream
+/// contact; the canonical set threads to the usage row
+/// beside the trace id, and the middleware stamps the
+/// `x-vibe-router-tags` echo from the same resolution.
+/// The raw headers were stripped at ingress. The
+/// fallback covers direct handler calls outside the
+/// production layer stack (tests): no header tags,
+/// recording enabled, no echo stamped.
+pub struct InferenceTags(pub crate::request_id::InferenceTags);
+
+#[async_trait]
+impl<S> FromRequestParts<S> for InferenceTags
+where
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(InferenceTags(
+            parts
+                .extensions
+                .get::<crate::request_id::InferenceTags>()
+                .cloned()
+                .unwrap_or_else(crate::request_id::InferenceTags::absent),
+        ))
+    }
+}
+
 /// Book the client-deadline-exhausted counter when a
 /// routed walk ended terminally because the client bound
 /// ran out (the explanation's `deadline_exhausted`).
@@ -2448,11 +2482,25 @@ pub async fn chat_completions(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
+    // Client-stated request tags (wave 74 batch B):
+    // header spelling wins over body `metadata.tags`
+    // (validated either way, body forwarded exactly as
+    // it arrived); malformed tags, a differing alias
+    // pair, or tags while recording is off are a loud
+    // 400 here, before any cache lookup or upstream
+    // contact. Resolved before the deadline verdict so
+    // body tags echo on every later outcome exactly like
+    // header tags.
+    let tags = match tags.resolve(&body) {
+        Ok(tags) => tags,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
     // Client deadline (wave 72 batch B): resolved at
     // ingress; a malformed/duplicate header or the
     // operator switch off is a loud 400 here, before any
@@ -2748,6 +2796,7 @@ pub async fn chat_completions(
                 hit_combo,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             // Cached bodies are stored serialized with no router
             // cost (the put precedes recording/injection on a
@@ -2805,6 +2854,7 @@ pub async fn chat_completions(
                 hit_combo,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             // Recorded frames are pre-injection; the replay
             // states the hit's true 0 in the terminal usage
@@ -2868,6 +2918,7 @@ pub async fn chat_completions(
         operation: "chat",
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
+        tags: tags.clone(),
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -2898,6 +2949,7 @@ pub async fn chat_completions(
                         operation: "chat",
                         request_id: request_id.clone(),
                         trace_id: trace_id.clone(),
+                        tags: tags.clone(),
                     },
                     trace.clone(),
                     deadline,
@@ -2915,6 +2967,7 @@ pub async fn chat_completions(
                             operation: "chat",
                             request_id: request_id.clone(),
                             trace_id: trace_id.clone(),
+                            tags: tags.clone(),
                         });
                         explain = filled;
                         routed
@@ -2935,6 +2988,7 @@ pub async fn chat_completions(
                             hold_usage_chunk,
                             request_id,
                             trace_id,
+                            tags,
                         )
                     }
                 }
@@ -3060,6 +3114,7 @@ pub async fn chat_completions(
                     role,
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 );
                 rec.route_explanation = explanation_json(&explain);
                 let cost = state.record_usage(rec).await;
@@ -3141,6 +3196,7 @@ pub async fn chat_completions(
                         started,
                         request_id.clone(),
                         trace_id.clone(),
+                        tags.clone(),
                         ttft.clone(),
                     )
                 }),
@@ -3212,6 +3268,7 @@ pub async fn chat_completions(
                         role_clone,
                         &request_id,
                         trace_id.as_deref(),
+                        tags.as_deref(),
                     );
                     if outcome.client_disconnected && !outcome.completed {
                         rec.error_code = Some("client_disconnected".to_string());
@@ -3260,6 +3317,7 @@ pub async fn chat_completions(
                 role,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             // Tag the row with the router error code so measured
             // aggregates can exclude non-upstream evidence
@@ -3294,11 +3352,23 @@ pub async fn anthropic_messages(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
+    // Client-stated request tags (wave 74 batch B): loud
+    // 400 in the Anthropic envelope, before
+    // translation/cache/upstream. Header wins over body
+    // `metadata.tags`; the body is forwarded exactly as
+    // it arrived.
+    let tags = match tags.resolve(&body) {
+        Ok(tags) => tags,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
     // Client deadline (wave 72 batch B): loud 400 in the
     // Anthropic envelope, before translation/cache/upstream.
     let deadline = match deadline {
@@ -3662,6 +3732,7 @@ pub async fn anthropic_messages(
                 hit_combo,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             // Cached bodies are stored serialized; parse for translation.
             // Wave 60 audit: reapply the entry's finish-lock
@@ -3707,6 +3778,7 @@ pub async fn anthropic_messages(
         operation: "chat",
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
+        tags: tags.clone(),
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -3733,6 +3805,7 @@ pub async fn anthropic_messages(
                         operation: "chat",
                         request_id: request_id.clone(),
                         trace_id: trace_id.clone(),
+                        tags: tags.clone(),
                     },
                     trace.clone(),
                     deadline,
@@ -3750,6 +3823,7 @@ pub async fn anthropic_messages(
                             operation: "chat",
                             request_id: request_id.clone(),
                             trace_id: trace_id.clone(),
+                            tags: tags.clone(),
                         });
                         explain = filled;
                         routed
@@ -3768,6 +3842,7 @@ pub async fn anthropic_messages(
                             guardrails_stats,
                             request_id,
                             trace_id,
+                            tags,
                         )
                     }
                 }
@@ -3877,6 +3952,7 @@ pub async fn anthropic_messages(
                         role,
                         &request_id,
                         trace_id.as_deref(),
+                        tags.as_deref(),
                     );
                     rec.route_explanation = explanation_json(&explain);
                     let cost = state.record_usage(rec).await;
@@ -3961,6 +4037,7 @@ pub async fn anthropic_messages(
                         started,
                         request_id.clone(),
                         trace_id.clone(),
+                        tags.clone(),
                         ttft.clone(),
                     );
                     tokio::spawn(async move {
@@ -3997,6 +4074,7 @@ pub async fn anthropic_messages(
                                 role_clone,
                                 &request_id,
                                 trace_id.as_deref(),
+                                tags.as_deref(),
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -4070,6 +4148,7 @@ pub async fn anthropic_messages(
                 role,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
@@ -4104,15 +4183,25 @@ pub async fn anthropic_messages(
 /// `x-vibe-router-served-model` names the selected candidate.
 /// Guardrails applying forces the local estimate — a native
 /// forward must never send an unscanned prompt upstream.
+#[allow(clippy::too_many_arguments)]
 pub async fn anthropic_count_tokens(
     State(state): State<Arc<AppState>>,
     _auth: AnthropicAuth,
     AnthropicPermit(_permit): AnthropicPermit,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     AnthropicJson(mut body): AnthropicJson,
 ) -> Response {
+    // Client-stated request tags (wave 74 batch B):
+    // validated and echoed exactly like a generating
+    // request, but a count books no usage row and stores
+    // nothing, so the resolved set is deliberately
+    // dropped here.
+    if let Err(message) = tags.resolve(&body) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     // Client deadline (wave 72 batch B): loud 400 in the
     // Anthropic envelope; an accepted bound caps the
     // native count forward (a cut count estimates locally).
@@ -4334,11 +4423,20 @@ pub async fn responses(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(mut body): OpenAiJson,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     let started = Instant::now();
+    // Client-stated request tags (wave 74 batch B): loud
+    // 400 before translation/cache/upstream. Header wins
+    // over body `metadata.tags`; the body is forwarded
+    // exactly as it arrived.
+    let tags = match tags.resolve(&body) {
+        Ok(tags) => tags,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
     // Client deadline (wave 72 batch B): loud 400 before
     // translation/cache/upstream.
     let deadline = match deadline {
@@ -4628,6 +4726,7 @@ pub async fn responses(
                 hit_combo,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             // Cached bodies are stored serialized; parse for translation.
             // Wave 60 audit: reapply the entry's finish-lock
@@ -4670,6 +4769,7 @@ pub async fn responses(
         operation: "chat",
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
+        tags: tags.clone(),
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -4696,6 +4796,7 @@ pub async fn responses(
                         operation: "chat",
                         request_id: request_id.clone(),
                         trace_id: trace_id.clone(),
+                        tags: tags.clone(),
                     },
                     trace.clone(),
                     deadline,
@@ -4713,6 +4814,7 @@ pub async fn responses(
                             operation: "chat",
                             request_id: request_id.clone(),
                             trace_id: trace_id.clone(),
+                            tags: tags.clone(),
                         });
                         explain = filled;
                         routed
@@ -4731,6 +4833,7 @@ pub async fn responses(
                             guardrails_stats,
                             request_id,
                             trace_id,
+                            tags,
                         )
                     }
                 }
@@ -4835,6 +4938,7 @@ pub async fn responses(
                         role,
                         &request_id,
                         trace_id.as_deref(),
+                        tags.as_deref(),
                     );
                     rec.route_explanation = explanation_json(&explain);
                     let cost = state.record_usage(rec).await;
@@ -4891,6 +4995,7 @@ pub async fn responses(
                         started,
                         request_id.clone(),
                         trace_id.clone(),
+                        tags.clone(),
                         ttft.clone(),
                     );
                     tokio::spawn(async move {
@@ -4926,6 +5031,7 @@ pub async fn responses(
                                 role_clone,
                                 &request_id,
                                 trace_id.as_deref(),
+                                tags.as_deref(),
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -4994,6 +5100,7 @@ pub async fn responses(
                 role,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
@@ -5276,6 +5383,7 @@ async fn side_route(
     request_id: String,
     trace: Option<vibe_router_core::TraceContext>,
     deadline: Option<vibe_router_core::ClientDeadline>,
+    tags: Option<Vec<String>>,
 ) -> Response {
     let trace_id: Option<String> = trace.as_ref().map(|t| t.trace_id().to_string());
     // Held until the response is built, exactly like chat.
@@ -5431,6 +5539,7 @@ async fn side_route(
         operation: operation.name(),
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
+        tags: tags.clone(),
     });
     state.refresh_budget().await;
     let mut explain = None;
@@ -5476,6 +5585,7 @@ async fn side_route(
                 role,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             rec.route_explanation = explanation_json(&explain);
             rec.operation = operation.name().to_string();
@@ -5559,6 +5669,7 @@ async fn side_route(
                 role,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             rec.error_code = Some(err.code().to_string());
             rec.route_explanation = explanation_json(&explain);
@@ -5590,7 +5701,16 @@ async fn side_json(
     request_id: String,
     trace: Option<vibe_router_core::TraceContext>,
     deadline: Result<Option<vibe_router_core::ClientDeadline>, String>,
+    tags: crate::request_id::InferenceTags,
 ) -> Response {
+    // Client-stated request tags (wave 74 batch B): loud
+    // 400 before shape checks; header wins over body
+    // `metadata.tags`, body forwarded exactly as it
+    // arrived.
+    let tags = match tags.resolve(&body) {
+        Ok(tags) => tags,
+        Err(message) => return side_bad_request(message),
+    };
     // Client deadline (wave 72 batch B): loud 400 before
     // shape checks, like the guardrails header below.
     let deadline = match deadline {
@@ -5633,6 +5753,7 @@ async fn side_json(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -5645,6 +5766,7 @@ pub async fn embeddings(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5657,6 +5779,7 @@ pub async fn embeddings(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -5669,6 +5792,7 @@ pub async fn rerank(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5681,6 +5805,7 @@ pub async fn rerank(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -5693,6 +5818,7 @@ pub async fn moderations(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5705,6 +5831,7 @@ pub async fn moderations(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -5717,6 +5844,7 @@ pub async fn audio_speech(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5729,6 +5857,7 @@ pub async fn audio_speech(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -5741,6 +5870,7 @@ pub async fn images_generations(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     OpenAiJson(body): OpenAiJson,
 ) -> Response {
@@ -5753,6 +5883,7 @@ pub async fn images_generations(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -5780,7 +5911,16 @@ async fn side_multipart(
     request_id: String,
     trace: Option<vibe_router_core::TraceContext>,
     deadline: Result<Option<vibe_router_core::ClientDeadline>, String>,
+    tags: crate::request_id::InferenceTags,
 ) -> Response {
+    // Client-stated request tags (wave 74 batch B):
+    // header spelling only on multipart surfaces; loud
+    // 400 before the form is read, zero upstream
+    // contact.
+    let tags = match tags.resolve_header_only() {
+        Ok(tags) => tags,
+        Err(message) => return side_bad_request(message),
+    };
     // Client deadline (wave 72 batch B): loud 400 before
     // the form is read, zero upstream contact.
     let deadline = match deadline {
@@ -5896,6 +6036,7 @@ async fn side_multipart(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -6243,6 +6384,7 @@ pub async fn audio_transcriptions(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -6255,6 +6397,7 @@ pub async fn audio_transcriptions(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -6267,6 +6410,7 @@ pub async fn audio_translations(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -6279,6 +6423,7 @@ pub async fn audio_translations(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -6291,6 +6436,7 @@ pub async fn images_edits(
     InferenceRequestId(request_id): InferenceRequestId,
     InferenceTraceContext(trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
+    InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
     req: Request,
 ) -> Response {
@@ -6303,6 +6449,7 @@ pub async fn images_edits(
         request_id,
         trace,
         deadline,
+        tags,
     )
     .await
 }
@@ -7126,6 +7273,7 @@ struct DisconnectBooking {
     /// The client's validated trace id, when one arrived:
     /// the 499 row joins the trace like any other row.
     trace_id: Option<String>,
+    tags: Option<Vec<String>>,
 }
 
 impl DisconnectBooking {
@@ -7154,6 +7302,7 @@ impl DisconnectBooking {
                 self.operation,
                 &self.request_id,
                 self.trace_id.as_deref(),
+                self.tags.as_deref(),
             );
         }
     }
@@ -7378,6 +7527,7 @@ fn record_committed_disconnect(
     operation: &str,
     request_id: &str,
     trace_id: Option<&str>,
+    tags: Option<&[String]>,
 ) {
     let mut rec = record_for(
         requested_model,
@@ -7391,6 +7541,7 @@ fn record_committed_disconnect(
         role,
         request_id,
         trace_id,
+        tags,
     );
     rec.error_code = Some("client_disconnected".to_string());
     rec.operation = operation.to_string();
@@ -7411,6 +7562,7 @@ async fn record_committed_error(
     explain: &Option<vibe_router_routing::RouteExplanation>,
     request_id: &str,
     trace_id: Option<&str>,
+    tags: Option<&[String]>,
 ) {
     let mut rec = record_for(
         requested_model,
@@ -7424,6 +7576,7 @@ async fn record_committed_error(
         role,
         request_id,
         trace_id,
+        tags,
     );
     rec.route_explanation = explanation_json(explain);
     rec.error_code = Some(err.code().to_string());
@@ -7452,6 +7605,7 @@ fn openai_committed_stream(
     hold_usage_chunk: bool,
     request_id: String,
     trace_id: Option<String>,
+    tags: Option<Vec<String>>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -7469,6 +7623,7 @@ fn openai_committed_stream(
                     "chat",
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 );
                 return;
             }
@@ -7487,6 +7642,7 @@ fn openai_committed_stream(
                     &explain,
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 )
                 .await;
             }
@@ -7528,6 +7684,7 @@ fn openai_committed_stream(
                                     started,
                                     request_id.clone(),
                                     trace_id.clone(),
+                                    tags.clone(),
                                     ttft.clone(),
                                 )
                             }),
@@ -7568,6 +7725,7 @@ fn openai_committed_stream(
                                 role,
                                 &request_id,
                                 trace_id.as_deref(),
+                                tags.as_deref(),
                             );
                             if outcome.client_disconnected && !outcome.completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -7620,6 +7778,7 @@ fn openai_committed_stream(
                             role,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         );
                         rec.route_explanation = explanation_json(&explain);
                         let cost = state.record_usage(rec).await;
@@ -7658,6 +7817,7 @@ fn openai_committed_stream(
                             &explain,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         )
                         .await;
                     }
@@ -7678,6 +7838,7 @@ fn openai_committed_stream(
                             &explain,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         )
                         .await;
                     }
@@ -7712,6 +7873,7 @@ fn anthropic_committed_stream(
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
     request_id: String,
     trace_id: Option<String>,
+    tags: Option<Vec<String>>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -7729,6 +7891,7 @@ fn anthropic_committed_stream(
                     "chat",
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 );
                 return;
             }
@@ -7758,6 +7921,7 @@ fn anthropic_committed_stream(
                     &explain,
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 )
                 .await;
             }
@@ -7783,6 +7947,7 @@ fn anthropic_committed_stream(
                             started,
                             request_id.clone(),
                             trace_id.clone(),
+                            tags.clone(),
                             ttft.clone(),
                         );
                         let (
@@ -7815,6 +7980,7 @@ fn anthropic_committed_stream(
                                 role,
                                 &request_id,
                                 trace_id.as_deref(),
+                                tags.as_deref(),
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -7875,6 +8041,7 @@ fn anthropic_committed_stream(
                             role,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         );
                         rec.route_explanation = explanation_json(&explain);
                         let cost = state.record_usage(rec).await;
@@ -7923,6 +8090,7 @@ fn anthropic_committed_stream(
                             &explain,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         )
                         .await;
                     }
@@ -7957,6 +8125,7 @@ fn responses_committed_stream(
     guardrails: Option<vibe_router_translate::GuardrailsStats>,
     request_id: String,
     trace_id: Option<String>,
+    tags: Option<Vec<String>>,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -7974,6 +8143,7 @@ fn responses_committed_stream(
                     "chat",
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 );
                 return;
             }
@@ -8003,6 +8173,7 @@ fn responses_committed_stream(
                     &explain,
                     &request_id,
                     trace_id.as_deref(),
+                    tags.as_deref(),
                 )
                 .await;
             }
@@ -8028,6 +8199,7 @@ fn responses_committed_stream(
                             started,
                             request_id.clone(),
                             trace_id.clone(),
+                            tags.clone(),
                             ttft.clone(),
                         );
                         let (
@@ -8059,6 +8231,7 @@ fn responses_committed_stream(
                                 role,
                                 &request_id,
                                 trace_id.as_deref(),
+                                tags.as_deref(),
                             );
                             if client_disconnected && !completed {
                                 rec.error_code = Some("client_disconnected".to_string());
@@ -8118,6 +8291,7 @@ fn responses_committed_stream(
                             role,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         );
                         rec.route_explanation = explanation_json(&explain);
                         let cost = state.record_usage(rec).await;
@@ -8167,6 +8341,7 @@ fn responses_committed_stream(
                             &explain,
                             &request_id,
                             trace_id.as_deref(),
+                            tags.as_deref(),
                         )
                         .await;
                     }
@@ -8338,6 +8513,7 @@ fn record_cache_hit(
     combo: Option<CacheHitCombo>,
     request_id: &str,
     trace_id: Option<&str>,
+    tags: Option<&[String]>,
 ) {
     let usage = usage.unwrap_or_default();
     let route_explanation = combo.as_ref().map(|combo| {
@@ -8385,6 +8561,7 @@ fn record_cache_hit(
         // The hit's own trace id: echo and row agree even
         // though nothing was forwarded upstream.
         trace_id: trace_id.map(str::to_string),
+        tags: tags.map(<[String]>::to_vec),
         ..vibe_router_storage::UsageRecord::default()
     };
     state.record_usage_deferred(rec);
@@ -8417,6 +8594,7 @@ fn record_for(
     role: Option<String>,
     request_id: &str,
     trace_id: Option<&str>,
+    tags: Option<&[String]>,
 ) -> vibe_router_storage::UsageRecord {
     // Cost is priced once by the storage owner against the persisted rate
     // table (see `AppState::record_usage`); the row starts unpriced here.
@@ -8453,6 +8631,7 @@ fn record_for(
         // arrived and propagation is on; `None` books NULL,
         // never an empty or fabricated id.
         trace_id: trace_id.map(str::to_string),
+        tags: tags.map(<[String]>::to_vec),
         ..vibe_router_storage::UsageRecord::default()
     }
 }
@@ -9684,6 +9863,7 @@ fn stream_cost_resolver(
     started: Instant,
     request_id: String,
     trace_id: Option<String>,
+    tags: Option<Vec<String>>,
     ttft: vibe_router_core::TtftSignal,
 ) -> sse::CostResolver {
     Box::new(move |info: sse::TerminalStreamInfo| {
@@ -9700,6 +9880,7 @@ fn stream_cost_resolver(
                 role,
                 &request_id,
                 trace_id.as_deref(),
+                tags.as_deref(),
             );
             if info.client_disconnected && !info.completed {
                 rec.error_code = Some("client_disconnected".to_string());
@@ -11109,6 +11290,15 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
     // label. Added after the macro
     // like `alerts` (recursion limit).
     let deadline_counters = state.deadline_counters();
+    // Client-stated request tags (wave 74 batch B):
+    // recording switch plus the cumulative tagged count
+    // since process start (authenticated inference
+    // outcomes only). Counts only: a tag value is never
+    // a label or a status field.
+    status["usage_tags"] = json!({
+        "enabled": state.record_request_tags(),
+        "tagged_total": state.tagged_requests_total(),
+    });
     status["deadline"] = json!({
         "allow_client": state.router().policy().allow_client_deadline,
         "client_set_total": deadline_counters.client_set_total,
@@ -12550,17 +12740,28 @@ fn route_explanation_value(stored: Option<&str>) -> Value {
 /// would read as "no such request" for what is really a
 /// typo); a well-formed id with no row is an empty list.
 /// Duplicate parameters are loud too, like the export,
-/// and the two exact-match filters together are a loud
-/// 400 — one lookup axis at a time.
+/// and the exact-match filters together are a loud
+/// 400: one lookup axis at a time. `tag` (wave 74
+/// batch B) filters on client-stated request tags:
+/// repeatable, AND semantics (a row must carry every
+/// stated tag), exact match, default limit rises to
+/// the 500 cap like a trace lookup. A malformed tag is
+/// a loud 400; a well-formed tag no row carries is an
+/// empty list. Each row states its canonical `tags`
+/// array, or null when untagged / pre-v10.
 pub async fn api_usage_recent(
     State(state): State<Arc<AppState>>,
     EnvelopeQuery(pairs): EnvelopeQuery<Vec<(String, String)>>,
 ) -> Response {
     // Pairs, not a map: a duplicate parameter must be a
-    // loud 400, never last-one-wins silently.
+    // loud 400, never last-one-wins silently. `tag` is
+    // the one repeatable parameter (AND semantics).
     let mut params: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut tags: Vec<String> = Vec::new();
     for (key, value) in pairs {
-        if params.insert(key.clone(), value).is_some() {
+        if key == "tag" {
+            tags.push(value);
+        } else if params.insert(key.clone(), value).is_some() {
             return bad_request(&format!("duplicate query parameter: `{key}`"));
         }
     }
@@ -12571,9 +12772,19 @@ pub async fn api_usage_recent(
         .find(|k| !matches!(k.as_str(), "limit" | "request_id" | "trace_id"))
     {
         return bad_request(&format!(
-            "unknown query parameter: `{unknown}` (expected `limit`, `request_id`, `trace_id`)"
+            "unknown query parameter: `{unknown}` (expected `limit`, `request_id`, `trace_id`, `tag`)"
         ));
     }
+    for tag in &tags {
+        if !vibe_router_storage::is_valid_request_tag(tag) {
+            return bad_request(&format!(
+                "invalid `tag` query parameter: `{tag}` \
+                 (expected 1-64 characters of [A-Za-z0-9._:/=-])"
+            ));
+        }
+    }
+    tags.sort();
+    tags.dedup();
     let request_id = match params.get("request_id") {
         None => None,
         Some(raw) if vibe_router_storage::is_valid_request_id(raw) => Some(raw.clone()),
@@ -12594,18 +12805,22 @@ pub async fn api_usage_recent(
             ))
         }
     };
-    if request_id.is_some() && trace_id.is_some() {
+    let lookup_axes = usize::from(request_id.is_some())
+        + usize::from(trace_id.is_some())
+        + usize::from(!tags.is_empty());
+    if lookup_axes > 1 {
         return bad_request(
-            "pass only one of `request_id` and `trace_id` (one exact-match lookup at a time)",
+            "pass only one of `request_id`, `trace_id`, and `tag` \
+             (one exact-match lookup at a time)",
         );
     }
     // An unparsable limit is a client error, not a silent
     // default: `limit=abc` used to return 50 rows as if asked.
     let limit = match params.get("limit") {
-        // A trace lookup asks for every row of the trace:
+        // A trace/tag lookup asks for every matching row:
         // default to the endpoint cap, not the recent-list
         // 50, so the answer is not silently truncated.
-        None if trace_id.is_some() => 500,
+        None if trace_id.is_some() || !tags.is_empty() => 500,
         None => 50,
         Some(raw) => match raw.parse::<u32>() {
             Ok(n) => n.min(500),
@@ -12622,10 +12837,14 @@ pub async fn api_usage_recent(
     if let Err(e) = state.sqlite.flush().await {
         return persistence_error(&e.to_string());
     }
-    let rows = match (&request_id, &trace_id) {
-        (Some(id), _) => state.store.recent_by_request_id(id, limit),
-        (None, Some(id)) => state.store.recent_by_trace_id(id, limit),
-        (None, None) => state.store.recent(limit),
+    let rows = if let Some(id) = &request_id {
+        state.store.recent_by_request_id(id, limit)
+    } else if let Some(id) = &trace_id {
+        state.store.recent_by_trace_id(id, limit)
+    } else if !tags.is_empty() {
+        state.store.recent_by_tags(&tags, limit)
+    } else {
+        state.store.recent(limit)
     };
     match rows {
         Ok(rows) => {
@@ -12642,6 +12861,12 @@ pub async fn api_usage_recent(
                         // `x-vibe-trace-id` echo's value),
                         // or null when untraced / pre-v9.
                         "trace_id": r.record.trace_id,
+                        // Client-stated request tags (the
+                        // `x-vibe-router-tags` echo's
+                        // canonical set), or null when
+                        // untagged / pre-v10. Self-asserted
+                        // labels, never identity.
+                        "tags": r.record.tags,
                         "ts_ms": r.ts_ms,
                         "requested_model": r.record.requested_model,
                         "served_model": r.record.served_model,
@@ -12697,7 +12922,7 @@ pub async fn api_usage_recent(
 /// No prompt/response content exists in a usage row, so
 /// none can leak; the full route trail stays on
 /// `/api/usage/recent`.
-const USAGE_EXPORT_FIELDS: [&str; 30] = [
+const USAGE_EXPORT_FIELDS: [&str; 31] = [
     "id",
     "ts_ms",
     "requested_model",
@@ -12735,6 +12960,12 @@ const USAGE_EXPORT_FIELDS: [&str; 30] = [
     // Appended (wave 71 batch B): client W3C trace id,
     // empty/null when untraced or on pre-v9 rows.
     "trace_id",
+    // Appended (wave 74 batch B): client-stated request
+    // tags, comma-joined canonical set, empty/null when
+    // untagged or on pre-v10 rows. The CSV formula guard
+    // covers a tag set starting with `=`/`-` like any
+    // other client-stated cell.
+    "tags",
 ];
 
 /// One export row as a JSON object over
@@ -12773,6 +13004,7 @@ fn usage_export_row(row: &vibe_router_storage::StoredUsage) -> Value {
         "search_units_micro": r.search_units_micro,
         "request_id": r.request_id,
         "trace_id": r.trace_id,
+        "tags": r.tags.as_ref().map(|tags| tags.join(",")),
     })
 }
 
@@ -13141,6 +13373,14 @@ pub async fn api_usage_daily(
 }
 
 /// `GET /api/costs` — cost breakdown and usage metrics (including p50/p95/p99 latency).
+/// The breakdown's `by_tag` (wave 74 batch B) attributes
+/// retained raw rows to client-stated request tags: not
+/// a partition (a multi-tag row counts its full cost
+/// under each tag, so per-tag sums exceed the total),
+/// explicit untagged bucket, `cost_is_floor` per line
+/// when unpriced rows are present, and
+/// `retention_truncated` when folded history exists
+/// beyond the raw rows it covers.
 pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
     // TTL-cached (10s) + single-flight: breakdown+metrics scan
     // all usage rows (~307ms CPU/poll at 100k rows) and the
@@ -16018,6 +16258,9 @@ mod storage_error_tests {
         fn recent_by_trace_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
             store_err()
         }
+        fn recent_by_tags(&self, _t: &[String], _l: u32) -> StorageResult<Vec<StoredUsage>> {
+            store_err()
+        }
         fn export_range(
             &self,
             _f: Option<i64>,
@@ -16620,6 +16863,7 @@ mod batch3_tests {
                 None,
                 request_id,
                 Some("4bf92f3577b34da6a3ce929d0e0e4736"),
+                Some(&["env=prod".to_string()]),
             );
             assert_eq!(rec.prompt_tokens, 1_000);
             assert_eq!(
@@ -16627,6 +16871,11 @@ mod batch3_tests {
                 Some("4bf92f3577b34da6a3ce929d0e0e4736")
             );
             assert_eq!(rec.request_id.as_deref(), Some(request_id));
+            assert_eq!(
+                rec.tags.as_deref(),
+                Some(["env=prod".to_string()].as_slice()),
+                "tags book on the row beside the trace id"
+            );
             assert_eq!(rec.cache_read_input_tokens, 800);
             assert_eq!(rec.cache_creation_input_tokens, 100);
         }
@@ -16644,8 +16893,10 @@ mod batch3_tests {
             None,
             request_id,
             None,
+            None,
         );
         assert_eq!(rec.trace_id, None, "untraced books NULL");
+        assert_eq!(rec.tags, None, "untagged books NULL");
         assert_eq!(rec.cache_read_input_tokens, 0);
         assert_eq!(rec.cache_creation_input_tokens, 0);
     }
@@ -17433,6 +17684,7 @@ mod early_commit_guard_tests {
             operation: "chat",
             request_id: "vr_0123456789abcdef0123456789abcdef".into(),
             trace_id: None,
+            tags: Some(vec!["env=prod".into()]),
         }
     }
 
@@ -17459,6 +17711,12 @@ mod early_commit_guard_tests {
         let totals = state.totals_cached().await.unwrap();
         assert_eq!(totals.requests, 1, "exactly one disconnect row");
         assert_eq!(totals.succeeded, 0, "the row is the 499, not a success");
+        let rows = state.store.recent(1).unwrap();
+        assert_eq!(
+            rows[0].record.tags.as_deref(),
+            Some(["env=prod".to_string()].as_slice()),
+            "the 499 disconnect row carries the request tags"
+        );
     }
 
     #[tokio::test]

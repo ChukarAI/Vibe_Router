@@ -117,6 +117,40 @@
 //! more before the client acts, and the fixed window
 //! refills in full at the reset, not gradually.
 //!
+//! The same ingress also owns client-stated request tags
+//! (wave 74 batch B, `usage.record_request_tags`, on by
+//! default): `x-vibe-tags` (comma-separated, with
+//! `x-litellm-tags` as a migration alias; both present and
+//! differing is a loud 400) is validated and stripped at
+//! ingress, never forwarded upstream and never part of
+//! the prompt-cache key. Body `metadata.tags` on the JSON
+//! surfaces is the second spelling (header wins; the body
+//! spelling is still validated loud, and the body itself
+//! is forwarded exactly as it arrived, so body tags reach
+//! the upstream inside `metadata`). Handlers resolve the
+//! two spellings through the [`InferenceTags`] extension
+//! before any cache lookup or upstream contact; the
+//! canonical sorted set rides the usage row and echoes on
+//! `x-vibe-router-tags` on every inference outcome that
+//! carried valid tags (success, stream, early-commit,
+//! cache hit, routed error, pre-routing rejection after
+//! validation), overwriting any handler/upstream value,
+//! and is absent when untagged or rejected. The echo is
+//! stamped from a report cell the handler fills at
+//! resolution (pre-filled at ingress for header tags, so
+//! extractor rejections echo too); a body-tagged request
+//! rejected before the handler could validate the body
+//! (auth, wrong method) echoes nothing, because its tags
+//! were never validated. Malformed tags, a differing
+//! alias pair, or tags while the operator switch is off
+//! are a loud 400 in the surface envelope with zero
+//! upstream contact and no echo. Tags are self-asserted
+//! and untrusted: an attribution label, never an
+//! identity, never used for auth, routing, affinity,
+//! rate limiting, budgets, or the cache key. The tagged
+//! counter books authenticated inference outcomes only,
+//! like the deadline/trace counters.
+//!
 //! Generation is zero-dependency: a per-process seed
 //! (32 bytes from `/dev/urandom` where available, mixed
 //! with the process start time and pid) hashed once with
@@ -139,7 +173,7 @@ use axum::http::{header, HeaderValue, Method};
 use axum::middleware::Next;
 use axum::response::Response;
 use sha2::{Digest, Sha256};
-use vibe_router_core::{ClientDeadline, TraceContext};
+use vibe_router_core::{ClientDeadline, RequestTags, TraceContext};
 
 use crate::state::{AppState, ClientRateLimit, PerKeyGate};
 
@@ -254,6 +288,149 @@ pub struct InferenceTrace(pub TraceContext);
 /// is the only deadline state a handler can see.
 #[derive(Debug, Clone)]
 pub struct InferenceDeadline(pub Result<Option<ClientDeadline>, String>);
+
+/// The echo/counter cell for one request's resolved tags
+/// (wave 74 batch B), shared between the ingress
+/// middleware and the handler through [`InferenceTags`]:
+/// pre-filled at ingress when valid header tags arrived
+/// (so extractor rejections and wrong-method outcomes
+/// echo), filled or cleared by the handler when it
+/// resolves the header/body spellings (body tags are
+/// only known after the body parses; a validation
+/// failure clears it, so a rejected tag set never echoes
+/// as if recorded). The middleware stamps
+/// `x-vibe-router-tags` from the final value and books
+/// the tagged counter from it, so echo, counter, and the
+/// usage row all state the same canonical set.
+#[derive(Clone, Default)]
+pub struct TagsReport(pub Arc<parking_lot::Mutex<Option<RequestTags>>>);
+
+impl TagsReport {
+    fn record(&self, tags: Option<RequestTags>) {
+        *self.0.lock() = tags;
+    }
+
+    fn snapshot(&self) -> Option<RequestTags> {
+        self.0.lock().clone()
+    }
+}
+
+/// The client-stated request tags for one inference
+/// request (wave 74 batch B), inserted as a request
+/// extension by [`request_id_layer`] on every inference
+/// request: the validated header spelling (`None` when
+/// neither header arrived, `Err(message)` for a loud
+/// surface 400), the ingress snapshot of
+/// `usage.record_request_tags` (one request never splits
+/// across a reload), and the echo report cell. Handlers
+/// read it through the `InferenceTags` extractor in
+/// `routes` and call [`InferenceTags::resolve`] (JSON
+/// surfaces) or [`InferenceTags::resolve_header_only`]
+/// (multipart) before any cache lookup or upstream
+/// contact. The raw headers were stripped at ingress, so
+/// this extension is the only header-tag state a handler
+/// can see.
+#[derive(Clone)]
+pub struct InferenceTags {
+    header: Option<Result<RequestTags, String>>,
+    enabled: bool,
+    report: TagsReport,
+}
+
+impl InferenceTags {
+    /// Direct-handler-call fallback (tests outside the
+    /// production layer stack): no header tags, recording
+    /// enabled, a private report cell no middleware will
+    /// stamp. Production always carries the middleware's
+    /// extension.
+    pub fn absent() -> Self {
+        Self {
+            header: None,
+            enabled: true,
+            report: TagsReport::default(),
+        }
+    }
+
+    /// Resolve the header and body spellings for a JSON
+    /// surface: header wins, the body spelling
+    /// (`metadata.tags`, read-only extraction; the body
+    /// is forwarded exactly as it arrived) is validated
+    /// either way, and tags while recording is disabled
+    /// are a loud 400 naming the switch. On success the
+    /// canonical set is recorded for the echo/counter
+    /// and returned as the usage-row shape; on failure
+    /// the report is cleared (no echo) and the message
+    /// is the handler's surface 400.
+    pub fn resolve(&self, body: &serde_json::Value) -> Result<Option<Vec<String>>, String> {
+        let body_tags = vibe_router_core::extract_body_request_tags(body);
+        self.resolve_spellings(body_tags)
+    }
+
+    /// Resolve for a surface with no JSON body spelling
+    /// (multipart): the header spelling alone, same
+    /// validation, disabled-switch, and echo rules.
+    pub fn resolve_header_only(&self) -> Result<Option<Vec<String>>, String> {
+        self.resolve_spellings(Ok(None))
+    }
+
+    fn resolve_spellings(
+        &self,
+        body_tags: Result<Option<RequestTags>, String>,
+    ) -> Result<Option<Vec<String>>, String> {
+        let resolved = (|| {
+            let header = match &self.header {
+                None => None,
+                Some(Ok(tags)) => Some(tags.clone()),
+                Some(Err(message)) => return Err(message.clone()),
+            };
+            let body = body_tags?;
+            let chosen = header.or(body);
+            if chosen.is_some() && !self.enabled {
+                return Err(vibe_router_core::REQUEST_TAGS_DISABLED_MESSAGE.to_string());
+            }
+            Ok(chosen)
+        })();
+        match resolved {
+            Ok(chosen) => {
+                self.report.record(chosen.clone());
+                Ok(chosen.map(RequestTags::into_vec))
+            }
+            Err(message) => {
+                self.report.record(None);
+                Err(message)
+            }
+        }
+    }
+}
+
+/// Read one tags header spelling from the request head:
+/// `None` when absent, the canonical set when present
+/// and valid, `Err(message)` when present and malformed
+/// (including a non-UTF8 value). Multiple values of the
+/// one name join with commas, the HTTP list convention,
+/// before validation.
+fn read_tags_header(req: &Request, name: &str) -> Option<Result<RequestTags, String>> {
+    let values: Vec<Option<String>> = req
+        .headers()
+        .get_all(name)
+        .iter()
+        .map(|value| value.to_str().ok().map(str::to_string))
+        .collect();
+    match values.as_slice() {
+        [] => None,
+        _ if values.iter().any(Option::is_none) => {
+            Some(Err(format!("`{name}` header must be valid UTF-8")))
+        }
+        _ => {
+            let joined = values
+                .into_iter()
+                .map(Option::unwrap_or_default)
+                .collect::<Vec<_>>()
+                .join(",");
+            Some(vibe_router_core::parse_request_tags_header(&joined, name))
+        }
+    }
+}
 
 /// The gateway-own rate-limit report cell for one
 /// inference request (wave 73 batch B), inserted empty by
@@ -519,12 +696,16 @@ pub async fn request_id_layer(
         req.headers_mut().remove("x-vibe-request-id");
         strip_trace_headers(&mut req);
         req.headers_mut().remove("x-vibe-deadline-ms");
+        req.headers_mut().remove("x-vibe-tags");
+        req.headers_mut().remove("x-litellm-tags");
         let path = req.uri().path().to_string();
         let mut resp = next.run(req).await;
         // A preflight books nothing and verifies no
         // identity: no rate-limit headers, and none may be
         // invented downstream either.
         stamp_rate_limit_headers(&mut resp, &path, None);
+        // A preflight states no tags: nothing echoes.
+        resp.headers_mut().remove("x-vibe-router-tags");
         return resp;
     }
     let id = generate();
@@ -639,6 +820,62 @@ pub async fn request_id_layer(
         req.extensions_mut()
             .insert(InferenceDeadline(deadline.clone()));
     }
+    // Client-stated request tags (wave 74 batch B): read
+    // both header spellings exactly once, then strip them
+    // from the head either way, so header tags are never
+    // forwarded upstream and never enter the cache key.
+    // Both spellings present must state the identical
+    // canonical set; differing sets are a loud 400 (two
+    // stated label sets are a client bug, and silently
+    // picking one would attribute spend to labels nobody
+    // chose). While recording is disabled a stated header
+    // is refused loud naming the switch, after syntax
+    // validation (the deadline precedent). The extension
+    // is inserted on every inference request, header or
+    // not: body tags resolve through it too.
+    let vibe_tags = read_tags_header(&req, "x-vibe-tags");
+    let litellm_tags = read_tags_header(&req, "x-litellm-tags");
+    req.headers_mut().remove("x-vibe-tags");
+    req.headers_mut().remove("x-litellm-tags");
+    let tags_enabled = state.record_request_tags();
+    let header_tags: Option<Result<RequestTags, String>> = match (vibe_tags, litellm_tags) {
+        (None, None) => None,
+        (Some(result), None) | (None, Some(result)) => Some(result),
+        (Some(Err(message)), _) | (_, Some(Err(message))) => Some(Err(message)),
+        (Some(Ok(vibe)), Some(Ok(litellm))) => {
+            if vibe == litellm {
+                Some(Ok(vibe))
+            } else {
+                Some(Err(
+                    "`x-vibe-tags` and `x-litellm-tags` state different tag sets; \
+                     send only one spelling, or identical sets in both"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+    .map(|result| {
+        result.and_then(|tags| {
+            if tags_enabled {
+                Ok(tags)
+            } else {
+                Err(vibe_router_core::REQUEST_TAGS_DISABLED_MESSAGE.to_string())
+            }
+        })
+    });
+    let tags_report = TagsReport::default();
+    if let Some(Ok(tags)) = &header_tags {
+        // Pre-fill the echo cell: an extractor rejection
+        // or wrong-method outcome still echoes the valid
+        // stated tags. The handler's resolution may
+        // replace or clear it (body validation failure).
+        tags_report.record(Some(tags.clone()));
+    }
+    req.extensions_mut().insert(InferenceTags {
+        header: header_tags,
+        enabled: tags_enabled,
+        report: tags_report.clone(),
+    });
     // Gateway-own rate-limit headers (wave 73 batch B):
     // the permit extractor fills this cell once the key is
     // authenticated and booked (or rejected); the stamp
@@ -657,6 +894,9 @@ pub async fn request_id_layer(
         }
         if let Some(Ok(Some(resolved))) = &deadline {
             state.record_client_deadline(resolved.clamped());
+        }
+        if tags_report.snapshot().is_some() {
+            state.record_tagged_request();
         }
     }
     stamp_rate_limit_headers(&mut resp, &path, rate_limit_report.snapshot());
@@ -699,6 +939,24 @@ pub async fn request_id_layer(
         }
         _ => {
             resp.headers_mut().remove("x-vibe-deadline-ms");
+        }
+    }
+    // Tags echo on every inference outcome that carried
+    // valid tags, overwriting any handler/upstream value:
+    // the header the client reads is the canonical set
+    // the usage row records (or would have, on a
+    // pre-routing rejection or cache hit; count_tokens
+    // books no row and stores nothing). Untagged or
+    // rejected strips the name instead, so nothing can
+    // invent a label set the request never stated.
+    match tags_report.snapshot() {
+        Some(tags) => {
+            if let Ok(value) = HeaderValue::from_str(&tags.canonical_header()) {
+                resp.headers_mut().insert("x-vibe-router-tags", value);
+            }
+        }
+        None => {
+            resp.headers_mut().remove("x-vibe-router-tags");
         }
     }
     resp

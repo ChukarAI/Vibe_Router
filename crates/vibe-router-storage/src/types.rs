@@ -391,6 +391,20 @@ pub struct UsageRecord {
     /// fabricated. Additive: old payloads read `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace_id: Option<String>,
+    /// Client-stated request tags (wave 74 batch B), the
+    /// canonical sorted set from `x-vibe-tags` /
+    /// `x-litellm-tags` or body `metadata.tags`, recorded
+    /// for cost/usage attribution. Self-asserted and
+    /// untrusted: an attribution label, never an identity,
+    /// never used for auth/routing/affinity/rate-limit/
+    /// budget/cache decisions. `None` when the request
+    /// stated no tags, recording was off (a tagged request
+    /// is refused then, so no row books), or the row
+    /// predates schema v10; never an empty list, never a
+    /// fabricated default. Additive: old payloads read
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
 }
 
 /// Decode-window floor for a throughput sample: below
@@ -492,10 +506,53 @@ pub fn is_valid_trace_id(value: &str) -> bool {
 }
 
 /// The trace id as stored: itself when well-formed, `None`
-/// otherwise — a corrupt or foreign value stores NULL
+/// otherwise: a corrupt or foreign value stores NULL
 /// rather than minting an unbounded lookup key.
 pub fn capped_trace_id(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| is_valid_trace_id(v))
+}
+
+/// Most distinct request tags one row may carry. Mirrors
+/// core's `MAX_REQUEST_TAGS`; duplicated because this
+/// crate depends on no workspace crate. Keep in step.
+pub const MAX_REQUEST_TAGS: usize = 8;
+/// Longest single request tag. Mirrors core's
+/// `MAX_REQUEST_TAG_CHARS`.
+pub const MAX_REQUEST_TAG_CHARS: usize = 64;
+
+/// True when `value` is one well-formed client-stated
+/// request tag: 1..=[`MAX_REQUEST_TAG_CHARS`] chars of
+/// `[A-Za-z0-9._:/=-]`. Deliberately duplicated from
+/// core's `request_tags::is_valid_request_tag`: this
+/// crate depends on no workspace crate, and the grammar
+/// is small and stable. Keep the two in step.
+pub fn is_valid_request_tag(value: &str) -> bool {
+    !value.is_empty()
+        && value.chars().count() <= MAX_REQUEST_TAG_CHARS
+        && value.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'=' | b'-')
+        })
+}
+
+/// The tags as stored: the canonical sorted, deduplicated
+/// set when every stated tag is well-formed and the
+/// distinct count is within [`MAX_REQUEST_TAGS`], `None`
+/// otherwise: a corrupt or foreign value stores NULL
+/// (untagged) rather than minting unbounded lookup keys
+/// in the side table. An empty list is no tags stated,
+/// so it stores `None` too, never an empty set.
+pub fn canonical_request_tags(value: &Option<Vec<String>>) -> Option<Vec<String>> {
+    let tags = value.as_ref()?;
+    if tags.is_empty() || tags.iter().any(|tag| !is_valid_request_tag(tag)) {
+        return None;
+    }
+    let mut tags = tags.clone();
+    tags.sort();
+    tags.dedup();
+    if tags.len() > MAX_REQUEST_TAGS {
+        return None;
+    }
+    Some(tags)
 }
 
 /// One stated/known unit-billing quantity on a side-operation
@@ -638,6 +695,7 @@ impl Default for UsageRecord {
             request_id: None,
             ttft_ms: None,
             trace_id: None,
+            tags: None,
         }
     }
 }
@@ -814,6 +872,57 @@ pub struct CostLine {
     pub unpriced_rows: u64,
 }
 
+/// Recorded usage/cost for one client-stated request tag
+/// (or the explicit untagged bucket), over retained raw
+/// rows only (wave 74 batch B). `succeeded` is status
+/// 200-299 and `failed` is status >= 400 except 499, the
+/// classification every aggregate here uses; rows in
+/// neither class (3xx, 499) count only in `requests`.
+/// `cost_micros` is the priced sum: when `unpriced_rows`
+/// is nonzero it is a floor (`cost_is_floor`), never the
+/// tag's true cost, and unknown cost is never filled in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagCostLine {
+    pub requests: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_micros: u64,
+    pub unpriced_rows: u64,
+    /// `cost_micros` understates the true cost because
+    /// some rows in this line were unpriced.
+    pub cost_is_floor: bool,
+}
+
+/// Per-tag recorded usage/cost (wave 74 batch B), over
+/// retained raw rows only: retention folding drops a
+/// row's tags with the row (the rollup never carries
+/// client labels), so once history has folded,
+/// `retention_truncated` is true and these figures cover
+/// the raw remainder, not all history. This is NOT a
+/// partition of the total: a multi-tag row counts its
+/// full requests/tokens/cost under each of its tags, so
+/// the per-tag lines overlap and their sums exceed the
+/// recorded total. `untagged` is the explicit bucket for
+/// raw rows that stated no tags, so tagged plus untagged
+/// coverage can be read without deriving it by
+/// subtraction. Tags are self-asserted labels, not
+/// identities.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TagCostBreakdown {
+    /// One line per distinct tag on retained raw rows,
+    /// keyed by the exact tag string.
+    pub tags: BTreeMap<String, TagCostLine>,
+    /// Retained raw rows that stated no tags.
+    pub untagged: TagCostLine,
+    /// Folded (retention-pruned) history exists, so the
+    /// per-tag figures cover retained raw rows only and
+    /// understate all-history attribution.
+    pub retention_truncated: bool,
+}
+
 /// A cost breakdown sliced by provider, model, combo, and Vibe role.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct CostBreakdown {
@@ -822,6 +931,14 @@ pub struct CostBreakdown {
     pub by_model: BTreeMap<String, CostLine>,
     pub by_combo: BTreeMap<String, CostLine>,
     pub by_role: BTreeMap<String, CostLine>,
+    /// Per-tag attribution over retained raw rows (wave
+    /// 74 batch B). Unlike the slices above this is not
+    /// exact after retention folding and not a partition;
+    /// see [`TagCostBreakdown`]. Additive:
+    /// `#[serde(default)]` keeps breakdowns serialized
+    /// before this field existed readable.
+    #[serde(default)]
+    pub by_tag: TagCostBreakdown,
     /// Rows priced with no matching rate — cost is genuinely unknown, so we
     /// say so rather than silently counting them as zero.
     pub unpriced_rows: u64,

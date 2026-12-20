@@ -837,6 +837,64 @@ header rides only while a window is running, `remaining`
 is the state at response-header time (concurrent requests
 on the same key may consume more), and the fixed window
 refills in full at the reset.
+Client-stated request tags (wave 74 batch B,
+`crates/vibe-router-core/src/request_tags.rs`): the same
+ingress middleware reads `x-vibe-tags` and its migration
+alias `x-litellm-tags` on the twelve inference paths
+(comma-separated, at most 8 tags of 1-64 characters from
+`[A-Za-z0-9._:/=-]`, deduplicated to a canonical sorted
+set; both spellings present must agree exactly), strips
+both headers from the head so header tags are never
+forwarded and never enter the prompt-cache key, and
+inserts an `InferenceTags` extension carrying the header
+verdict, the ingress snapshot of
+`usage.record_request_tags`, and a `TagsReport` echo cell
+pre-filled for valid header tags. Handlers resolve header
+over body `metadata.tags` (JSON surfaces; read-only
+extraction, the body forwarded exactly as it arrived, so
+body tags reach the upstream inside `metadata`, and
+`metadata` is already a non-shaping cache-key field)
+before any cache lookup or upstream contact; malformed
+tags, a differing alias pair, or tags while recording is
+off are a loud surface `400` with zero upstream contact
+and the report cleared, so a rejected set never echoes.
+The canonical set threads explicitly beside the trace id
+to every usage row (cache hit, routed error, stream
+terminal, early-commit, 499 disconnect) and the middleware
+stamps `x-vibe-router-tags` from the report cell on every
+inference outcome that carried valid tags, overwriting
+handler/upstream values and removing the name when
+untagged or rejected; a body-tagged request rejected
+before the handler could validate the body (auth, wrong
+method) echoes nothing, and the tagged counter books
+authenticated outcomes only. Storage schema v10 adds
+nullable `usage.tags` (canonical JSON array) plus the
+`usage_tag(usage_id, tag)` side table indexed on `tag`;
+the storage crate re-validates the set at its boundary
+(a malformed set stores NULL with no side rows), row and
+side rows write in one transaction, and retention folding
+deletes side rows with their folded rows in the same
+transaction. `count_tokens` validates and echoes but books
+no row and stores nothing. Read surfaces: `tags`
+array-or-null on `GET /api/usage/recent` rows with a
+repeatable AND `?tag=` filter over the side table, a
+comma-joined `tags` export column under the existing CSV
+formula guard, and `breakdown.by_tag` in the cost
+breakdown (one compound statement over retained raw rows:
+per-tag lines counting a multi-tag row in full under each
+tag, an explicit untagged bucket, `cost_is_floor` from
+unpriced rows, `retention_truncated` from folded-history
+existence; a pre-v10 read-only database counts its raw
+rows untagged instead of failing). The dashboard renders
+tag chips and a by-tag Costs table with overlap/floor
+caveats (fa/en), the CLI costs output gains the by-tag
+section, `/api/status` reports
+`usage_tags.{enabled,tagged_total}`, and Prometheus gains
+only the unlabelled `vibe_router_tagged_requests_total`:
+a self-asserted tag value is never a label, never an
+identity, and never used for auth, routing, affinity,
+rate limiting, budgets, or the cache key. Per-tag budgets
+are out of scope.
 Admin errors share one envelope: `{"error": {"message", "type", "code"}}`.
 Usage aggregates carry the prompt-cache subsets under the same names
 everywhere: `cache_read_input_tokens` / `cache_creation_input_tokens`

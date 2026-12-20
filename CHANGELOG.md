@@ -6,6 +6,50 @@ such change is called out below.
 
 ## Unreleased
 
+- **Client-stated request tags** (wave 74 batch B).
+  `x-vibe-tags: feature=doc-summarizer, env=prod` (with
+  `x-litellm-tags` as a migration alias; both present and
+  differing is a loud `400`) or body `metadata.tags` on
+  the JSON surfaces labels a request for cost/usage
+  attribution, header winning over body. At most 8 tags,
+  each 1-64 characters of `[A-Za-z0-9._:/=-]`,
+  deduplicated to a canonical sorted set; malformed tags
+  are a loud `400` in the surface envelope with zero
+  upstream contact and no echo, and absent means
+  untagged. Valid tags echo on `x-vibe-router-tags` on
+  every inference outcome (success, stream, early-commit,
+  cache hit, routed error, pre-routing rejection after
+  validation; CORS allow + expose). Header tags are
+  stripped at ingress and never forwarded; the body is
+  forwarded exactly as it arrived, so body tags reach
+  the upstream inside `metadata`. Tags never enter the
+  prompt-cache key. Storage schema v10 (additive):
+  nullable `usage.tags` canonical JSON array plus an
+  indexed `usage_tag` side table, deleted with folded
+  rows at retention; cache-hit, routed-error, and 499
+  rows carry tags, and `count_tokens` validates and
+  echoes but books no row. `GET /api/usage/recent` rows
+  gain `tags` (array or null) and a repeatable AND
+  `?tag=` filter, the usage export appends a
+  comma-joined `tags` column under the CSV formula
+  guard, and `GET /api/costs` gains `breakdown.by_tag`
+  over retained raw rows: not a partition (a multi-tag
+  row counts its full cost under each tag), explicit
+  untagged bucket, `cost_is_floor` per tag with unpriced
+  rows, `retention_truncated` when folded history
+  exists. Dashboard tag chips plus a by-tag Costs table
+  with overlap/floor caveats (fa/en); CLI costs gains
+  the by-tag section. `[usage] record_request_tags`
+  defaults on and is hot-reloadable; off refuses stated
+  tags with a loud `400` naming the switch. `GET
+  /api/status` gains `usage_tags.{enabled,tagged_total}`
+  and Prometheus only the unlabelled
+  `vibe_router_tagged_requests_total`: tags are
+  self-asserted and untrusted, not identity, never used
+  for auth, routing, affinity, rate limiting, budgets,
+  or the cache key; per-tag budgets are out of scope,
+  and unknown cost stays unpriced.
+
 - **Wave 73 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 73, batches A-B): binary

@@ -19476,7 +19476,7 @@ async fn request_id_lookup_filter_and_export_round_trip_e2e() {
         .unwrap();
     let header = text.lines().next().unwrap();
     assert!(
-        header.ends_with(",request_id,ttft_ms,trace_id"),
+        header.ends_with(",request_id,ttft_ms,trace_id,tags"),
         "csv appends request_id, ttft_ms, then trace_id columns: {header}"
     );
     for id in &ids {
@@ -20895,8 +20895,8 @@ async fn trace_context_lookup_filter_and_export_e2e() {
         .unwrap();
     let header = text.lines().next().unwrap();
     assert!(
-        header.ends_with(",request_id,ttft_ms,trace_id"),
-        "csv appends trace_id last: {header}"
+        header.ends_with(",request_id,ttft_ms,trace_id,tags"),
+        "csv appends trace_id then tags last: {header}"
     );
     assert!(text.contains(TRACE_ID), "{text}");
 }
@@ -21973,4 +21973,823 @@ async fn deadline_trace_counters_scope_to_authenticated_inference_e2e() {
     assert_eq!(status["deadline"]["client_set_total"], 1, "{status}");
     assert_eq!(status["trace_context"]["valid"], 1, "{status}");
     assert_eq!(status["trace_context"]["invalid"], 1, "{status}");
+}
+
+// ------------------------------------- request tags (wave 74 batch B)
+// Client-stated attribution labels: header spelling wins
+// over body `metadata.tags`, alias conflict and malformed
+// sets are loud 400s with zero upstream contact, the
+// canonical set echoes on every tagged outcome and rides
+// the usage row, and no tag value is ever a metric label.
+
+fn assert_tags_echo(resp: &reqwest::Response, canonical: &str) {
+    assert_eq!(
+        resp.headers()["x-vibe-router-tags"].to_str().unwrap(),
+        canonical,
+        "echo states the canonical recorded set"
+    );
+}
+
+fn assert_no_tags_echo(resp: &reqwest::Response) {
+    assert!(
+        resp.headers().get("x-vibe-router-tags").is_none(),
+        "no echo for untagged/rejected tags"
+    );
+}
+
+#[tokio::test]
+async fn request_tags_precedence_echo_and_read_surfaces_e2e() {
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Header spelling: unsorted with a duplicate states
+    // the canonical sorted set; the header itself is
+    // stripped at ingress, never forwarded.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "feature=x, env=prod, env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod, feature=x");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await;
+    assert!(
+        !sent.to_lowercase().contains("x-vibe-tags"),
+        "header tags never forwarded: {sent}"
+    );
+
+    // Body spelling: read-only extraction, body forwarded
+    // exactly as it arrived (metadata reaches upstream).
+    let mut body_payload = payload.clone();
+    body_payload["metadata"] = serde_json::json!({"tags": ["team=a"]});
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "team=a");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(1).await;
+    assert!(
+        sent.contains("team=a"),
+        "body tags reach upstream inside metadata: {sent}"
+    );
+
+    // Header wins over body.
+    let mut both = payload.clone();
+    both["metadata"] = serde_json::json!({"tags": ["team=b"]});
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=staging")
+        .json(&both)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=staging");
+    let _ = resp.text().await.unwrap();
+
+    // Migration alias alone, then both spellings stating
+    // the identical set.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-litellm-tags", "team=c")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "team=c");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "team=d, env=prod")
+        .header("x-litellm-tags", "env=prod,team=d")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod, team=d");
+    let _ = resp.text().await.unwrap();
+
+    // A formula-leading tag is valid input; the export
+    // guard below is what keeps it inert in a spreadsheet.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "=cmd")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "=cmd");
+    let _ = resp.text().await.unwrap();
+
+    // Untagged: no echo, never a fabricated default.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 7);
+
+    // Rejections: differing alias pair, malformed header
+    // matrix, malformed body shapes, invalid body beside
+    // a valid header. All loud 400, no echo, and the
+    // upstream count never moves.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .header("x-litellm-tags", "env=staging")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_tags_echo(&resp);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("x-litellm-tags"),
+        "{v}"
+    );
+    for raw in [
+        "",
+        "env=prod,,team=a",
+        "user@example.com",
+        "a b",
+        "t1,t2,t3,t4,t5,t6,t7,t8,t9",
+    ] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-vibe-tags", raw)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "header {raw:?}");
+        assert_no_tags_echo(&resp);
+        let _ = resp.text().await.unwrap();
+    }
+    let long = "a".repeat(65);
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", long.as_str())
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "65-char tag");
+    let _ = resp.text().await.unwrap();
+    for metadata in [
+        serde_json::json!({"tags": "team=a"}),
+        serde_json::json!({"tags": [1]}),
+        serde_json::json!({"tags": []}),
+        serde_json::json!({"tags": ["user@example.com"]}),
+    ] {
+        let mut bad = payload.clone();
+        bad["metadata"] = metadata;
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&bad)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "body {bad}");
+        assert_no_tags_echo(&resp);
+        let _ = resp.text().await.unwrap();
+    }
+    let mut bad_body = payload.clone();
+    bad_body["metadata"] = serde_json::json!({"tags": ["user@example.com"]});
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&bad_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "invalid body beside valid header");
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 7, "rejections never contact upstream");
+
+    // Rows carry the canonical set; the untagged row is
+    // null. Recent filter: AND, unknown empty, malformed
+    // and mixed-axis loud.
+    let rows = wait_rows(&state, 7).await;
+    // Newest first: rows[6] is the header-tagged first
+    // request, rows[0] the untagged last one.
+    assert_eq!(
+        rows[6].record.tags.as_deref(),
+        Some(["env=prod".to_string(), "feature=x".to_string()].as_slice())
+    );
+    assert_eq!(rows[0].record.tags, None, "untagged books NULL");
+    let recent: serde_json::Value = c
+        .get(format!(
+            "{base}/api/usage/recent?tag=env=prod&tag=feature=x"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent.as_array().unwrap().len(), 1, "{recent}");
+    assert_eq!(
+        recent[0]["tags"],
+        serde_json::json!(["env=prod", "feature=x"])
+    );
+    let recent: serde_json::Value = c
+        .get(format!("{base}/api/usage/recent?tag=env=nope"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(recent.as_array().unwrap().len(), 0, "unknown tag is empty");
+    for query in [
+        "tag=user%40example.com",
+        "tag=env=prod&request_id=vr_0123456789abcdef0123456789abcdef",
+        "limit=1&limit=2",
+        "tagg=env=prod",
+    ] {
+        let resp = c
+            .get(format!("{base}/api/usage/recent?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{query}");
+        let _ = resp.text().await.unwrap();
+    }
+
+    // Status + metrics: switch, cumulative count, and no
+    // tag value anywhere in the exposition.
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["usage_tags"]["enabled"], true, "{status}");
+    assert_eq!(status["usage_tags"]["tagged_total"], 6, "{status}");
+    let metrics = c
+        .get(format!("{base}/api/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.contains("vibe_router_tagged_requests_total 6"),
+        "unlabelled tagged counter: {metrics}"
+    );
+    assert!(
+        !metrics.contains("env=prod"),
+        "a tag value is never a metric label"
+    );
+
+    // Costs by_tag: per-tag lines, explicit untagged,
+    // no truncation on a fresh store.
+    let costs: serde_json::Value = c
+        .get(format!("{base}/api/costs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let by_tag = &costs["breakdown"]["by_tag"];
+    assert_eq!(by_tag["tags"]["env=prod"]["requests"], 2, "{by_tag}");
+    assert_eq!(by_tag["tags"]["feature=x"]["requests"], 1, "{by_tag}");
+    assert_eq!(by_tag["untagged"]["requests"], 1, "{by_tag}");
+    assert_eq!(by_tag["retention_truncated"], false, "{by_tag}");
+
+    // Export: tags column appended, comma-joined and
+    // CSV-quoted, formula guard on the `=cmd` set, null
+    // when untagged.
+    let text = c
+        .get(format!("{base}/api/usage/export?format=csv"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let header = text.lines().next().unwrap();
+    assert!(
+        header.ends_with(",trace_id,tags"),
+        "csv appends tags last: {header}"
+    );
+    assert!(text.contains("\"env=prod,feature=x\""), "{text}");
+    assert!(text.contains("'=cmd"), "formula guard: {text}");
+    let text = c
+        .get(format!("{base}/api/usage/export?format=jsonl"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(text.contains("\"tags\":\"env=prod,feature=x\""), "{text}");
+    assert!(text.contains("\"tags\":null"), "untagged null: {text}");
+}
+
+#[tokio::test]
+async fn request_tags_stream_cache_early_error_and_surfaces_e2e() {
+    let c = client();
+    // Stream: echo on the committed headers, tags on the
+    // terminal row.
+    let mock = MockUpstream::sse(sse_chunks()).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&serde_json::json!({
+            "model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(
+        rows[0].record.tags.as_deref(),
+        Some(["env=prod".to_string()].as_slice()),
+        "stream terminal row carries tags"
+    );
+
+    // Pre-routing rejection after validation echoes, for
+    // both spellings; wrong method echoes header tags
+    // but books no counter.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&serde_json::json!({"messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "messages": [], "metadata": {"tags": ["team=a"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_tags_echo(&resp, "team=a");
+    let _ = resp.text().await.unwrap();
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let before = status["usage_tags"]["tagged_total"].as_u64().unwrap();
+    let resp = c
+        .get(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        status["usage_tags"]["tagged_total"].as_u64().unwrap(),
+        before,
+        "wrong method books no tagged counter"
+    );
+
+    // Cache: differing tag sets share one entry (tags are
+    // never in the cache key, either spelling), each hit
+    // echoes and books its own set.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let mut body_payload = payload.clone();
+    body_payload["metadata"] = serde_json::json!({"tags": ["team=a"]});
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+    assert_tags_echo(&resp, "team=a");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1, "tags never split the cache");
+    let rows = wait_rows(&state, 2).await;
+    assert_eq!(
+        rows[0].record.tags.as_deref(),
+        Some(["team=a".to_string()].as_slice()),
+        "cache-hit row carries its own tags"
+    );
+
+    // Early-commit: echo on the committed 200 headers.
+    let good = MockUpstream::sse_delayed(sse_chunks(), Duration::from_millis(600)).await;
+    let (base, _state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+
+    // Routed error: echo plus tags on the error row.
+    let mock = MockUpstream::json(500, "ERR", r#"{"error":{"message":"boom"}}"#).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().as_u16() >= 400,
+        "routed error: {}",
+        resp.status()
+    );
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert!(rows[0].record.status >= 400, "{:?}", rows[0].record.status);
+    assert_eq!(
+        rows[0].record.tags.as_deref(),
+        Some(["env=prod".to_string()].as_slice()),
+        "routed-error row carries tags"
+    );
+
+    // Anthropic messages, Responses, count_tokens.
+    // count_tokens validates and echoes but books no row.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"tags": ["team=a"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "anthropic body tags");
+    assert_tags_echo(&resp, "team=a");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"tags": ["user@example.com"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "anthropic envelope rejection");
+    assert_no_tags_echo(&resp);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({
+            "model": "good/m", "input": "hi",
+            "metadata": {"tags": ["team=a"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "team=a");
+    let _ = resp.text().await.unwrap();
+    let rows_before = wait_rows(&state, 3).await.len();
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("x-vibe-tags", "user@example.com")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "count validates tags");
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    let rows = state.store.recent(10).unwrap();
+    assert_eq!(rows.len(), rows_before, "count_tokens books no row");
+}
+
+#[tokio::test]
+async fn request_tags_side_multipart_config_off_and_cors_e2e() {
+    let c = client();
+    // JSON side surface: body tags echo and book; invalid
+    // body tags are a local 400.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider("emb", &mock.url(), &["embeddings"])],
+        vec![],
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "emb/m", "input": "hello",
+            "metadata": {"tags": ["env=prod"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(
+        rows[0].record.tags.as_deref(),
+        Some(["env=prod".to_string()].as_slice()),
+        "side row carries tags"
+    );
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({
+            "model": "emb/m", "input": "hello",
+            "metadata": {"tags": "env=prod"}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1, "side rejection is local");
+
+    // Multipart: header spelling only.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"text":"hello","usage":{"type":"tokens","input_tokens":10,"output_tokens":2,"total_tokens":12}}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "stt",
+            &mock.url(),
+            &["audio_transcriptions"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let boundary = "----tags-boundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nstt/m\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nFAKEWAV\r\n--{boundary}--\r\n"
+    );
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("x-vibe-tags", "env=prod")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("x-vibe-tags", "user@example.com")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1, "multipart rejection is local");
+
+    // Config off: stated tags (either spelling) are a
+    // loud 400 naming the switch, never silently dropped;
+    // untagged serves; hot reload flips both ways.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.usage.record_request_tags = false;
+    cfg.router.usage.record_request_tags = false;
+    let (base, state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_no_tags_echo(&resp);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("usage.record_request_tags"),
+        "{v}"
+    );
+    let mut body_payload = payload.clone();
+    body_payload["metadata"] = serde_json::json!({"tags": ["env=prod"]});
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&body_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "body tags refused while off");
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 0, "disabled refusal is local");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "untagged serves while off");
+    assert_no_tags_echo(&resp);
+    let _ = resp.text().await.unwrap();
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["usage_tags"]["enabled"], false, "{status}");
+    assert_eq!(status["usage_tags"]["tagged_total"], 0, "{status}");
+
+    let mut on = cfg.clone();
+    on.usage.record_request_tags = true;
+    on.router.usage.record_request_tags = true;
+    state.swap_config(&on).expect("reload on applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let _ = resp.text().await.unwrap();
+    state.swap_config(&cfg).expect("reload off applies");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-tags", "env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "loud again after reload off");
+    let _ = resp.text().await.unwrap();
+
+    // CORS: both request spellings allowed at preflight,
+    // the echo exposed on the actual response.
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.cors_allowed_origins = vec!["https://app.example.com".into()];
+    cfg.router.server.cors_allowed_origins = cfg.server.cors_allowed_origins.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/v1/chat/completions"),
+        )
+        .header("Origin", "https://app.example.com")
+        .header("Access-Control-Request-Method", "POST")
+        .header(
+            "Access-Control-Request-Headers",
+            "content-type, x-vibe-tags, x-litellm-tags",
+        )
+        .send()
+        .await
+        .unwrap();
+    let allowed = resp.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(allowed.contains("x-vibe-tags"), "{allowed}");
+    assert!(allowed.contains("x-litellm-tags"), "{allowed}");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("Origin", "https://app.example.com")
+        .header("x-vibe-tags", "env=prod")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_tags_echo(&resp, "env=prod");
+    let exposed = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(exposed.contains("x-vibe-router-tags"), "{exposed}");
+    let _ = resp.text().await.unwrap();
 }

@@ -408,8 +408,20 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     // below instead of vanishing.
     let mut anthropic_fields = serde_json::Map::new();
     match anthropic.get("metadata") {
+        // Wave 74 batch B: `metadata.tags` (client-stated
+        // request tags, an array of strings validated at
+        // ingress) forwards with the string map instead
+        // of bagging as an Anthropic-only field, so body
+        // tags behave the same on every JSON surface.
         Some(Value::Object(metadata))
-            if metadata.values().all(Value::is_string) && !metadata.is_empty() =>
+            if !metadata.is_empty()
+                && metadata.iter().all(|(key, value)| {
+                    value.is_string()
+                        || (key == "tags"
+                            && value
+                                .as_array()
+                                .is_some_and(|items| items.iter().all(Value::is_string)))
+                }) =>
         {
             openai_req["metadata"] = Value::Object(metadata.clone());
         }

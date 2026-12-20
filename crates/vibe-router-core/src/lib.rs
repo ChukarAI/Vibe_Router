@@ -29,6 +29,7 @@ pub mod provider;
 pub mod provider_event;
 pub mod provider_preference;
 pub mod registry;
+pub mod request_tags;
 pub mod runtime;
 pub mod trace_context;
 pub mod upstream;
@@ -75,6 +76,10 @@ pub use provider_preference::{
     ProviderSortPartition,
 };
 pub use registry::{MeasuredStats, ModelInfo, ModelRegistry};
+pub use request_tags::{
+    extract_body_request_tags, is_valid_request_tag, parse_request_tags_header, RequestTags,
+    MAX_REQUEST_TAGS, MAX_REQUEST_TAG_CHARS, REQUEST_TAGS_DISABLED_MESSAGE,
+};
 pub use runtime::{
     expand_portable_path, normalize_to_portable, setup_portable_temp, HardwareProfile,
     RuntimeProfile,

@@ -3721,6 +3721,53 @@ fn costs_metrics_json(metrics: &vibe_router_storage::UsageMetricsSummary) -> ser
     })
 }
 
+/// By-tag section of the costs report (wave 74 batch B):
+/// client-stated labels over retained raw rows. Empty
+/// when no tag exists; otherwise the untagged bucket and
+/// the overlap / floor / retention caveats always ride
+/// with the figures so they cannot read as a partition
+/// of the total.
+fn fmt_costs_by_tag(by_tag: &vibe_router_storage::TagCostBreakdown) -> String {
+    if by_tag.tags.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n{:<28} {:<10} {:<14} {:<12}\n",
+        "TAG", "REQUESTS", "TOKENS", "COST (USD)"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(68)));
+    for (tag, line) in &by_tag.tags {
+        out.push_str(&format!(
+            "{} {:<10} {:<14} {}\n",
+            pad_display(&truncate_chars(&sanitize_terminal(tag), 28), 28),
+            line.requests,
+            line.total_tokens,
+            fmt_cost_floor(line.cost_micros, line.unpriced_rows)
+        ));
+    }
+    let untagged = &by_tag.untagged;
+    out.push_str(&format!(
+        "{} {:<10} {:<14} {}\n",
+        pad_display("(untagged)", 28),
+        untagged.requests,
+        untagged.total_tokens,
+        fmt_cost_floor(untagged.cost_micros, untagged.unpriced_rows)
+    ));
+    out.push_str(
+        "Tags are client-stated labels, not identities. A multi-tag request \
+         counts its full cost under each tag, so tag lines overlap and sum \
+         past the total: not a partition.\n",
+    );
+    if by_tag.retention_truncated {
+        out.push_str(
+            "Retention-folded history exists: tag figures cover retained raw \
+             rows only and understate all-history attribution.\n",
+        );
+    }
+    out
+}
+
 fn cmd_costs(args: CommonArgs) -> Result<()> {
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Read, "read costs")?;
@@ -3739,6 +3786,10 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
             "metrics": costs_metrics_json(&metrics),
             "by_provider": breakdown.by_provider,
             "by_model": breakdown.by_model,
+            // Per-tag attribution over retained raw rows
+            // (wave 74 batch B): not a partition, explicit
+            // untagged bucket, retention flag inside.
+            "by_tag": breakdown.by_tag,
             "unpriced_rows": breakdown.unpriced_rows,
         });
         return emit(&format!("{}\n", serde_json::to_string_pretty(&json_costs)?));
@@ -3775,6 +3826,8 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
             breakdown.unpriced_rows
         ));
     }
+
+    out.push_str(&fmt_costs_by_tag(&breakdown.by_tag));
 
     if !breakdown.by_provider.is_empty() {
         out.push_str(&format!(
@@ -7263,6 +7316,43 @@ models = ["deepseek/deepseek-chat"]
         assert_eq!(json["providers_source"], "config-only");
         assert_eq!(json["interval_secs"], 1);
         assert_eq!(json["aliases"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn costs_by_tag_section_states_overlap_floor_and_retention() {
+        // Wave 74 batch B: no tags, no section. With tags,
+        // the untagged bucket, the not-a-partition caveat,
+        // the floor marker, and the retention warning all
+        // ride with the figures.
+        assert_eq!(
+            fmt_costs_by_tag(&vibe_router_storage::TagCostBreakdown::default()),
+            ""
+        );
+        let mut by_tag = vibe_router_storage::TagCostBreakdown {
+            retention_truncated: true,
+            ..Default::default()
+        };
+        by_tag.tags.insert(
+            "env=prod".into(),
+            vibe_router_storage::TagCostLine {
+                requests: 2,
+                succeeded: 1,
+                failed: 1,
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                total_tokens: 15,
+                cost_micros: 1_000_000,
+                unpriced_rows: 1,
+                cost_is_floor: true,
+            },
+        );
+        by_tag.untagged.requests = 3;
+        let out = fmt_costs_by_tag(&by_tag);
+        assert!(out.contains("env=prod"), "{out}");
+        assert!(out.contains("(untagged)"), "{out}");
+        assert!(out.contains("not a partition"), "{out}");
+        assert!(out.contains("\u{2265} $1.0000"), "floor marker: {out}");
+        assert!(out.contains("retained raw"), "{out}");
     }
 
     #[test]

@@ -173,6 +173,18 @@ pub struct AppState {
     /// counters; the allow switch itself rides the router
     /// snapshot's policy (`strategy.allow_client_deadline`).
     deadline_counters: DeadlineCounterAtomics,
+    /// Client-stated request-tag recording
+    /// (`usage.record_request_tags`, default on),
+    /// reload-updated. Read once at ingress per inference
+    /// request, so a toggle applies to the next request
+    /// and one request never splits across the switch.
+    record_request_tags: AtomicBool,
+    /// Cumulative tagged-request counter since process
+    /// start (wave 74 batch B): authenticated inference
+    /// outcomes that carried valid recorded tags (the
+    /// deadline/trace counter scope). Counts only: a tag
+    /// value is never a Prometheus label.
+    tagged_requests_total: AtomicU64,
     /// Opt-in pre-header stream early-commit grace
     /// (`strategy.stream_early_commit_ms`), reload-updated.
     /// `0` = disabled (config validation rejects an explicit 0,
@@ -2125,6 +2137,8 @@ impl AppState {
             trace_context_enabled: AtomicBool::new(cfg.trace_context.enabled),
             trace_context_counters: TraceCounterAtomics::default(),
             deadline_counters: DeadlineCounterAtomics::default(),
+            record_request_tags: AtomicBool::new(cfg.usage.record_request_tags),
+            tagged_requests_total: AtomicU64::new(0),
             stream_early_commit_ms: AtomicU64::new(
                 cfg.strategy.stream_early_commit_ms.unwrap_or(0),
             ),
@@ -2518,6 +2532,28 @@ impl AppState {
     /// start.
     pub fn deadline_counters(&self) -> DeadlineCounters {
         self.deadline_counters.snapshot()
+    }
+
+    /// Whether client-stated request tags are recorded
+    /// (`usage.record_request_tags`, reload-updated).
+    pub fn record_request_tags(&self) -> bool {
+        self.record_request_tags.load(Ordering::Relaxed)
+    }
+
+    /// Book one authenticated inference outcome that
+    /// carried valid recorded request tags. Called once
+    /// per such request by the ingress middleware (the
+    /// deadline/trace counter scope: unauthenticated,
+    /// wrong-method, and preflight presentations never
+    /// move it).
+    pub fn record_tagged_request(&self) {
+        self.tagged_requests_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Cumulative tagged-request count since process
+    /// start.
+    pub fn tagged_requests_total(&self) -> u64 {
+        self.tagged_requests_total.load(Ordering::Relaxed)
     }
 
     /// How connection snippets refer to the inference key: the
@@ -3162,6 +3198,10 @@ impl AppState {
         // survive reloads like the healing counters.
         self.trace_context_enabled
             .store(cfg.trace_context.enabled, Ordering::Relaxed);
+        // Request-tag recording likewise; the tagged
+        // counter survives reloads like the others.
+        self.record_request_tags
+            .store(cfg.usage.record_request_tags, Ordering::Relaxed);
         *self.cors_allowed_origins.write() = cfg.server.cors_allowed_origins.clone();
         self.stream_early_commit_ms.store(
             cfg.strategy.stream_early_commit_ms.unwrap_or(0),
@@ -3591,6 +3631,14 @@ mod tests {
             fn recent_by_trace_id(
                 &self,
                 _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Err(StorageError::Backend("down".into()))
+            }
+            fn recent_by_tags(
+                &self,
+                _tags: &[String],
                 _l: u32,
             ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
             {
@@ -4269,6 +4317,33 @@ mod tests {
         );
         state.swap_config(&c).unwrap();
         assert!(state.trace_context_enabled(), "toggle back on live");
+    }
+
+    #[tokio::test]
+    async fn request_tags_reload_and_counter() {
+        let mut c = cfg();
+        c.storage.sqlite_path = String::new();
+        c.router.storage.sqlite_path = String::new();
+        c.server.auto_discover_proxies = false;
+        c.server.auto_discover_local = false;
+        let state = AppState::build(&c, Some(RuntimeProfile::Vps))
+            .await
+            .unwrap();
+        assert!(state.record_request_tags(), "on by default");
+        assert_eq!(state.tagged_requests_total(), 0);
+        state.record_tagged_request();
+        state.record_tagged_request();
+        // Hot reload toggles recording live; the
+        // cumulative counter is a traffic fact and
+        // survives.
+        let mut c2 = c.clone();
+        c2.usage.record_request_tags = false;
+        c2.router.usage.record_request_tags = false;
+        state.swap_config(&c2).unwrap();
+        assert!(!state.record_request_tags());
+        assert_eq!(state.tagged_requests_total(), 2);
+        state.swap_config(&c).unwrap();
+        assert!(state.record_request_tags(), "toggle back on live");
     }
 
     #[tokio::test]

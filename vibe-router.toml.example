@@ -408,6 +408,17 @@ scope = "RequestsPerMinute"
 limit = 60
 safety_margin_pct = 90
 
+[usage]
+# Client-stated request tags (x-vibe-tags header, x-litellm-tags
+# alias, or body metadata.tags on JSON surfaces): attribution
+# labels recorded on the usage row and echoed on
+# x-vibe-router-tags. On by default; false refuses a request
+# stating tags with a loud 400 naming this switch (never
+# silently dropped). Hot-reloadable. Tags are self-asserted
+# and untrusted: never used for auth, routing, affinity,
+# rate limiting, budgets, or the cache key.
+# record_request_tags = true
+
 [strategy]
 # Total wall-clock budget for one client request across all candidates
 # (bounds getting to first byte; never kills an opened stream).

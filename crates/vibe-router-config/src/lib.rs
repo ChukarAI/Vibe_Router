@@ -24,7 +24,7 @@ pub use schema::{
     GuardrailsPiiAction, LimitsConfig, ModelConfig, PerApiKeyConfig, ProviderBilling,
     ProviderConfig, RateLimitConfig, RateLimitScope, ResponseHealingConfig, RetryConfig,
     RetryEntry, RoleConfig, RolesConfig, RouterConfig, RtkConfig, ServerConfig, StorageConfig,
-    StrategyConfig, TraceContextConfig, WireFormatSerde, MAX_CONFIG_BYTES,
+    StrategyConfig, TraceContextConfig, UsageConfig, WireFormatSerde, MAX_CONFIG_BYTES,
 };
 
 /// A fully loaded, validated configuration plus the secret environment.
@@ -46,6 +46,7 @@ pub struct AppConfig {
     pub guardrails: GuardrailsConfig,
     pub response_healing: ResponseHealingConfig,
     pub trace_context: TraceContextConfig,
+    pub usage: UsageConfig,
     pub alerts: AlertsConfig,
     pub providers: Vec<ProviderConfig>,
     pub combos: Vec<ComboConfig>,
@@ -71,6 +72,7 @@ impl AppConfig {
             guardrails: router.guardrails.clone(),
             response_healing: router.response_healing.clone(),
             trace_context: router.trace_context.clone(),
+            usage: router.usage.clone(),
             alerts: router.alerts.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
@@ -94,6 +96,7 @@ impl AppConfig {
             guardrails: router.guardrails.clone(),
             response_healing: router.response_healing.clone(),
             trace_context: router.trace_context.clone(),
+            usage: router.usage.clone(),
             alerts: router.alerts.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
@@ -117,6 +120,7 @@ impl AppConfig {
             guardrails: GuardrailsConfig::default(),
             response_healing: ResponseHealingConfig::default(),
             trace_context: TraceContextConfig::default(),
+            usage: UsageConfig::default(),
             alerts: AlertsConfig::default(),
             providers: Vec::new(),
             combos: Vec::new(),
@@ -209,6 +213,7 @@ impl std::fmt::Debug for AppConfig {
             .field("guardrails", &self.guardrails)
             .field("response_healing", &self.response_healing)
             .field("trace_context", &self.trace_context)
+            .field("usage", &self.usage)
             .field("alerts", &self.alerts)
             .field("providers", &self.providers)
             .field("combos", &self.combos)

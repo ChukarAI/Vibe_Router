@@ -116,7 +116,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::backend::{BackendError, BackendResult, StorageBackend};
 use crate::types::{
     CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelUsageAggregate, Provider, ProxyRecord,
-    Rates, UsageMetricsSummary, UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
+    Rates, TagCostBreakdown, TagCostLine, UsageMetricsSummary, UsageRecord,
+    MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
 };
 use crate::{
     ComboStore, DailyUsage, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError,
@@ -180,7 +181,13 @@ CREATE TABLE IF NOT EXISTS usage (
     search_units_micro INTEGER,
     request_id         TEXT,
     ttft_ms            INTEGER,
-    trace_id           TEXT
+    trace_id           TEXT,
+    tags               TEXT
+);
+CREATE TABLE IF NOT EXISTS usage_tag (
+    usage_id INTEGER NOT NULL,
+    tag      TEXT NOT NULL,
+    PRIMARY KEY (usage_id, tag)
 );
 CREATE TABLE IF NOT EXISTS usage_rollup (
     day                INTEGER NOT NULL,
@@ -251,7 +258,10 @@ CREATE TABLE IF NOT EXISTS catalog_snapshot (
 /// one query — the exact-match header-to-row lookup — and
 /// stays small because pre-v7 rows (NULL) never enter it.
 /// The partial `trace_id` index (schema v9) is the same
-/// shape for the exact-match trace lookup.
+/// shape for the exact-match trace lookup. The
+/// `usage_tag` index (schema v10) serves the exact-match
+/// tag filter and the per-tag cost aggregate; the side
+/// table's primary key already covers per-row deletes.
 /// One index serves every raw-window query: `ts` for the budget
 /// spend, trailing-window aggregates, and retention prune, with
 /// `cost_micros` riding along so the spend sum is a covering-index
@@ -265,6 +275,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_request_id ON usage (request_id)
     WHERE request_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_usage_trace_id ON usage (trace_id)
     WHERE trace_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_usage_tag_tag ON usage_tag (tag, usage_id);
 "#;
 
 /// Schema version stamped into `PRAGMA user_version` once the
@@ -307,8 +318,20 @@ CREATE INDEX IF NOT EXISTS idx_usage_trace_id ON usage (trace_id)
 /// read as no TTFT sample, which is exactly what they
 /// recorded, and folded history keeps exact TTFT/throughput
 /// means forever (percentiles stay a trailing-window,
-/// raw-rows figure).
-/// Bump when
+/// raw-rows figure). Version 9 adds the nullable
+/// `usage.trace_id`
+/// column (additive, usage table only) plus its partial
+/// index: pre-existing rows read as NULL, which is
+/// exactly what they recorded. Version 10 adds the
+/// nullable `usage.tags` column (canonical JSON array of
+/// client-stated request tags; NULL = untagged or
+/// pre-v10 row) plus the `usage_tag(usage_id, tag)` side
+/// table and its tag index, all additive: the side table
+/// is created empty by SCHEMA, no row is relabelled, and
+/// retention folding deletes a folded row's side rows
+/// with it (the rollup never carries client labels, so
+/// per-tag figures cover retained raw rows only and say
+/// so). Bump when
 /// a future migration
 /// must run once. (The
 /// `catalog_snapshot` table is additive `CREATE TABLE IF NOT
@@ -316,7 +339,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_trace_id ON usage (trace_id)
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
 /// database it opens.)
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Default raw-usage retention: rows older than this are folded
 /// into the rollup by the writer thread.
@@ -2293,6 +2316,105 @@ fn usage_metrics_conn(conn: &rusqlite::Connection) -> BackendResult<UsageMetrics
 /// 2xx rows as `requests` but accumulate tokens, cost, and
 /// estimated rows from every row, and empty combo/role produce
 /// no line.
+/// Per-tag recorded usage/cost over retained raw rows
+/// (wave 74 batch B), plus the explicit untagged bucket
+/// and the retention-truncated flag, in ONE statement so
+/// a prune committing in another process cannot be
+/// half-seen. This is not a partition: the join counts a
+/// multi-tag row's full requests/tokens/cost under each
+/// of its tags, so per-tag sums overlap and exceed the
+/// recorded total by design. Folded history carries no
+/// tags (the rollup never stores client labels; prune
+/// deletes side rows with their rows), so when the
+/// rollup holds folded rows `retention_truncated` is
+/// true: the same folded-history detection the usage
+/// export states, at whole-history scope. A pre-v10
+/// database opened read-only has no tag storage: every
+/// raw row it recorded is untagged, which is exactly
+/// what it states. A foreign side row whose tag is not
+/// well-formed is skipped, never surfaced as a label
+/// this build would not have recorded.
+fn tag_cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<TagCostBreakdown> {
+    let has_tag_storage = table_columns(conn, "usage")
+        .is_ok_and(|columns| columns.iter().any(|c| c.name == "tags"))
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+                 WHERE type = 'table' AND name = 'usage_tag')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    // Aggregate columns over one row set, `prefix` naming
+    // the usage table in that branch (`u.` joined, bare
+    // for the untagged scan). Priced cost only, like
+    // every cost aggregate here: a corrupt negative-cost
+    // row can never cancel real spend.
+    let aggregates = |prefix: &str| {
+        format!(
+            "COUNT(*), \
+             COALESCE(total({prefix}status BETWEEN 200 AND 299), 0), \
+             COALESCE(total({prefix}status >= 400 AND {prefix}status != 499), 0), \
+             COALESCE(total({prefix}prompt_tokens), 0), \
+             COALESCE(total({prefix}completion_tokens), 0), \
+             COALESCE(total(CASE WHEN {prefix}cost_micros > 0 \
+                            THEN {prefix}cost_micros ELSE 0 END), 0), \
+             COALESCE(total({prefix}unpriced != 0), 0)"
+        )
+    };
+    let folded = "(SELECT EXISTS(SELECT 1 FROM usage_rollup WHERE requests > 0))";
+    let sql = if has_tag_storage {
+        format!(
+            "SELECT t.tag, {joined}, {folded}              FROM usage_tag t JOIN usage u ON u.id = t.usage_id              GROUP BY t.tag              UNION ALL              SELECT NULL, {bare}, {folded} FROM usage WHERE tags IS NULL",
+            joined = aggregates("u."),
+            bare = aggregates(""),
+        )
+    } else {
+        format!(
+            "SELECT NULL, {bare}, {folded} FROM usage",
+            bare = aggregates("")
+        )
+    };
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let rows = stmt
+        .query_map([], |r| {
+            let prompt_tokens = saturating_u64(r.get::<_, f64>(4)?);
+            let completion_tokens = saturating_u64(r.get::<_, f64>(5)?);
+            let unpriced_rows = saturating_u64(r.get::<_, f64>(7)?);
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                TagCostLine {
+                    requests: saturating_u64(r.get::<_, i64>(1)? as f64),
+                    succeeded: saturating_u64(r.get::<_, f64>(2)?),
+                    failed: saturating_u64(r.get::<_, f64>(3)?),
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens: prompt_tokens.saturating_add(completion_tokens),
+                    cost_micros: saturating_u64(r.get::<_, f64>(6)?),
+                    unpriced_rows,
+                    cost_is_floor: unpriced_rows > 0,
+                },
+                r.get::<_, bool>(8)?,
+            ))
+        })
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut breakdown = TagCostBreakdown::default();
+    for row in rows {
+        let (tag, line, folded) = row.map_err(|e| BackendError::Query(e.to_string()))?;
+        breakdown.retention_truncated = folded;
+        match tag {
+            Some(tag) if crate::types::is_valid_request_tag(&tag) => {
+                breakdown.tags.insert(tag, line);
+            }
+            Some(_) => {}
+            None => breakdown.untagged = line,
+        }
+    }
+    Ok(breakdown)
+}
+
 fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdown> {
     // One statement, one snapshot: a prune committing in
     // another process (CLI reader vs server writer) can never
@@ -2347,6 +2469,7 @@ fn cost_breakdown_conn(conn: &rusqlite::Connection) -> BackendResult<CostBreakdo
             accumulate_group(&mut breakdown.by_role, &group.role, group);
         }
     }
+    breakdown.by_tag = tag_cost_breakdown_conn(conn)?;
     Ok(breakdown)
 }
 
@@ -3114,7 +3237,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id, tags
                  FROM usage ORDER BY id DESC LIMIT ?1",
             )
             .map_err(sqlite_err)?;
@@ -3137,7 +3260,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id, tags
                  FROM usage WHERE request_id = ?1
                  ORDER BY id DESC LIMIT ?2",
             )
@@ -3159,13 +3282,52 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id, tags
                  FROM usage WHERE trace_id = ?1
                  ORDER BY id DESC LIMIT ?2",
             )
             .map_err(sqlite_err)?;
         let rows = stmt
             .query_map(rusqlite::params![trace_id, limit], row_to_stored)
+            .map_err(sqlite_err)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
+    }
+
+    fn recent_by_tags(&self, tags: &[String], limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        if tags.is_empty() {
+            return Ok(Vec::new());
+        }
+        // AND semantics via the side table: a row matches
+        // only when it carries every stated tag. The
+        // caller validated each tag's format; a tag no row
+        // carries matches nothing, never an error.
+        let placeholders = vec!["?"; tags.len()].join(", ");
+        let sql = format!(
+            "SELECT id, ts, requested_model, served_model, provider, combo,
+                    status, streamed, prompt_tokens, completion_tokens,
+                    usage_estimated, latency_ms, failovers, cost_micros, role, cached,
+                    error_code, unpriced, cache_read_input_tokens,
+                    cache_creation_input_tokens, route_explanation, operation,
+                    images_returned, speech_input_chars,
+                    transcription_millis, search_units_micro, request_id, ttft_ms, trace_id, tags
+             FROM usage
+             WHERE id IN (SELECT usage_id FROM usage_tag
+                          WHERE tag IN ({placeholders})
+                          GROUP BY usage_id
+                          HAVING COUNT(DISTINCT tag) = ?)
+             ORDER BY id DESC LIMIT ?"
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
+        let mut params: Vec<rusqlite::types::Value> = tags
+            .iter()
+            .map(|tag| rusqlite::types::Value::Text(tag.clone()))
+            .collect();
+        params.push(rusqlite::types::Value::Integer(tags.len() as i64));
+        params.push(rusqlite::types::Value::Integer(i64::from(limit)));
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), row_to_stored)
             .map_err(sqlite_err)?;
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_err)
     }
@@ -3192,7 +3354,7 @@ impl UsageStore for SqliteStore {
                         error_code, unpriced, cache_read_input_tokens,
                         cache_creation_input_tokens, route_explanation, operation,
                         images_returned, speech_input_chars,
-                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id
+                        transcription_millis, search_units_micro, request_id, ttft_ms, trace_id, tags
                  FROM usage
                  WHERE (?1 IS NULL OR ts >= ?1) AND (?2 IS NULL OR ts <= ?2)
                  ORDER BY id ASC LIMIT ?3",
@@ -4717,6 +4879,22 @@ fn prune_expired_usage(
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             tx.execute(&fold_sql, rusqlite::params![cutoff, keep_from])
                 .map_err(|e| BackendError::Query(e.to_string()))?;
+            // The folded rows' tag side rows go with them
+            // (schema v10): the rollup never carries client
+            // labels, so a folded row's tags are gone, and
+            // the per-tag aggregate states that truncation
+            // instead of silently covering less history.
+            // Same id set, same transaction.
+            tx.execute(
+                &format!(
+                    "DELETE FROM usage_tag
+                     WHERE usage_id IN (SELECT id FROM usage
+                                        WHERE ts < ?1 AND id < ?2
+                                        ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})"
+                ),
+                rusqlite::params![cutoff, keep_from],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
             let deleted = tx
                 .execute(
                     &format!(
@@ -4958,6 +5136,11 @@ const REQUIRED_TABLES: &[TableSpec] = &[
         primary_key: &["day", "provider", "served_model", "combo", "role"],
     },
     TableSpec {
+        name: "usage_tag",
+        columns: &[("usage_id", "INTEGER"), ("tag", "TEXT")],
+        primary_key: &["usage_id", "tag"],
+    },
+    TableSpec {
         name: "catalog_snapshot",
         columns: &[
             ("id", "INTEGER"),
@@ -5015,6 +5198,12 @@ const ADDITIVE_COLUMNS: &[(&str, &[AdditiveColumn])] = &[
             // NULL = no valid inbound traceparent /
             // propagation off / pre-v9 row.
             ("trace_id", "TEXT", "TEXT"),
+            // Client-stated request tags (wave 74 batch
+            // B): nullable canonical JSON array, NULL =
+            // untagged / pre-v10 row. The usage_tag side
+            // table itself is additive CREATE TABLE IF
+            // NOT EXISTS in SCHEMA.
+            ("tags", "TEXT", "TEXT"),
         ],
     ),
     (
@@ -5378,8 +5567,29 @@ fn write_usage(
     if record.requested_model == "__vibe_test_panic__" {
         panic!("injected writer panic (test hook)");
     }
-    let c = conn.lock();
-    c.execute(
+    // Canonical tag set at the storage boundary: a
+    // corrupt/foreign set stores NULL (untagged) with no
+    // side rows, never unbounded lookup keys.
+    let tags = crate::types::canonical_request_tags(&record.tags);
+    // Serializing a Vec<String> cannot fail in practice;
+    // if it ever did, the row stores untagged with no
+    // side rows rather than a JSON column disagreeing
+    // with the side table.
+    let (tags, tags_json) = match tags {
+        Some(tags) => match serde_json::to_string(&tags) {
+            Ok(json) => (Some(tags), Some(json)),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
+    let mut c = conn.lock();
+    // One transaction for the row and its tag side rows:
+    // the JSON column and the side table can never
+    // disagree about a committed row.
+    let tx = c
+        .transaction()
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    tx.execute(
         "INSERT INTO usage (ts, requested_model, served_model, provider, combo, status,
                             streamed, prompt_tokens, completion_tokens, usage_estimated,
                             latency_ms, failovers, cost_micros, role, cached, error_code, unpriced,
@@ -5387,8 +5597,8 @@ fn write_usage(
                             route_explanation, operation,
                             images_returned, speech_input_chars,
                             transcription_millis, search_units_micro, request_id, ttft_ms,
-                            trace_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
+                            trace_id, tags)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)",
         rusqlite::params![
             record.ts,
             record.requested_model,
@@ -5433,9 +5643,23 @@ fn write_usage(
             // Only a well-formed trace id is stored; anything
             // else is NULL, never an unbounded lookup key.
             crate::types::capped_trace_id(&record.trace_id),
+            // Canonical JSON array, or NULL when untagged.
+            tags_json,
         ],
     )
     .map_err(|e| BackendError::Query(e.to_string()))?;
+    if let Some(tags) = &tags {
+        let usage_id = tx.last_insert_rowid();
+        for tag in tags {
+            tx.execute(
+                "INSERT INTO usage_tag (usage_id, tag) VALUES (?1, ?2)",
+                rusqlite::params![usage_id, tag],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+        }
+    }
+    tx.commit()
+        .map_err(|e| BackendError::Query(e.to_string()))?;
     dirty.store(true, Ordering::Relaxed);
     Ok(())
 }
@@ -5527,6 +5751,16 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
             .ok()
             .flatten()
             .filter(|v| crate::types::is_valid_trace_id(v)),
+        // NULL (pre-v10 rows, untagged requests) and a
+        // corrupt/foreign stored value (not a JSON array
+        // of well-formed tags within the cap) both read
+        // as untagged, never as a partial label set.
+        tags: r
+            .get::<_, Option<String>>(29)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .and_then(|tags| crate::types::canonical_request_tags(&Some(tags))),
     };
     Ok(StoredUsage {
         id: r.get(0)?,
@@ -6884,7 +7118,6 @@ mod tests {
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version, 9);
         assert_eq!(version, SCHEMA_VERSION);
         let index: i64 = store
             .conn
@@ -6924,6 +7157,215 @@ mod tests {
         assert_eq!(store.recent(1).unwrap()[0].record.trace_id, None);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn v9_database_migrates_request_tags_additively() {
+        // Wave 74 batch B: schema v10 adds nullable
+        // `usage.tags` plus the `usage_tag` side table and
+        // its index. A v9 file (column, table, and index
+        // dropped back off a current database, version
+        // restamped 9, one old row) opens, migrates, and
+        // the old row reads untagged, while new rows' tag
+        // sets round-trip, the AND filter matches exactly,
+        // and a malformed set stores untagged.
+        let (path, dir) = temp_db("v9-to-v10");
+        {
+            let store = SqliteStore::open(&path).await.unwrap();
+            store.flush().await.unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_usage_tag_tag;
+                 DROP TABLE usage_tag;
+                 ALTER TABLE usage DROP COLUMN tags;
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 VALUES (1700000001, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 500);
+                 PRAGMA user_version = 9;",
+            )
+            .unwrap();
+        }
+        let store = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = store
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let index: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_usage_tag_tag'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "usage_tag index created");
+        let old = &store.recent(1).unwrap()[0].record;
+        assert_eq!(old.tags, None, "pre-v10 row reads untagged");
+        assert!(
+            store
+                .recent_by_tags(&["env=prod".into()], 10)
+                .unwrap()
+                .is_empty(),
+            "old rows never match a tag filter"
+        );
+        let mut a = priced_record("paid", "paid/m");
+        a.tags = Some(vec![
+            "feature=x".into(),
+            "env=prod".into(),
+            "env=prod".into(),
+        ]);
+        store.record_usage(&a).await.unwrap();
+        let mut b = priced_record("paid", "paid/m");
+        b.tags = Some(vec!["env=prod".into()]);
+        store.record_usage(&b).await.unwrap();
+        store.flush().await.unwrap();
+        // Canonical sorted set round-trips on the row.
+        let rows = store.recent(2).unwrap();
+        assert_eq!(
+            rows[1].record.tags.as_deref(),
+            Some(["env=prod".to_string(), "feature=x".to_string()].as_slice())
+        );
+        // AND semantics; unknown tag is empty, never error.
+        assert_eq!(
+            store
+                .recent_by_tags(&["env=prod".into(), "feature=x".into()], 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .recent_by_tags(&["env=prod".into()], 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(store
+            .recent_by_tags(&["env=staging".into()], 10)
+            .unwrap()
+            .is_empty());
+        assert!(store.recent_by_tags(&[], 10).unwrap().is_empty());
+        // Side rows exist exactly for the recorded sets.
+        let side: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM usage_tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(side, 3);
+        // A malformed set is refused at the boundary
+        // (stored NULL, no side rows, reads untagged).
+        let mut bad = priced_record("paid", "paid/m");
+        bad.tags = Some(vec!["user@example.com".into()]);
+        store.record_usage(&bad).await.unwrap();
+        store.flush().await.unwrap();
+        assert_eq!(store.recent(1).unwrap()[0].record.tags, None);
+        let side: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM usage_tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(side, 3, "malformed set wrote no side rows");
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn by_tag_cost_overlaps_and_states_floor_and_truncation() {
+        // Wave 74 batch B honesty: a multi-tag row counts
+        // its full cost under each tag (sums exceed the
+        // total, never a partition), the untagged bucket
+        // is explicit, unpriced rows make a tag's cost a
+        // floor, and after retention folding the figures
+        // cover retained raw rows only with
+        // retention_truncated set and side rows deleted.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        // One priced multi-tag success: 1M prompt tokens
+        // at 1_000_000 micros per 1M = 1_000_000 micros.
+        let mut a = priced_record("paid", "paid/m");
+        a.tags = Some(vec!["env=prod".into(), "feature=x".into()]);
+        store.record_usage(&a).await.unwrap();
+        // One unpriced tagged failure (no rate for the
+        // model): cost unknown, never zero-filled.
+        let mut b = priced_record("paid", "paid/other");
+        b.status = 502;
+        b.tags = Some(vec!["env=prod".into()]);
+        store.record_usage(&b).await.unwrap();
+        // One untagged priced success.
+        let c = priced_record("paid", "paid/m");
+        store.record_usage(&c).await.unwrap();
+        store.flush().await.unwrap();
+
+        let breakdown = store.get_cost_breakdown().await.unwrap();
+        let by_tag = &breakdown.by_tag;
+        assert!(!by_tag.retention_truncated);
+        assert_eq!(by_tag.tags.len(), 2);
+        let prod = by_tag.tags["env=prod"];
+        assert_eq!((prod.requests, prod.succeeded, prod.failed), (2, 1, 1));
+        assert_eq!(prod.cost_micros, 1_000_000);
+        assert_eq!(prod.unpriced_rows, 1);
+        assert!(prod.cost_is_floor, "unpriced row makes the cost a floor");
+        let feature = by_tag.tags["feature=x"];
+        assert_eq!(
+            (feature.requests, feature.succeeded, feature.failed),
+            (1, 1, 0)
+        );
+        assert_eq!(feature.cost_micros, 1_000_000);
+        assert!(!feature.cost_is_floor);
+        // Overlap: per-tag cost sums exceed the recorded
+        // total because the multi-tag row counts fully
+        // under both tags.
+        let tag_sum: u64 = by_tag.tags.values().map(|line| line.cost_micros).sum();
+        assert!(
+            tag_sum + by_tag.untagged.cost_micros > breakdown.total_micros,
+            "overlap, not a partition: {tag_sum} + {} vs {}",
+            by_tag.untagged.cost_micros,
+            breakdown.total_micros
+        );
+        assert_eq!(by_tag.untagged.requests, 1);
+        assert_eq!(by_tag.untagged.cost_micros, 1_000_000);
+
+        // Fold everything expired: side rows die with
+        // their rows and the truncation is stated.
+        let now = now_secs();
+        let day = 86_400i64;
+        {
+            let conn = store.conn.lock();
+            conn.execute("UPDATE usage SET ts = ?1", [now - 100 * day])
+                .unwrap();
+            conn.execute(
+                "WITH RECURSIVE seq(n) AS (
+                    SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 5000
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider, status,
+                    streamed, prompt_tokens, completion_tokens, usage_estimated,
+                    latency_ms, failovers, cost_micros)
+                 SELECT ?1, 'paid/m', 'paid/m', 'paid', 200, 0, 10, 5, 0, 42, 0, 100
+                 FROM seq",
+                [now],
+            )
+            .unwrap();
+        }
+        store.set_usage_retention_days(Some(90));
+        let report = store.prune_expired_usage_at(now).unwrap();
+        assert_eq!(report.pruned_rows, 3);
+        let side: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM usage_tag", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(side, 0, "folded rows' side rows deleted with them");
+        let after = store.get_cost_breakdown().await.unwrap();
+        assert!(after.by_tag.retention_truncated);
+        assert!(after.by_tag.tags.is_empty(), "folded tags are gone");
+        assert_eq!(after.by_tag.untagged.requests, 5_000);
     }
 
     #[tokio::test]
@@ -7589,7 +8031,29 @@ mod tests {
             "per-day series identical after folding (wave 65 batch B)"
         );
         assert_eq!(store.get_usage_metrics().await.unwrap(), metrics_before);
-        assert_eq!(store.get_cost_breakdown().await.unwrap(), breakdown_before);
+        // Every rollup-backed slice is identical after
+        // folding. by_tag is the one deliberate exception
+        // (wave 74 batch B): per-tag figures cover
+        // retained raw rows only, so after the fold they
+        // state the raw remainder and flag the truncation
+        // instead of pretending to all-history exactness.
+        let breakdown_after = store.get_cost_breakdown().await.unwrap();
+        assert_eq!(breakdown_after.total_micros, breakdown_before.total_micros);
+        assert_eq!(breakdown_after.by_provider, breakdown_before.by_provider);
+        assert_eq!(breakdown_after.by_model, breakdown_before.by_model);
+        assert_eq!(breakdown_after.by_combo, breakdown_before.by_combo);
+        assert_eq!(breakdown_after.by_role, breakdown_before.by_role);
+        assert_eq!(
+            breakdown_after.unpriced_rows,
+            breakdown_before.unpriced_rows
+        );
+        assert!(!breakdown_before.by_tag.retention_truncated);
+        assert_eq!(breakdown_before.by_tag.untagged.requests, 10_600);
+        assert!(breakdown_after.by_tag.retention_truncated);
+        assert_eq!(
+            breakdown_after.by_tag.untagged.requests, 5_000,
+            "by_tag covers the retained raw remainder only"
+        );
         assert_eq!(
             store.get_spend_micros_since(day_start).await.unwrap(),
             spend_before,
@@ -8342,12 +8806,14 @@ mod tests {
             .unwrap();
         // The covering ts/cost index plus the partial
         // request_id (schema v7) and trace_id (schema v9)
-        // lookup indexes; the old per-dimension indexes
-        // stay dropped.
+        // lookup indexes and the usage_tag index (schema
+        // v10); the old per-dimension indexes stay
+        // dropped.
         assert_eq!(
             indexes,
             vec![
                 "idx_usage_request_id".to_string(),
+                "idx_usage_tag_tag".to_string(),
                 "idx_usage_trace_id".to_string(),
                 "idx_usage_ts_cost".to_string()
             ]
@@ -10424,7 +10890,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 9);
+        assert_eq!(SCHEMA_VERSION, 10);
         let rows = store.recent(10).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].record.operation, "chat", "pre-v5 row reads chat");

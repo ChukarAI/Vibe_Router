@@ -519,6 +519,23 @@
       </thead>
       <tbody id="costs-model-rows"></tbody>
     </table>
+
+    <h3 data-i18n="spend_by_tag">Spend by Tag</h3>
+    <p class="muted" data-i18n="tag_overlap_note">Tags are client-stated labels, not identities. A multi-tag request counts its full cost under each tag, so tag lines overlap and sum past the total: not a partition. A cost with unpriced rows is a floor.</p>
+    <p class="muted" id="costs-tag-retention-note" hidden></p>
+    <table>
+      <thead>
+        <tr>
+          <th data-i18n="th_tag">Tag</th>
+          <th data-i18n="th_requests">Requests</th>
+          <th data-i18n="th_succeeded">Succeeded</th>
+          <th data-i18n="th_failed">Failed</th>
+          <th data-i18n="th_total_tokens">Total Tokens</th>
+          <th class="right" data-i18n="th_cost_usd">Cost (USD)</th>
+        </tr>
+      </thead>
+      <tbody id="costs-tag-rows"></tbody>
+    </table>
   </section>
 
   <!-- USAGE PAGE -->

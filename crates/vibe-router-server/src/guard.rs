@@ -162,7 +162,7 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
     x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
     x-vibe-data-policy, x-vibe-max-price, x-vibe-response-healing, \
-    x-vibe-deadline-ms, traceparent, tracestate";
+    x-vibe-deadline-ms, x-vibe-tags, x-litellm-tags, traceparent, tracestate";
 
 /// Response headers browser JS may read cross-origin: the
 /// request correlation id (both spellings, wave 60 batch
@@ -173,7 +173,10 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
 /// `tracestate` is never echoed, so it is not exposed),
 /// the client-deadline echo (`x-vibe-deadline-ms`, wave
 /// 72 batch B — a browser client must read the effective
-/// cap it was clamped to), the gateway-own rate-limit
+/// cap it was clamped to), the request-tags echo
+/// (`x-vibe-router-tags`, wave 74 batch B: a browser
+/// client must read the canonical label set recorded
+/// for attribution), the gateway-own rate-limit
 /// trio in both surface spellings (wave 73 batch B — a
 /// browser client paces itself from `remaining` exactly
 /// like an SDK client), the
@@ -183,6 +186,7 @@ const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
 /// headers were set but unreadable cross-origin).
 const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-request-id, \
     x-request-id, x-vibe-trace-id, traceparent, x-vibe-deadline-ms, \
+    x-vibe-router-tags, \
     x-ratelimit-limit-requests, x-ratelimit-remaining-requests, \
     x-ratelimit-reset-requests, anthropic-ratelimit-requests-limit, \
     anthropic-ratelimit-requests-remaining, \
@@ -686,6 +690,11 @@ mod tests {
             // client stating its wait bound must survive
             // preflight, and read the effective echo back.
             "x-vibe-deadline-ms",
+            // Request tags (wave 74 batch B): both
+            // spellings must survive preflight, and the
+            // canonical echo must be readable back.
+            "x-vibe-tags",
+            "x-litellm-tags",
             // W3C trace context (wave 71 batch B): a
             // browser tracer's propagation headers must
             // survive preflight or tracing silently stops
@@ -705,6 +714,7 @@ mod tests {
             "x-vibe-trace-id",
             "traceparent",
             "x-vibe-deadline-ms",
+            "x-vibe-router-tags",
             "x-ratelimit-limit-requests",
             "x-ratelimit-remaining-requests",
             "x-ratelimit-reset-requests",

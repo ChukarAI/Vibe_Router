@@ -72,6 +72,9 @@ impl UsageStore for MemoryStore {
         if crate::types::capped_trace_id(&record.trace_id).is_none() {
             record.trace_id = None;
         }
+        // Same request-tag canonicalization as the SQLite
+        // boundary: a corrupt/foreign set stores untagged.
+        record.tags = crate::types::canonical_request_tags(&record.tags);
         let row = self.next_row(record);
         let mut g = self.rows.lock();
         g.push_front(row);
@@ -117,6 +120,25 @@ impl UsageStore for MemoryStore {
             .lock()
             .iter()
             .filter(|row| row.record.trace_id.as_deref() == Some(trace_id))
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    fn recent_by_tags(&self, tags: &[String], limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        if tags.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .rows
+            .lock()
+            .iter()
+            .filter(|row| {
+                row.record
+                    .tags
+                    .as_ref()
+                    .is_some_and(|row_tags| tags.iter().all(|tag| row_tags.contains(tag)))
+            })
             .take(limit as usize)
             .cloned()
             .collect())
@@ -459,6 +481,40 @@ mod tests {
             .is_empty());
         // Malformed trace id refused at the boundary.
         assert_eq!(s.recent(1).unwrap()[0].record.trace_id, None);
+    }
+
+    #[test]
+    fn recent_by_tags_is_and_exact_and_validates_at_boundary() {
+        let s = MemoryStore::default();
+        let mut a = record("a");
+        a.tags = Some(vec!["env=prod".into(), "feature=x".into()]);
+        s.append(a);
+        let mut b = record("b");
+        b.tags = Some(vec!["env=prod".into()]);
+        s.append(b);
+        s.append(record("c")); // untagged: never matches
+        let mut bad = record("d");
+        bad.tags = Some(vec!["user@example.com".into()]);
+        s.append(bad);
+        // AND semantics: both tags required.
+        let found = s
+            .recent_by_tags(&["env=prod".into(), "feature=x".into()], 10)
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].record.requested_model, "a");
+        assert_eq!(
+            found[0].record.tags.as_deref(),
+            Some(["env=prod".to_string(), "feature=x".to_string()].as_slice()),
+            "canonical sorted set round-trips"
+        );
+        assert_eq!(s.recent_by_tags(&["env=prod".into()], 10).unwrap().len(), 2);
+        assert!(s
+            .recent_by_tags(&["env=staging".into()], 10)
+            .unwrap()
+            .is_empty());
+        assert!(s.recent_by_tags(&[], 10).unwrap().is_empty());
+        // Malformed set refused at the boundary, like SQLite.
+        assert_eq!(s.recent(1).unwrap()[0].record.tags, None);
     }
 
     #[test]

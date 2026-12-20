@@ -545,6 +545,31 @@ h3 {
   background: var(--panel);
 }
 
+/* Client-stated request tag chips (wave 74 batch B):
+   wrap inside the cell; a 64-char tag breaks instead of
+   widening the table past a phone viewport. */
+.tag-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+  /* Wide enough that a short tag stays on one line and
+     a 64-char tag wraps in a few lines instead of a
+     tall sliver; the table scrolls internally on
+     phones, the page never does. */
+  min-width: 150px;
+}
+.tag-name {
+  overflow-wrap: anywhere;
+  max-width: 200px;
+}
+.tag-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: left;
+}
+
 .badge.ok, .badge.ready {
   color: var(--ok);
   background: var(--ok-subtle);

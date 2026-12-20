@@ -275,6 +275,16 @@ const I18N_EN = {
   could_not_daily: "Could not load daily usage (unavailable): {msg}",
   spend_by_provider: "Spend by Provider",
   spend_by_model: "Spend by Model",
+  spend_by_tag: "Spend by Tag",
+  th_tag: "Tag",
+  th_requests: "Requests",
+  th_succeeded: "Succeeded",
+  th_failed: "Failed",
+  th_total_tokens: "Total Tokens",
+  untagged_label: "(untagged)",
+  tags_label: "Tags",
+  tag_overlap_note: "Tags are client-stated labels, not identities. A multi-tag request counts its full cost under each tag, so tag lines overlap and sum past the total: not a partition. A cost with unpriced rows is a floor.",
+  tag_retention_note: "Retention-folded history exists: tag figures cover retained raw rows only and understate all-history attribution.",
   th_provider: "Provider",
   th_model: "Model",
   th_successful_requests: "Successful requests",
@@ -766,6 +776,16 @@ const I18N_FA = {
   could_not_daily: "مصرف روزانه بارگذاری نشد (در دسترس نیست): {msg}",
   spend_by_provider: "هزینه به تفکیک ارائه‌دهنده",
   spend_by_model: "هزینه به تفکیک مدل",
+  spend_by_tag: "هزینه به تفکیک برچسب",
+  th_tag: "برچسب",
+  th_requests: "درخواست‌ها",
+  th_succeeded: "موفق",
+  th_failed: "ناموفق",
+  th_total_tokens: "کل توکن",
+  untagged_label: "(بدون برچسب)",
+  tags_label: "برچسب‌ها",
+  tag_overlap_note: "برچسب‌ها را خود کلاینت اعلام می‌کند و هویت نیستند. هزینه یک درخواست چندبرچسبی به‌طور کامل زیر هر برچسب شمرده می‌شود، پس ردیف‌های برچسب هم‌پوشانی دارند و جمعشان از مجموع بیشتر است؛ این جدول تقسیم مجموع نیست. هزینه‌ای که ردیف بدون قیمت دارد، کف است.",
+  tag_retention_note: "تاریخچه فشرده‌شده نگهداری وجود دارد؛ ارقام برچسب فقط ردیف‌های خام نگه‌داشته‌شده را پوشش می‌دهند و نسبت‌دهی کل تاریخچه را کمتر از واقع نشان می‌دهند.",
   th_provider: "ارائه‌دهنده",
   th_model: "مدل",
   th_successful_requests: "درخواست‌های موفق",
@@ -3011,6 +3031,36 @@ async function loadCosts() {
     };
     fillSpend("costs-provider-rows", b.by_provider);
     fillSpend("costs-model-rows", b.by_model);
+    // By-tag attribution (wave 74 batch B): retained raw
+    // rows only, not a partition (the overlap note above
+    // the table states it in the UI language), explicit
+    // untagged bucket, floor marker via fmtUsdFloor, and
+    // the retention caveat shown only when folded
+    // history exists.
+    const byTag = b.by_tag || { tags: {}, untagged: null, retention_truncated: false };
+    const tagTbody = $("costs-tag-rows");
+    tagTbody.replaceChildren();
+    const tagRow = (name, line) => {
+      const tr = el("tr");
+      const nameCell = td("mono font-bold tag-name", name);
+      nameCell.dir = "ltr";
+      tr.appendChild(nameCell);
+      tr.appendChild(td("", fmtTokens(line.requests)));
+      tr.appendChild(td("", fmtTokens(line.succeeded)));
+      tr.appendChild(td("", fmtTokens(line.failed)));
+      tr.appendChild(td("", fmtTokens(line.total_tokens)));
+      tr.appendChild(
+        td("right mono font-bold ok", fmtUsdFloor(line.cost_micros, line.unpriced_rows || 0))
+      );
+      tagTbody.appendChild(tr);
+    };
+    for (const [name, line] of Object.entries(byTag.tags || {})) tagRow(name, line);
+    if (byTag.untagged) tagRow(t("untagged_label"), byTag.untagged);
+    const tagRetention = $("costs-tag-retention-note");
+    tagRetention.hidden = !byTag.retention_truncated;
+    if (byTag.retention_truncated) {
+      tagRetention.textContent = t("tag_retention_note");
+    }
     const unpriced = b.unpriced_rows || 0;
     const note = $("costs-unpriced-note");
     note.hidden = unpriced === 0;
@@ -3028,6 +3078,8 @@ async function loadCosts() {
     // standing as current figures.
     $("costs-provider-rows").replaceChildren();
     $("costs-model-rows").replaceChildren();
+    $("costs-tag-rows").replaceChildren();
+    $("costs-tag-retention-note").hidden = true;
     const note = $("costs-unpriced-note");
     note.hidden = false;
     note.textContent = t("could_not_costs", { msg: ltr(e.message) });
@@ -3549,6 +3601,21 @@ async function loadUsage() {
         });
         traceLine.appendChild(traceCopyBtn);
         servedCell.appendChild(traceLine);
+      }
+      // Client-stated request tags (wave 74 batch B): the
+      // canonical label set the row recorded, as chips.
+      // Untagged / pre-v10 rows carry null and show
+      // nothing. Text only, never markup: a tag is
+      // client-stated input.
+      if (Array.isArray(r.tags) && r.tags.length > 0) {
+        const chips = el("div", "tag-chips");
+        chips.setAttribute("aria-label", t("tags_label"));
+        for (const tag of r.tags) {
+          const chip = el("span", "badge tag-chip mono", tag);
+          chip.dir = "ltr";
+          chips.appendChild(chip);
+        }
+        servedCell.appendChild(chips);
       }
       tr.appendChild(servedCell);
       const statusCell = td("", badge(r.status, r.status < 300 ? "ok" : "err"));

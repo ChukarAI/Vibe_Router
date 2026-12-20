@@ -465,7 +465,19 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         let map = metadata.as_object().ok_or_else(|| {
             ResponsesError::new("`metadata` must be an object of strings", "metadata")
         })?;
-        if !map.values().all(Value::is_string) {
+        // Wave 74 batch B: `metadata.tags` (client-stated
+        // request tags, an array of strings validated at
+        // ingress) is the one non-string value allowed;
+        // every other metadata value stays a string. The
+        // object forwards exactly as it arrived.
+        let values_ok = map.iter().all(|(key, value)| {
+            value.is_string()
+                || (key == "tags"
+                    && value
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(Value::is_string)))
+        });
+        if !values_ok {
             return Err(ResponsesError::new(
                 "`metadata` values must be strings",
                 "metadata",
