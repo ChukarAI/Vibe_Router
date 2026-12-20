@@ -6,6 +6,24 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 54 webhook alerts** (batch B). Opt-in `[alerts]`
+  operator webhook: `budget.threshold_crossed` /
+  `budget.exhausted` (once per UTC day each, threshold
+  percent configurable, default 80) and `test.ping` via
+  admin `POST /api/alerts/test`; `GET /api/status` reports
+  `alerts` delivery counters. HMAC-SHA256 signing over
+  `{timestamp}.{raw_body}`, bounded queue (64, drop+count),
+  4 attempts (408/429/5xx/transport retry only), 10s per
+  attempt, no redirects, at-least-once in-process (queued
+  alerts lost on restart; dedupe on event id). SSRF policy:
+  public `https` by default, loopback/private + local
+  `http` only with `allow_private_targets = true`,
+  metadata/link-local/credentialed/fragment URLs always
+  rejected, DNS answers checked and pinned at delivery.
+  Payloads carry operator facts only. Provider
+  exhausted/auth-failed events deferred (no clean
+  server-side hook in v1).
+
 - **Wave 54 audit fixes** (batch A). Rerank: a nonzero
   `meta.billed_units.search_units` bill — any spelling
   (`1`, `1.0`, `"1"`) — stays unpriced beside a

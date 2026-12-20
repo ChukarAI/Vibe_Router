@@ -7750,7 +7750,41 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
         })
         .collect();
 
-    Json(json!({
+    // Webhook alerts (`[alerts]`, wave 54 batch B): configured
+    // shape + delivery counters since process start. Never
+    // the URL, host, or secret. Precomputed: the status
+    // `json!` below sits at the macro recursion limit.
+    // Daily spend cap snapshot (read-only; the poll never
+    // triggers a budget refresh). Null when no cap is
+    // configured; spend/remaining null when no same-day
+    // total is cached — unknown, not zero. Precomputed with
+    // `alerts_status` for the recursion limit.
+    let daily_budget_status = state.budget.snapshot().map(|b| {
+        json!({
+            "cap_micros": b.cap_micros,
+            "spent_today_micros": b.spent_today_micros,
+            "remaining_micros": b.remaining_micros,
+            "reset_in_ms": b.reset_in_ms,
+            "spend_as_of_age_ms": b.spend_as_of_age_ms,
+            // Unknown-cost rows today (this process): spend is
+            // a floor while nonzero, never presented exact.
+            "unknown_spend_rows_today": b.unknown_spend_rows_today,
+        })
+    });
+    let alerts_cfg = state.alerts.config_snapshot();
+    let alerts_counters = state.alerts.counters();
+    let alerts_status = json!({
+        "configured": alerts_cfg.enabled(),
+        "budget_events": alerts_cfg.budget_events,
+        "budget_threshold_pct": alerts_cfg.budget_threshold_pct,
+        "queued_total": alerts_counters.queued_total,
+        "delivered_total": alerts_counters.delivered_total,
+        "failed_total": alerts_counters.failed_total,
+        "dropped_total": alerts_counters.dropped_total,
+        "suppressed_total": alerts_counters.suppressed_total,
+    });
+
+    let mut status = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "endpoint": state.endpoint_url,
         "auth_required": admin_auth_required,
@@ -7804,20 +7838,7 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
             "requests_per_minute": caps.requests_per_minute,
             "rejected_total": per_api_key_rejected,
         })),
-        // Daily spend cap snapshot (read-only; the poll never
-        // triggers a budget refresh). Null when no cap is
-        // configured; spend/remaining null when no same-day
-        // total is cached — unknown, not zero.
-        "daily_budget": state.budget.snapshot().map(|b| json!({
-            "cap_micros": b.cap_micros,
-            "spent_today_micros": b.spent_today_micros,
-            "remaining_micros": b.remaining_micros,
-            "reset_in_ms": b.reset_in_ms,
-            "spend_as_of_age_ms": b.spend_as_of_age_ms,
-            // Unknown-cost rows today (this process): spend is
-            // a floor while nonzero, never presented exact.
-            "unknown_spend_rows_today": b.unknown_spend_rows_today,
-        })),
+        "daily_budget": daily_budget_status,
         // Authentication failures across every surface since
         // process start: credential probing must not be silent.
         "auth": {
@@ -7928,8 +7949,9 @@ pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
                 "injection": state.guardrails_counters().injection,
             },
         },
-    }))
-    .into_response()
+    });
+    status["alerts"] = alerts_status;
+    Json(status).into_response()
 }
 
 /// The model connection snippets name: the first operator combo
@@ -8017,6 +8039,39 @@ pub async fn api_cache_purge(State(state): State<Arc<AppState>>) -> Response {
     state.cache.purge();
     tracing::info!("prompt cache purged via API");
     Json(json!({"status": "purged"})).into_response()
+}
+
+/// `POST /api/alerts/test` — queue a `test.ping` webhook
+/// alert (wave 54 batch B). Admin surface, so it sits behind
+/// the same auth/CSRF middleware as every `/api/*` route.
+/// Delivery is asynchronous through the bounded alert queue;
+/// the answer is the queued event id, and delivery outcome
+/// shows in `GET /api/status` `alerts` counters. With no
+/// `alerts.webhook_url` configured this is a loud 409, not a
+/// silent no-op success.
+pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
+    if !state.alerts.config_snapshot().enabled() {
+        return admin_error(
+            StatusCode::CONFLICT,
+            "webhook alerts are not configured (set alerts.webhook_url)",
+            "invalid_request_error",
+            "alerts_not_configured",
+        );
+    }
+    match state.alerts.enqueue_test_ping() {
+        Some(id) => Json(json!({
+            "status": "queued",
+            "event": "test.ping",
+            "id": id,
+        }))
+        .into_response(),
+        None => admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "test ping could not be queued (queue full or webhook secret unresolvable)",
+            "server_error",
+            "alerts_queue_unavailable",
+        ),
+    }
 }
 
 /// `GET /api/providers` — providers with per-model health.
@@ -11449,6 +11504,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/usage/totals", get(api_usage_totals))
         .route("/cache/stats", get(api_cache_stats))
         .route("/cache/purge", post(api_cache_purge))
+        .route("/alerts/test", post(api_alerts_test))
         .method_not_allowed_fallback(admin_method_not_allowed)
         .fallback(admin_not_found)
         .route_layer(middleware::from_fn_with_state(
@@ -14368,6 +14424,48 @@ mod wave28_quota_tests {
         assert_eq!(budget["spent_today_micros"], 250_000, "{body}");
         assert_eq!(budget["remaining_micros"], 750_000, "{body}");
         assert!(budget["spend_as_of_age_ms"].as_u64().is_some(), "{body}");
+    }
+
+    /// Wave 54 batch B: `POST /api/alerts/test` is a loud 409
+    /// with no webhook configured, queues a `test.ping` when
+    /// configured, and `GET /api/status` reports the alerts
+    /// shape + counters without the URL or secret.
+    #[tokio::test]
+    async fn alerts_test_endpoint_and_status_counters() {
+        let state = state_from(WITH_PROVIDERS).await;
+        let resp = api_alerts_test(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = body_json(api_status(State(state.clone())).await).await;
+        assert_eq!(body["alerts"]["configured"], false, "{body}");
+        assert_eq!(body["alerts"]["queued_total"], 0, "{body}");
+
+        // Configured against a public https target: the ping
+        // queues (delivery itself is the alerts module's
+        // loopback-mock test; nothing here dials out because
+        // the worker's first attempt is not awaited and the
+        // test ends first — counters only assert queueing).
+        let configured = "[storage]\nsqlite_path = \"\"\n\
+            [alerts]\nwebhook_url = \"https://hooks.example.com/vibe?token=SENTINEL_Q\"\n\
+            webhook_secret = \"SENTINEL_ALERT_SECRET\"\n\
+            [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+            [[providers.models]]\nid = \"m\"\n";
+        let state = state_from(configured).await;
+        let resp = api_alerts_test(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let queued = body_json(resp).await;
+        assert_eq!(queued["status"], "queued", "{queued}");
+        assert_eq!(queued["event"], "test.ping", "{queued}");
+        assert!(queued["id"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("evt_")));
+        let body = body_json(api_status(State(state.clone())).await).await;
+        assert_eq!(body["alerts"]["configured"], true, "{body}");
+        assert_eq!(body["alerts"]["budget_threshold_pct"], 80, "{body}");
+        assert_eq!(body["alerts"]["queued_total"], 1, "{body}");
+        let text = body.to_string();
+        assert!(!text.contains("SENTINEL_ALERT_SECRET"), "{text}");
+        assert!(!text.contains("SENTINEL_Q"), "{text}");
+        assert!(!text.contains("hooks.example.com"), "{text}");
     }
 
     /// Wave 40 batch C: `/api/status` data-policy counts for

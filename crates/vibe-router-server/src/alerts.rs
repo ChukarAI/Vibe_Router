@@ -1,0 +1,865 @@
+//! Operator webhook alerts (wave 54 batch B): minimal v1.
+//!
+//! Events shipped: `budget.threshold_crossed` and
+//! `budget.exhausted` (the existing daily spend cap) plus
+//! `test.ping` (`POST /api/alerts/test`). Provider
+//! exhausted/auth-failed events are deliberately NOT shipped
+//! in v1: per-attempt classification lives inside the routing
+//! driver, and the server only sees the final request outcome,
+//! so there is no clean hook that would not mean plumbing a
+//! callback through the routing crate. Fewer honest events
+//! beat faked ones.
+//!
+//! Semantics, stated plainly: delivery is at-least-once
+//! *within this process*. Events go through a bounded
+//! in-memory queue (64) to one worker task; a full queue
+//! drops and counts, retries are bounded (4 attempts), and
+//! queued alerts are lost on restart. Receivers must dedupe
+//! on the event `id` (also the `X-Webhook-Id` header) — a
+//! retry after a receiver-side timeout can deliver twice.
+//!
+//! Payloads are operator facts only (event, severity, budget
+//! figures). Never prompts, never keys, never upstream
+//! bodies. Signing is HMAC-SHA256 over
+//! `"{timestamp}.{raw_body}"` with the attempt's unix
+//! timestamp in `X-Webhook-Timestamp` and
+//! `X-Webhook-Signature: sha256=<hex>`.
+//!
+//! SSRF posture: the target is operator config only, validated
+//! at config load (`vibe_router_config::validate_alert_webhook_url`)
+//! and again here at delivery. Hostnames are resolved at
+//! delivery, every answer is checked, and the validated
+//! answers are pinned into the HTTP client
+//! (`resolve_to_addrs`), so the address that was checked is
+//! the address that is dialed — DNS rebinding between check
+//! and connect has no window. Redirects are never followed,
+//! proxies from the environment are never used, the response
+//! body read is capped, and logs carry host + status only,
+//! never the full URL or the secret.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use parking_lot::{Mutex, RwLock};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use vibe_router_config::{alert_ip_always_blocked, alert_ip_non_public, AlertsConfig};
+
+/// Bounded queue depth. Alerts are rare operator events; 64
+/// queued while a receiver is down (each taking up to ~4
+/// attempts of backoff) is already generous. Beyond it:
+/// drop + count, never block a request path.
+const QUEUE_CAPACITY: usize = 64;
+/// Total delivery attempts per event (1 initial + 3 retries).
+const MAX_ATTEMPTS: u32 = 4;
+/// Per-attempt wall-clock bound (connect + send + capped read).
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Response body read cap: the body is discarded, this only
+/// bounds how much a hostile/broken receiver can make us read
+/// before the attempt timeout.
+const RESPONSE_READ_CAP: usize = 4 * 1024;
+/// Secret-file read cap, mirroring the transport's.
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// One alert event, serialized once at enqueue: retries send
+/// byte-identical bodies (only the signing timestamp moves),
+/// so receiver dedupe on `id` is sound.
+#[derive(Debug, Clone)]
+pub struct AlertEvent {
+    pub id: String,
+    pub event: &'static str,
+    /// Unix seconds at emission.
+    pub timestamp: i64,
+    pub severity: &'static str,
+    pub message: String,
+    pub data: Value,
+}
+
+impl AlertEvent {
+    fn body(&self) -> String {
+        json!({
+            "id": self.id,
+            "event": self.event,
+            "timestamp": self.timestamp,
+            "severity": self.severity,
+            "message": self.message,
+            "data": self.data,
+        })
+        .to_string()
+    }
+}
+
+/// A queued delivery: the event plus the config snapshot it
+/// was emitted under, so a hot reload mid-queue cannot
+/// reroute an already-emitted alert to a new endpoint (or
+/// sign it with a new secret).
+struct Job {
+    event: AlertEvent,
+    url: String,
+    secret: Option<String>,
+    allow_private: bool,
+}
+
+/// Counters for `GET /api/status`. Counts only — no URL, no
+/// host, no secret ever leaves through here.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AlertCounters {
+    pub queued_total: u64,
+    pub delivered_total: u64,
+    pub failed_total: u64,
+    pub dropped_total: u64,
+    pub suppressed_total: u64,
+}
+
+/// The alert sink owned by `AppState`: current config
+/// snapshot, bounded queue, cooldown table, counters. The
+/// worker task spawns lazily on the first enqueue (config
+/// reload can enable alerts on a server that started without
+/// them, and a server with alerts off never spawns anything).
+pub struct AlertSink {
+    config: RwLock<AlertsConfig>,
+    sender: tokio::sync::mpsc::Sender<Job>,
+    receiver: Mutex<Option<tokio::sync::mpsc::Receiver<Job>>>,
+    worker_started: Mutex<bool>,
+    /// (event, scope) -> last emission. Budget scopes carry
+    /// the UTC day start, so each budget event fires at most
+    /// once per UTC day (the 24h cooldown and the day reset
+    /// coincide); entries from past days are pruned on insert.
+    cooldowns: Mutex<HashMap<(String, String), Instant>>,
+    next_id: AtomicU64,
+    queued_total: AtomicU64,
+    delivered_total: AtomicU64,
+    failed_total: AtomicU64,
+    dropped_total: AtomicU64,
+    suppressed_total: AtomicU64,
+}
+
+impl AlertSink {
+    pub fn new(config: AlertsConfig) -> Arc<Self> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_CAPACITY);
+        Arc::new(Self {
+            config: RwLock::new(config),
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            worker_started: Mutex::new(false),
+            cooldowns: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            queued_total: AtomicU64::new(0),
+            delivered_total: AtomicU64::new(0),
+            failed_total: AtomicU64::new(0),
+            dropped_total: AtomicU64::new(0),
+            suppressed_total: AtomicU64::new(0),
+        })
+    }
+
+    /// Hot-reload: swap the config snapshot. Already-queued
+    /// jobs keep the snapshot they were emitted under.
+    pub fn set_config(&self, config: AlertsConfig) {
+        *self.config.write() = config;
+    }
+
+    pub fn config_snapshot(&self) -> AlertsConfig {
+        self.config.read().clone()
+    }
+
+    pub fn counters(&self) -> AlertCounters {
+        AlertCounters {
+            queued_total: self.queued_total.load(Ordering::Relaxed),
+            delivered_total: self.delivered_total.load(Ordering::Relaxed),
+            failed_total: self.failed_total.load(Ordering::Relaxed),
+            dropped_total: self.dropped_total.load(Ordering::Relaxed),
+            suppressed_total: self.suppressed_total.load(Ordering::Relaxed),
+        }
+    }
+
+    fn mint_id(&self) -> String {
+        let n = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!("evt_{ms}_{n}")
+    }
+
+    /// Cooldown gate: true (and records the emission) when
+    /// `(event, scope)` has not fired within `cooldown`.
+    /// Suppressed emissions count, so an operator can see the
+    /// gate working instead of wondering.
+    fn cooldown_allows(&self, event: &str, scope: &str, cooldown: Duration) -> bool {
+        let now = Instant::now();
+        let mut table = self.cooldowns.lock();
+        // Prune stale entries so the table cannot grow with
+        // day-scoped keys forever.
+        table.retain(|_, at| now.duration_since(*at) < Duration::from_secs(48 * 3600));
+        let key = (event.to_string(), scope.to_string());
+        if let Some(at) = table.get(&key) {
+            if now.duration_since(*at) < cooldown {
+                self.suppressed_total.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        }
+        table.insert(key, now);
+        true
+    }
+
+    /// Enqueue one event under the current config. Returns
+    /// the event id when queued, `None` when alerts are off,
+    /// the secret cannot resolve (fail closed: never send
+    /// unsigned when a secret is configured), or the queue is
+    /// full (drop + count). Never blocks, never awaits.
+    fn enqueue(
+        self: &Arc<Self>,
+        event: &'static str,
+        severity: &'static str,
+        message: String,
+        data: Value,
+    ) -> Option<String> {
+        let cfg = self.config_snapshot();
+        let url = cfg.webhook_url.as_deref()?.trim().to_string();
+        if url.is_empty() {
+            return None;
+        }
+        let secret = match cfg.webhook_secret.as_deref() {
+            None => None,
+            Some(raw) => match resolve_webhook_secret(raw) {
+                Ok(secret) => Some(secret),
+                Err(reason) => {
+                    // Reason names the env var / file path,
+                    // never a value.
+                    tracing::warn!(
+                        event,
+                        "alert dropped: webhook secret cannot resolve ({reason})"
+                    );
+                    self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+            },
+        };
+        let alert = AlertEvent {
+            id: self.mint_id(),
+            event,
+            timestamp: now_unix_secs(),
+            severity,
+            message,
+            data,
+        };
+        let id = alert.id.clone();
+        let job = Job {
+            event: alert,
+            url,
+            secret,
+            allow_private: cfg.allow_private_targets,
+        };
+        self.ensure_worker();
+        match self.sender.try_send(job) {
+            Ok(()) => {
+                self.queued_total.fetch_add(1, Ordering::Relaxed);
+                Some(id)
+            }
+            Err(_) => {
+                self.dropped_total.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(event, "alert dropped: delivery queue full");
+                None
+            }
+        }
+    }
+
+    /// `test.ping` for `POST /api/alerts/test`: bypasses
+    /// cooldowns (the operator asked explicitly), still
+    /// bounded by the queue.
+    pub fn enqueue_test_ping(self: &Arc<Self>) -> Option<String> {
+        self.enqueue(
+            "test.ping",
+            "info",
+            "Vibe Router webhook test ping".to_string(),
+            json!({}),
+        )
+    }
+
+    /// Daily-budget evaluation, called after spend is noted
+    /// and after a budget refresh. `spent`/`cap` are
+    /// micro-dollars; `day_start` scopes the once-per-day
+    /// cooldown. At/over the cap: `budget.exhausted` only
+    /// (a jump straight past the threshold does not also
+    /// fire the warning). Below the cap but at/past the
+    /// threshold percent: `budget.threshold_crossed`.
+    pub fn check_budget(self: &Arc<Self>, cap_micros: u64, spent_micros: u64, day_start: i64) {
+        let cfg = self.config_snapshot();
+        if !cfg.enabled() || !cfg.budget_events || cap_micros == 0 {
+            return;
+        }
+        let scope = format!("budget:{day_start}");
+        let data = json!({
+            "cap_micros": cap_micros,
+            "spent_today_micros": spent_micros,
+            "remaining_micros": cap_micros.saturating_sub(spent_micros),
+            "threshold_pct": cfg.budget_threshold_pct,
+            "day_start_unix": day_start,
+        });
+        if spent_micros >= cap_micros {
+            if self.cooldown_allows("budget.exhausted", &scope, Duration::from_secs(24 * 3600)) {
+                self.enqueue(
+                    "budget.exhausted",
+                    "critical",
+                    "Daily budget exhausted: routing is restricted to known-free models"
+                        .to_string(),
+                    data,
+                );
+            }
+            return;
+        }
+        // spent >= pct% of cap, in u128 so a huge cap cannot
+        // overflow the comparison.
+        let crossed = (spent_micros as u128) * 100
+            >= (cap_micros as u128) * (cfg.budget_threshold_pct as u128);
+        if crossed
+            && self.cooldown_allows(
+                "budget.threshold_crossed",
+                &scope,
+                Duration::from_secs(24 * 3600),
+            )
+        {
+            self.enqueue(
+                "budget.threshold_crossed",
+                "warning",
+                format!(
+                    "Daily budget threshold crossed: {}% of the cap spent",
+                    cfg.budget_threshold_pct
+                ),
+                data,
+            );
+        }
+    }
+
+    fn ensure_worker(self: &Arc<Self>) {
+        let mut started = self.worker_started.lock();
+        if *started {
+            return;
+        }
+        let Some(mut receiver) = self.receiver.lock().take() else {
+            return;
+        };
+        // Enqueue is called from request/admin paths, always
+        // inside the runtime; if that ever stops being true,
+        // leave the receiver in place for a later call rather
+        // than panicking on spawn.
+        if tokio::runtime::Handle::try_current().is_err() {
+            *self.receiver.lock() = Some(receiver);
+            return;
+        }
+        *started = true;
+        let sink = self.clone();
+        tokio::spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                sink.deliver(job).await;
+            }
+        });
+    }
+
+    /// Deliver one job with bounded retries. Sequential by
+    /// design: one worker, alerts are rare, and ordering per
+    /// receiver stays emission order.
+    async fn deliver(&self, job: Job) {
+        let host = url::Url::parse(&job.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "<invalid>".to_string());
+        let body = job.event.body();
+        for attempt in 1..=MAX_ATTEMPTS {
+            match self.attempt(&job, &body).await {
+                AttemptOutcome::Delivered(status) => {
+                    self.delivered_total.fetch_add(1, Ordering::Relaxed);
+                    tracing::info!(
+                        event = job.event.event,
+                        host = %host,
+                        status,
+                        attempt,
+                        "alert webhook delivered"
+                    );
+                    return;
+                }
+                AttemptOutcome::Retryable(reason) => {
+                    if attempt == MAX_ATTEMPTS {
+                        self.failed_total.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            event = job.event.event,
+                            host = %host,
+                            attempts = MAX_ATTEMPTS,
+                            reason = %reason,
+                            "alert webhook delivery failed after retries"
+                        );
+                        return;
+                    }
+                    tokio::time::sleep(retry_backoff(attempt, &job.event.id)).await;
+                }
+                AttemptOutcome::Permanent(reason) => {
+                    self.failed_total.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(
+                        event = job.event.event,
+                        host = %host,
+                        attempt,
+                        reason = %reason,
+                        "alert webhook delivery failed (not retryable)"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn attempt(&self, job: &Job, body: &str) -> AttemptOutcome {
+        // Re-validate at delivery: config could have been
+        // hand-edited between load and now only via reload
+        // (which validates), but the check is cheap and the
+        // invariant "what we dial passed the policy" should
+        // not depend on that reasoning.
+        if let Err(e) = vibe_router_config::validate_alert_webhook_url(&job.url, job.allow_private)
+        {
+            return AttemptOutcome::Permanent(format!("target rejected: {e}"));
+        }
+        let parsed = match url::Url::parse(&job.url) {
+            Ok(u) => u,
+            Err(_) => return AttemptOutcome::Permanent("target is not a valid URL".into()),
+        };
+        let client = match build_pinned_client(&parsed, job.allow_private).await {
+            Ok(client) => client,
+            Err(reason) => return AttemptOutcome::Permanent(reason),
+        };
+        let timestamp = now_unix_secs();
+        let mut request = client
+            .post(parsed)
+            .header("content-type", "application/json")
+            .header("x-webhook-id", &job.event.id)
+            .header("x-webhook-event", job.event.event)
+            .header("x-webhook-timestamp", timestamp.to_string())
+            .body(body.to_string());
+        if let Some(secret) = &job.secret {
+            let signature = sign(secret.as_bytes(), timestamp, body.as_bytes());
+            request = request.header("x-webhook-signature", format!("sha256={signature}"));
+        }
+        let mut response = match request.send().await {
+            Ok(response) => response,
+            // Transport errors (DNS, connect, TLS, timeout)
+            // are transient by default. The error's Display
+            // can carry the full URL, so only its kind-ish
+            // classification is logged, never the error text.
+            Err(e) => {
+                return AttemptOutcome::Retryable(transport_reason(&e).to_string());
+            }
+        };
+        let status = response.status().as_u16();
+        // Drain a capped slice so keep-alive can reuse the
+        // connection; the body itself is discarded unread.
+        let mut read = 0usize;
+        while read < RESPONSE_READ_CAP {
+            match response.chunk().await {
+                Ok(Some(chunk)) => read += chunk.len(),
+                _ => break,
+            }
+        }
+        classify_status(status)
+    }
+}
+
+enum AttemptOutcome {
+    Delivered(u16),
+    Retryable(String),
+    Permanent(String),
+}
+
+/// Retry classification: 2xx delivered; 408/429/5xx and
+/// transport errors retry; every other status (including
+/// 3xx — redirects are never followed, so a redirect is a
+/// misconfigured receiver, not a hop to chase) is permanent.
+fn classify_status(status: u16) -> AttemptOutcome {
+    match status {
+        200..=299 => AttemptOutcome::Delivered(status),
+        408 | 429 | 500..=599 => AttemptOutcome::Retryable(format!("receiver answered {status}")),
+        _ => AttemptOutcome::Permanent(format!("receiver answered {status}")),
+    }
+}
+
+fn transport_reason(e: &reqwest::Error) -> &'static str {
+    if e.is_timeout() {
+        "attempt timed out"
+    } else if e.is_connect() {
+        "connect failed"
+    } else if e.is_request() {
+        "request failed"
+    } else {
+        "transport failed"
+    }
+}
+
+/// Backoff before retry `attempt + 1`: 1s, 2s, 4s plus a
+/// deterministic per-event jitter (0..250ms from the id hash)
+/// so a fleet of routers alerting one receiver does not
+/// retry in lockstep. No rand dependency for 250ms of jitter.
+fn retry_backoff(attempt: u32, event_id: &str) -> Duration {
+    let base_ms = 1000u64 << (attempt - 1).min(3);
+    let hash = event_id
+        .bytes()
+        .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+    Duration::from_millis(base_ms + hash % 250)
+}
+
+/// Build the per-attempt HTTP client: no redirects, no
+/// environment proxies, bounded timeouts, and — for hostname
+/// targets — DNS answers validated then pinned, so the
+/// checked address is the dialed address. Literal-IP targets
+/// need no pinning (the literal was validated). A hostname
+/// that resolves to any always-blocked address, or (without
+/// `allow_private`) any non-public address, is refused; an
+/// unresolvable hostname fails closed for this attempt
+/// (permanent: retrying a name that resolves private must
+/// not eventually succeed through a different answer —
+/// the next *event* re-resolves from scratch).
+async fn build_pinned_client(
+    url: &url::Url,
+    allow_private: bool,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(ATTEMPT_TIMEOUT);
+    match url.host() {
+        Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {}
+        Some(url::Host::Domain(host)) => {
+            let port = url.port_or_known_default().unwrap_or(443);
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host, port)),
+            )
+            .await
+            .map_err(|_| "webhook host resolution timed out".to_string())?
+            .map_err(|_| "webhook host could not be resolved".to_string())?
+            .collect();
+            if addrs.is_empty() {
+                return Err("webhook host resolved to no addresses".to_string());
+            }
+            for addr in &addrs {
+                if alert_ip_always_blocked(addr.ip()) {
+                    return Err(
+                        "webhook host resolves to a link-local/metadata address".to_string()
+                    );
+                }
+                if !allow_private && alert_ip_non_public(addr.ip()) {
+                    return Err("webhook host resolves to a loopback/private address".to_string());
+                }
+            }
+            builder = builder.resolve_to_addrs(host, &addrs);
+        }
+        None => return Err("webhook URL has no host".to_string()),
+    }
+    builder
+        .build()
+        .map_err(|_| "webhook HTTP client could not be built".to_string())
+}
+
+/// Resolve `alerts.webhook_secret`: literal, `env:NAME`, or
+/// `file:/path`, mirroring provider-secret semantics. Error
+/// strings name the variable/path, never a value.
+fn resolve_webhook_secret(raw: &str) -> Result<String, String> {
+    use vibe_router_core::SecretRef;
+    let secret = match SecretRef::parse(raw) {
+        SecretRef::Env(name) => {
+            std::env::var(&name).map_err(|_| format!("environment variable `{name}` is not set"))?
+        }
+        SecretRef::File(path) => {
+            use std::io::Read;
+            let file = std::fs::File::open(&path)
+                .map_err(|e| format!("cannot read secret file `{path}`: {e}"))?;
+            let mut text = String::new();
+            file.take(MAX_SECRET_FILE_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| format!("cannot read secret file `{path}`: {e}"))?;
+            if text.len() as u64 > MAX_SECRET_FILE_BYTES {
+                return Err(format!("secret file `{path}` is over the 64 KiB cap"));
+            }
+            text.trim().to_string()
+        }
+        SecretRef::Literal(value) => value,
+        SecretRef::Empty => return Err("webhook secret is empty".to_string()),
+    };
+    if secret.trim().is_empty() {
+        return Err("webhook secret resolves to an empty value".to_string());
+    }
+    Ok(secret)
+}
+
+/// HMAC-SHA256 (RFC 2104) over `"{timestamp}.{body}"`, hex.
+/// Hand-rolled over the workspace's existing `sha2` — the
+/// `hmac` crate is not in the tree and this wave adds no new
+/// crates. Pinned by an RFC 4231 test vector below.
+pub fn sign(secret: &[u8], timestamp: i64, body: &[u8]) -> String {
+    let mut message = timestamp.to_string().into_bytes();
+    message.push(b'.');
+    message.extend_from_slice(body);
+    hex(&hmac_sha256(secret, &message))
+}
+
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut key_block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Sha256::new();
+    inner.update(key_block.map(|b| b ^ 0x36));
+    inner.update(message);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(key_block.map(|b| b ^ 0x5c));
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn now_unix_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hmac_matches_rfc4231_and_signing_shape() {
+        // RFC 4231 test case 2.
+        let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            hex(&mac),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 test case 6: key longer than the block.
+        let mac = hmac_sha256(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        assert_eq!(
+            hex(&mac),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        // Signing covers timestamp + "." + raw body exactly.
+        let expected = hex(&hmac_sha256(b"s3cret", b"1700000000.{\"a\":1}"));
+        assert_eq!(sign(b"s3cret", 1_700_000_000, b"{\"a\":1}"), expected);
+        assert_ne!(sign(b"s3cret", 1_700_000_001, b"{\"a\":1}"), expected);
+        assert_ne!(sign(b"other", 1_700_000_000, b"{\"a\":1}"), expected);
+    }
+
+    #[test]
+    fn retry_classification() {
+        assert!(matches!(
+            classify_status(200),
+            AttemptOutcome::Delivered(200)
+        ));
+        assert!(matches!(
+            classify_status(204),
+            AttemptOutcome::Delivered(204)
+        ));
+        for status in [408, 429, 500, 502, 503] {
+            assert!(
+                matches!(classify_status(status), AttemptOutcome::Retryable(_)),
+                "{status} must retry"
+            );
+        }
+        for status in [301, 302, 400, 401, 403, 404, 422] {
+            assert!(
+                matches!(classify_status(status), AttemptOutcome::Permanent(_)),
+                "{status} must not retry"
+            );
+        }
+    }
+
+    #[test]
+    fn cooldown_suppresses_repeat_within_window() {
+        let sink = AlertSink::new(AlertsConfig::default());
+        assert!(sink.cooldown_allows("budget.exhausted", "budget:1", Duration::from_secs(3600)));
+        assert!(!sink.cooldown_allows("budget.exhausted", "budget:1", Duration::from_secs(3600)));
+        // A different scope (next UTC day) fires again.
+        assert!(sink.cooldown_allows("budget.exhausted", "budget:2", Duration::from_secs(3600)));
+        // A different event in the same scope is independent.
+        assert!(sink.cooldown_allows(
+            "budget.threshold_crossed",
+            "budget:1",
+            Duration::from_secs(3600)
+        ));
+        assert_eq!(sink.counters().suppressed_total, 1);
+    }
+
+    fn alerts_cfg(url: String) -> AlertsConfig {
+        AlertsConfig {
+            webhook_url: Some(url),
+            webhook_secret: Some("test-secret".to_string()),
+            allow_private_targets: true,
+            budget_threshold_pct: 80,
+            budget_events: true,
+        }
+    }
+
+    /// One-shot loopback HTTP receiver: captures the raw
+    /// request head+body, answers `status`. Async (tokio)
+    /// because a blocking join on the test's current-thread
+    /// runtime starves the delivery worker it is waiting for.
+    async fn mock_receiver(status: u16) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+                    .await
+                    .expect("read timeout")
+                    .expect("read request");
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&raw).to_string();
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let head = &text[..split];
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if text.len() >= split + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let response =
+                format!("HTTP/1.1 {status} X\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+            stream
+                .write_all(response.as_bytes())
+                .await
+                .expect("respond");
+            String::from_utf8_lossy(&raw).to_string()
+        });
+        (format!("http://{addr}/hook"), handle)
+    }
+
+    async fn wait_for(mut check: impl FnMut() -> bool) {
+        for _ in 0..100 {
+            if check() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("condition not met within 5s");
+    }
+
+    #[tokio::test]
+    async fn test_ping_delivers_signed_payload_without_secrets() {
+        let (url, receiver) = mock_receiver(200).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        let id = sink.enqueue_test_ping().expect("queued");
+        let raw = receiver.await.expect("receiver task");
+        wait_for(|| sink.counters().delivered_total == 1).await;
+        let (head, body) = raw.split_once("\r\n\r\n").expect("head/body split");
+        let head_lc = head.to_ascii_lowercase();
+        assert!(head_lc.contains(&format!("x-webhook-id: {id}")), "{head}");
+        assert!(head_lc.contains("x-webhook-event: test.ping"), "{head}");
+        let timestamp: i64 = head_lc
+            .lines()
+            .find_map(|l| l.strip_prefix("x-webhook-timestamp:"))
+            .map(|v| v.trim().parse().expect("timestamp"))
+            .expect("timestamp header");
+        let expected = format!(
+            "sha256={}",
+            sign(b"test-secret", timestamp, body.as_bytes())
+        );
+        assert!(
+            head_lc.contains(&format!("x-webhook-signature: {expected}")),
+            "signature header must verify over the raw body: {head}"
+        );
+        let payload: Value = serde_json::from_str(body).expect("json body");
+        assert_eq!(payload["id"], id);
+        assert_eq!(payload["event"], "test.ping");
+        assert_eq!(payload["severity"], "info");
+        assert!(payload["timestamp"].is_i64());
+        assert!(
+            !raw.contains("test-secret"),
+            "secret must never be sent: {raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_events_fire_once_per_day_and_exhausted_wins() {
+        let (url, receiver) = mock_receiver(200).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        // Below threshold: nothing.
+        sink.check_budget(1_000_000, 500_000, 86_400);
+        assert_eq!(sink.counters().queued_total, 0);
+        // At 80%: threshold crossed, once.
+        sink.check_budget(1_000_000, 800_000, 86_400);
+        sink.check_budget(1_000_000, 810_000, 86_400);
+        assert_eq!(sink.counters().queued_total, 1);
+        let raw = receiver.await.expect("receiver task");
+        assert!(raw.contains("budget.threshold_crossed"), "{raw}");
+        assert!(raw.contains("\"cap_micros\":1000000"), "{raw}");
+        assert!(!raw.contains("test-secret"), "{raw}");
+        wait_for(|| sink.counters().delivered_total == 1).await;
+        // Same day at cap: exhausted fires (its own cooldown),
+        // repeat suppressed.
+        let (url2, receiver2) = mock_receiver(200).await;
+        sink.set_config(alerts_cfg(url2));
+        sink.check_budget(1_000_000, 1_000_000, 86_400);
+        sink.check_budget(1_000_000, 1_200_000, 86_400);
+        let raw2 = receiver2.await.expect("receiver task");
+        assert!(raw2.contains("budget.exhausted"), "{raw2}");
+        assert_eq!(sink.counters().queued_total, 2);
+        assert!(sink.counters().suppressed_total >= 2);
+    }
+
+    #[tokio::test]
+    async fn permanent_status_is_not_retried() {
+        let (url, receiver) = mock_receiver(404).await;
+        let sink = AlertSink::new(alerts_cfg(url));
+        sink.enqueue_test_ping().expect("queued");
+        let _ = receiver.await.expect("receiver task");
+        wait_for(|| sink.counters().failed_total == 1).await;
+        assert_eq!(sink.counters().delivered_total, 0);
+    }
+
+    #[tokio::test]
+    async fn unresolvable_secret_drops_instead_of_sending_unsigned() {
+        let mut cfg = alerts_cfg("https://hooks.example.com/x".to_string());
+        cfg.webhook_secret = Some("env:VIBE_ROUTER_TEST_UNSET_WEBHOOK_SECRET".to_string());
+        cfg.allow_private_targets = false;
+        let sink = AlertSink::new(cfg);
+        assert!(sink.enqueue_test_ping().is_none());
+        assert_eq!(sink.counters().dropped_total, 1);
+        assert_eq!(sink.counters().queued_total, 0);
+    }
+
+    #[tokio::test]
+    async fn alerts_off_enqueues_nothing() {
+        let sink = AlertSink::new(AlertsConfig::default());
+        assert!(sink.enqueue_test_ping().is_none());
+        sink.check_budget(100, 100, 0);
+        assert_eq!(sink.counters().queued_total, 0);
+    }
+}

@@ -17,7 +17,8 @@ pub mod schema;
 pub use classify::ConfigClassifier;
 pub use error::{ConfigError, ConfigResult};
 pub use schema::{
-    normalize_cors_origin, valid_header_name, valid_header_value, AffinityConfig, AuthConfig,
+    alert_ip_always_blocked, alert_ip_non_public, normalize_cors_origin, valid_header_name,
+    valid_header_value, validate_alert_webhook_url, AffinityConfig, AlertsConfig, AuthConfig,
     AuthScheme, CacheConfig, CavemanConfig, CavemanLevel, ComboConfig, ErrorRule, ErrorRuleMatch,
     GuardrailsConfig, GuardrailsInjectionAction, GuardrailsPiiAction, LimitsConfig, ModelConfig,
     PerApiKeyConfig, ProviderBilling, ProviderConfig, RateLimitConfig, RateLimitScope, RetryConfig,
@@ -42,6 +43,7 @@ pub struct AppConfig {
     pub caveman: CavemanConfig,
     pub rtk: RtkConfig,
     pub guardrails: GuardrailsConfig,
+    pub alerts: AlertsConfig,
     pub providers: Vec<ProviderConfig>,
     pub combos: Vec<ComboConfig>,
     pub roles: Option<RolesConfig>,
@@ -64,6 +66,7 @@ impl AppConfig {
             caveman: router.caveman.clone(),
             rtk: router.rtk.clone(),
             guardrails: router.guardrails.clone(),
+            alerts: router.alerts.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
             roles: router.roles.clone(),
@@ -84,6 +87,7 @@ impl AppConfig {
             caveman: router.caveman.clone(),
             rtk: router.rtk.clone(),
             guardrails: router.guardrails.clone(),
+            alerts: router.alerts.clone(),
             providers: router.providers.clone(),
             combos: router.combos.clone(),
             roles: router.roles.clone(),
@@ -104,6 +108,7 @@ impl AppConfig {
             caveman: CavemanConfig::default(),
             rtk: RtkConfig::default(),
             guardrails: GuardrailsConfig::default(),
+            alerts: AlertsConfig::default(),
             providers: Vec::new(),
             combos: Vec::new(),
             roles: None,
@@ -193,6 +198,7 @@ impl std::fmt::Debug for AppConfig {
             .field("caveman", &self.caveman)
             .field("rtk", &self.rtk)
             .field("guardrails", &self.guardrails)
+            .field("alerts", &self.alerts)
             .field("providers", &self.providers)
             .field("combos", &self.combos)
             .field("roles", &self.roles)

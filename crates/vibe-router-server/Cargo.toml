@@ -45,6 +45,11 @@ futures-util = { version = "0.3", default-features = false }
 parking_lot = "0.12"
 tracing = "0.1"
 url = "2"
+# Webhook alert delivery (alerts.rs). Both crates are already
+# in the workspace lockfile (reqwest via providers/cli, sha2
+# via cache), so this adds no new crates.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.11"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = [

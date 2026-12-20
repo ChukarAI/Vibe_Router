@@ -264,6 +264,34 @@ scan_injection = true
 injection_action = "warn"
 allow_header_override = false
 
+[alerts]
+# Operator webhook alerts (opt-in; omit webhook_url = off, no
+# worker runs). Events: budget.threshold_crossed (once per UTC
+# day at budget_threshold_pct of limits.daily_budget_micros),
+# budget.exhausted (once per UTC day at the cap), and test.ping
+# via POST /api/alerts/test (admin). Payloads carry operator
+# facts only (event/severity/budget figures) — never prompts,
+# keys, or upstream bodies. Delivery is at-least-once within
+# this process: bounded queue (64, drop+count when full), 4
+# attempts with backoff, 10s per attempt, no redirects; queued
+# alerts are lost on restart. Receivers must dedupe on the
+# event id (X-Webhook-Id). Signing: HMAC-SHA256 over
+# "{timestamp}.{raw_body}", headers X-Webhook-Id / -Event /
+# -Timestamp / -Signature: sha256=<hex>. webhook_secret takes a
+# literal or env:NAME / file:/path reference; omit = unsigned
+# (not recommended). Target policy: https to a public host by
+# default; loopback/private targets (and plain http to them)
+# need allow_private_targets = true; cloud-metadata and
+# link-local targets are always rejected; credentials and
+# fragments in the URL are rejected. DNS answers are checked
+# and pinned at delivery. GET /api/status reports the alerts
+# counters. Hot-reload applies live.
+# webhook_url = "https://hooks.example.com/vibe-router"
+# webhook_secret = "env:VIBE_WEBHOOK_SECRET"
+allow_private_targets = false
+budget_threshold_pct = 80
+budget_events = true
+
 [limits]
 # Daily spend cap in micro-dollars (1000000 = $1), UTC day, from recorded
 # usage. Once reached, routing restricts to known-free models; with none

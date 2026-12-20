@@ -1701,6 +1701,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "toml",
+ "url",
  "vibe-router-core",
 ]
 
@@ -1771,6 +1772,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tower",
  "tracing",

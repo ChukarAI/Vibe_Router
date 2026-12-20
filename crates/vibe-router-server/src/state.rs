@@ -193,6 +193,10 @@ pub struct AppState {
     /// router rebuilds so a config reload updates the cap in place
     /// and the spend cache survives.
     pub budget: Arc<DailyBudget>,
+    /// Operator webhook alerts (`[alerts]`): config snapshot,
+    /// bounded delivery queue, cooldowns, counters. Reload
+    /// swaps the snapshot; queued jobs keep theirs.
+    pub alerts: Arc<crate::alerts::AlertSink>,
     /// Whether the periodic measured-stats feed should run:
     /// `server.combo_latency_ordering` or `server.auto_combos`
     /// (both order by measured stats; with both off the feed is
@@ -1889,6 +1893,7 @@ impl AppState {
             hardware_profile,
             allow_local_upstreams,
             budget,
+            alerts: crate::alerts::AlertSink::new(cfg.alerts.clone()),
             measured_stats_feed_enabled: AtomicBool::new(
                 cfg.server.combo_latency_ordering || cfg.server.auto_combos,
             ),
@@ -2224,6 +2229,21 @@ impl AppState {
     /// spend; throttled inside to one storage read per interval.
     pub async fn refresh_budget(&self) {
         self.budget.refresh(&self.backend).await;
+        self.check_budget_alerts();
+    }
+
+    /// Evaluate the daily-budget alert events against the
+    /// cached spend snapshot. Cheap and non-blocking (the
+    /// sink queues off the request path); called after a
+    /// budget refresh and after priced spend is noted, the
+    /// two moments the cached total can cross a line.
+    pub fn check_budget_alerts(&self) {
+        if let Some(snap) = self.budget.snapshot() {
+            if let Some(spent) = snap.spent_today_micros {
+                let day_start = utc_day_start(now_unix_secs());
+                self.alerts.check_budget(snap.cap_micros, spent, day_start);
+            }
+        }
     }
 
     /// Push the registry's stated `price_micros` (concrete models
@@ -2304,7 +2324,10 @@ impl AppState {
         match self.backend.record_usage(&rec).await {
             Ok(cost) => {
                 match cost {
-                    Some(cost) => self.budget.note_spend(cost),
+                    Some(cost) => {
+                        self.budget.note_spend(cost);
+                        self.check_budget_alerts();
+                    }
                     None => self.budget.note_unknown_spend(),
                 }
                 // Invalidate cached usage totals: the dashboard
@@ -2743,6 +2766,9 @@ impl AppState {
             Ordering::Relaxed,
         );
         self.budget.set_cap(cfg.limits.daily_budget_micros);
+        // Webhook alerts apply live: the next emitted event
+        // uses the reloaded target/secret/threshold.
+        self.alerts.set_config(cfg.alerts.clone());
         // Retention applies live: the writer reads it at each prune
         // check, so a reload can shorten, lengthen, or disable
         // (0 = keep forever) folding without a restart.

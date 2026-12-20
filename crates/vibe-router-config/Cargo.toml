@@ -13,3 +13,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 toml = "0.8"
 thiserror = "1"
+# Already in the workspace lockfile (providers/server); used here so
+# `[alerts] webhook_url` is validated with a real URL parser at load.
+url = "2"

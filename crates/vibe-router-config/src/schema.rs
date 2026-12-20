@@ -57,6 +57,10 @@ pub struct RouterConfig {
     /// Guardrails: opt-in PII / prompt-injection scanning.
     #[serde(default)]
     pub guardrails: GuardrailsConfig,
+    /// Operator webhook alerts (`[alerts]`): opt-in, off by
+    /// default (no `webhook_url` = no alerts, no worker).
+    #[serde(default)]
+    pub alerts: AlertsConfig,
     /// When true, custom `error_rules` fully replace the built-in defaults.
     /// When false (default), custom rules are merged ahead of the defaults so
     /// the baseline classification still applies to anything not overridden.
@@ -81,6 +85,7 @@ impl Default for RouterConfig {
             caveman: CavemanConfig::default(),
             rtk: RtkConfig::default(),
             guardrails: GuardrailsConfig::default(),
+            alerts: AlertsConfig::default(),
             replace_default_error_rules: false,
         }
     }
@@ -242,6 +247,7 @@ impl std::fmt::Debug for RouterConfig {
             .field("caveman", &self.caveman)
             .field("rtk", &self.rtk)
             .field("guardrails", &self.guardrails)
+            .field("alerts", &self.alerts)
             .field(
                 "replace_default_error_rules",
                 &self.replace_default_error_rules,
@@ -451,6 +457,9 @@ impl RouterConfig {
             return;
         };
         resolve_path_value(&mut self.storage.sqlite_path, &dir);
+        if let Some(secret) = &mut self.alerts.webhook_secret {
+            resolve_secret_ref(secret, &dir);
+        }
         for p in &mut self.providers {
             resolve_secret_ref(&mut p.auth.secret, &dir);
             for s in &mut p.auth.secrets {
@@ -1388,6 +1397,7 @@ impl RouterConfig {
                 ));
             }
         }
+        self.alerts.validate().map_err(ConfigError::invalid)?;
         if l.daily_budget_micros == Some(0) {
             return Err(ConfigError::invalid(
                 "limits.daily_budget_micros must be > 0 when set (omit it to disable the cap)",
@@ -2390,6 +2400,298 @@ impl Default for GuardrailsConfig {
             injection_action: GuardrailsInjectionAction::default(),
             allow_header_override: false,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alerts: operator webhook notifications (wave 54 batch B)
+// ---------------------------------------------------------------------------
+
+/// `[alerts]` — minimal operator webhook alerts. Off by
+/// default: no `webhook_url`, no delivery worker, no events.
+/// The URL is operator config only (never request-derived);
+/// it is validated at config load here and again at delivery
+/// time in the server (DNS answers checked and pinned there).
+///
+/// Scheme policy, decided for v1: `https` to a public target
+/// is the default shape. Plain `http` is allowed only when
+/// `allow_private_targets = true` AND the host is a literal
+/// loopback/private IP or `localhost` — a local receiver on
+/// the same box/LAN the operator explicitly opted into.
+/// `http` to a public hostname is always rejected (the
+/// signing secret's HMAC would still authenticate, but the
+/// payload would cross the network in cleartext for no
+/// reason). Cloud-metadata targets (169.254.169.254,
+/// fd00:ec2::254, `metadata.google.internal`, any link-local
+/// address) are rejected always, even with
+/// `allow_private_targets`: no alert receiver lives there.
+///
+/// `Debug` is manual: the secret redacts like every other
+/// config secret and the URL goes through core's redactor
+/// (a query-string token must not print).
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    /// Webhook endpoint. Absent = alerts off. Credentials in
+    /// the URL and fragments are rejected; put auth in
+    /// `webhook_secret` (HMAC signing) instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_url: Option<String>,
+    /// HMAC-SHA256 signing secret: a literal, or an
+    /// `env:NAME` / `file:/path` secret reference like every
+    /// other config secret. Absent = unsigned deliveries
+    /// (allowed, not recommended). An empty reference
+    /// (`env:` with no name) is a config error; a reference
+    /// that fails to resolve at delivery drops the alert
+    /// rather than sending it unsigned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
+    /// Permit loopback/private webhook targets (and plain
+    /// `http` to them). Default `false`: a public `https`
+    /// endpoint is the only shape accepted. Metadata and
+    /// link-local targets stay rejected either way.
+    #[serde(default)]
+    pub allow_private_targets: bool,
+    /// Daily-budget warning threshold, percent of
+    /// `limits.daily_budget_micros` (1..=99, default 80).
+    /// `budget.threshold_crossed` fires once per UTC day at
+    /// or past it; `budget.exhausted` fires once per UTC day
+    /// at the cap itself.
+    #[serde(default = "default_budget_threshold_pct")]
+    pub budget_threshold_pct: u32,
+    /// Emit the two daily-budget events. Default `true`
+    /// (they still need a cap and a webhook URL to fire).
+    /// `test.ping` via `POST /api/alerts/test` is unaffected.
+    #[serde(default = "default_true")]
+    pub budget_events: bool,
+}
+
+fn default_budget_threshold_pct() -> u32 {
+    80
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            webhook_url: None,
+            webhook_secret: None,
+            allow_private_targets: false,
+            budget_threshold_pct: default_budget_threshold_pct(),
+            budget_events: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for AlertsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlertsConfig")
+            .field(
+                "webhook_url",
+                &self
+                    .webhook_url
+                    .as_deref()
+                    .map(vibe_router_core::redact_url_for_log),
+            )
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_deref().map(redacted_secret),
+            )
+            .field("allow_private_targets", &self.allow_private_targets)
+            .field("budget_threshold_pct", &self.budget_threshold_pct)
+            .field("budget_events", &self.budget_events)
+            .finish()
+    }
+}
+
+/// True for addresses that must never receive an alert, even
+/// with `allow_private_targets`: link-local (incl. the cloud
+/// metadata 169.254.169.254 and fe80::/10), unspecified,
+/// multicast, broadcast, and the AWS IPv6 metadata address
+/// fd00:ec2::254 (ULA, so the private check alone would let
+/// `allow_private_targets` wave it through).
+pub fn alert_ip_always_blocked(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_link_local() || v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            // Unwrap IPv4-embedding forms first so a mapped
+            // metadata address cannot dress as IPv6.
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                if v6.is_loopback() {
+                    return false;
+                }
+                return alert_ip_always_blocked(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || seg == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254]
+        }
+    }
+}
+
+/// True for a literal IP that is not a public unicast target:
+/// loopback, RFC1918/ULA private, CGNAT, documentation,
+/// benchmarking, reserved. Mirrors the server guard's table
+/// for the literal case; DNS answers are judged at delivery
+/// by the server (which also pins the validated answer).
+pub fn alert_ip_non_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    if alert_ip_always_blocked(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 240
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return alert_ip_non_public(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // NAT64 well-known / 6to4 embed an IPv4 target.
+            if seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                return alert_ip_non_public(IpAddr::V4(std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                )));
+            }
+            if seg[0] == 0x2002 {
+                return alert_ip_non_public(IpAddr::V4(std::net::Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    seg[1] as u8,
+                    (seg[2] >> 8) as u8,
+                    seg[2] as u8,
+                )));
+            }
+            (seg[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
+                || (seg[0] & 0xffc0) == 0xfe80 // fe80::/10 (also always-blocked)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation
+                || (seg[0] == 0x2001 && seg[1] == 0) // Teredo
+                || (seg[0] == 0x2001 && seg[1] == 2 && seg[2] == 0) // benchmarking
+                || (seg[0] == 0x2001 && (seg[1] & 0xfff0) == 0x0020) // ORCHIDv2
+                || (seg[0] == 0x3fff && (seg[1] & 0xf000) == 0) // documentation
+                || (seg[0] & 0xe000) != 0x2000 // outside global unicast 2000::/3
+        }
+    }
+}
+
+impl AlertsConfig {
+    /// True when a webhook URL is configured (alerts on).
+    pub fn enabled(&self) -> bool {
+        self.webhook_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    }
+
+    /// Load-time validation. The server re-validates at
+    /// delivery (same function) and additionally checks and
+    /// pins DNS answers, so a config that passes here can
+    /// still be refused there if DNS turns private.
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=99).contains(&self.budget_threshold_pct) {
+            return Err("alerts.budget_threshold_pct must be between 1 and 99".to_string());
+        }
+        if let Some(secret) = &self.webhook_secret {
+            if matches!(
+                vibe_router_core::parse_secret_reference(secret),
+                Some(vibe_router_core::SecretRef::Empty)
+            ) {
+                return Err(
+                    "alerts.webhook_secret is an empty secret reference (env:/file: with                      nothing after it); name the variable/file or remove the field"
+                        .to_string(),
+                );
+            }
+        }
+        let Some(raw) = self.webhook_url.as_deref() else {
+            return Ok(());
+        };
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return Err("alerts.webhook_url is empty (omit it to disable alerts)".to_string());
+        }
+        validate_alert_webhook_url(raw, self.allow_private_targets)
+            .map_err(|e| format!("alerts.webhook_url {e}"))
+    }
+}
+
+/// Structural + literal-target validation of an alert webhook
+/// URL (see [`AlertsConfig`] for the scheme policy). Shared
+/// by config load and server delivery; DNS-answer checks are
+/// the server's, at delivery time. Error strings never echo
+/// the full URL (a query token must not reach logs).
+pub fn validate_alert_webhook_url(raw: &str, allow_private: bool) -> Result<(), String> {
+    let u = url::Url::parse(raw).map_err(|_| "is not a valid URL".to_string())?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err(
+            "must not carry credentials (use alerts.webhook_secret signing instead)".to_string(),
+        );
+    }
+    if u.fragment().is_some() {
+        return Err("must not carry a fragment".to_string());
+    }
+    let host = u.host_str().ok_or_else(|| "has no host".to_string())?;
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc == "metadata.google.internal" || host_lc.ends_with(".metadata.google.internal") {
+        return Err("targets a cloud metadata hostname, which is always rejected".to_string());
+    }
+    let literal_ip: Option<std::net::IpAddr> = match u.host() {
+        Some(url::Host::Ipv4(v4)) => Some(v4.into()),
+        Some(url::Host::Ipv6(v6)) => Some(v6.into()),
+        _ => None,
+    };
+    let is_localhost = host_lc == "localhost" || host_lc.ends_with(".localhost");
+    if let Some(ip) = literal_ip {
+        if alert_ip_always_blocked(ip) {
+            return Err(
+                "targets a link-local/metadata address, which is always rejected".to_string(),
+            );
+        }
+        if alert_ip_non_public(ip) && !allow_private {
+            return Err(
+                "targets a loopback/private address; set alerts.allow_private_targets =                  true to permit a trusted local receiver"
+                    .to_string(),
+            );
+        }
+    } else if is_localhost && !allow_private {
+        return Err(
+            "targets localhost; set alerts.allow_private_targets = true to permit a              trusted local receiver"
+                .to_string(),
+        );
+    }
+    match u.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            let local_shape = is_localhost || literal_ip.is_some_and(alert_ip_non_public);
+            if allow_private && local_shape {
+                Ok(())
+            } else {
+                Err(
+                    "must use https (plain http is allowed only to a literal                      loopback/private or localhost target with                      alerts.allow_private_targets = true)"
+                        .to_string(),
+                )
+            }
+        }
+        other => Err(format!(
+            "uses scheme `{other}`; only https (or local http, see alerts docs) is allowed"
+        )),
     }
 }
 
@@ -4119,6 +4421,110 @@ id = "gpt-plain:free"
                 .contains("stream_total_timeout_ms must be > 0"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn alerts_default_off_and_parse() {
+        let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
+        assert!(!cfg.alerts.enabled(), "absent webhook_url = off");
+        assert_eq!(cfg.alerts.budget_threshold_pct, 80);
+        assert!(cfg.alerts.budget_events);
+        assert!(!cfg.alerts.allow_private_targets);
+        let toml = format!(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/vibe\"\n\
+             webhook_secret = \"env:VIBE_WEBHOOK_SECRET\"\nbudget_threshold_pct = 90\n\
+             {MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("valid alerts config");
+        assert!(cfg.alerts.enabled());
+        assert_eq!(cfg.alerts.budget_threshold_pct, 90);
+        // Debug redacts the literal secret and the URL query.
+        let toml = format!(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/vibe?token=SENTINEL_Q\"\n\
+             webhook_secret = \"SENTINEL_ALERT_SECRET\"\n{MINIMAL_PROVIDER}"
+        );
+        let cfg = RouterConfig::parse_str(&toml).expect("valid alerts config");
+        let dbg = format!("{:?}", cfg.alerts);
+        assert!(!dbg.contains("SENTINEL_ALERT_SECRET"), "{dbg}");
+        assert!(!dbg.contains("SENTINEL_Q"), "{dbg}");
+    }
+
+    #[test]
+    fn alerts_webhook_url_ssrf_rejections() {
+        // (url, allow_private, should_pass)
+        let cases: &[(&str, bool, bool)] = &[
+            ("https://hooks.example.com/vibe", false, true),
+            ("https://8.8.8.8/hook", false, true),
+            // Plain http to a public target: never.
+            ("http://hooks.example.com/vibe", false, false),
+            ("http://hooks.example.com/vibe", true, false),
+            ("http://8.8.8.8/hook", true, false),
+            // Loopback/private need the explicit opt-in.
+            ("https://127.0.0.1:9000/hook", false, false),
+            ("https://127.0.0.1:9000/hook", true, true),
+            ("http://127.0.0.1:9000/hook", true, true),
+            ("http://localhost:9000/hook", true, true),
+            ("https://localhost:9000/hook", false, false),
+            ("https://192.168.1.10/hook", false, false),
+            ("https://192.168.1.10/hook", true, true),
+            ("https://[::1]:9000/hook", false, false),
+            ("https://[::ffff:127.0.0.1]/hook", false, false),
+            ("https://100.64.0.1/hook", false, false),
+            // Metadata / link-local: always, even opted in.
+            ("https://169.254.169.254/latest/meta-data", false, false),
+            ("https://169.254.169.254/latest/meta-data", true, false),
+            ("http://169.254.169.254/", true, false),
+            (
+                "https://metadata.google.internal/computeMetadata/v1",
+                true,
+                false,
+            ),
+            ("https://[fd00:ec2::254]/", true, false),
+            ("https://[fe80::1]/hook", true, false),
+            // Credentials, fragments, other schemes.
+            ("https://user:pass@hooks.example.com/hook", false, false),
+            ("https://hooks.example.com/hook#frag", false, false),
+            ("ftp://hooks.example.com/hook", false, false),
+            ("not a url", false, false),
+            ("", false, false),
+        ];
+        for (url, allow_private, should_pass) in cases {
+            let result = validate_alert_webhook_url(url, *allow_private);
+            assert_eq!(
+                result.is_ok(),
+                *should_pass,
+                "{url} allow_private={allow_private}: {result:?}"
+            );
+            if let Err(e) = &result {
+                assert!(!e.contains("pass@"), "error must not echo credentials: {e}");
+            }
+        }
+        // The same rejection surfaces at config load, naming
+        // the field.
+        let toml =
+            format!("[alerts]\nwebhook_url = \"https://169.254.169.254/x\"\n{MINIMAL_PROVIDER}");
+        let err = RouterConfig::parse_str(&toml).expect_err("metadata target rejected at load");
+        assert!(err.to_string().contains("alerts.webhook_url"), "{err}");
+    }
+
+    #[test]
+    fn alerts_threshold_and_secret_shape_validated() {
+        for bad in ["0", "100", "101"] {
+            let toml = format!("[alerts]\nbudget_threshold_pct = {bad}\n{MINIMAL_PROVIDER}");
+            assert!(
+                RouterConfig::parse_str(&toml).is_err(),
+                "threshold {bad} must reject"
+            );
+        }
+        let toml = format!(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
+             webhook_secret = \"env:\"\n{MINIMAL_PROVIDER}"
+        );
+        let err = RouterConfig::parse_str(&toml).expect_err("empty secret ref rejected");
+        assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
+        // Unknown key rejects (deny_unknown_fields).
+        let toml = format!("[alerts]\nwebhook_urll = \"https://x.example\"\n{MINIMAL_PROVIDER}");
+        assert!(RouterConfig::parse_str(&toml).is_err());
     }
 
     #[test]
