@@ -6,6 +6,19 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 70 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 70, batches A-B): binary
+  13,750,072 bytes (13.75 MB / 13.11 MiB), 2035 tests
+  (2034 pass / 1 sandbox UDP fail), 70 waves, sampler
+  2670 live samples assignment 200, RSS mean
+  14.03 MiB, median 13.64 MiB, demo 12 beats exit 0
+  in 4.4 s, live catalog 49 entries (17 stated tier,
+  41 latency), recorded live totals 10 succeeded of
+  174 requests (daily series sums agree: 174/10/164),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet).
+
 - **Bounded response healing** (wave 70 batch B). Opt-in,
   syntax-only, non-streaming-only repair of JSON answers,
   off by default: precedence header
