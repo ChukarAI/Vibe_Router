@@ -38,9 +38,11 @@ pub enum ProviderEventKind {
     /// pool with zero healthy keys.
     Exhausted,
     /// A configured secret could not be resolved for one
-    /// pooled attempt (missing env var, unreadable/over-cap
-    /// secret file, invalid header bytes) and rotation moved
-    /// to the next key (wave 59). No mark is recorded and
+    /// attempt (missing env var, unreadable/over-cap
+    /// secret file, invalid header bytes): a pooled key
+    /// rotating to the next key (wave 59), or a pool-less
+    /// configured header secret with nowhere to rotate
+    /// (wave 60, counts 0/0). No mark is recorded and
     /// `upstream_status` is `None`; pool counts are the
     /// snapshot as-is, so the unresolvable key still counts
     /// healthy. Emitted per unresolvable attempt; pacing

@@ -1283,6 +1283,66 @@ async fn pool_less_emits_nothing_missing_secret_emits_secret_unresolvable() {
     }));
 }
 
+/// Wave 60 audit: a pool-less provider whose configured
+/// header secret cannot resolve emitted nothing — the
+/// dead env reference was invisible exactly where no key
+/// pool exists to rotate. It emits once per attempt
+/// (counts 0/0, no status, no env name anywhere in the
+/// event), while `count_tokens` stays silent.
+#[tokio::test]
+async fn pool_less_header_secret_emits_secret_unresolvable_once() {
+    std::env::remove_var("VIBE_ROUTER_TEST_UNSET_HEADER_SECRET");
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.headers = vec![(
+        "x-api-key".into(),
+        "env:VIBE_ROUTER_TEST_UNSET_HEADER_SECRET".into(),
+    )];
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(_)),
+        "terminal no-credential error: {resp:?}"
+    );
+    let events = sink.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(
+        events[0].kind,
+        vibe_router_core::ProviderEventKind::SecretUnresolvable
+    );
+    assert_eq!(events[0].upstream_status, None);
+    assert_eq!(events[0].total_keys, 0);
+    assert_eq!(events[0].healthy_keys, 0);
+    assert!(
+        !format!("{:?}", events[0]).contains("VIBE_ROUTER_TEST_UNSET_HEADER_SECRET"),
+        "env name leaked: {events:?}"
+    );
+
+    // count_tokens records nothing: same dead header
+    // secret on an Anthropic-format pool-less provider
+    // emits nothing.
+    let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    p.headers = vec![(
+        "x-api-key".into(),
+        "env:VIBE_ROUTER_TEST_UNSET_HEADER_SECRET".into(),
+    )];
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry_for(p)).with_provider_event_sink(sink.clone());
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Transport(_)),
+        "count_tokens no-credential error: {resp:?}"
+    );
+    assert!(sink.events().is_empty(), "{:?}", sink.events());
+}
+
 /// Request-scoped errors (400/422) fail fast without rotating keys.
 #[tokio::test]
 async fn request_error_does_not_rotate_keys() {

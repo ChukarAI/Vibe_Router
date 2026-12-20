@@ -6,6 +6,31 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 60 audit fixes** (batch A). The finish lock now
+  holds through every egress and the cache: Anthropic and
+  Responses converters (JSON and stream) honor the
+  translator lock (`end_turn` / `incomplete`, marker never
+  emitted), and cache entries carry the locked choice
+  positions as metadata reapplied on hit/replay, so a
+  Gemini `OTHER` turn beside a complete call is never
+  callable live, cached, streamed, or replayed. The
+  unit-rate price ceiling is operation-aware: only the
+  unit side the served operation bills fails closed;
+  chat, auto combos, and assignment ignore unit sides.
+  An explicit-zero unit rate beside an absent quantity
+  prices the token component instead of booking unpriced.
+  The side usable gate requires every entry usable
+  (embeddings/images/rerank/moderations, segment shape
+  for transcriptions) and a rerank `index` that reads as
+  a non-negative integer. Multipart `[]` spellings of
+  known singleton/routing fields are a loud 400 (only
+  `image[]`, `timestamp_granularities[]`, `include[]`
+  keep the spelling). A pool-less configured header
+  secret that cannot resolve emits
+  `provider.secret_unresolvable` once per attempt
+  (counts 0/0, `count_tokens` still silent, no env name
+  or file path in the payload).
+
 - **Wave 59 numbers sync** (batch C). README/ARCHITECTURE,
   release draft, design-doc schema-version wording, and the
   introduction brief/demo synced (wave 57/58 history

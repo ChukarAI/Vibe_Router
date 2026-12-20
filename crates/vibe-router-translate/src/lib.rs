@@ -116,7 +116,10 @@ pub use chat::{
 pub use common::validate_canonical_tool_choice;
 pub use dropped::{dropped_fields, MAX_DROPPED_FIELDS};
 pub use effort::{clamp_reasoning_effort, coerce_reasoning_effort};
-pub use finish::{normalize_tool_finish_reason, ToolFinishStreamNormalizer};
+pub use finish::{
+    apply_finish_locked_markers, normalize_tool_finish_reason, normalize_tool_finish_reason_report,
+    strip_finish_locked_markers, FinishNormalization, ToolFinishStreamNormalizer,
+};
 pub use gemini_upstream::{
     gemini_to_openai_response, openai_to_gemini_request, GeminiToOpenAiStream,
 };

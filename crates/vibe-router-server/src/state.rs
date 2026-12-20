@@ -3221,12 +3221,20 @@ mod tests {
                 "k".into(),
                 body.clone(),
                 None,
-                false
+                false,
+                Vec::new()
             ),
             "mid-publish capture must not put past the second purge"
         );
         assert!(
-            cache.put_if_generation(cache.generation(), "k".into(), body, None, false),
+            cache.put_if_generation(
+                cache.generation(),
+                "k".into(),
+                body,
+                None,
+                false,
+                Vec::new()
+            ),
             "post-publish capture puts normally"
         );
     }

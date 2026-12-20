@@ -30,11 +30,56 @@ const MAX_TRACKED_CALLS_PER_CHOICE: usize = 1024;
 /// it this generic pass re-promoted exactly the labels the
 /// wave-58 allowlists refused (Gemini `OTHER`, Ollama
 /// `load`, an unknown Anthropic stop reason), making a
-/// blocked/failed turn callable downstream. The normalizers
-/// strip it, so it never reaches a client or the cache; a
+/// blocked/failed turn callable downstream. Wave 60 audit:
+/// stripping it in the normalizer lost the lock before the
+/// Anthropic/Responses egress converters (which re-promoted
+/// on tool presence) and before the cache (whose hit/replay
+/// re-promoted). So the report form of the normalizer keeps
+/// it for the converters to honor, the cache carries the
+/// locked choice positions as entry metadata (never in the
+/// stored body/frames) and reapplies it on hit/replay, and
+/// every client-bound OpenAI body/frame has it stripped. A
 /// forged marker only suppresses relabelling, never widens
 /// anything.
 pub(crate) const FINISH_LOCKED_MARKER: &str = "_vibe_finish_locked";
+
+/// True when one canonical choice carries the finish lock.
+pub(crate) fn choice_finish_locked(choice: &Value) -> bool {
+    choice.get(FINISH_LOCKED_MARKER).is_some()
+}
+
+/// Remove the finish lock from every choice of a canonical
+/// body/chunk: the client-bound OpenAI spelling. Returns
+/// the locked choice positions removed, in order.
+pub fn strip_finish_locked_markers(body: &mut Value) -> Vec<usize> {
+    let mut locked = Vec::new();
+    if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
+        for (position, choice) in choices.iter_mut().enumerate() {
+            if choice
+                .as_object_mut()
+                .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some())
+            {
+                locked.push(position);
+            }
+        }
+    }
+    locked
+}
+
+/// Reapply finish locks at the given choice positions (the
+/// cache-entry metadata form) so a hit/replay normalizes
+/// and converts exactly like the live answer did.
+pub fn apply_finish_locked_markers(body: &mut Value, locked_choices: &[usize]) {
+    if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
+        for &position in locked_choices {
+            if let Some(choice) = choices.get_mut(position) {
+                if let Some(obj) = choice.as_object_mut() {
+                    obj.insert(FINISH_LOCKED_MARKER.to_string(), Value::Bool(true));
+                }
+            }
+        }
+    }
+}
 
 /// A string field of `value` carrying non-whitespace
 /// (wave 58 audit: a whitespace-only id/name is not a
@@ -73,20 +118,35 @@ fn message_has_complete_tool_call(message: &Value) -> bool {
         .is_some_and(|call| nonempty_str(call, "name").is_some())
 }
 
+/// Outcome of one normalization pass: whether any choice
+/// was promoted, and the positions of the finish-locked
+/// choices (cache-entry metadata; the markers themselves
+/// stay on the body for the egress converters to honor
+/// until the caller strips them client-bound).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishNormalization {
+    pub promoted: bool,
+    pub locked_choices: Vec<usize>,
+}
+
 /// Normalize a complete OpenAI-shaped response body in place,
-/// per choice. Returns true when any choice was promoted
-/// (`stop` → `tool_calls`), so the caller can signal it
-/// (response header) and cache the normalized body.
-pub fn normalize_tool_finish_reason(body: &mut Value) -> bool {
+/// per choice, reporting promotions and locked positions.
+/// Locked choices keep their marker (wave 60 audit): the
+/// Anthropic/Responses converters honor it (`end_turn` /
+/// `incomplete`), and the caller strips it before an
+/// OpenAI client or the cache body sees the answer,
+/// carrying `locked_choices` as cache-entry metadata.
+pub fn normalize_tool_finish_reason_report(body: &mut Value) -> FinishNormalization {
+    let mut report = FinishNormalization::default();
     let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) else {
-        return false;
+        return report;
     };
-    let mut promoted = false;
-    for choice in choices {
-        let locked = choice
-            .as_object_mut()
-            .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some());
-        if locked || choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
+    for (position, choice) in choices.iter_mut().enumerate() {
+        if choice_finish_locked(choice) {
+            report.locked_choices.push(position);
+            continue;
+        }
+        if choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
             continue;
         }
         let complete = choice
@@ -94,10 +154,20 @@ pub fn normalize_tool_finish_reason(body: &mut Value) -> bool {
             .is_some_and(message_has_complete_tool_call);
         if complete {
             choice["finish_reason"] = Value::String("tool_calls".to_string());
-            promoted = true;
+            report.promoted = true;
         }
     }
-    promoted
+    report
+}
+
+/// Normalize and strip every finish lock: the OpenAI-bound
+/// form. Returns true when any choice was promoted
+/// (`stop` → `tool_calls`), so the caller can signal it
+/// (response header).
+pub fn normalize_tool_finish_reason(body: &mut Value) -> bool {
+    let report = normalize_tool_finish_reason_report(body);
+    strip_finish_locked_markers(body);
+    report.promoted
 }
 
 /// Per-choice identity assembly for one streamed completion.
@@ -174,14 +244,36 @@ impl ChoiceState {
 /// (parsed) in order; a terminal `stop` on a choice that
 /// streamed a complete tool call is rewritten to `tool_calls`
 /// in place. Returns true when this chunk was promoted.
+/// Finish-locked choices never promote; the marker is
+/// stripped from the chunk (client/recording-bound) and
+/// the locked position recorded for cache-entry metadata
+/// (wave 60 audit). A replay seeds the recorded positions
+/// with [`Self::with_locked_choices`], so the recorded
+/// frames — which carry no marker — replay locked.
 #[derive(Debug, Default)]
 pub struct ToolFinishStreamNormalizer {
     choices: HashMap<u64, ChoiceState>,
+    locked_choices: Vec<usize>,
 }
 
 impl ToolFinishStreamNormalizer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A replay normalizer pre-locked at the choice
+    /// positions a stream-cache entry recorded.
+    pub fn with_locked_choices(locked_choices: &[usize]) -> Self {
+        Self {
+            choices: HashMap::new(),
+            locked_choices: locked_choices.to_vec(),
+        }
+    }
+
+    /// Locked choice positions seen (or seeded), in order:
+    /// the stream-cache entry metadata for this stream.
+    pub fn locked_choices(&self) -> &[usize] {
+        &self.locked_choices
     }
 
     pub fn observe_chunk(&mut self, chunk: &mut Value) -> bool {
@@ -191,11 +283,16 @@ impl ToolFinishStreamNormalizer {
         let mut promoted = false;
         for (position, choice) in choices.iter_mut().enumerate() {
             // Translator-locked terminal label (wave 59
-            // audit): strip the marker and never promote.
-            if choice
+            // audit), or a replay-seeded lock (wave 60):
+            // strip the marker, record the position for
+            // cache-entry metadata, and never promote.
+            let marked = choice
                 .as_object_mut()
-                .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some())
-            {
+                .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some());
+            if marked || self.locked_choices.contains(&position) {
+                if !self.locked_choices.contains(&position) {
+                    self.locked_choices.push(position);
+                }
                 continue;
             }
             // Choice identity: explicit `index`, else position.
@@ -355,5 +452,118 @@ mod tests {
         assert!(!normalizer.observe_chunk(&mut usage));
         let mut error = json!({"error": {"message": "boom"}});
         assert!(!normalizer.observe_chunk(&mut error));
+    }
+
+    #[test]
+    fn gemini_other_complete_call_never_callable_on_any_surface() {
+        // Wave 60 audit, composed: Gemini `OTHER` beside a
+        // complete function call, through the normalizer
+        // into every egress surface — live JSON, the cache
+        // metadata round trip, and streaming — must never
+        // read callable (OpenAI `tool_calls`, Anthropic
+        // `tool_use`, Responses completed function_call).
+        let gemini = json!({"candidates": [{
+            "content": {"parts": [
+                {"functionCall": {"name": "f", "args": {}}}]},
+            "finishReason": "OTHER"
+        }]});
+        let (_, ctx) = crate::responses::responses_to_openai_request(&json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "function", "name": "f"}]
+        }))
+        .unwrap();
+
+        // Live JSON.
+        let mut body = crate::gemini_upstream::gemini_to_openai_response(&gemini, "m");
+        let report = normalize_tool_finish_reason_report(&mut body);
+        assert!(!report.promoted);
+        assert_eq!(report.locked_choices, vec![0]);
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        let anthropic = crate::anthropic::openai_to_anthropic_response(&body, "m");
+        assert_eq!(anthropic["stop_reason"], "end_turn", "{anthropic}");
+        let responses = crate::responses::openai_to_responses_response(&body, &ctx);
+        assert_eq!(responses["status"], "incomplete", "{responses}");
+        assert_eq!(responses["output"][0]["status"], "incomplete");
+        // OpenAI-bound: strip, still `stop`, no marker.
+        let mut openai = body.clone();
+        strip_finish_locked_markers(&mut openai);
+        assert_eq!(openai["choices"][0]["finish_reason"], "stop");
+        assert!(!openai.to_string().contains(FINISH_LOCKED_MARKER));
+
+        // Cache round trip: stored body marker-free, lock
+        // as metadata, reapplied on the hit.
+        let mut stored = body.clone();
+        strip_finish_locked_markers(&mut stored);
+        assert!(!stored.to_string().contains(FINISH_LOCKED_MARKER));
+        let mut hit = stored;
+        apply_finish_locked_markers(&mut hit, &report.locked_choices);
+        let hit_report = normalize_tool_finish_reason_report(&mut hit);
+        assert!(!hit_report.promoted);
+        assert_eq!(hit["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            crate::anthropic::openai_to_anthropic_response(&hit, "m")["stop_reason"],
+            "end_turn"
+        );
+        assert_eq!(
+            crate::responses::openai_to_responses_response(&hit, &ctx)["status"],
+            "incomplete"
+        );
+
+        // Streaming: Gemini chunks into each surface.
+        let mut stream = crate::gemini_upstream::GeminiToOpenAiStream::new("m");
+        let chunks = stream.push(&gemini.to_string());
+        // OpenAI relay normalizer: no promotion, lock
+        // recorded for cache metadata, marker stripped.
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        for raw in &chunks {
+            let mut chunk: Value = serde_json::from_str(raw).unwrap();
+            assert!(!normalizer.observe_chunk(&mut chunk), "{chunk}");
+            assert!(!chunk.to_string().contains(FINISH_LOCKED_MARKER));
+            assert!(
+                !chunk
+                    .to_string()
+                    .contains("\"finish_reason\":\"tool_calls\""),
+                "{chunk}"
+            );
+        }
+        assert_eq!(normalizer.locked_choices(), [0]);
+        // Replay of the recorded (marker-free) frames with
+        // the metadata lock: still no promotion.
+        let mut replay = ToolFinishStreamNormalizer::with_locked_choices(&[0]);
+        for raw in &chunks {
+            let mut chunk: Value = serde_json::from_str(raw).unwrap();
+            strip_finish_locked_markers(&mut chunk);
+            assert!(!replay.observe_chunk(&mut chunk), "{chunk}");
+        }
+        // Anthropic stream converter.
+        let mut state = crate::anthropic::AnthropicStreamState::new("m");
+        let mut events = Vec::new();
+        for raw in &chunks {
+            events.extend(crate::anthropic::openai_chunk_to_anthropic_events(
+                raw, &mut state,
+            ));
+        }
+        events.extend(crate::anthropic::openai_chunk_to_anthropic_events(
+            "[DONE]", &mut state,
+        ));
+        let joined = events.join("");
+        assert!(joined.contains("\"stop_reason\":\"end_turn\""), "{joined}");
+        assert!(!joined.contains("\"stop_reason\":\"tool_use\""), "{joined}");
+        assert!(!joined.contains(FINISH_LOCKED_MARKER), "{joined}");
+        // Responses stream converter.
+        let mut state = crate::responses::ResponsesStreamState::new(ctx);
+        let mut events = Vec::new();
+        for raw in &chunks {
+            events.extend(crate::responses::openai_chunk_to_responses_events(
+                raw, &mut state,
+            ));
+        }
+        events.extend(crate::responses::openai_chunk_to_responses_events(
+            "[DONE]", &mut state,
+        ));
+        let joined = events.join("");
+        assert!(joined.contains("response.incomplete"), "{joined}");
+        assert!(!joined.contains("response.completed"), "{joined}");
+        assert!(!joined.contains(FINISH_LOCKED_MARKER), "{joined}");
     }
 }

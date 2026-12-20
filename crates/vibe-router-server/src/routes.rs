@@ -2101,7 +2101,14 @@ pub async fn chat_completions(
                 Ok(mut parsed) => {
                     // Entries stored before wave 57 batch B may
                     // carry `stop` beside a complete tool call:
-                    // replay normalized.
+                    // replay normalized. Wave 60 audit: reapply
+                    // the entry's finish-lock metadata first, so
+                    // a locked turn replays `stop`, never
+                    // re-promoted to callable `tool_calls`.
+                    vibe_router_translate::apply_finish_locked_markers(
+                        &mut parsed,
+                        &hit.finish_locked_choices,
+                    );
                     finish_normalized |=
                         vibe_router_translate::normalize_tool_finish_reason(&mut parsed);
                     inject_usage_cost(&mut parsed, Some(0));
@@ -2143,7 +2150,7 @@ pub async fn chat_completions(
             // states the hit's true 0 in the terminal usage
             // frame (never the miss's cost).
             let (replay_frames, replay_normalized) =
-                replay_stream_frames(hit.frames, hold_usage_chunk);
+                replay_stream_frames(hit.frames, hold_usage_chunk, &hit.finish_locked_choices);
             let finish_normalized = hit.finish_reason_normalized || replay_normalized;
             let stream = futures_util::stream::iter(
                 replay_frames
@@ -2322,8 +2329,12 @@ pub async fn chat_completions(
                 // Wave 57 batch B: a complete tool call ending
                 // `stop` is served (and cached, below) as
                 // `tool_calls`; only the terminal label moves.
-                let finish_normalized =
-                    vibe_router_translate::normalize_tool_finish_reason(&mut resp_body);
+                // Wave 60 audit: a finish-locked choice keeps
+                // `stop`; its lock rides the cache entry as
+                // metadata, never in the stored/served body.
+                let finish_report =
+                    vibe_router_translate::normalize_tool_finish_reason_report(&mut resp_body);
+                let finish_normalized = finish_report.promoted;
                 // No usage from the upstream is an *estimated* zero, not a
                 // reported zero: the old default recorded it as reported
                 // 0/0, understating cost and hiding the gap.
@@ -2337,12 +2348,15 @@ pub async fn chat_completions(
                 // the fallback after the primary recovers.
                 if routed.fell_back_past == 0 {
                     if let Some(key) = &cache_key {
+                        let mut cached_body = resp_body.clone();
+                        vibe_router_translate::strip_finish_locked_markers(&mut cached_body);
                         state.cache.put_if_generation(
                             cache_generation,
                             key.clone(),
-                            resp_body.clone(),
+                            cached_body,
                             Some(usage),
                             finish_normalized,
+                            finish_report.locked_choices.clone(),
                         );
                     }
                 }
@@ -2378,6 +2392,8 @@ pub async fn chat_completions(
                 // After recording (and after the cache put
                 // above, so the stored body carries no router cost):
                 // the body's usage.cost mirrors the header.
+                // The finish lock never reaches the client.
+                vibe_router_translate::strip_finish_locked_markers(&mut resp_body);
                 inject_usage_cost(&mut resp_body, cost);
                 let latency_ms = started.elapsed().as_millis() as u64;
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
@@ -2460,6 +2476,7 @@ pub async fn chat_completions(
                     usage_recorded: false,
                     recorded_cost_micros: None,
                     finish_reason_normalized: false,
+                    finish_locked_choices: Vec::new(),
                 });
                 if let Some(key) = s_cache_key {
                     // Never cache a truncated recording: it would
@@ -2478,6 +2495,7 @@ pub async fn chat_completions(
                             outcome.recorded_frames,
                             Some(outcome.usage),
                             outcome.finish_reason_normalized,
+                            outcome.finish_locked_choices,
                         );
                     }
                 }
@@ -2875,10 +2893,20 @@ pub async fn anthropic_messages(
                 hit_combo,
             );
             // Cached bodies are stored serialized; parse for translation.
+            // Wave 60 audit: reapply the entry's finish-lock
+            // metadata and keep the marker through the
+            // converter, which honors it (`end_turn` /
+            // `incomplete`) instead of re-promoting on tool
+            // presence.
             let mut hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
+            vibe_router_translate::apply_finish_locked_markers(
+                &mut hit_body,
+                &hit.finish_locked_choices,
+            );
             let finish_normalized = hit.finish_reason_normalized
-                | vibe_router_translate::normalize_tool_finish_reason(&mut hit_body);
+                | vibe_router_translate::normalize_tool_finish_reason_report(&mut hit_body)
+                    .promoted;
             let mut anthropic_resp = vibe_router_translate::openai_to_anthropic_response_with_stops(
                 &hit_body,
                 &requested_model,
@@ -3003,9 +3031,15 @@ pub async fn anthropic_messages(
                     }
                     // Wave 57 batch B: normalize the canonical
                     // terminal label before the cache put and
-                    // the Anthropic conversion.
-                    let finish_normalized =
-                        vibe_router_translate::normalize_tool_finish_reason(&mut final_openai);
+                    // the Anthropic conversion. Wave 60 audit:
+                    // keep any finish lock on the body for the
+                    // converter to honor (`end_turn`); the
+                    // cache clone strips it and carries the
+                    // locked positions as entry metadata.
+                    let finish_report = vibe_router_translate::normalize_tool_finish_reason_report(
+                        &mut final_openai,
+                    );
+                    let finish_normalized = finish_report.promoted;
                     // Absent usage stays unknown (estimated
                     // flag), never reported zeros — for a
                     // pre-warm that is the difference between
@@ -3018,12 +3052,15 @@ pub async fn anthropic_messages(
                     // the OpenAI path).
                     if routed.fell_back_past == 0 {
                         if let Some(key) = &cache_key {
+                            let mut cached_body = final_openai.clone();
+                            vibe_router_translate::strip_finish_locked_markers(&mut cached_body);
                             state.cache.put_if_generation(
                                 cache_generation,
                                 key.clone(),
-                                final_openai.clone(),
+                                cached_body,
                                 Some(usage),
                                 finish_normalized,
+                                finish_report.locked_choices.clone(),
                             );
                         }
                     }
@@ -3651,10 +3688,20 @@ pub async fn responses(
                 hit_combo,
             );
             // Cached bodies are stored serialized; parse for translation.
+            // Wave 60 audit: reapply the entry's finish-lock
+            // metadata and keep the marker through the
+            // converter, which honors it (`end_turn` /
+            // `incomplete`) instead of re-promoting on tool
+            // presence.
             let mut hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
+            vibe_router_translate::apply_finish_locked_markers(
+                &mut hit_body,
+                &hit.finish_locked_choices,
+            );
             let finish_normalized = hit.finish_reason_normalized
-                | vibe_router_translate::normalize_tool_finish_reason(&mut hit_body);
+                | vibe_router_translate::normalize_tool_finish_reason_report(&mut hit_body)
+                    .promoted;
             let mut responses_resp =
                 vibe_router_translate::openai_to_responses_response(&hit_body, &ctx);
             inject_usage_cost(&mut responses_resp, Some(0));
@@ -3775,11 +3822,16 @@ pub async fn responses(
                         final_openai["model"] = Value::String(requested_model.clone());
                     }
                     // Wave 57 batch B: normalize the canonical
-                    // terminal label before the cache put (the
-                    // Responses output itself is unchanged:
-                    // `stop` and `tool_calls` both complete).
-                    let finish_normalized =
-                        vibe_router_translate::normalize_tool_finish_reason(&mut final_openai);
+                    // terminal label before the cache put.
+                    // Wave 60 audit: keep any finish lock on
+                    // the body for the converter to honor
+                    // (`incomplete`, never a completed callable
+                    // item); the cache clone strips it and
+                    // carries the locked positions as metadata.
+                    let finish_report = vibe_router_translate::normalize_tool_finish_reason_report(
+                        &mut final_openai,
+                    );
+                    let finish_normalized = finish_report.promoted;
                     let usage = routed
                         .usage
                         .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -3787,12 +3839,15 @@ pub async fn responses(
                     // the OpenAI path).
                     if routed.fell_back_past == 0 {
                         if let Some(key) = &cache_key {
+                            let mut cached_body = final_openai.clone();
+                            vibe_router_translate::strip_finish_locked_markers(&mut cached_body);
                             state.cache.put_if_generation(
                                 cache_generation,
                                 key.clone(),
-                                final_openai.clone(),
+                                cached_body,
                                 Some(usage),
                                 finish_normalized,
+                                finish_report.locked_choices.clone(),
                             );
                         }
                     }
@@ -4661,7 +4716,14 @@ async fn side_multipart(
     // transcription/translation field; the price-ceiling
     // header remains the multipart spelling for caps.)
     if let Some(part) = parts.iter().find(|part| {
-        part.name == "models" || part.name == "provider" || part.name.starts_with("_vibe_")
+        // Wave 60 audit: the `[]` spelling is the same
+        // routing field (`models[]` / `provider[]` /
+        // `_vibe_*[]` forwarded for the upstream to
+        // reinterpret).
+        matches!(
+            part.name.as_str(),
+            "models" | "models[]" | "provider" | "provider[]"
+        ) || part.name.starts_with("_vibe_")
     }) {
         return side_bad_request(format!(
             "multipart form part `{}` is not supported on {}: \
@@ -4715,8 +4777,12 @@ async fn side_multipart(
 /// `language`/`response_format`/`temperature`/`size`/…
 /// forwarded both copies and the upstream's parser chose).
 /// Array spellings (`image[]`, `timestamp_granularities[]`,
-/// `include[]`) stay repeatable, unknown provider-extension
-/// parts still pass verbatim however often they repeat, and
+/// `include[]`) stay repeatable; the `[]` spelling of a
+/// known singleton field is rejected (wave 60 audit: it
+/// forwarded for the upstream parser to reinterpret while
+/// the duplicate singular was a loud 400). Unknown
+/// provider-extension parts still pass verbatim however
+/// often they repeat, and
 /// `stream` must state false (these surfaces do not stream
 /// through the router, the JSON side rule in multipart
 /// spelling).
@@ -4780,6 +4846,50 @@ fn validate_multipart_shape(
         if any(field).len() > 1 {
             return Some(format!(
                 "at most one `{field}` form field is allowed on {}",
+                operation.name()
+            ));
+        }
+    }
+    // Wave 60 audit: the `[]` spelling of every known
+    // singleton (the individually checked fields included)
+    // is rejected naming the field — only the genuinely
+    // array fields (`image[]`, `timestamp_granularities[]`,
+    // `include[]`, none of them in this list) keep it.
+    let array_spelled: &[&str] = match operation {
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => &[
+            "model",
+            "stream",
+            "file",
+            "language",
+            "prompt",
+            "response_format",
+            "temperature",
+            "chunking_strategy",
+        ],
+        UpstreamOperation::ImagesEdits => &[
+            "model",
+            "stream",
+            "file",
+            "prompt",
+            "mask",
+            "n",
+            "size",
+            "quality",
+            "response_format",
+            "user",
+            "background",
+            "input_fidelity",
+            "output_format",
+            "output_compression",
+            "partial_images",
+        ],
+        _ => &[],
+    };
+    for field in array_spelled {
+        if !any(&format!("{field}[]")).is_empty() {
+            return Some(format!(
+                "`{field}[]` is not supported on {}: `{field}` is a single form field, \
+                 send one `{field}` part",
                 operation.name()
             ));
         }
@@ -5328,6 +5438,94 @@ mod multipart_part_tests {
     }
 
     #[test]
+    fn array_spelling_of_known_singletons_is_rejected() {
+        // Wave 60 audit: the `[]` spelling of a known
+        // singleton/routing field forwarded verbatim for
+        // the upstream parser to reinterpret (`model[]`,
+        // `language[]`, `size[]`, …), while the duplicate
+        // singular was a loud 400. Only the genuinely
+        // array fields (`image[]`,
+        // `timestamp_granularities[]`, `include[]`) keep
+        // the spelling; unknown extension `[]` parts still
+        // pass verbatim.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let audio = vec![
+            part("model", None, "stt/m"),
+            part("file", Some("a.wav"), "WAV"),
+        ];
+        for field in [
+            "model",
+            "stream",
+            "file",
+            "language",
+            "prompt",
+            "response_format",
+            "temperature",
+            "chunking_strategy",
+        ] {
+            let mut parts = audio.clone();
+            parts.push(part(&format!("{field}[]"), None, "x"));
+            for operation in [
+                UpstreamOperation::AudioTranscriptions,
+                UpstreamOperation::AudioTranslations,
+            ] {
+                let message = validate_multipart_shape(operation, &parts)
+                    .expect("array spelling of singleton rejected");
+                assert!(message.contains(field), "{field}: {message}");
+            }
+        }
+        let edits = vec![
+            part("model", None, "img/m"),
+            part("image", Some("a.png"), "PNG"),
+            part("prompt", None, "edit it"),
+        ];
+        for field in [
+            "model",
+            "stream",
+            "file",
+            "prompt",
+            "mask",
+            "n",
+            "size",
+            "quality",
+            "response_format",
+            "user",
+            "background",
+            "input_fidelity",
+            "output_format",
+            "output_compression",
+            "partial_images",
+        ] {
+            let mut parts = edits.clone();
+            parts.push(part(&format!("{field}[]"), None, "x"));
+            let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts)
+                .expect("array spelling of singleton rejected");
+            assert!(message.contains(field), "{field}: {message}");
+        }
+        // The array fields and unknown extensions keep
+        // their `[]` spelling.
+        let mut parts = audio;
+        parts.push(part("timestamp_granularities[]", None, "word"));
+        parts.push(part("include[]", None, "logprobs"));
+        parts.push(part("known_speaker_names[]", None, "alice"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts),
+            None
+        );
+        let mut parts = edits;
+        parts.push(part("x-provider-option[]", None, "x"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts),
+            None
+        );
+    }
+
+    #[test]
     fn edits_use_a_single_image_spelling() {
         // Wave 58 audit: repeated singular `image` parts,
         // or `image` mixed with `image[]`, forwarded every
@@ -5781,6 +5979,7 @@ fn openai_committed_stream(
                                         outcome.recorded_frames,
                                         Some(outcome.usage),
                                         outcome.finish_reason_normalized,
+                                        outcome.finish_locked_choices,
                                     );
                                 }
                             }
@@ -6027,7 +6226,13 @@ fn anthropic_committed_stream(
                         }
                         // Wave 57 batch B canonical normalization
                         // (headers already committed; logged).
-                        if vibe_router_translate::normalize_tool_finish_reason(&mut final_openai) {
+                        // Wave 60 audit: report form keeps any
+                        // finish lock for the converter to honor.
+                        if vibe_router_translate::normalize_tool_finish_reason_report(
+                            &mut final_openai,
+                        )
+                        .promoted
+                        {
                             tracing::info!(
                                 "finish_reason stop normalized to tool_calls (complete tool call in committed JSON)"
                             );
@@ -6227,7 +6432,13 @@ fn responses_committed_stream(
                         }
                         // Wave 57 batch B canonical normalization
                         // (headers already committed; logged).
-                        if vibe_router_translate::normalize_tool_finish_reason(&mut final_openai) {
+                        // Wave 60 audit: report form keeps any
+                        // finish lock for the converter to honor.
+                        if vibe_router_translate::normalize_tool_finish_reason_report(
+                            &mut final_openai,
+                        )
+                        .promoted
+                        {
                             tracing::info!(
                                 "finish_reason stop normalized to tool_calls (complete tool call in committed JSON)"
                             );
@@ -7577,9 +7788,17 @@ fn stream_cost_resolver(
 /// normalization (complete tool-call deltas ending `stop`)
 /// replays as `tool_calls`; the returned flag signals the
 /// promotion for the `x-vibe-finish-reason-normalized` header.
-/// Only frames the normalizer or the cost injection actually
-/// rewrote are re-serialized; the rest replay byte-identical.
-fn replay_stream_frames(frames: Vec<Vec<u8>>, inject_zero: bool) -> (Vec<Vec<u8>>, bool) {
+/// Wave 60 audit: the entry's finish-locked choice
+/// positions seed the normalizer, so a locked recording
+/// (whose frames carry no lock marker) replays `stop`,
+/// never re-promoted. Only frames the normalizer or the
+/// cost injection actually rewrote are re-serialized; the
+/// rest replay byte-identical.
+fn replay_stream_frames(
+    frames: Vec<Vec<u8>>,
+    inject_zero: bool,
+    finish_locked_choices: &[usize],
+) -> (Vec<Vec<u8>>, bool) {
     let parse_frame = |frame: &[u8]| -> Option<Value> {
         let text = std::str::from_utf8(frame).ok()?;
         let payload = text.strip_prefix("data:")?.trim();
@@ -7593,7 +7812,9 @@ fn replay_stream_frames(frames: Vec<Vec<u8>>, inject_zero: bool) -> (Vec<Vec<u8>
     } else {
         None
     };
-    let mut normalizer = vibe_router_translate::ToolFinishStreamNormalizer::new();
+    let mut normalizer = vibe_router_translate::ToolFinishStreamNormalizer::with_locked_choices(
+        finish_locked_choices,
+    );
     let mut normalized = false;
     let frames = frames
         .into_iter()
@@ -8040,7 +8261,7 @@ mod model_filter_tests {
             b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n".to_vec(),
             b"data: [DONE]\n\n".to_vec(),
         ];
-        let (replayed, _) = replay_stream_frames(frames.clone(), true);
+        let (replayed, _) = replay_stream_frames(frames.clone(), true, &[]);
         let text: Vec<String> = replayed
             .iter()
             .map(|f| String::from_utf8_lossy(f).into_owned())
@@ -8051,11 +8272,14 @@ mod model_filter_tests {
         assert_eq!(text[2], "data: [DONE]\n\n");
         // Opted out (and nothing to normalize): frames pass
         // through untouched.
-        assert_eq!(replay_stream_frames(frames.clone(), false), (frames, false));
+        assert_eq!(
+            replay_stream_frames(frames.clone(), false, &[]),
+            (frames, false)
+        );
         // No usage frame: nothing synthesized.
         let no_usage = vec![b"data: [DONE]\n\n".to_vec()];
         assert_eq!(
-            replay_stream_frames(no_usage.clone(), true),
+            replay_stream_frames(no_usage.clone(), true, &[]),
             (no_usage, false)
         );
     }
@@ -8073,7 +8297,7 @@ mod model_filter_tests {
             b"data: [DONE]\n\n".to_vec(),
         ];
         for inject_zero in [true, false] {
-            let (replayed, normalized) = replay_stream_frames(frames.clone(), inject_zero);
+            let (replayed, normalized) = replay_stream_frames(frames.clone(), inject_zero, &[]);
             assert!(normalized, "{inject_zero}");
             let text: Vec<String> = replayed
                 .iter()
@@ -8086,6 +8310,26 @@ mod model_filter_tests {
             );
             assert_eq!(text[2], "data: [DONE]\n\n");
         }
+        // Wave 60 audit: the same recording with the
+        // entry's finish-lock metadata (Gemini `OTHER`
+        // beside the complete call) replays `stop`, never
+        // re-promoted — the recorded frames carry no lock
+        // marker, the metadata is the lock.
+        let (replayed, normalized) = replay_stream_frames(frames, true, &[0]);
+        assert!(!normalized);
+        let text: Vec<String> = replayed
+            .iter()
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .collect();
+        assert!(
+            text[1].contains("\"finish_reason\":\"stop\""),
+            "{}",
+            text[1]
+        );
+        assert!(
+            !text.join("").contains("\"finish_reason\":\"tool_calls\""),
+            "{text:?}"
+        );
     }
 }
 
@@ -12778,9 +13022,14 @@ mod panic_guard_tests {
             "choices": [{"message": {"role": "assistant", "content": "old identity"}}]
         });
         assert!(
-            !state
-                .cache
-                .put_if_generation(generation, "k".to_string(), body, None, false),
+            !state.cache.put_if_generation(
+                generation,
+                "k".to_string(),
+                body,
+                None,
+                false,
+                Vec::new()
+            ),
             "put from before the purge must be discarded"
         );
     }

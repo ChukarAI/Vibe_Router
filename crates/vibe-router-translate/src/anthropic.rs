@@ -105,6 +105,12 @@ pub struct AnthropicStreamState {
     /// tool_use block already emitted, so the terminal label
     /// stays `end_turn`, never a callable `tool_use`.
     finish_error: bool,
+    /// The terminal chunk carried the translator finish
+    /// lock (wave 60 audit): a non-allowlisted label mapped
+    /// to `stop` (Gemini `OTHER`) beside a complete call
+    /// must end `end_turn`, never re-promote to `tool_use`
+    /// on tool presence.
+    finish_locked: bool,
     /// Verbatim Anthropic blocks (server tools) by upstream block
     /// index. Distinct indices retained are capped like tool
     /// calls (see `MAX_TOOL_CALLS_PER_STREAM`); the start block is
@@ -196,6 +202,7 @@ impl AnthropicStreamState {
             finish_pending: false,
             saw_tool_use_block: false,
             finish_error: false,
+            finish_locked: false,
             verbatim_blocks: HashMap::new(),
             container: None,
             server_tool_use: None,
@@ -1367,7 +1374,7 @@ fn translate_tool_choice(choice: &Value) -> Option<Value> {
 /// Stop-reason precedence: `length` always wins (`max_tokens`) — a
 /// truncated tool call must never be masked as a callable `tool_use`
 /// — then refusal/content-filter, then an `error` finish, then
-/// pause, then a real tool call (so a complete call under a
+/// the translator finish lock (`end_turn`, wave 60), then pause, then a real tool call (so a complete call under a
 /// `stop` finish still ends `tool_use`, wave 57 batch B), then a
 /// stop sequence, then `end_turn`.
 pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
@@ -1398,11 +1405,26 @@ pub fn openai_to_anthropic_response_with_stops(
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
         .unwrap_or("stop");
-    let mut stop_sequence = choice
-        .and_then(|c| c.get("stop_sequence").or_else(|| c.get("matched_stop")))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if stop_sequence.is_none() && finish_reason == "stop" && !requested_stops.is_empty() {
+    // Wave 60 audit: honor the translator finish lock — a
+    // non-allowlisted terminal label mapped to `stop`
+    // (Gemini `OTHER`) beside a complete call ends
+    // `end_turn`, never re-promoted to callable `tool_use`
+    // on tool presence. The marker itself is never copied
+    // into the Anthropic output.
+    let finish_locked = choice.is_some_and(crate::finish::choice_finish_locked);
+    let mut stop_sequence = if finish_locked {
+        None
+    } else {
+        choice
+            .and_then(|c| c.get("stop_sequence").or_else(|| c.get("matched_stop")))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    if stop_sequence.is_none()
+        && !finish_locked
+        && finish_reason == "stop"
+        && !requested_stops.is_empty()
+    {
         let text = message_text(&message);
         stop_sequence = requested_stops
             .iter()
@@ -1566,6 +1588,11 @@ pub fn openai_to_anthropic_response_with_stops(
     } else if finish_reason == "error" {
         // An error finish wins over a tool call in the body:
         // the terminal label must not read as callable.
+        "end_turn"
+    } else if finish_locked {
+        // Locked terminal label (wave 60 audit): end_turn
+        // over any tool call in the body, exactly like an
+        // error finish.
         "end_turn"
     } else if pause_turn {
         // Server-tool turn paused mid-flight: the client resumes
@@ -2247,7 +2274,15 @@ pub fn openai_chunk_to_anthropic_events(
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
     {
-        if let Some(seq) = choice
+        // Wave 60 audit: the translator finish lock on the
+        // terminal chunk — the label was mapped to `stop`
+        // from outside the promotion allowlist, so it ends
+        // `end_turn` over any tool_use block, with no
+        // stop_sequence beside it.
+        if choice.is_some_and(crate::finish::choice_finish_locked) {
+            state.finish_locked = true;
+            state.stop_sequence = None;
+        } else if let Some(seq) = choice
             .and_then(|c| c.get("stop_sequence"))
             .and_then(Value::as_str)
         {
@@ -2261,7 +2296,9 @@ pub fn openai_chunk_to_anthropic_events(
             // A tool_calls finish with no tool call seen is not a
             // tool_use stop: the client would wait for a call
             // that does not exist.
-            "tool_calls" | "function_call" if state.saw_tool_use_block => "tool_use".to_string(),
+            "tool_calls" | "function_call" if state.saw_tool_use_block && !state.finish_locked => {
+                "tool_use".to_string()
+            }
             // Length wins over any tool call in flight: the call is
             // truncated and must not read as callable.
             "length" => "max_tokens".to_string(),
@@ -2273,6 +2310,10 @@ pub fn openai_chunk_to_anthropic_events(
                 state.finish_error = true;
                 "end_turn".to_string()
             }
+            // Locked label wins over pause/stop-sequence
+            // and over the tool-presence promotion in
+            // `finish_stream` (wave 60 audit).
+            _ if state.finish_locked => "end_turn".to_string(),
             _ if pause_turn => "pause_turn".to_string(),
             _ if state.stop_sequence.is_some() => "stop_sequence".to_string(),
             _ => "end_turn".to_string(),
@@ -2744,6 +2785,7 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     // requested stop string reports `stop_sequence`. Length,
     // refusal, pause, and tool finishes keep their precedence.
     if state.stop_sequence.is_none()
+        && !state.finish_locked
         && state.stop_reason == "end_turn"
         && !state.saw_tool_use_block
         && !state.requested_stops.is_empty()
@@ -2765,6 +2807,7 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     // refusal, pause, and error finishes keep precedence.
     let stop_reason = if state.saw_tool_use_block
         && !state.finish_error
+        && !state.finish_locked
         && matches!(state.stop_reason.as_str(), "end_turn" | "stop_sequence")
     {
         "tool_use"
@@ -3210,6 +3253,53 @@ mod tests {
             json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
         ]);
         assert_eq!(reason, "end_turn");
+    }
+
+    #[test]
+    fn finish_locked_stop_never_reports_tool_use() {
+        // Wave 60 audit: a translator-locked `stop` (Gemini
+        // `OTHER` beside a complete call) lost its lock in
+        // the generic normalizer and this converter
+        // re-promoted it to callable `tool_use` on tool
+        // presence alone. The converter honors the marker
+        // itself, JSON and stream, and never emits it.
+        let resp = json!({"choices": [{
+            "message": {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": "stop",
+            crate::finish::FINISH_LOCKED_MARKER: true}]});
+        let out = openai_to_anthropic_response(&resp, "m");
+        assert_eq!(out["stop_reason"], "end_turn", "{out}");
+        assert!(
+            !out.to_string()
+                .contains(crate::finish::FINISH_LOCKED_MARKER),
+            "{out}"
+        );
+
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1",
+                 "function": {"name": "f", "arguments": "{}"}}]},
+                "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop",
+                                crate::finish::FINISH_LOCKED_MARKER: true}]}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("");
+        assert!(joined.contains("\"stop_reason\":\"end_turn\""), "{joined}");
+        assert!(!joined.contains("\"stop_reason\":\"tool_use\""), "{joined}");
+        assert!(
+            !joined.contains(crate::finish::FINISH_LOCKED_MARKER),
+            "{joined}"
+        );
     }
 
     #[test]

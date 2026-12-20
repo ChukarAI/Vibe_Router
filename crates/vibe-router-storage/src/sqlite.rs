@@ -1913,10 +1913,14 @@ impl SqliteStore {
         // only beside a stated unit rate (explicit 0 states
         // free), summed with any stated token component, and
         // either component unrated makes the whole row
-        // unpriced. An absent quantity beside a stated unit
-        // rate is likewise unpriced — the operator declared
-        // unit billing and this answer stated no quantity to
-        // price it from, never a fabricated $0. With no unit
+        // unpriced. An absent quantity beside a stated
+        // nonzero unit rate is likewise unpriced — the
+        // operator declared unit billing and this answer
+        // stated no quantity to price it from, never a
+        // fabricated $0 (wave 60 audit: an explicit-zero
+        // unit rate states that side free, so an absent
+        // quantity beside it prices the token component).
+        // With no unit
         // rate stated and no quantity stated, the token bill
         // prices exactly as before (token-billed rerank /
         // transcription answers keep working); a stated zero
@@ -1942,7 +1946,7 @@ impl SqliteStore {
                     None if rate.is_some_and(|r| {
                         r.unit_rate_for_operation(&record.operation)
                             .flatten()
-                            .is_some()
+                            .is_some_and(|unit| unit > 0)
                     }) =>
                     {
                         return (0, true);
@@ -5939,6 +5943,30 @@ mod tests {
         assert_eq!(reopened.record_usage(&rec).await.unwrap(), None);
         rec.search_units_micro = None;
         assert_eq!(reopened.record_usage(&rec).await.unwrap(), Some(40));
+        // Wave 60 audit: an explicit-zero unit rate states
+        // that side free, so an absent quantity beside it
+        // prices the token component instead of booking
+        // unpriced (only a nonzero unit rate needs a stated
+        // quantity to price).
+        reopened
+            .set_rate(
+                "paid/m",
+                Rates {
+                    prompt_micros: 1_000_000,
+                    completion_micros: 1_000_000,
+                    image_micros: Some(0),
+                    search_unit_micros: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut rec = side("rerank");
+        rec.prompt_tokens = 40;
+        rec.completion_tokens = 2;
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), Some(42));
+        let rec = side("images/generations");
+        assert_eq!(reopened.record_usage(&rec).await.unwrap(), Some(0));
         // No rate at all: stated quantity is unpriced, and a
         // stated zero quantity with reported zero tokens is
         // a known no-charge row.

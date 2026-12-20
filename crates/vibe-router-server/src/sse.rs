@@ -93,6 +93,12 @@ pub struct StreamOutcome {
     /// `x-vibe-finish-reason-normalized`; the relay logs it
     /// and the outcome carries it for the caller.
     pub finish_reason_normalized: bool,
+    /// Choice positions whose terminal label was
+    /// finish-locked (wave 60 audit): the relayed/recorded
+    /// frames carry no lock marker, so the stream-cache
+    /// entry carries these positions as metadata and a
+    /// replay seeds its normalizer from them.
+    pub finish_locked_choices: Vec<usize>,
 }
 
 /// What the relay knows at the terminal sequence, handed to the
@@ -302,6 +308,7 @@ pub(crate) async fn relay_with_heartbeat(
             usage_recorded: false,
             recorded_cost_micros: None,
             finish_reason_normalized: false,
+            finish_locked_choices: Vec::new(),
         };
     };
 
@@ -316,6 +323,7 @@ pub(crate) async fn relay_with_heartbeat(
         usage_recorded: false,
         recorded_cost_micros: None,
         finish_reason_normalized: false,
+        finish_locked_choices: Vec::new(),
     };
     let mut acc = UsageAccumulator::new();
     // An in-stream error payload (top-level `error`) means the stream
@@ -506,6 +514,7 @@ pub(crate) async fn relay_with_heartbeat(
     outcome.terminal_marker_seen =
         (saw_done_token || saw_finish_reason) && !saw_error_finish && !saw_error && saw_usable;
     outcome.usage = acc.finish();
+    outcome.finish_locked_choices = finish_normalizer.locked_choices().to_vec();
 
     // Terminal sequence. A client disconnect (terminal is None)
     // skips it entirely: the held chunk is dropped, the resolver

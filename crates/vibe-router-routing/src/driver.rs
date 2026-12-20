@@ -1903,11 +1903,12 @@ where
             let mut skipped: Vec<Candidate> = Vec::new();
             let mut counts = [0usize; 2];
             for cand in candidates {
-                match price_ceiling.check_judged(
+                match price_ceiling.check_judged_for_operation(
                     cand.price_micros,
                     cand.persisted_rate(),
                     cand.free,
                     cand.subscription,
+                    operation,
                 ) {
                     Ok(()) => eligible.push(cand),
                     Err(reason) => {

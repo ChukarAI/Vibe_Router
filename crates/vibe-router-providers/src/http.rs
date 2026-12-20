@@ -275,28 +275,27 @@ impl HttpUpstream {
         );
     }
 
-    /// Report one unresolvable-secret pooled attempt
-    /// (wave 59): no mark was recorded, so this is its own
-    /// emit path — reusing the mark transition would
-    /// fabricate an exhaustion when healthy keys read zero
-    /// for unrelated cooldowns. Counts snapshot as-is (the
-    /// unresolvable key counts healthy; other keys'
-    /// resolvability is unknown). Gated by the caller on
-    /// `record_key_state`, so `count_tokens` emits nothing.
+    /// Report one unresolvable-secret attempt (wave 59
+    /// pooled, wave 60 pool-less): no mark was recorded,
+    /// so this is its own emit path — reusing the mark
+    /// transition would fabricate an exhaustion when
+    /// healthy keys read zero for unrelated cooldowns.
+    /// Counts snapshot as-is (the unresolvable key counts
+    /// healthy; other keys' resolvability is unknown; a
+    /// pool-less configured header secret snapshots 0/0).
+    /// Gated by the caller so `count_tokens` emits
+    /// nothing. The event carries no env var name or file
+    /// path by construction.
     fn emit_secret_unresolvable(&self, provider: &ConfigProvider) {
         let Some(sink) = &self.provider_events else {
             return;
         };
-        let total_keys = provider.key_pool.total_keys();
-        if total_keys == 0 {
-            return;
-        }
         sink.provider_event(ProviderEvent {
             kind: ProviderEventKind::SecretUnresolvable,
             provider_id: provider.id.clone(),
             upstream_status: None,
             healthy_keys: provider.key_pool.healthy_keys(),
-            total_keys,
+            total_keys: provider.key_pool.total_keys(),
             reopen_after: provider.key_pool.earliest_cooldown(),
         });
     }
@@ -1661,7 +1660,7 @@ impl UpstreamClient for HttpUpstream {
             let subscription = provider.billing == Some(ProviderBilling::Subscription);
             if req
                 .price_ceiling
-                .check_judged(
+                .check_judged_for_operation(
                     spec.and_then(|m| m.price_micros),
                     // The persisted rate is re-read live too:
                     // a rate set (or raised) after resolve
@@ -1669,6 +1668,7 @@ impl UpstreamClient for HttpUpstream {
                     self.registry.persisted_rate(&req.provider_id, &req.model),
                     spec.and_then(|m| m.effective_free()),
                     subscription,
+                    req.operation,
                 )
                 .is_err()
             {
@@ -1894,6 +1894,16 @@ impl UpstreamClient for HttpUpstream {
                     &dropped_fields,
                 )
                 .await;
+            // Wave 60 audit: a pool-less configured secret
+            // (a header `env:`/`file:` reference, or an auth
+            // scheme with no key) that cannot resolve is
+            // the same operator fact as a pooled one — emit
+            // once instead of leaving the dead reference
+            // invisible. `count_tokens` records nothing and
+            // stays silent.
+            if is_no_credential(&resp) && req.operation != UpstreamOperation::CountTokens {
+                self.emit_secret_unresolvable(&provider);
+            }
             // Single-key pacing: there is no other key to rotate to, so an
             // exhausted window paces the *model* through health instead —
             // the router's wait-and-retry then honors the reset without
@@ -3784,20 +3794,24 @@ pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
 }
 
 /// A 2xx side-endpoint answer carries usable payload for its
-/// operation: embeddings a `data` entry with a non-empty
-/// numeric `embedding` array or base64 string, images
-/// (generations and edits) a `data` entry carrying a
-/// non-empty `b64_json` or `url` (wave 58 audit: `data:[{}]`
-/// and blank spellings passed as a fabricated empty
-/// success), rerank a `results`/`data` entry with numeric
-/// `index` and score, moderations a `results` entry with a
-/// boolean `flagged` (wave 59 audit: junk entries `[{}]` /
-/// `[null]` passed for all three), transcriptions a `text`
-/// (possibly empty for silence) or a non-empty `segments`
-/// array with a text-bearing segment (wave 58 audit:
-/// `segments: []` / `[{}]` passed with no text at all).
-/// Anything else is a broken upstream (502, fail over), never
-/// a fabricated empty success.
+/// operation: embeddings `data` entries each with a
+/// non-empty numeric `embedding` array or base64 string,
+/// images (generations and edits) `data` entries each
+/// carrying a non-empty `b64_json` or `url` (wave 58 audit:
+/// `data:[{}]` and blank spellings passed as a fabricated
+/// empty success), rerank `results`/`data` entries each
+/// with a non-negative integer `index` and numeric score,
+/// moderations `results` entries each with a boolean
+/// `flagged` (wave 59 audit: junk entries `[{}]` / `[null]`
+/// passed for all three; wave 60 audit: one real entry
+/// among junk also passed, while image pricing counts
+/// every `data[]` entry — so every entry must be usable,
+/// and a rerank index must read `as_u64`), transcriptions
+/// a `text` (possibly empty for silence) or a non-empty
+/// `segments` array with a text-bearing segment (wave 58
+/// audit: `segments: []` / `[{}]` passed with no text at
+/// all). Anything else is a broken upstream (502, fail
+/// over), never a fabricated empty success.
 fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> bool {
     let non_blank_str = |value: &serde_json::Value, key: &str| {
         value
@@ -3805,14 +3819,17 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
             .and_then(serde_json::Value::as_str)
             .is_some_and(|text| !text.trim().is_empty())
     };
-    let any_entry = |key: &str, usable: &dyn Fn(&serde_json::Value) -> bool| {
+    // Non-empty and every entry usable: a junk entry beside
+    // a real one is a broken answer, not a partial success
+    // the client (or the unit pricing) can sort out.
+    let every_entry = |key: &str, usable: &dyn Fn(&serde_json::Value) -> bool| {
         body.get(key)
             .and_then(serde_json::Value::as_array)
-            .is_some_and(|items| items.iter().any(usable))
+            .is_some_and(|items| !items.is_empty() && items.iter().all(usable))
     };
     match operation {
         UpstreamOperation::Chat => false,
-        UpstreamOperation::Embeddings => any_entry("data", &|item| {
+        UpstreamOperation::Embeddings => every_entry("data", &|item| {
             non_blank_str(item, "embedding")
                 || item
                     .get("embedding")
@@ -3821,37 +3838,61 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
                         !values.is_empty() && values.iter().all(serde_json::Value::is_number)
                     })
         }),
-        UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => body
-            .get("data")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| non_blank_str(item, "b64_json") || non_blank_str(item, "url"))
-            }),
+        UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => {
+            every_entry("data", &|item| {
+                non_blank_str(item, "b64_json") || non_blank_str(item, "url")
+            })
+        }
         UpstreamOperation::Rerank => {
             let usable = |item: &serde_json::Value| {
-                item.get("index").is_some_and(serde_json::Value::is_number)
+                item.get("index")
+                    .is_some_and(|index| index.as_u64().is_some())
                     && ["relevance_score", "score"]
                         .iter()
                         .any(|key| item.get(key).is_some_and(serde_json::Value::is_number))
             };
-            any_entry("results", &usable) || any_entry("data", &usable)
+            // Either spelling may carry the results; a
+            // stated non-empty array in either must be
+            // wholly usable (junk in one spelling beside a
+            // clean other spelling is still a broken
+            // answer — which one the client reads is the
+            // upstream's ambiguity, not a partial success).
+            let stated = |key: &str| {
+                body.get(key)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| !items.is_empty())
+            };
+            (stated("results") || stated("data"))
+                && (!stated("results") || every_entry("results", &usable))
+                && (!stated("data") || every_entry("data", &usable))
         }
-        UpstreamOperation::Moderations => any_entry("results", &|item| {
+        UpstreamOperation::Moderations => every_entry("results", &|item| {
             item.get("flagged")
                 .is_some_and(serde_json::Value::is_boolean)
         }),
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
-            body.get("text").is_some_and(serde_json::Value::is_string)
-                || body
-                    .get("segments")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|segments| {
+            // A stated non-empty `segments` array must be
+            // wholly segment-shaped (every entry carries a
+            // `text` string; an empty one is a silent
+            // segment), beside the top-level text or as the
+            // only evidence — and some evidence must state
+            // actual text (top-level `text`, possibly empty
+            // for silence, or a non-blank segment).
+            let segments = body.get("segments").and_then(serde_json::Value::as_array);
+            let segments_ok = segments.is_none_or(|segments| {
+                segments.iter().all(|segment| {
+                    segment
+                        .get("text")
+                        .is_some_and(serde_json::Value::is_string)
+                })
+            });
+            segments_ok
+                && (body.get("text").is_some_and(serde_json::Value::is_string)
+                    || segments.is_some_and(|segments| {
                         segments
                             .iter()
                             .any(|segment| non_blank_str(segment, "text"))
-                    })
+                    }))
         }
         // Speech success is bytes; JSON here is unusable.
         UpstreamOperation::AudioSpeech => false,
@@ -4637,11 +4678,22 @@ mod tests {
             for body in [
                 serde_json::json!({"data": [{"b64_json": "QUJD"}]}),
                 serde_json::json!({"data": [{"url": "https://example.test/i.png"}]}),
-                // One real entry among junk still carries an
-                // image the client can use.
-                serde_json::json!({"data": [{}, {"url": "https://example.test/i.png"}]}),
+                serde_json::json!({"data": [
+                    {"url": "https://example.test/i.png"},
+                    {"b64_json": "QUJD"}
+                ]}),
             ] {
                 assert!(usable_side_json(operation, &body), "{operation:?} {body}");
+            }
+            // Wave 60 audit: every entry must be usable, not
+            // just one — image pricing counts every `data[]`
+            // entry, so a junk entry beside a real image was
+            // billed as a returned image.
+            for body in [
+                serde_json::json!({"data": [{}, {"url": "https://example.test/i.png"}]}),
+                serde_json::json!({"data": [{"url": "https://example.test/i.png"}, null]}),
+            ] {
+                assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
             }
         }
         for operation in [
@@ -4654,6 +4706,10 @@ mod tests {
                 serde_json::json!({"segments": [{"text": ""}]}),
                 serde_json::json!({"segments": [{"text": "  "}, {"start": 0.0}]}),
                 serde_json::json!({"language": "en", "duration": 1.0}),
+                // Wave 60 audit: a junk segment beside real
+                // text/segments fails the whole answer.
+                serde_json::json!({"text": "hello", "segments": [{}]}),
+                serde_json::json!({"segments": [{"text": "hello"}, null]}),
             ] {
                 assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
             }
@@ -4662,6 +4718,7 @@ mod tests {
                 // Empty text is silence, stated: still usable.
                 serde_json::json!({"text": ""}),
                 serde_json::json!({"segments": [{"text": "hello"}]}),
+                serde_json::json!({"segments": [{"text": "hello"}, {"text": ""}]}),
                 serde_json::json!({"text": "", "segments": []}),
             ] {
                 assert!(usable_side_json(operation, &body), "{operation:?} {body}");
@@ -4691,12 +4748,28 @@ mod tests {
                 "{body}"
             );
         }
+        // Wave 60 audit: a junk entry beside a real one
+        // fails the whole answer (every entry usable).
+        assert!(!usable_side_json(
+            UpstreamOperation::Embeddings,
+            &serde_json::json!({"data": [{"embedding": [0.0]}, {}]})
+        ));
         for body in [
             serde_json::json!({"results": []}),
             serde_json::json!({"results": [{}]}),
             serde_json::json!({"results": [{"index": 0}]}),
             serde_json::json!({"results": [{"relevance_score": 0.5}]}),
             serde_json::json!({"data": [null]}),
+            // Wave 60 audit: every entry usable, and the
+            // index is a non-negative integer (`as_u64`),
+            // never a float/negative/string a client cannot
+            // correlate to a document.
+            serde_json::json!({"results": [
+                {"index": 0, "relevance_score": 0.5}, {}
+            ]}),
+            serde_json::json!({"results": [{"index": 0.5, "relevance_score": 0.5}]}),
+            serde_json::json!({"results": [{"index": -1, "relevance_score": 0.5}]}),
+            serde_json::json!({"results": [{"index": "0", "relevance_score": 0.5}]}),
         ] {
             assert!(
                 !usable_side_json(UpstreamOperation::Rerank, &body),
@@ -4723,6 +4796,12 @@ mod tests {
         assert!(usable_side_json(
             UpstreamOperation::Moderations,
             &serde_json::json!({"results": [{"flagged": false}]})
+        ));
+        // Wave 60 audit: junk beside a real moderation
+        // result fails the whole answer.
+        assert!(!usable_side_json(
+            UpstreamOperation::Moderations,
+            &serde_json::json!({"results": [{"flagged": false}, null]})
         ));
     }
 

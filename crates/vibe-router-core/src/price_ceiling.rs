@@ -128,9 +128,10 @@ pub struct PersistedRate {
     /// Optional unit rates (wave 58 batch B): per returned
     /// image, per 1M speech input characters, per
     /// transcription second, per rerank search unit. They
-    /// carry no per-token price for the ceiling to judge, but
-    /// a nonzero one meter-bills, so it clears known-free /
-    /// subscription exactly like a nonzero token side.
+    /// carry no per-token price for the ceiling to judge;
+    /// the side the served operation bills fails closed
+    /// under any stated ceiling when nonzero (wave 60:
+    /// other operations ignore it).
     pub image_micros: Option<u64>,
     pub speech_char_micros: Option<u64>,
     pub transcription_second_micros: Option<u64>,
@@ -153,6 +154,38 @@ impl PersistedRate {
             || self.speech_char_micros.is_some_and(|r| r > 0)
             || self.transcription_second_micros.is_some_and(|r| r > 0)
             || self.search_unit_micros.is_some_and(|r| r > 0)
+    }
+
+    /// The stated unit rate for one operation's unit
+    /// billing (wave 60 audit): outer `None` = the
+    /// operation bills no unit side (chat, embeddings,
+    /// moderations, count_tokens); inner `None` = unit
+    /// billing exists but this rate does not state it.
+    /// Mirrors storage's `Rates::unit_rate_for_operation`.
+    pub fn unit_rate_for_operation(
+        &self,
+        operation: crate::UpstreamOperation,
+    ) -> Option<Option<u64>> {
+        use crate::UpstreamOperation as Op;
+        match operation {
+            Op::ImagesGenerations | Op::ImagesEdits => Some(self.image_micros),
+            Op::AudioSpeech => Some(self.speech_char_micros),
+            Op::AudioTranscriptions | Op::AudioTranslations => {
+                Some(self.transcription_second_micros)
+            }
+            Op::Rerank => Some(self.search_unit_micros),
+            Op::Chat | Op::Embeddings | Op::Moderations | Op::CountTokens => None,
+        }
+    }
+
+    /// True when a token/cache side states a nonzero rate
+    /// (unit sides excluded): the part of [`Self::is_nonzero`]
+    /// a per-token ceiling can judge for any operation.
+    fn token_nonzero(&self) -> bool {
+        self.prompt_micros > 0
+            || self.completion_micros > 0
+            || self.cache_read_micros.is_some_and(|r| r > 0)
+            || self.cache_creation_micros.is_some_and(|r| r > 0)
     }
 
     /// The honest effective input rate: the highest price a
@@ -345,16 +378,10 @@ impl PriceCeiling {
         self.check_judged(price, None, free, subscription)
     }
 
-    /// Judge one candidate. `declared` is its stated price
-    /// (`None` = unknown, never "free"), `persisted` the
-    /// explicitly persisted operator rate charging prices
-    /// usage at, when one exists (see [`judged_price`]),
-    /// `free` its effective free state (a known price wins
-    /// over a free flag, so `Some(true)` beside a known
-    /// nonzero price is inconsistent data and the price
-    /// judges), `subscription` the operator-declared
-    /// flat-billing flag. `Ok(())` = eligible; an empty
-    /// ceiling admits everyone.
+    /// Judge one candidate for chat (the operation auto
+    /// combos, assignment, and chat routing serve): unit
+    /// sides bill nothing here and are ignored. Side
+    /// operations use [`Self::check_judged_for_operation`].
     pub fn check_judged(
         &self,
         declared: Option<PriceMicros>,
@@ -362,32 +389,68 @@ impl PriceCeiling {
         free: Option<bool>,
         subscription: bool,
     ) -> Result<(), PriceCeilingExclusion> {
+        self.check_judged_for_operation(
+            declared,
+            persisted,
+            free,
+            subscription,
+            crate::UpstreamOperation::Chat,
+        )
+    }
+
+    /// Judge one candidate for one operation. `declared`
+    /// is its stated price (`None` = unknown, never
+    /// "free"), `persisted` the explicitly persisted
+    /// operator rate charging prices usage at, when one
+    /// exists (see [`judged_price`]), `free` its effective
+    /// free state (a known price wins over a free flag, so
+    /// `Some(true)` beside a known nonzero price is
+    /// inconsistent data and the price judges),
+    /// `subscription` the operator-declared flat-billing
+    /// flag. `Ok(())` = eligible; an empty ceiling admits
+    /// everyone.
+    pub fn check_judged_for_operation(
+        &self,
+        declared: Option<PriceMicros>,
+        persisted: Option<PersistedRate>,
+        free: Option<bool>,
+        subscription: bool,
+        operation: crate::UpstreamOperation,
+    ) -> Result<(), PriceCeilingExclusion> {
         if self.is_empty() {
             return Ok(());
         }
+        // The unit side this operation bills, when it bills
+        // one (wave 60 audit: operation-blind judging
+        // excluded a unit-priced model from chat/auto/
+        // assignment, where no unit charge can book, and
+        // from side operations billing a different unit).
+        let billed_unit = persisted.and_then(|rate| rate.unit_rate_for_operation(operation));
         // Unmetered: a subscription's marginal cost is zero
         // whatever its stated list price says — unless the
-        // operator persisted a nonzero rate for it, in which
-        // case usage meter-bills at that rate in the budget
-        // accounting and the ceiling judges it like any
-        // priced candidate (wave 41 audit). A persisted zero
-        // rate states free and changes nothing.
-        if subscription && !persisted.is_some_and(|rate| rate.is_nonzero()) {
+        // operator persisted a nonzero rate this operation
+        // can bill (token/cache sides, or its unit side),
+        // in which case usage meter-bills at that rate in
+        // the budget accounting and the ceiling judges it
+        // like any priced candidate (wave 41 audit). A
+        // persisted zero rate states free and changes
+        // nothing.
+        if subscription
+            && !persisted.is_some_and(|rate| rate.token_nonzero())
+            && !billed_unit.flatten().is_some_and(|r| r > 0)
+        {
             return Ok(());
         }
-        // Wave 59 audit: a nonzero unit side meter-bills in
-        // units a per-token ceiling cannot judge (per image
-        // / char / second / search unit). Judging only the
-        // token sides let a unit-only rate pass even a zero
-        // ceiling and book its unit charge. Fail closed:
+        // Wave 59 audit, narrowed wave 60: a nonzero billed
+        // unit side meter-bills in units a per-token
+        // ceiling cannot judge (per image / char / second /
+        // search unit). Judging only the token sides let a
+        // unit-only rate pass even a zero ceiling and book
+        // its unit charge. Fail closed for that operation:
         // under any stated ceiling such a candidate is over
-        // it, since compliance cannot be shown.
-        if persisted.is_some_and(|rate| {
-            rate.image_micros.is_some_and(|r| r > 0)
-                || rate.speech_char_micros.is_some_and(|r| r > 0)
-                || rate.transcription_second_micros.is_some_and(|r| r > 0)
-                || rate.search_unit_micros.is_some_and(|r| r > 0)
-        }) {
+        // it, since compliance cannot be shown. Other unit
+        // sides bill nothing on this operation.
+        if billed_unit.flatten().is_some_and(|r| r > 0) {
             return Err(PriceCeilingExclusion::OverCeiling);
         }
         match judged_price(declared, persisted) {
@@ -1048,28 +1111,49 @@ mod tests {
         // flag for the budget gate, and loses the
         // subscription ceiling exemption. An explicit zero
         // unit rate states free and changes nothing.
-        for rate in [
-            PersistedRate {
-                image_micros: Some(40_000),
-                ..Default::default()
-            },
-            PersistedRate {
-                speech_char_micros: Some(15_000_000),
-                ..Default::default()
-            },
-            PersistedRate {
-                transcription_second_micros: Some(100),
-                ..Default::default()
-            },
-            PersistedRate {
-                search_unit_micros: Some(2_000),
-                ..Default::default()
-            },
+        use crate::UpstreamOperation as Op;
+        for (rate, billed, unbilled) in [
+            (
+                PersistedRate {
+                    image_micros: Some(40_000),
+                    ..Default::default()
+                },
+                [Op::ImagesGenerations, Op::ImagesEdits],
+                Op::Rerank,
+            ),
+            (
+                PersistedRate {
+                    speech_char_micros: Some(15_000_000),
+                    ..Default::default()
+                },
+                [Op::AudioSpeech, Op::AudioSpeech],
+                Op::ImagesGenerations,
+            ),
+            (
+                PersistedRate {
+                    transcription_second_micros: Some(100),
+                    ..Default::default()
+                },
+                [Op::AudioTranscriptions, Op::AudioTranslations],
+                Op::AudioSpeech,
+            ),
+            (
+                PersistedRate {
+                    search_unit_micros: Some(2_000),
+                    ..Default::default()
+                },
+                [Op::Rerank, Op::Rerank],
+                Op::AudioTranscriptions,
+            ),
         ] {
             assert!(rate.is_nonzero(), "{rate:?}");
-            // Wave 59 audit: the ceiling actually judges it
-            // (fail-closed), subscription or not — a zero
-            // per-token ceiling cannot admit a unit charge.
+            // Wave 60 audit: the unit side fails closed only
+            // for the operation that bills it. The plain
+            // (chat) check ignores unit sides entirely — a
+            // chat request cannot book an image/char/second/
+            // search-unit charge, so a unit-only rate no
+            // longer excludes the model from chat, auto
+            // combos, or assignment under a ceiling.
             let zero = PriceCeiling {
                 prompt_micros: Some(0),
                 completion_micros: Some(0),
@@ -1077,8 +1161,35 @@ mod tests {
             for subscription in [false, true] {
                 assert_eq!(
                     zero.check_judged(None, Some(rate), Some(true), subscription),
-                    Err(PriceCeilingExclusion::OverCeiling),
+                    Ok(()),
                     "{rate:?} subscription={subscription}"
+                );
+            }
+            // The billed operation fails closed under any
+            // stated ceiling, subscription or not; an
+            // operation billing a different unit (or none:
+            // embeddings/moderations/count_tokens) ignores
+            // this side exactly like chat.
+            for operation in billed {
+                for subscription in [false, true] {
+                    assert_eq!(
+                        zero.check_judged_for_operation(
+                            None,
+                            Some(rate),
+                            Some(true),
+                            subscription,
+                            operation,
+                        ),
+                        Err(PriceCeilingExclusion::OverCeiling),
+                        "{rate:?} {operation:?} subscription={subscription}"
+                    );
+                }
+            }
+            for operation in [unbilled, Op::Embeddings, Op::Moderations, Op::CountTokens] {
+                assert_eq!(
+                    zero.check_judged_for_operation(None, Some(rate), Some(true), false, operation),
+                    Ok(()),
+                    "{rate:?} {operation:?}"
                 );
             }
             // No ceiling stated: still eligible.

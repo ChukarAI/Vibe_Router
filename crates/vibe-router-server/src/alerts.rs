@@ -8,13 +8,14 @@
 //! `ProviderEventSink` trait — this sink is the
 //! implementation), `provider.secret_unresolvable`
 //! (wave 59: a configured secret that cannot be resolved
-//! for one pooled attempt; no mark, paced like auth
+//! for one attempt, pooled or pool-less; no mark, paced like auth
 //! failures), plus `test.ping` (`POST /api/alerts/test`).
 //! Provider events are transitions, never per-request: a
 //! key retired on a 401/403 auth fault, a pool mark that
 //! leaves zero healthy keys (429 cooldown marks included),
-//! and an unresolvable-secret rotation. Pool-less attempts
-//! record no mark and emit nothing.
+//! and an unresolvable-secret attempt (pool-less
+//! configured header secrets included, wave 60; other
+//! pool-less attempts record no mark and emit nothing).
 //!
 //! Semantics, stated plainly: delivery is at-least-once
 //! *within this process*. Events go through a bounded
@@ -610,8 +611,7 @@ impl AlertSink {
             ProviderEventKind::SecretUnresolvable => (
                 "warning",
                 format!(
-                    "Provider `{}` has a configured secret that cannot be resolved: \
-                     attempt rotated to the next key",
+                    "Provider `{}` has a configured secret that cannot be resolved",
                     event.provider_id
                 ),
                 CREDENTIAL_FAULT_COOLDOWN,

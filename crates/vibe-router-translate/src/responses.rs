@@ -1550,7 +1550,12 @@ pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> V
     // `stop` and `tool_calls` both complete (the function_call
     // item is present either way — no label to promote on this
     // surface, wave 57 batch B). An `error` finish fails the
-    // response: its items must not read as callable.
+    // response: its items must not read as callable. Wave 60
+    // audit: a translator-locked `stop` (a non-allowlisted
+    // label mapped to `stop`, Gemini `OTHER`) beside a
+    // complete call is `incomplete`, never a completed
+    // callable item; the marker is never copied out.
+    let finish_locked = choice.is_some_and(crate::finish::choice_finish_locked);
     let (status, incomplete_details, error) = match finish {
         "length" => (
             "incomplete",
@@ -1567,6 +1572,11 @@ pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> V
             Value::Null,
             json!({"code": "upstream_error",
                    "message": "upstream finished with an error"}),
+        ),
+        _ if finish_locked => (
+            "incomplete",
+            json!({"reason": "upstream_finish_locked"}),
+            Value::Null,
         ),
         _ => ("completed", Value::Null, Value::Null),
     };
@@ -1715,6 +1725,10 @@ pub struct ResponsesStreamState {
     next_synthetic_key: u64,
     last_tool_key: Option<u64>,
     finish_reason: Option<String>,
+    /// The terminal chunk carried the translator finish
+    /// lock (wave 60 audit): the response ends
+    /// `incomplete`, its items never completed/callable.
+    finish_locked: bool,
     finish_pending: bool,
     /// Canonical usage fields as reported (merged across chunks).
     usage_reported: bool,
@@ -1741,6 +1755,7 @@ impl ResponsesStreamState {
             next_synthetic_key: 1 << 32,
             last_tool_key: None,
             finish_reason: None,
+            finish_locked: false,
             finish_pending: false,
             usage_reported: false,
             prompt_tokens: 0,
@@ -2425,10 +2440,11 @@ impl ResponsesStreamState {
         }
         self.ensure_started(out);
         self.flush_pending_tools(out);
-        let incomplete = matches!(
-            self.finish_reason.as_deref(),
-            Some("length" | "content_filter" | "error")
-        );
+        let incomplete = self.finish_locked
+            || matches!(
+                self.finish_reason.as_deref(),
+                Some("length" | "content_filter" | "error")
+            );
         let item_status = if incomplete {
             "incomplete"
         } else {
@@ -2468,6 +2484,15 @@ impl ResponsesStreamState {
                 Value::Null,
                 json!({"code": "upstream_error",
                        "message": "upstream finished with an error"}),
+            ),
+            // Locked terminal label (wave 60 audit):
+            // incomplete, items incomplete, never a
+            // completed callable function_call.
+            _ if self.finish_locked => (
+                "incomplete",
+                "response.incomplete",
+                json!({"reason": "upstream_finish_locked"}),
+                Value::Null,
             ),
             _ => ("completed", "response.completed", Value::Null, Value::Null),
         };
@@ -2683,14 +2708,18 @@ pub fn openai_chunk_to_responses_events(
         .filter(|f| !f.is_empty())
     {
         state.finish_reason = Some(finish.to_string());
+        if choice.is_some_and(crate::finish::choice_finish_locked) {
+            state.finish_locked = true;
+        }
         // Close items now; defer only the terminal event so a
         // trailing usage chunk lands in it.
         state.flush_pending_tools(&mut out);
-        let item_status = if matches!(finish, "length" | "content_filter" | "error") {
-            "incomplete"
-        } else {
-            "completed"
-        };
+        let item_status =
+            if state.finish_locked || matches!(finish, "length" | "content_filter" | "error") {
+                "incomplete"
+            } else {
+                "completed"
+            };
         state.close_kinds(
             &mut out,
             &[ItemKind::Reasoning, ItemKind::Message, ItemKind::Tool],
@@ -3534,6 +3563,74 @@ mod tests {
                 "{finish}: {last}"
             );
         }
+    }
+
+    #[test]
+    fn finish_locked_stop_is_incomplete_never_completed() {
+        // Wave 60 audit: a translator-locked `stop` (Gemini
+        // `OTHER` beside a complete call) completed here
+        // with a callable function_call item once the
+        // generic normalizer stripped the lock. The
+        // converter honors the marker itself, JSON and
+        // stream, and never emits it.
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "function", "name": "shell"}]
+        }));
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{
+                "message": {"role": "assistant", "content": null,
+                            "tool_calls": [{"id": "call_1", "type": "function",
+                                            "function": {"name": "shell",
+                                                         "arguments": "{}"}}]},
+                "finish_reason": "stop",
+                crate::finish::FINISH_LOCKED_MARKER: true
+            }]}),
+            &ctx,
+        );
+        assert_eq!(resp["status"], "incomplete", "{resp}");
+        assert_eq!(resp["output"][0]["type"], "function_call");
+        assert_eq!(resp["output"][0]["status"], "incomplete", "{resp}");
+        assert!(
+            !resp
+                .to_string()
+                .contains(crate::finish::FINISH_LOCKED_MARKER),
+            "{resp}"
+        );
+
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi", "stream": true,
+            "tools": [{"type": "function", "name": "shell"}]
+        }));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1",
+                 "function": {"name": "shell", "arguments": "{}"}}]},
+                "finish_reason": null}]})
+            .to_string(),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop",
+                                crate::finish::FINISH_LOCKED_MARKER: true}]})
+            .to_string(),
+            "[DONE]".to_string(),
+        ] {
+            frames.extend(openai_chunk_to_responses_events(&chunk, &mut state));
+        }
+        let events = parse_events(&frames);
+        let last = events.last().expect("terminal event");
+        assert_eq!(last["type"], "response.incomplete", "{events:?}");
+        assert_eq!(last["response"]["status"], "incomplete", "{last}");
+        assert_eq!(
+            last["response"]["output"][0]["status"], "incomplete",
+            "{last}"
+        );
+        assert!(
+            !frames
+                .join("")
+                .contains(crate::finish::FINISH_LOCKED_MARKER),
+            "{frames:?}"
+        );
     }
 
     fn parse_events(frames: &[String]) -> Vec<Value> {

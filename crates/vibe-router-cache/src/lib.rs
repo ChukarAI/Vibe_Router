@@ -599,6 +599,13 @@ pub struct CachedResponse {
     /// `x-vibe-finish-reason-normalized` even though the
     /// stored body itself is already normalized.
     pub finish_reason_normalized: bool,
+    /// Choice positions whose terminal label was
+    /// finish-locked at store time (wave 60 audit): the
+    /// stored body carries no lock marker, so a hit
+    /// reapplies the lock from this metadata before
+    /// normalizing/converting — otherwise the replay
+    /// re-promoted a blocked/failed turn to callable.
+    pub finish_locked_choices: Vec<usize>,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -610,6 +617,10 @@ pub struct CachedStream {
     pub usage: Option<Usage>,
     /// See [`CachedResponse::finish_reason_normalized`].
     pub finish_reason_normalized: bool,
+    /// See [`CachedResponse::finish_locked_choices`]: the
+    /// recorded frames carry no lock marker, so a replay
+    /// seeds its normalizer from this metadata.
+    pub finish_locked_choices: Vec<usize>,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -1079,18 +1090,25 @@ impl PromptCache {
         body: serde_json::Value,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
+        finish_locked_choices: Vec<usize>,
     ) -> (CachedResponse, usize) {
         let body_str = serde_json::to_string(&body).unwrap_or_default();
         // Key + serialized body (capacity: spare heap is retained
-        // too) + node/map/allocator overhead.
+        // too) + lock metadata + node/map/allocator overhead.
         let approx_bytes = key
             .len()
             .saturating_add(body_str.capacity())
+            .saturating_add(
+                finish_locked_choices
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedResponse {
             body: body_str,
             usage,
             finish_reason_normalized,
+            finish_locked_choices,
             created_at: Instant::now(),
             approx_bytes,
         };
@@ -1110,7 +1128,7 @@ impl PromptCache {
             drop(graveyard);
             return false;
         }
-        let (item, approx_bytes) = Self::response_item(&key, body, usage, false);
+        let (item, approx_bytes) = Self::response_item(&key, body, usage, false, Vec::new());
         let mut graveyard = Vec::new();
         let stored =
             self.inner
@@ -1131,6 +1149,7 @@ impl PromptCache {
         body: serde_json::Value,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
+        finish_locked_choices: Vec<usize>,
     ) -> bool {
         if !body_is_cacheable(&body) {
             let mut graveyard = Vec::new();
@@ -1143,7 +1162,13 @@ impl PromptCache {
             drop(graveyard);
             return false;
         }
-        let (item, approx_bytes) = Self::response_item(&key, body, usage, finish_reason_normalized);
+        let (item, approx_bytes) = Self::response_item(
+            &key,
+            body,
+            usage,
+            finish_reason_normalized,
+            finish_locked_choices,
+        );
         let mut graveyard = Vec::new();
         let stored = {
             let mut g = self.inner.lock();
@@ -1181,6 +1206,7 @@ impl PromptCache {
         frames: Vec<Vec<u8>>,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
+        finish_locked_choices: Vec<usize>,
     ) -> (CachedStream, usize) {
         // Capacity, not length: a frame Vec's spare capacity is
         // heap the cache retains, and counting only len let one
@@ -1198,11 +1224,17 @@ impl PromptCache {
             // FRAME_OVERHEAD_BYTES): tiny frames otherwise
             // retain far more than they account.
             .saturating_add(frames.len().saturating_mul(FRAME_OVERHEAD_BYTES))
+            .saturating_add(
+                finish_locked_choices
+                    .capacity()
+                    .saturating_mul(size_of::<usize>()),
+            )
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedStream {
             frames,
             usage,
             finish_reason_normalized,
+            finish_locked_choices,
             created_at: Instant::now(),
             approx_bytes,
         };
@@ -1212,7 +1244,7 @@ impl PromptCache {
     /// Cache a clean, completed SSE stream, unconditionally
     /// (see [`Self::put`]). Returns whether it was stored.
     pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> bool {
-        let (item, approx_bytes) = Self::stream_item(&key, frames, usage, false);
+        let (item, approx_bytes) = Self::stream_item(&key, frames, usage, false, Vec::new());
         let mut graveyard = Vec::new();
         let stored =
             self.inner
@@ -1231,8 +1263,15 @@ impl PromptCache {
         frames: Vec<Vec<u8>>,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
+        finish_locked_choices: Vec<usize>,
     ) -> bool {
-        let (item, approx_bytes) = Self::stream_item(&key, frames, usage, finish_reason_normalized);
+        let (item, approx_bytes) = Self::stream_item(
+            &key,
+            frames,
+            usage,
+            finish_reason_normalized,
+            finish_locked_choices,
+        );
         let mut graveyard = Vec::new();
         let stored = {
             let mut g = self.inner.lock();
@@ -1809,7 +1848,8 @@ mod tests {
             "k".into(),
             test_body("old identity"),
             None,
-            false
+            false,
+            Vec::new()
         ));
         assert!(cache.get("k").is_none());
         assert!(!cache.put_stream_if_generation(
@@ -1817,12 +1857,20 @@ mod tests {
             "s".into(),
             vec![b"frame".to_vec()],
             None,
-            false
+            false,
+            Vec::new()
         ));
         assert!(cache.get_stream("s").is_none());
         // A request starting after the purge puts normally.
         let generation = cache.generation();
-        assert!(cache.put_if_generation(generation, "k".into(), test_body("new"), None, false));
+        assert!(cache.put_if_generation(
+            generation,
+            "k".into(),
+            test_body("new"),
+            None,
+            false,
+            Vec::new()
+        ));
         assert!(cache.get("k").is_some());
     }
 
@@ -1999,7 +2047,8 @@ mod tests {
             "k".into(),
             test_body(&"x".repeat(1000)),
             None,
-            false
+            false,
+            Vec::new()
         ));
         assert!(cache.get("k").is_none());
         // Stream twin: stream partition is 350 bytes here.
@@ -2008,7 +2057,8 @@ mod tests {
             "s".into(),
             vec![vec![b'x'; 1000]],
             None,
-            false
+            false,
+            Vec::new()
         ));
         assert!(cache.get_stream("s").is_none());
     }
@@ -2017,21 +2067,40 @@ mod tests {
     fn finish_reason_normalized_provenance_round_trips() {
         // Wave 57 batch B: the entry remembers its terminal
         // label was promoted at store time, so a replay can
-        // signal it; plain puts never claim it.
+        // signal it; plain puts never claim it. Wave 60
+        // audit: the entry likewise remembers the
+        // finish-locked choice positions as metadata (the
+        // stored body/frames carry no lock marker), so a
+        // hit/replay reapplies the lock instead of
+        // re-promoting a blocked/failed turn.
         let cache = PromptCache::new(1024 * 1024, Duration::from_secs(60));
         let generation = cache.generation();
-        assert!(cache.put_if_generation(generation, "k".into(), test_body("answer"), None, true));
-        assert!(cache.get("k").unwrap().finish_reason_normalized);
+        assert!(cache.put_if_generation(
+            generation,
+            "k".into(),
+            test_body("answer"),
+            None,
+            true,
+            vec![0, 2]
+        ));
+        let hit = cache.get("k").unwrap();
+        assert!(hit.finish_reason_normalized);
+        assert_eq!(hit.finish_locked_choices, vec![0, 2]);
         assert!(cache.put_stream_if_generation(
             generation,
             "s".into(),
             vec![b"frame".to_vec()],
             None,
-            true
+            true,
+            vec![1]
         ));
-        assert!(cache.get_stream("s").unwrap().finish_reason_normalized);
+        let hit = cache.get_stream("s").unwrap();
+        assert!(hit.finish_reason_normalized);
+        assert_eq!(hit.finish_locked_choices, vec![1]);
         cache.put("plain".into(), test_body("answer"), None);
-        assert!(!cache.get("plain").unwrap().finish_reason_normalized);
+        let hit = cache.get("plain").unwrap();
+        assert!(!hit.finish_reason_normalized);
+        assert!(hit.finish_locked_choices.is_empty());
     }
 
     #[test]
