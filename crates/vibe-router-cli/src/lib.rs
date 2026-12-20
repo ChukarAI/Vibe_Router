@@ -624,6 +624,30 @@ fn config_path_str(path: &Path) -> Result<&str> {
 }
 
 fn load_config_or_default(path: &Path) -> Result<AppConfig> {
+    load_config_or_default_with_overrides(path, None, None)
+}
+
+/// The no-config warning, naming the *effective* host/port:
+/// serve `--host`/`--port` overrides apply after this load,
+/// so citing the built-in defaults sent the operator to the
+/// wrong address (wave 78 batch C).
+fn no_config_warning(path: &Path, host: Option<&str>, port: Option<u16>) -> String {
+    let defaults = vibe_router_config::ServerConfig::default();
+    format!(
+        "warning: config file {} not found; using minimal empty configuration \
+         (effective: {}:{}, database {})",
+        sanitize_terminal(&path.display().to_string()),
+        sanitize_terminal(host.unwrap_or(&defaults.host)),
+        port.unwrap_or(defaults.port),
+        vibe_router_config::StorageConfig::default().sqlite_path
+    )
+}
+
+fn load_config_or_default_with_overrides(
+    path: &Path,
+    host: Option<&str>,
+    port: Option<u16>,
+) -> Result<AppConfig> {
     if path.exists() {
         AppConfig::load(config_path_str(path)?)
             .with_context(|| format!("Failed to load config from {}", path.display()))
@@ -634,14 +658,7 @@ fn load_config_or_default(path: &Path) -> Result<AppConfig> {
         // warn_line, not tracing: non-serve commands never init
         // tracing, so a tracing::warn here was invisible and the
         // command fabricated an empty-config answer silently.
-        warn_line(&format!(
-            "warning: config file {} not found; using minimal empty configuration \
-             (defaults: {}:{}, database {})",
-            sanitize_terminal(&path.display().to_string()),
-            vibe_router_config::ServerConfig::default().host,
-            vibe_router_config::ServerConfig::default().port,
-            vibe_router_config::StorageConfig::default().sqlite_path
-        ));
+        warn_line(&no_config_warning(path, host, port));
         Ok(AppConfig::minimal())
     }
 }
@@ -1056,6 +1073,14 @@ impl ConfigStamp {
     /// it at the same cap.
     fn read(path: &Path) -> Option<Self> {
         let metadata = std::fs::metadata(path).ok()?;
+        // A FIFO/device stamps as absent (wave 78 batch C):
+        // opening it to hash would block the watcher forever.
+        // The stamp then differs from the live one, the reload
+        // attempt runs, and `AppConfig::load` refuses it
+        // loudly naming the path.
+        if !metadata.is_file() {
+            return None;
+        }
         let modified = metadata.modified().ok();
         if metadata.len() > vibe_router_config::MAX_CONFIG_BYTES {
             return Some(Self {
@@ -1159,13 +1184,178 @@ impl ReloadWatcher {
     }
 }
 
+/// Resolve the configured bind host to every address it
+/// names (wave 78 batch C): `localhost` is both `::1` and
+/// `127.0.0.1`, and binding only the first resolution
+/// silently refused the other family. IP literals resolve
+/// to themselves without DNS.
+async fn resolve_bind_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
+    for addr in tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| anyhow::anyhow!("cannot resolve bind host `{host}`: {e}"))?
+    {
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
+    }
+    if addrs.is_empty() {
+        anyhow::bail!("bind host `{host}` resolved to no addresses");
+    }
+    Ok(addrs)
+}
+
+/// Usable base URL for a bound address in the banner:
+/// wildcard binds map to loopback (same family), IPv6 is
+/// bracketed — `http://0.0.0.0:port/v1` is not an endpoint
+/// anyone can call (wave 78 batch C; mirrors
+/// `AppConfig::endpoint_url` / the CLI endpoint resolver).
+fn banner_base_url(bound: std::net::SocketAddr) -> String {
+    use std::net::IpAddr;
+    match bound.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => {
+            format!("http://127.0.0.1:{}", bound.port())
+        }
+        IpAddr::V6(v6) if v6.is_unspecified() => format!("http://[::1]:{}", bound.port()),
+        IpAddr::V6(v6) => format!("http://[{v6}]:{}", bound.port()),
+        IpAddr::V4(v4) => format!("http://{v4}:{}", bound.port()),
+    }
+}
+
+/// Outcome of the serve-time instance lock (wave 78 batch
+/// C): two instances on one database split-brain silently
+/// (separate in-memory health/cache/registry over shared
+/// rows). A pid lockfile (`<db>.lock`, `create_new`) beside
+/// the database: `File::try_lock` needs Rust 1.89, above
+/// this workspace's 1.85 MSRV, so the lockfile is the
+/// mechanism. A lockfile naming a dead pid is stale and
+/// reclaimed; one naming a live pid warns loudly but never
+/// refuses — an existing two-instance setup must not break.
+/// (A recycled pid can false-positive the warning; it is
+/// warn-only by design.)
+enum InstanceLock {
+    /// Lock held; keep the guard alive for the whole serve.
+    Held(InstanceLockGuard),
+    /// Another live instance holds it (pid when readable).
+    Contended { holder_pid: Option<String> },
+    /// Lock could not be taken for a non-contention reason.
+    Unavailable { reason: String },
+    /// Ephemeral storage: nothing shared, nothing to lock.
+    Ephemeral,
+}
+
+/// Removes the lockfile on drop, only if it still names
+/// this process (a reclaimer may have replaced it).
+struct InstanceLockGuard {
+    lock_path: String,
+    pid: u32,
+}
+
+impl Drop for InstanceLockGuard {
+    fn drop(&mut self) {
+        if let Ok(text) = std::fs::read_to_string(&self.lock_path) {
+            if text.trim() == self.pid.to_string() {
+                let _ = std::fs::remove_file(&self.lock_path);
+            }
+        }
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        // No std liveness probe off unix: assume the holder
+        // lives (warn-only consequence).
+        true
+    }
+}
+
+fn acquire_instance_lock(sqlite_path: &str) -> InstanceLock {
+    let path = sqlite_path.trim();
+    if path.is_empty() || path == ":memory:" {
+        return InstanceLock::Ephemeral;
+    }
+    let lock_path = format!("{path}.lock");
+    if let Some(parent) = Path::new(&lock_path).parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                return InstanceLock::Unavailable {
+                    reason: format!("cannot create {}: {e}", parent.display()),
+                };
+            }
+            tracing::warn!(
+                parent = %parent.display(),
+                database = %path,
+                "created missing database parent directories"
+            );
+        }
+    }
+    let pid = std::process::id();
+    // Two attempts: the second after reclaiming a stale
+    // (dead-pid) lockfile.
+    for attempt in 0..2 {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(mut file) => {
+                use std::io::Write as _;
+                let _ = write!(file, "{pid}");
+                return InstanceLock::Held(InstanceLockGuard { lock_path, pid });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let holder = std::fs::read_to_string(&lock_path)
+                    .ok()
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+                let holder_alive = holder
+                    .as_deref()
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .is_some_and(pid_is_alive);
+                if holder_alive || attempt == 1 {
+                    return InstanceLock::Contended { holder_pid: holder };
+                }
+                // Stale: holder is gone (or the file is
+                // unreadable garbage). Reclaim and retry; if
+                // a peer wins the race, the retry reports
+                // contention against it.
+                tracing::warn!(
+                    lock = %lock_path,
+                    holder_pid = holder.as_deref().unwrap_or("unknown"),
+                    "reclaiming stale instance lock (holder not running)"
+                );
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            Err(e) => {
+                return InstanceLock::Unavailable {
+                    reason: format!("cannot create {lock_path}: {e}"),
+                }
+            }
+        }
+    }
+    InstanceLock::Unavailable {
+        reason: format!("cannot create {lock_path}"),
+    }
+}
+
 fn cmd_serve(args: ServeArgs) -> Result<()> {
     init_tracing();
     // Stamp BEFORE the initial load: the watcher seeds from
     // this, so an edit landing between load and watcher spawn
     // is still seen (its stamp differs from the seed).
     let initial_config_stamp = ConfigStamp::read(&args.config);
-    let mut cfg = load_config_or_default(&args.config)?;
+    let mut cfg =
+        load_config_or_default_with_overrides(&args.config, args.host.as_deref(), args.port)?;
 
     let profile_override = parse_profile_override(args.profile.as_deref())?;
     let hardware_profile = vibe_router_core::HardwareProfile::detect(profile_override);
@@ -1184,7 +1374,16 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     let serve_port = args.port;
     apply_serve_overrides(&mut cfg, serve_host.as_deref(), serve_port)?;
 
+    // Key hygiene at startup (wave 78 batch C): short /
+    // duplicate / admin-identical keys warned only in
+    // `config validate` and served silently otherwise.
+    for warning in vibe_router_config::key_hygiene_warnings(&cfg, |name| std::env::var(name).ok()) {
+        tracing::warn!("{warning}");
+    }
+
     let bind_addr = cfg.bind_addr();
+    let bind_host = cfg.server.host.clone();
+    let bind_port = cfg.server.port;
     let config_path = if args.config.exists() {
         Some(args.config.display().to_string())
     } else {
@@ -1204,9 +1403,64 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // already created/mutated the DB file. A failed
         // bind now leaves no side effects; a failed build
         // drops the listener.
-        let listener = tokio::net::TcpListener::bind(&bind_addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("Server failed to bind to {bind_addr}: {e}"))?;
+        // Bind every resolved address (hostname binds name
+        // several): one family failing warns and the rest
+        // serve; all failing is the bind error.
+        let addrs = resolve_bind_addrs(&bind_host, bind_port).await?;
+        let mut listeners = Vec::new();
+        let mut bind_errors = Vec::new();
+        for addr in &addrs {
+            match tokio::net::TcpListener::bind(addr).await {
+                Ok(listener) => listeners.push(listener),
+                Err(e) => bind_errors.push(format!("{addr}: {e}")),
+            }
+        }
+        if listeners.is_empty() {
+            anyhow::bail!(
+                "Server failed to bind to {bind_addr}: {}",
+                bind_errors.join("; ")
+            );
+        }
+        for error in &bind_errors {
+            tracing::warn!(
+                "could not bind {error}; serving on the remaining resolved addresses"
+            );
+        }
+        // Instance lock after the bind (a failed bind leaves
+        // no side effects), before the DB opens.
+        let _instance_lock = match acquire_instance_lock(&cfg.storage.sqlite_path) {
+            InstanceLock::Held(file) => Some(file),
+            InstanceLock::Ephemeral => None,
+            InstanceLock::Contended { holder_pid } => {
+                tracing::warn!(
+                    database = %cfg.storage.sqlite_path,
+                    holder_pid = holder_pid.as_deref().unwrap_or("unknown"),
+                    "another vibe-router instance is already serving database {}; \
+                     two instances on one database split health/cache/registry \
+                     state — stop one of them (continuing to serve)",
+                    cfg.storage.sqlite_path
+                );
+                warn_line(&format!(
+                    "warning: another vibe-router instance{} is already serving \
+                     database {}; two instances on one database split \
+                     health/cache/registry state — stop one of them",
+                    holder_pid
+                        .as_deref()
+                        .map(|pid| format!(" (pid {pid})"))
+                        .unwrap_or_default(),
+                    sanitize_terminal(&cfg.storage.sqlite_path)
+                ));
+                None
+            }
+            InstanceLock::Unavailable { reason } => {
+                tracing::warn!(
+                    database = %cfg.storage.sqlite_path,
+                    "instance lock unavailable ({reason}); cannot detect a second \
+                     instance on this database"
+                );
+                None
+            }
+        };
         let state = Arc::new(
             AppState::build(&cfg, profile_override)
                 .await
@@ -1214,17 +1468,20 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 .with_config_path(config_path.clone()),
         );
 
-        let (bound, server_handle) = vibe_router_server::serve(state.clone(), listener)
-            .await
-            .map_err(|e| anyhow::anyhow!("Server failed to start on {bind_addr}: {e}"))?;
+        let (bound_addrs, server_handle) =
+            vibe_router_server::serve_many(state.clone(), listeners)
+                .await
+                .map_err(|e| anyhow::anyhow!("Server failed to start on {bind_addr}: {e}"))?;
+        let bound = bound_addrs[0];
+        let base_url = banner_base_url(bound);
 
         {
             let title = banner_title();
             let mut lines = vec![
                 format!("{title:^58}"),
-                format!("Endpoint:  http://{bound}/v1"),
-                format!("Claude:    http://{bound}/v1/messages"),
-                format!("Dashboard: http://{bound}/"),
+                format!("Endpoint:  {base_url}/v1"),
+                format!("Claude:    {base_url}/v1/messages"),
+                format!("Dashboard: {base_url}/"),
                 if state.inference_auth_enabled() {
                     "Auth:      API Key required".to_string()
                 } else {
@@ -1245,6 +1502,22 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                 ),
             ];
+            if bound_addrs.len() > 1 {
+                // Hostname bind resolved to several addresses:
+                // name them all, the endpoint above is only
+                // the first.
+                lines.insert(
+                    4,
+                    format!(
+                        "Listening: {}",
+                        bound_addrs
+                            .iter()
+                            .map(|a| a.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
             // Center the title over the final box width.
             let width = lines.iter().map(|l| display_width(l)).max().unwrap_or(58);
             let pad = width.saturating_sub(display_width(&title)) / 2;
@@ -2232,28 +2505,16 @@ fn config_validate_warnings(
     cfg: &AppConfig,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
-    let resolved = |literal: &[String], env_names: &[String]| -> Vec<String> {
-        let mut keys: Vec<String> = literal
+    let inference_open = !cfg.server.api_keys.iter().any(|k| !k.trim().is_empty())
+        && !cfg
+            .server
+            .api_key_env
             .iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .collect();
-        for name in env_names {
-            if let Some(value) = env_lookup(name) {
-                let value = value.trim().to_string();
-                if !value.is_empty() {
-                    keys.push(value);
-                }
-            }
-        }
-        keys
-    };
-    let inference = resolved(&cfg.server.api_keys, &cfg.server.api_key_env);
-    let admin = resolved(&cfg.server.admin_keys, &cfg.server.admin_key_env);
+            .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()));
     let mut warnings = Vec::new();
-    if inference.is_empty() && !bind_host_is_loopback(&cfg.server.host) {
+    if inference_open && !bind_host_is_loopback(&cfg.server.host) {
         warnings.push(format!(
-            "server is open (no server.api_keys) on non-loopback host `{}`: \\
+            "server is open (no server.api_keys) on non-loopback host `{}`: \
              anyone on the network can use it — set server.api_keys",
             sanitize_terminal(&cfg.server.host)
         ));
@@ -2261,34 +2522,9 @@ fn config_validate_warnings(
     if cfg.providers.is_empty() {
         warnings.push("no providers configured — every model request will fail".to_string());
     }
-    {
-        let mut seen = std::collections::HashSet::new();
-        if inference.iter().any(|k| !seen.insert(k.as_str())) {
-            warnings.push(
-                "server.api_keys contains a duplicate key (duplicates share one \\
-                 identity and per-key limits)"
-                    .to_string(),
-            );
-        }
-    }
-    if admin.iter().any(|k| inference.contains(k)) {
-        warnings.push(
-            "a server.admin_keys entry is identical to a server.api_keys entry: \\
-             the inference key also grants admin access — use distinct keys"
-                .to_string(),
-        );
-    }
-    if inference
-        .iter()
-        .chain(admin.iter())
-        .any(|k| k.chars().count() < 16)
-    {
-        warnings.push(
-            "a server key is very short (under 16 characters): use a long \\
-             random key"
-                .to_string(),
-        );
-    }
+    // Shared with serve startup and hot reload (wave 78
+    // batch C): one wording, every surface.
+    warnings.extend(vibe_router_config::key_hygiene_warnings(cfg, env_lookup));
     warnings
 }
 
@@ -3485,9 +3721,10 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
     if cfg.providers.iter().any(|p| p.id == provider_id) {
         anyhow::bail!(
             "provider `{}` is declared in the config file and cannot be \
-             overridden at runtime; add the key to its `api_keys` in vibe-router.toml \
+             overridden at runtime; add the key to its `api_keys` in {} \
              (a runtime copy would be shadowed by the file provider and never serve)",
-            sanitize_terminal(&provider_id)
+            sanitize_terminal(&provider_id),
+            sanitize_terminal(&args.config.display().to_string())
         );
     }
     ensure_direct_db(&cli, DbAccess::WriteExisting, "add a provider key")?;
@@ -3507,8 +3744,9 @@ fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs)
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "no provider `{}` in the runtime store; \
-                     add it first via `POST /api/providers`, or declare it in vibe-router.toml",
-                    sanitize_terminal(&provider_id)
+                     add it first via `POST /api/providers`, or declare it in {}",
+                    sanitize_terminal(&provider_id),
+                    sanitize_terminal(&args.config.display().to_string())
                 )
             })?;
         let outcome = merge_provider_key(&mut rp, &api_key);
@@ -6245,6 +6483,132 @@ mod tests {
     }
 
     #[test]
+    fn no_config_warning_names_effective_host_port() {
+        // Wave 78 batch C: `--host/--port` overrides apply
+        // after the load, but the warning cited defaults.
+        let msg = no_config_warning(Path::new("vibe-router.toml"), Some("0.0.0.0"), Some(9999));
+        assert!(msg.contains("0.0.0.0:9999"), "{msg}");
+        let msg = no_config_warning(Path::new("vibe-router.toml"), None, None);
+        let defaults = vibe_router_config::ServerConfig::default();
+        assert!(
+            msg.contains(&format!("{}:{}", defaults.host, defaults.port)),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn banner_base_url_maps_wildcards_to_loopback() {
+        use std::net::SocketAddr;
+        let cases = [
+            ("0.0.0.0:20128", "http://127.0.0.1:20128"),
+            ("[::]:20128", "http://[::1]:20128"),
+            ("[::1]:20128", "http://[::1]:20128"),
+            ("127.0.0.1:20128", "http://127.0.0.1:20128"),
+            ("192.168.1.5:20128", "http://192.168.1.5:20128"),
+        ];
+        for (bound, want) in cases {
+            assert_eq!(banner_base_url(bound.parse::<SocketAddr>().unwrap()), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_bind_addrs_covers_both_localhost_families() {
+        // IP literals never hit DNS and stay single.
+        let addrs = resolve_bind_addrs("127.0.0.1", 20128).await.unwrap();
+        assert_eq!(addrs.len(), 1);
+        let addrs = resolve_bind_addrs("[::1]", 20128).await.unwrap();
+        assert_eq!(addrs.len(), 1);
+        assert!(addrs[0].is_ipv6());
+        // `localhost` names every family the resolver knows;
+        // pre-fix only the first was bound.
+        let addrs = resolve_bind_addrs("localhost", 20128).await.unwrap();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| a.ip().is_loopback()), "{addrs:?}");
+        let mut deduped = addrs.clone();
+        deduped.dedup();
+        assert_eq!(addrs.len(), deduped.len(), "no duplicates: {addrs:?}");
+    }
+
+    #[test]
+    fn instance_lock_detects_second_holder_and_releases() {
+        let dir = temp_dir("instance-lock");
+        let db = dir.join("router.db");
+        let db = db.to_string_lossy().into_owned();
+        let first = acquire_instance_lock(&db);
+        assert!(matches!(first, InstanceLock::Held(_)));
+        // Same process, second acquire: the lockfile names
+        // this (live) pid, exactly as a second process
+        // would find it.
+        match acquire_instance_lock(&db) {
+            InstanceLock::Contended { holder_pid } => {
+                assert_eq!(
+                    holder_pid.as_deref(),
+                    Some(std::process::id().to_string().as_str())
+                );
+            }
+            _ => panic!("second acquire must report contention"),
+        }
+        drop(first);
+        assert!(matches!(acquire_instance_lock(&db), InstanceLock::Held(_)));
+        // A lockfile naming a dead pid is stale and reclaimed
+        // (crash without cleanup must not warn forever).
+        #[cfg(unix)]
+        {
+            std::fs::write(format!("{db}.lock"), "999999999").unwrap();
+            assert!(matches!(acquire_instance_lock(&db), InstanceLock::Held(_)));
+        }
+        assert!(matches!(
+            acquire_instance_lock(":memory:"),
+            InstanceLock::Ephemeral
+        ));
+        assert!(matches!(acquire_instance_lock(""), InstanceLock::Ephemeral));
+    }
+
+    #[test]
+    fn config_stamp_refuses_non_regular_files() {
+        // A directory (and on unix a FIFO) stamps as absent
+        // instead of blocking the watcher on open.
+        let dir = temp_dir("stamp-nonregular");
+        assert!(ConfigStamp::read(&dir).is_none());
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("config.fifo");
+            let _ = std::fs::remove_file(&fifo);
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(ConfigStamp::read(&fifo).is_none());
+        }
+    }
+
+    #[test]
+    fn provider_keys_add_names_actual_config_file() {
+        // Wave 78 batch C: the error hardcoded
+        // `vibe-router.toml` even under `-c other.toml`.
+        let dir = temp_dir("keys-add-config-name");
+        let config = dir.join("custom-router.toml");
+        std::fs::write(
+            &config,
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        let err = cmd_provider_keys_add(
+            "p".to_string(),
+            "sk-test".to_string(),
+            CommonArgs {
+                config,
+                json: false,
+            },
+        )
+        .expect_err("file provider refused");
+        let msg = err.to_string();
+        assert!(msg.contains("custom-router.toml"), "{msg}");
+        assert!(!msg.contains("in vibe-router.toml"), "{msg}");
+    }
+
+    #[test]
     fn failed_bind_creates_no_database() {
         // Wave 76 batch B: `serve` built AppState (opening
         // and migrating the SQLite DB) before binding, so a
@@ -6877,6 +7241,10 @@ id = "m"
         assert!(
             warnings.iter().all(|w| !w.contains("sk-dup")),
             "key values never print: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains('\\')),
+            "no literal backslash from line continuations: {warnings:?}"
         );
         // Long distinct keys: clean.
         let cfg = AppConfig::parse_str(

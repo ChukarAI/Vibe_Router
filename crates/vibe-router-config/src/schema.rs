@@ -462,9 +462,19 @@ impl RouterConfig {
         // read is capped at cap+1 as the second lock, so a
         // file growing between metadata and read still
         // cannot be slurped unbounded.
-        let len = std::fs::metadata(path)
-            .map_err(|e| ConfigError::read(path, e))?
-            .len();
+        let metadata = std::fs::metadata(path).map_err(|e| ConfigError::read(path, e))?;
+        // A FIFO / device / socket as the config path blocks
+        // forever on open/read with no message (wave 78 batch
+        // C). Require a regular file (symlinks to one are
+        // fine: metadata follows them); `/dev/stdin`-style
+        // piping is refused loudly instead of hanging.
+        if !metadata.is_file() {
+            return Err(ConfigError::invalid(format!(
+                "config `{path}` is not a regular file; a regular file is required \
+                 (a FIFO, device, or directory cannot be loaded as config)"
+            )));
+        }
+        let len = metadata.len();
         if len > MAX_CONFIG_BYTES {
             return Err(ConfigError::invalid(format!(
                 "config `{path}` is {len} bytes, over the 4 MiB cap"
@@ -5909,6 +5919,34 @@ id = "gpt-x"
         assert_eq!(raw.len(), 4 * 1024 * 1024);
         std::fs::write(&cfg_path, &raw).unwrap();
         RouterConfig::load(cfg_path.to_str().unwrap()).expect("at cap loads");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_regular_config_file_is_refused_not_hung_on() {
+        // Wave 78 batch C: a FIFO as the config path blocked
+        // forever on open with no message. A directory proves
+        // the same guard without hanging the pre-fix code;
+        // on unix a real FIFO is checked too.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-cfg-nonregular-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = RouterConfig::load(dir.to_str().unwrap()).expect_err("directory refused");
+        assert!(err.to_string().contains("regular file"), "{err}");
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("config.fifo");
+            let _ = std::fs::remove_file(&fifo);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo runs");
+            assert!(status.success());
+            let err =
+                RouterConfig::load(fifo.to_str().unwrap()).expect_err("FIFO refused, not hung");
+            assert!(err.to_string().contains("regular file"), "{err}");
+            assert!(err.to_string().contains("config.fifo"), "{err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

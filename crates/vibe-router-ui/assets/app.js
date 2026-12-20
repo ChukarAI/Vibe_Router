@@ -223,6 +223,8 @@ const I18N_EN = {
   save_combo: "Save Combo",
   tester_title: "Interactive Model / Combo Tester",
   tester_target_label: "Target Model, Combo, or Alias",
+  tester_inference_key_label: "Inference API key (only if distinct from the admin key)",
+  tester_inference_key_placeholder: "server.api_keys key — kept for this session only",
   tester_prompt_label: "Prompt",
   test_request: "Test Request",
   aliases_title: "Virtual Model Aliases",
@@ -513,7 +515,7 @@ const I18N_EN = {
   could_not_costs: "Could not load costs (unavailable): {msg}",
   tester_specify: "Specify a target model, combo, or alias",
   connecting: "Connecting...",
-  tester_key_note: " — the playground requires an inference API key (server.api_keys); an admin-only key cannot spend inference quota.",
+  tester_key_note: " — the playground needs an inference API key (server.api_keys); enter it in the inference-key field above if it differs from the admin key.",
   failed_in: "Failed in {ms}ms",
   streaming: "Streaming response...",
   upstream_finish_error: "upstream reported finish_reason: error",
@@ -724,6 +726,8 @@ const I18N_FA = {
   save_combo: "ذخیره ترکیب",
   tester_title: "تست تعاملی مدل / ترکیب",
   tester_target_label: "مدل، ترکیب یا نام مستعار مقصد",
+  tester_inference_key_label: "کلید API استنتاج (فقط اگر با کلید مدیر فرق دارد)",
+  tester_inference_key_placeholder: "کلید server.api_keys — فقط برای همین نشست نگه داشته می‌شود",
   tester_prompt_label: "پرامپت",
   test_request: "ارسال تست",
   aliases_title: "نام‌های مستعار مجازی مدل",
@@ -1014,7 +1018,7 @@ const I18N_FA = {
   could_not_costs: "هزینه‌ها بارگذاری نشدند (در دسترس نیست): {msg}",
   tester_specify: "یک مدل، ترکیب یا نام مستعار مقصد مشخص کنید",
   connecting: "در حال اتصال...",
-  tester_key_note: " — تست به کلید API استنتاج نیاز دارد (server.api_keys)؛ کلید فقط‌مدیر نمی‌تواند سهمیه استنتاج مصرف کند.",
+  tester_key_note: " — تست به کلید API استنتاج نیاز دارد (server.api_keys)؛ اگر با کلید مدیر فرق دارد، آن را در فیلد کلید استنتاج بالا وارد کنید.",
   failed_in: "در {ms} میلی‌ثانیه ناموفق بود",
   streaming: "در حال دریافت پاسخ...",
   upstream_finish_error: "بالادست finish_reason: error گزارش کرد",
@@ -1196,6 +1200,11 @@ function initLang() {
 
 const KEY_STORAGE = "vibe_router_admin_key";
 let adminKey = safeStorageGet("session", KEY_STORAGE) || "";
+// Playground inference key (wave 78 batch C): with distinct
+// server.admin_keys the tester sent the admin key to
+// /v1/chat/completions and always 401'd. Session-only like
+// the admin key, sent only to the inference endpoint.
+const INFERENCE_KEY_STORAGE = "vibe_router_inference_key";
 
 function clearAdminKey() {
   adminKey = "";
@@ -1242,6 +1251,15 @@ function initKeyUI() {
   $("api-key-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("api-key-save").click();
   });
+  const inferenceKeyInput = $("test-inference-key");
+  if (inferenceKeyInput) {
+    inferenceKeyInput.value = safeStorageGet("session", INFERENCE_KEY_STORAGE) || "";
+    inferenceKeyInput.addEventListener("input", () => {
+      const value = inferenceKeyInput.value.trim();
+      if (value) safeStorageSet("session", INFERENCE_KEY_STORAGE, value);
+      else safeStorageRemove("session", INFERENCE_KEY_STORAGE);
+    });
+  }
 }
 
 // ---------------------------------------------------------------- THEME
@@ -3107,9 +3125,19 @@ $("btn-run-test")?.addEventListener("click", async () => {
 
   const t0 = performance.now();
   try {
-    const resp = await authFetch("/v1/chat/completions", {
+    // Inference endpoint, inference key: the field above
+    // when filled, else the admin key (single-key setups
+    // where admin falls back to inference). Never authFetch:
+    // it would overwrite Authorization with the admin key.
+    const inferenceKey =
+      ($("test-inference-key")?.value || "").trim() ||
+      safeStorageGet("session", INFERENCE_KEY_STORAGE) ||
+      adminKey;
+    const headers = { "content-type": "application/json" };
+    if (inferenceKey) headers.Authorization = "Bearer " + inferenceKey;
+    const resp = await fetch("/v1/chat/completions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers,
       body: JSON.stringify({
         model,
         messages: [{ role: "user", content: prompt }],

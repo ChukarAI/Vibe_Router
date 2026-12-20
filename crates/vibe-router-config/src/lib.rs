@@ -200,6 +200,68 @@ impl AppConfig {
     }
 }
 
+/// Key-hygiene warnings shared by `config validate`, serve
+/// startup, and hot reload (wave 78 batch C: these used to
+/// warn only in validate, so a short / duplicate /
+/// admin-identical key served silently forever, with no
+/// lockout or delay on failed auth to blunt guessing).
+/// Warning only, never an error; key values are never
+/// printed. `env_lookup` resolves `*_key_env` names the same
+/// way auth resolution does (trimmed, empties dropped).
+pub fn key_hygiene_warnings(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let resolved = |literal: &[String], env_names: &[String]| -> Vec<String> {
+        let mut keys: Vec<String> = literal
+            .iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty())
+            .collect();
+        for name in env_names {
+            if let Some(value) = env_lookup(name) {
+                let value = value.trim().to_string();
+                if !value.is_empty() {
+                    keys.push(value);
+                }
+            }
+        }
+        keys
+    };
+    let inference = resolved(&cfg.server.api_keys, &cfg.server.api_key_env);
+    let admin = resolved(&cfg.server.admin_keys, &cfg.server.admin_key_env);
+    let mut warnings = Vec::new();
+    {
+        let mut seen = std::collections::HashSet::new();
+        if inference.iter().any(|k| !seen.insert(k.as_str())) {
+            warnings.push(
+                "server.api_keys contains a duplicate key (duplicates share one \
+                 identity and per-key limits)"
+                    .to_string(),
+            );
+        }
+    }
+    if admin.iter().any(|k| inference.contains(k)) {
+        warnings.push(
+            "a server.admin_keys entry is identical to a server.api_keys entry: \
+             the inference key also grants admin access — use distinct keys"
+                .to_string(),
+        );
+    }
+    if inference
+        .iter()
+        .chain(admin.iter())
+        .any(|k| k.chars().count() < 16)
+    {
+        warnings.push(
+            "a server key is very short (under 16 characters): use a long \
+             random key"
+                .to_string(),
+        );
+    }
+    warnings
+}
+
 impl std::fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppConfig")
@@ -247,6 +309,37 @@ mod tests {
             assert!(!dbg.contains(sentinel), "{sentinel} leaked in {dbg}");
         }
     }
+    #[test]
+    fn key_hygiene_warnings_cover_short_duplicate_and_identical() {
+        // Wave 78 batch C: serve/reload share these with
+        // `config validate`; key values never print, and no
+        // literal backslash from a botched line continuation.
+        let cfg = AppConfig::parse_str(
+            "[server]\napi_keys = [\"sk-dup\", \"sk-dup\"]\nadmin_keys = [\"sk-dup\"]\n",
+        )
+        .unwrap();
+        let warnings = key_hygiene_warnings(&cfg, |_| None);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("duplicate")));
+        assert!(warnings.iter().any(|w| w.contains("identical")));
+        assert!(warnings.iter().any(|w| w.contains("very short")));
+        assert!(warnings.iter().all(|w| !w.contains("sk-dup")));
+        assert!(warnings.iter().all(|w| !w.contains('\\')), "{warnings:?}");
+        // Env-resolved keys count too.
+        let cfg =
+            AppConfig::parse_str("[server]\napi_key_env = [\"VR_K\"]\nadmin_keys = [\"tiny\"]\n")
+                .unwrap();
+        let warnings = key_hygiene_warnings(&cfg, |_| Some("tiny".to_string()));
+        assert!(warnings.iter().any(|w| w.contains("identical")));
+        // Long distinct keys: clean.
+        let cfg = AppConfig::parse_str(
+            "[server]\napi_keys = [\"sk-inference-0123456789\"]\n\
+             admin_keys = [\"sk-admin-0123456789abcd\"]\n",
+        )
+        .unwrap();
+        assert!(key_hygiene_warnings(&cfg, |_| None).is_empty());
+    }
+
     #[test]
     fn endpoint_url_brackets_ipv6_and_maps_wildcards_to_loopback() {
         let mut cfg = AppConfig::minimal();

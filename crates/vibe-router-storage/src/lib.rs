@@ -512,11 +512,9 @@ pub fn open(path: &str) -> StorageResult<Arc<dyn Store>> {
     if path.trim().is_empty() {
         return Ok(Arc::new(MemoryStore::default()));
     }
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
-        }
-    }
+    // Parent-directory creation (and its log line) lives in
+    // `open_sync` alone: duplicating it here created the
+    // directories silently before the store could report it.
     Ok(Arc::new(SqliteStore::open_sync(path)?))
 }
 

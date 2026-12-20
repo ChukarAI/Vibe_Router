@@ -333,7 +333,10 @@
       <div class="tester-box">
         <h3 data-i18n="tester_title">Interactive Model / Combo Tester</h3>
         <label><span data-i18n="tester_target_label">Target Model, Combo, or Alias</span>
-          <input id="test-model" dir="ltr" placeholder="gpt-4o, fast-cheap, or groq/llama-3.3-70b-versatile">
+          <input id="test-model" dir="ltr" placeholder="auto, auto/fast, or provider/model">
+        </label>
+        <label><span data-i18n="tester_inference_key_label">Inference API key (only if distinct from the admin key)</span>
+          <input id="test-inference-key" type="password" dir="ltr" autocomplete="off" data-i18n-placeholder="tester_inference_key_placeholder" placeholder="server.api_keys key — kept for this session only">
         </label>
         <label><span data-i18n="tester_prompt_label">Prompt</span>
           <input id="test-prompt" dir="auto" value="Say 'Vibe Router active' in 5 words.">

@@ -96,24 +96,52 @@ pub async fn serve(
     (std::net::SocketAddr, tokio::task::JoinHandle<()>),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    let addr = listener.local_addr()?;
-    if !state.inference_auth_enabled() && !addr.ip().is_loopback() {
+    let (mut addrs, handle) = serve_many(state, vec![listener]).await?;
+    Ok((addrs.remove(0), handle))
+}
+
+/// Serve on every already-bound listener (wave 78 batch C):
+/// a hostname bind like `localhost` resolves to several
+/// addresses (`::1` and `127.0.0.1`); binding only the
+/// first silently refused the other family. One shutdown
+/// signal drains all listeners together; the returned
+/// handle completes when every accept loop has drained.
+pub async fn serve_many(
+    state: Arc<AppState>,
+    listeners: Vec<tokio::net::TcpListener>,
+) -> Result<
+    (Vec<std::net::SocketAddr>, tokio::task::JoinHandle<()>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    if listeners.is_empty() {
+        return Err("serve_many called with no listeners".into());
+    }
+    let mut addrs = Vec::with_capacity(listeners.len());
+    for listener in &listeners {
+        addrs.push(listener.local_addr()?);
+    }
+    if !state.inference_auth_enabled() {
         // Open mode on anything but loopback is a live footgun: anyone on
         // the network can spend inference quota. Say so loudly at startup.
-        tracing::warn!(
-            "server is open (no API keys configured) on non-loopback address {addr}: \
-             anyone on the network can use it — set server.api_keys"
-        );
+        for addr in &addrs {
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    "server is open (no API keys configured) on non-loopback address {addr}: \
+                     anyone on the network can use it — set server.api_keys"
+                );
+            }
+        }
     }
     let app = routes::router(state.clone());
 
     // Readiness flips to `503 draining` the moment the
-    // shutdown signal resolves, before the accept loop
-    // stops and connections drain, so a probe that still
+    // shutdown signal resolves, before the accept loops
+    // stop and connections drain, so a probe that still
     // reaches this process during the drain is told the
     // truth. Liveness is unaffected while it serves.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let drain_state = state.clone();
-    let shutdown = async move {
+    tokio::spawn(async move {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
@@ -132,13 +160,36 @@ pub async fn serve(
             }
         }
         drain_state.begin_drain();
-    };
+        let _ = shutdown_tx.send(true);
+    });
 
     let connections = state.connections.clone();
     let handle = tokio::spawn(async move {
-        serve_listener(listener, app, HEADER_READ_TIMEOUT, connections, shutdown).await;
+        let mut tasks = tokio::task::JoinSet::new();
+        for listener in listeners {
+            let app = app.clone();
+            let connections = connections.clone();
+            let mut shutdown_rx = shutdown_rx.clone();
+            tasks.spawn(serve_listener(
+                listener,
+                app,
+                HEADER_READ_TIMEOUT,
+                connections,
+                async move {
+                    // Resolves when the signal task flips the
+                    // watch (or drops it, which only happens
+                    // if that task died — drain either way).
+                    let _ = shutdown_rx.wait_for(|down| *down).await;
+                },
+            ));
+        }
+        while let Some(joined) = tasks.join_next().await {
+            if let Err(e) = joined {
+                tracing::error!("listener task ended with error: {e}");
+            }
+        }
     });
-    Ok((addr, handle))
+    Ok((addrs, handle))
 }
 
 /// Accept loop: serve `app` on `listener` until `shutdown` resolves, then
@@ -349,6 +400,37 @@ mod tests {
             "gate open count never reached {want}: {:?}",
             gate.snapshot()
         );
+    }
+
+    /// Wave 78 batch C: `serve_many` answers on every
+    /// listener (the `localhost` = `::1` + `127.0.0.1`
+    /// shape), not just the first resolved address.
+    #[tokio::test]
+    async fn serve_many_answers_on_all_listeners() {
+        let cfg =
+            vibe_router_config::AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n").unwrap();
+        let state = Arc::new(AppState::build(&cfg, None).await.unwrap());
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        // IPv6 may be unavailable in some sandboxes; the
+        // v4+v4-second-port shape still proves multi-listen,
+        // but prefer the real dual-family pair.
+        let second = match tokio::net::TcpListener::bind(("::1", port)).await {
+            Ok(l) => l,
+            Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        };
+        let (addrs, handle) = serve_many(state, vec![v4, second]).await.unwrap();
+        assert_eq!(addrs.len(), 2);
+        for addr in &addrs {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /healthz HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let resp = read_response(&mut stream).await;
+            assert!(resp.contains("200"), "{addr}: {resp}");
+        }
+        handle.abort();
     }
 
     fn ok_router() -> axum::Router {

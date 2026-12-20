@@ -14029,7 +14029,8 @@ pub async fn api_provider_delete(
         }
         if state.registry.is_file_provider(&id) {
             return file_managed_error(format!(
-                "`{id}` is declared in the config file; remove it from vibe-router.toml"
+                "`{id}` is declared in the config file; remove it from {}",
+                config_file_display(&state)
             ));
         }
         return not_found_error(format!("no provider `{id}`"));
@@ -14330,7 +14331,8 @@ pub async fn api_combo_delete(
         }
         if state.registry.is_file_combo(&name) {
             return file_managed_error(format!(
-                "`{name}` is declared in the config file; remove it from vibe-router.toml"
+                "`{name}` is declared in the config file; remove it from {}",
+                config_file_display(&state)
             ));
         }
         return not_found_error(format!("no combo `{name}`"));
@@ -14365,6 +14367,17 @@ fn bad_request(msg: &str) -> Response {
         "invalid_request_error",
         "invalid_request",
     )
+}
+
+/// The config file to name in operator errors: the path the
+/// server actually loaded, or generic wording when none is
+/// known (wave 78 batch C — errors hardcoded
+/// `vibe-router.toml` even under `-c other.toml`).
+fn config_file_display(state: &AppState) -> String {
+    state
+        .config_path
+        .clone()
+        .unwrap_or_else(|| "the config file".to_string())
 }
 
 /// A file-declared entity the admin API may not override or delete:
@@ -16598,7 +16611,13 @@ pub async fn api_proxy_create(
     if let Err(e) = state.backend.save_proxy(&record).await {
         return persistence_error(&e.to_string());
     }
-    state.registry.proxies().add(proxy.clone());
+    // Routing changed (egress for future answers): purge
+    // bracketed like provider/combo/alias/rate mutations
+    // (wave 78 batch C — proxy mutations were the gap).
+    purge_around_publish(
+        || state.cache.purge(),
+        || state.registry.proxies().add(proxy.clone()),
+    );
     let mut shown = proxy;
     shown.url = vibe_router_providers::redact_url_for_log(&shown.url);
     (
@@ -16618,7 +16637,12 @@ pub async fn api_proxy_delete(
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_proxy(&id).await {
         Ok(true) => {
-            state.registry.proxies().remove(&id);
+            purge_around_publish(
+                || state.cache.purge(),
+                || {
+                    state.registry.proxies().remove(&id);
+                },
+            );
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => {
@@ -21083,6 +21107,62 @@ mod wave24_admin_tests {
         assert_eq!(body["outcome"], "updated", "{body}");
         assert_eq!(body["proxy"]["enabled"], false, "{body}");
         assert_eq!(body["proxy"]["weight"], 7, "{body}");
+    }
+
+    /// Wave 78 batch C: proxy create/delete change routing
+    /// (which egress a cached answer was produced through),
+    /// so they purge the cache bracketed like provider /
+    /// combo / alias / rate mutations. Generation bumps are
+    /// the observable purge signal.
+    #[tokio::test]
+    async fn proxy_create_and_delete_purge_cache() {
+        let state = state_from(EMPTY).await;
+        let before = state.cache.generation();
+        let input: ProxyInput = serde_json::from_value(
+            json!({"id": "px", "url": "https://93.184.216.34:8443", "tag": "direct"}),
+        )
+        .unwrap();
+        let resp = api_proxy_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(
+            state.cache.generation() > before,
+            "proxy create must purge the cache"
+        );
+        let before = state.cache.generation();
+        let resp = api_proxy_delete(State(state.clone()), EnvelopePath("px".into())).await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(
+            state.cache.generation() > before,
+            "proxy delete must purge the cache"
+        );
+    }
+
+    /// Wave 78 batch C: file-managed delete errors name the
+    /// actual config file the server loaded, not a hardcoded
+    /// `vibe-router.toml` the operator may not have.
+    #[tokio::test]
+    async fn file_managed_delete_names_actual_config_path() {
+        let cfg = vibe_router_config::AppConfig::parse_str(WITH_MODEL).unwrap();
+        let state = Arc::new(
+            AppState::build(&cfg, None)
+                .await
+                .unwrap()
+                .with_config_path(Some("/srv/router/custom.toml".to_string())),
+        );
+        let resp = api_provider_delete(State(state.clone()), EnvelopePath("p".into())).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body = body_json(resp).await;
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("/srv/router/custom.toml"), "{body}");
+        assert!(!msg.contains("vibe-router.toml"), "{body}");
+        // No config path known: generic wording, still no
+        // invented filename.
+        let state = state_from(WITH_MODEL).await;
+        let resp = api_provider_delete(State(state), EnvelopePath("p".into())).await;
+        let body = body_json(resp).await;
+        let msg = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("the config file"), "{body}");
+        assert!(!msg.contains("vibe-router.toml"), "{body}");
     }
 
     /// Wave 65 batch B: `days` bounds are loud, never

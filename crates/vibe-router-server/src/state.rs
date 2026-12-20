@@ -3353,6 +3353,16 @@ impl AppState {
             },
         );
         *self.refused_downgrade_logged.lock() = None;
+        // Key hygiene on the applied config (wave 78 batch
+        // C): a reload introducing a short / duplicate /
+        // admin-identical key used to apply silently; only
+        // `config validate` warned. Successful swaps only —
+        // a rejected reload keeps the old keys.
+        for warning in
+            vibe_router_config::key_hygiene_warnings(cfg, |name| std::env::var(name).ok())
+        {
+            tracing::warn!("config reload: {warning}");
+        }
         Ok(())
     }
 }

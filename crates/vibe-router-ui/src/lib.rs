@@ -82,6 +82,35 @@ mod tests {
     }
 
     #[test]
+    fn tester_has_session_inference_key_and_real_placeholder() {
+        // Wave 78 batch C: with distinct admin_keys the tester
+        // sent the admin key to /v1/chat/completions and always
+        // 401'd; it needs its own session-only inference key.
+        // The model placeholder must name a combo that exists
+        // by default (`auto`), not unqualified `gpt-4o`.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let html = String::from_utf8_lossy(&get("index.html").unwrap().data).into_owned();
+        for needle in [
+            "vibe_router_inference_key",
+            "test-inference-key",
+            "tester_inference_key_label",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        assert!(html.contains("test-inference-key"), "tester key input");
+        assert!(
+            html.contains("auto, auto/fast"),
+            "placeholder names a default combo"
+        );
+        assert!(
+            !html.contains("placeholder=\"gpt-4o"),
+            "unqualified gpt-4o placeholder 404s"
+        );
+        // Both languages carry the label.
+        assert_eq!(js.matches("tester_inference_key_label:").count(), 2);
+    }
+
+    #[test]
     fn unknown_paths_miss() {
         assert!(get("nope.html").is_none());
     }

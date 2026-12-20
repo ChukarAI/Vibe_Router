@@ -1013,6 +1013,23 @@ fn unique_suffix() -> String {
     format!("{}.{n}", std::process::id())
 }
 
+/// Prefix an open/migrate error with the database path
+/// unless it already names it (or the store is `:memory:` /
+/// unnamed). Variant kind is preserved.
+fn name_db_path_in_error(path: &Path, err: BackendError) -> BackendError {
+    let shown = path.display().to_string();
+    if shown.is_empty() || shown == ":memory:" || err.to_string().contains(&shown) {
+        return err;
+    }
+    match err {
+        BackendError::Unavailable(m) => BackendError::Unavailable(format!("{shown}: {m}")),
+        BackendError::Invalid(m) => BackendError::Invalid(format!("{shown}: {m}")),
+        BackendError::Io(m) => BackendError::Io(format!("{shown}: {m}")),
+        BackendError::Query(m) => BackendError::Query(format!("{shown}: {m}")),
+        other @ BackendError::NotFound { .. } => other,
+    }
+}
+
 /// Create `path` as a new empty file, mode `0600` on Unix
 /// whatever the umask (provider payloads hold plaintext API keys;
 /// see the module docs). `create_new`: an existing file is an
@@ -1181,6 +1198,19 @@ impl SqliteStore {
         first_prune_delay: Duration,
         wall_now: i64,
     ) -> BackendResult<Self> {
+        // Every open/migrate failure names the database file
+        // (wave 78 batch C): a corrupt DB used to error with
+        // the raw rusqlite message and no path, so the
+        // operator could not tell which file was broken.
+        Self::open_sync_inner_impl(path, first_prune_delay, wall_now)
+            .map_err(|e| name_db_path_in_error(path, e))
+    }
+
+    fn open_sync_inner_impl(
+        path: &Path,
+        first_prune_delay: Duration,
+        wall_now: i64,
+    ) -> BackendResult<Self> {
         if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
             return Err(BackendError::Invalid(
                 "empty database path: pass a file path, or \":memory:\"                  for an explicit in-memory store"
@@ -1192,8 +1222,20 @@ impl SqliteStore {
         if !is_memory {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
+                    let parent_missing = !parent.exists();
                     std::fs::create_dir_all(parent)
                         .map_err(|e| BackendError::Io(format!("{}: {e}", parent.display())))?;
+                    if parent_missing {
+                        // A typo'd path silently fabricating
+                        // directories + a fresh empty DB reads
+                        // as vanished history; say what was
+                        // created (wave 78 batch C).
+                        tracing::warn!(
+                            parent = %parent.display(),
+                            database = %path.display(),
+                            "created missing database parent directories"
+                        );
+                    }
                 }
             }
             // A fresh database file is created 0600 before SQLite
@@ -1206,6 +1248,10 @@ impl SqliteStore {
             // SQLite open below.
             if matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
             {
+                tracing::warn!(
+                    database = %path.display(),
+                    "no database file there; creating a fresh empty database                      (check the path if existing history was expected)"
+                );
                 let _ = create_private_file(path);
             }
         }
@@ -1341,6 +1387,10 @@ impl SqliteStore {
     /// a snapshot over the file.
     pub fn open_portable(disk_path: impl AsRef<Path>) -> BackendResult<Self> {
         let disk_path = disk_path.as_ref();
+        Self::open_portable_impl(disk_path).map_err(|e| name_db_path_in_error(disk_path, e))
+    }
+
+    fn open_portable_impl(disk_path: &Path) -> BackendResult<Self> {
         if disk_path.as_os_str().is_empty() || disk_path.to_string_lossy().trim().is_empty() {
             return Err(BackendError::Invalid(
                 "empty portable database path: pass the disk file to                  hydrate from and snapshot back to"
@@ -5829,6 +5879,23 @@ mod tests {
             failovers: 0,
             ..UsageRecord::default()
         }
+    }
+
+    /// Wave 78 batch C: a corrupt database error names the
+    /// file, so the operator knows which path is broken
+    /// (the raw rusqlite message names none).
+    #[test]
+    fn corrupt_database_error_names_the_file() {
+        let (path, dir) = temp_db("corrupt");
+        std::fs::write(&path, b"this is not a sqlite database at all........").unwrap();
+        let err = SqliteStore::open_sync(&path)
+            .err()
+            .expect("corrupt db fails");
+        assert!(
+            err.to_string().contains(&path),
+            "error must name {path}: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Readiness ping (wave 62 batch B): a live store
