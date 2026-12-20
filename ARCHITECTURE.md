@@ -572,7 +572,16 @@ a nameless call never promotes. Non-streaming successes and
 cache hits signal promotion with
 `x-vibe-finish-reason-normalized: tool_calls`; live streams
 log it and flag the stream outcome (headers precede the
-terminal chunk).
+terminal chunk). The converse lock (waves 59–60): a
+non-allowlisted terminal label mapped to
+`stop`/`end_turn`/`incomplete` (Gemini `OTHER`, Ollama
+`load`, unknown Anthropic stop reason) beside a complete
+call is never re-promoted — the lock holds through
+Anthropic/Responses converters (JSON and stream, marker
+never emitted) and the cache, whose entries carry the
+locked choice positions as metadata reapplied on
+hit/replay, so such a turn is never callable live,
+cached, streamed, or replayed.
 Terminal-error selection ranks explicit upstream refusals above
 generic/empty/local fallbacks (429 > 401/403 > 402 > 504/408 >
 candidate-scoped 4xx > generic) and preserves an upstream-stated
@@ -900,6 +909,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - TOML config with env overrides and hot reload
 - Structured logging (tracing) to stderr; usage in SQLite (no request-log file)
 - Usage logging (prompt/completion tokens, model, latency, status, cost)
+- End-to-end request-id correlation (wave 60): server-minted `vr_…` id on every inference outcome (`x-vibe-request-id` + `x-request-id` alias, CORS-exposed), stored on the usage row (schema v7), exact-match `?request_id=` lookup, export column, dashboard copy affordance; inbound ids never adopted/forwarded, never in the cache key
 - Operator-declared data-policy routing (default off; declarations not verified, never inferred; unknown ineligible under a requirement; empty eligible set is a loud 403)
 - Hard price ceiling (default off; operator floor and/or per-request `provider.max_price` / `x-vibe-max-price`, tighten-only; judged price includes any persisted operator rate — per side the higher of declared and persisted; over-ceiling and unknown-price candidates ineligible on every failover hop, known-free/subscription pass unless a nonzero persisted rate prices them; empty eligible set is a loud 403)
 - Context-window eligibility (stated-too-small candidates demoted, never dropped; unknown window never demoted; latency ordering and affinity stay inside the context tier) and context-overflow retry (a clearly-worded upstream 400/413 overflow fails over to larger stated windows, no cooldown; no larger/unknown window left → the upstream's own 400 terminally)
@@ -907,7 +917,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - Embedded static UI: provider status, model list, combo editor, usage log, playground
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
 - Webhook alerts (opt-in `[alerts]`): operator webhook for `budget.threshold_crossed` / `budget.exhausted` (once per UTC day each), `provider.auth_failed` / `provider.exhausted` / `provider.secret_unresolvable` (key-pool transitions and unresolvable-secret attempts emitted by the transport where they happen, through core's non-blocking `ProviderEventSink` trait — the server alert sink implements it, wired in `build_router` beside `with_health`; credential faults (auth failure, unresolvable secret) pace at one per provider per 30 minutes, exhaustion until the earliest reopen clamped to 60s–24h, a dropped alert rolls its cooldown back under the 60s negative cooldown; `alerts.provider_events` default `true`, hot-reload toggle, no URL = nothing spawns; payloads carry provider id / upstream status / healthy+total counts / reopen seconds / timestamp, never key index, identity, secret, model, or prompt; pool-less paths record no mark and emit nothing except a configured header secret that cannot resolve; an unresolvable secret records no mark either but emits its own warning event with counts as-is (0/0 pool-less)) and `test.ping` (`POST /api/alerts/test`); HMAC-SHA256 signed, bounded queue (64, drop+count), 4 attempts, no redirects, at-least-once in-process; SSRF policy — public `https` by default, private/loopback only with `allow_private_targets`, metadata/link-local/credentialed/fragment URLs always rejected, DNS answers checked and pinned at delivery; `GET /api/status` reports delivery counters (never URL/secret); the webhook secret resolves at construction/reload and is cached for enqueue, so the provider-event path does no synchronous secret-file read, and budget cooldowns scope by day plus cap (plus threshold percent for the threshold event)
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.33 MB / 12.72 MiB (13,333,720 bytes) stripped x86_64 as measured 2026-12-20 (wave 59), ~14 MiB typical live RSS — mean 13.85 MiB, median 13.45 MiB, range 7.6–20.6 MiB over 2162 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T05:30Z (20 further non-200 redeploy/VM-restart rows, 18 of them pid 0))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 13.38 MB / 12.76 MiB (13,381,624 bytes) stripped x86_64 as measured 2026-12-20 (wave 60), ~14 MiB typical live RSS — mean 13.89 MiB, median 13.46 MiB, range 7.6–20.6 MiB over 2225 live one-minute sampler samples with assignment 200, 2026-12-18T15:05Z–2026-12-20T06:38Z (21 further non-200 redeploy/VM-restart rows, 19 of them pid 0))
 
 ### Explicitly postponed (and why)
 

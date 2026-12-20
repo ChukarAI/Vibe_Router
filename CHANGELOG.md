@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 60 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced; finish-lock
+  honesty stated in the normalization feature text
+  (non-allowlisted terminal labels locked through
+  Anthropic/Responses egress and cache hit/replay),
+  request-id stated in the ARCHITECTURE operational
+  list. Numbers (wave 60, batches A-B): binary
+  13,381,624 bytes (13.38 MB / 12.76 MiB), 1925 tests
+  (1924 pass / 1 sandbox UDP fail), 60 waves, sampler
+  2225 live samples assignment 200, RSS mean 13.89 MiB,
+  median 13.46 MiB.
+
 - **End-to-end request-id correlation** (wave 60 batch B).
   Every inference request (chat, Anthropic messages,
   `count_tokens`, Responses, and the side endpoints) is
