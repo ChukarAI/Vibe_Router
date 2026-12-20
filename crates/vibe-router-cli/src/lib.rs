@@ -834,6 +834,21 @@ fn banner_title() -> String {
     format!("VIBE ROUTER v{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// The banner's storage value. A blank `sqlite_path`
+/// (wave 76 batch B) used to render an empty Storage line
+/// while the server actually ran on an in-memory store —
+/// state the ephemeral truth instead.
+fn storage_banner_value(sqlite_path: &str, memory_first: bool) -> String {
+    let path = sqlite_path.trim();
+    if path.is_empty() || path == ":memory:" {
+        ":memory: (ephemeral, nothing persists)".to_string()
+    } else if memory_first {
+        format!("{path} (RAM-First, Zero-Wear)")
+    } else {
+        path.to_string()
+    }
+}
+
 fn render_banner(lines: &[String]) -> String {
     // Lines embed config values (storage path, profile): make
     // them terminal-inert and measure in display cells so wide
@@ -1183,6 +1198,15 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         .context("Failed to build Tokio runtime")?;
 
     rt.block_on(async move {
+        // Bind BEFORE building state (wave 76 batch B):
+        // AppState::build opens and migrates the SQLite
+        // database, so a start that failed to bind had
+        // already created/mutated the DB file. A failed
+        // bind now leaves no side effects; a failed build
+        // drops the listener.
+        let listener = tokio::net::TcpListener::bind(&bind_addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("Server failed to bind to {bind_addr}: {e}"))?;
         let state = Arc::new(
             AppState::build(&cfg, profile_override)
                 .await
@@ -1190,9 +1214,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 .with_config_path(config_path.clone()),
         );
 
-        let (bound, server_handle) = vibe_router_server::serve(state.clone(), &bind_addr)
+        let (bound, server_handle) = vibe_router_server::serve(state.clone(), listener)
             .await
-            .map_err(|e| anyhow::anyhow!("Server failed to bind to {bind_addr}: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Server failed to start on {bind_addr}: {e}"))?;
 
         {
             let title = banner_title();
@@ -1215,11 +1239,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 format!("Providers: {}", state.registry.provider_ids().len()),
                 format!(
                     "Storage:   {}",
-                    if state.hardware_profile.memory_first_storage {
-                        format!("{} (RAM-First, Zero-Wear)", cfg.storage.sqlite_path)
-                    } else {
-                        cfg.storage.sqlite_path.clone()
-                    }
+                    storage_banner_value(
+                        &cfg.storage.sqlite_path,
+                        state.hardware_profile.memory_first_storage,
+                    )
                 ),
             ];
             // Center the title over the final box width.
@@ -2229,8 +2252,26 @@ fn providers_list_json(cfg: &AppConfig) -> serde_json::Value {
     )
 }
 
+/// The empty `providers list` line. With no config file
+/// (wave 76 batch B) it named the missing file as if it
+/// had been read ("No providers configured in
+/// vibe-router.toml" for a file that does not exist).
+fn providers_empty_message(config_path: &Path, config_existed: bool) -> String {
+    let shown = sanitize_terminal(&config_path.display().to_string());
+    if config_existed {
+        format!("No providers configured in {shown}\n")
+    } else {
+        format!(
+            "No providers configured (no config file at {shown}; \
+             using minimal empty configuration)\n"
+        )
+    }
+}
+
 fn cmd_providers_list(args: CommonArgs) -> Result<()> {
-    let cfg = load_cli_config(&args.config)?.cfg;
+    let loaded = load_cli_config(&args.config)?;
+    let config_existed = loaded.config_existed;
+    let cfg = loaded.cfg;
     if args.json {
         return emit(&format!(
             "{}\n",
@@ -2239,10 +2280,7 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
     }
 
     if cfg.providers.is_empty() {
-        return emit(&format!(
-            "No providers configured in {}\n",
-            sanitize_terminal(&args.config.display().to_string())
-        ));
+        return emit(&providers_empty_message(&args.config, config_existed));
     }
     let mut out = String::new();
     out.push_str(&format!(
@@ -4331,6 +4369,25 @@ fn parse_version_triple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// The `tag_name` of a latest-release response body. A
+/// 200 response without a usable tag (wave 76 batch B)
+/// used to read as "no published release found yet" —
+/// the same answer as a real 404. It is an error naming
+/// the malformed response instead; only the 404 path
+/// means no release.
+fn latest_tag_from_body(body: &serde_json::Value) -> Result<String> {
+    body.get("tag_name")
+        .and_then(|v| v.as_str())
+        .filter(|tag| !tag.trim().is_empty())
+        .map(|tag| tag.to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "latest-release response carried no usable `tag_name`; \
+                 cannot tell whether an update exists"
+            )
+        })
+}
+
 /// `update --check`: ask GitHub for the latest release tag and compare
 /// with this binary's version. Read-only by design — it prints the
 /// install command instead of replacing the running binary.
@@ -4355,10 +4412,7 @@ fn cmd_update_check() -> Result<()> {
         let body: serde_json::Value = read_response_json_capped(resp)
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
-        Ok(body
-            .get("tag_name")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string()))
+        latest_tag_from_body(&body).map(Some)
     })?;
     match latest_tag {
         None => emit(&format!(
@@ -6063,6 +6117,73 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vr-cli-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn failed_bind_creates_no_database() {
+        // Wave 76 batch B: `serve` built AppState (opening
+        // and migrating the SQLite DB) before binding, so a
+        // start that failed on an occupied port still
+        // created/mutated the database file.
+        let dir = temp_dir("bind-fail");
+        let db = dir.join("router.db");
+        let _ = std::fs::remove_file(&db);
+        let occupier = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupier.local_addr().unwrap().port();
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[server]\nhost = \"127.0.0.1\"\nport = {port}\n\
+                 [storage]\nsqlite_path = {:?}\n",
+                db.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let err = cmd_serve(ServeArgs {
+            config,
+            host: None,
+            port: None,
+            profile: None,
+        })
+        .expect_err("occupied port must fail");
+        assert!(err.to_string().contains("bind"), "{err}");
+        assert!(!db.exists(), "failed bind created {}", db.display());
+        drop(occupier);
+    }
+
+    #[test]
+    fn cli_minor_wording_is_honest() {
+        // Wave 76 batch B minors: blank sqlite banner,
+        // providers list with no config file, and an
+        // update-check body without `tag_name`.
+        assert_eq!(
+            storage_banner_value("", false),
+            ":memory: (ephemeral, nothing persists)"
+        );
+        assert_eq!(
+            storage_banner_value("  ", true),
+            ":memory: (ephemeral, nothing persists)"
+        );
+        assert_eq!(storage_banner_value("router.db", false), "router.db");
+        assert_eq!(
+            storage_banner_value("router.db", true),
+            "router.db (RAM-First, Zero-Wear)"
+        );
+        let missing = providers_empty_message(Path::new("vibe-router.toml"), false);
+        assert!(
+            missing.contains("no config file at vibe-router.toml"),
+            "{missing}"
+        );
+        let present = providers_empty_message(Path::new("vibe-router.toml"), true);
+        assert_eq!(present, "No providers configured in vibe-router.toml\n");
+        assert!(latest_tag_from_body(&serde_json::json!({"message": "x"})).is_err());
+        assert!(latest_tag_from_body(&serde_json::json!({"tag_name": 42})).is_err());
+        assert!(latest_tag_from_body(&serde_json::json!({"tag_name": "  "})).is_err());
+        assert_eq!(
+            latest_tag_from_body(&serde_json::json!({"tag_name": "v1.2.3"})).unwrap(),
+            "v1.2.3"
+        );
     }
 
     /// Adding a key to a file-declared provider must refuse: the

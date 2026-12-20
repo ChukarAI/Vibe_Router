@@ -162,6 +162,75 @@ pub fn apply_rtk(body: &mut Value, cfg: &RtkConfig) -> RtkStats {
     stats
 }
 
+/// Compress eligible `tool_result` blocks in an
+/// Anthropic-shaped body in place (wave 76 batch B:
+/// `count_tokens` counts the Anthropic body itself, where
+/// tool results are blocks inside user messages, not
+/// canonical `tool` messages). Same eligibility, marker,
+/// and `keep_latest` rule as [`apply_rtk`] — results after
+/// the last assistant message stay whole — and the same
+/// conservatism: a block carrying `cache_control` or
+/// `citations`, or content that is not a plain string /
+/// all-text parts, is left alone. Stats count each changed
+/// block once, in exact bytes.
+pub fn apply_rtk_anthropic(body: &mut Value, cfg: &RtkConfig) -> RtkStats {
+    let mut stats = RtkStats::default();
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return stats;
+    };
+    let last_assistant = messages
+        .iter()
+        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"));
+    for (index, msg) in messages.iter_mut().enumerate() {
+        if cfg.keep_latest && last_assistant.is_none_or(|last| index > last) {
+            continue;
+        }
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for block in blocks.iter_mut() {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result")
+                || !verbatim_block_is_simple(block)
+            {
+                continue;
+            }
+            match block.get_mut("content") {
+                Some(Value::String(text)) => {
+                    if let Some(compressed) = compress_text(text, cfg) {
+                        stats.tool_results += 1;
+                        stats.original_bytes += text.len();
+                        stats.saved_bytes += text.len() - compressed.len();
+                        *text = compressed;
+                    }
+                }
+                Some(Value::Array(parts)) => {
+                    let mut original = 0usize;
+                    let mut compressed_len = 0usize;
+                    let mut changed = false;
+                    for part in parts.iter_mut() {
+                        let Some(text) = part.get_mut("text").and_then(|t| t.as_str()) else {
+                            continue;
+                        };
+                        if let Some(compressed) = compress_text(text, cfg) {
+                            original += text.len();
+                            compressed_len += compressed.len();
+                            changed = true;
+                            part["text"] = Value::String(compressed);
+                        }
+                    }
+                    if changed {
+                        stats.tool_results += 1;
+                        stats.original_bytes += original;
+                        stats.saved_bytes += original - compressed_len;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stats
+}
+
 /// One compressed tool result, ready to write to the canonical
 /// message and every matching verbatim block.
 struct Plan {
@@ -609,6 +678,44 @@ mod tests {
             {"role": "assistant", "content": "done"},
             {"role": "user", "content": "next"}
         ]})
+    }
+
+    #[test]
+    fn anthropic_shape_compresses_tool_result_blocks() {
+        // Wave 76 batch B (count_tokens): tool_result blocks
+        // compress under the same eligibility/keep_latest
+        // rules; the newest result and cache-controlled
+        // blocks stay whole.
+        let big = numbered_lines(100, 40);
+        let anthropic_body = |content: Value| {
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1",
+                     "content": content}]},
+                {"role": "assistant", "content": "done"},
+                {"role": "user", "content": "next"},
+            ]})
+        };
+        let mut body = anthropic_body(json!(big.clone()));
+        let stats = apply_rtk_anthropic(&mut body, &cfg());
+        assert_eq!(stats.tool_results, 1);
+        assert!(stats.saved_bytes > 0);
+        let text = body["messages"][0]["content"][0]["content"]
+            .as_str()
+            .unwrap();
+        assert!(text.len() < big.len(), "{text}");
+        // Idempotent: the marker skips a second pass.
+        assert_eq!(apply_rtk_anthropic(&mut body, &cfg()), RtkStats::default());
+        // keep_latest: no assistant after the result.
+        let mut latest = json!({"model": "m", "messages": [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": big}]},
+        ]});
+        assert_eq!(
+            apply_rtk_anthropic(&mut latest, &cfg()),
+            RtkStats::default()
+        );
     }
 
     #[test]

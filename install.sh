@@ -12,9 +12,19 @@
 set -eu
 
 REPO="ChukarAI/Vibe_Router"
-INSTALL_DIR="${VIBE_ROUTER_INSTALL_DIR:-$HOME/.local/bin}"
 
 fail() { echo "install: $*" >&2; exit 1; }
+
+# HOME may be unset (cron/systemd/container shells): under
+# `set -u` the default expansion died with a bare
+# "HOME: parameter not set". Name the remedy instead.
+if [ -n "${VIBE_ROUTER_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$VIBE_ROUTER_INSTALL_DIR"
+elif [ -n "${HOME:-}" ]; then
+  INSTALL_DIR="$HOME/.local/bin"
+else
+  fail "HOME is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install"
+fi
 
 os="$(uname -s)"
 arch="$(uname -m)"

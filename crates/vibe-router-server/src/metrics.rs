@@ -65,11 +65,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::State;
+use axum::extract::{OriginalUri, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use vibe_router_core::ModelRegistry;
 
+use crate::routes::reject_unknown_query;
 use crate::state::{AppState, BODY_WEIGHT_UNIT_BYTES};
 
 /// Cap on models carrying per-model series (6 series each:
@@ -172,7 +173,13 @@ fn escape_label_value(out: &mut String, value: &str) {
 
 /// `GET /api/metrics` — Prometheus text exposition. Admin-guarded
 /// by the nested `/api` router's middleware; see module docs.
-pub async fn api_metrics(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_metrics(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let body = render(&state).await;
     ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
 }

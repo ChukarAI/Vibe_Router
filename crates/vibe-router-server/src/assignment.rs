@@ -41,7 +41,7 @@ use vibe_router_core::{
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::{check_auth_readonly_surface, surface_of, Surface};
+use crate::routes::{check_auth_readonly_surface, reject_unknown_query, surface_of, Surface};
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -395,6 +395,9 @@ pub async fn get_assignment(
     // OpenAI — the OpenAI envelope used to leak onto /api.
     let admin_surface = surface_of(uri.path()) == Surface::Admin;
     if let Some(err) = check_auth_readonly_surface(&state, &headers, admin_surface) {
+        return err;
+    }
+    if let Some(err) = reject_unknown_query(&uri, admin_surface) {
         return err;
     }
 

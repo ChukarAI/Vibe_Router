@@ -72,7 +72,15 @@ pub use state::{AppRouter, Auth};
 /// keep-alive connection, not just the first.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bind and serve until the process is asked to stop.
+/// Serve on an already-bound `listener` until the process
+/// is asked to stop.
+///
+/// The caller binds BEFORE building `AppState` (wave 76
+/// batch B): building opens and migrates the SQLite
+/// database, so a start that then failed to bind had
+/// already created/mutated the DB file. With the listener
+/// bound first, a failed bind leaves no side effects, and
+/// a failed state build simply drops the listener.
 ///
 /// The returned `SocketAddr` is live before the first accept: callers can
 /// point clients at it immediately. Shutdown is Ctrl-C / SIGTERM; in-flight
@@ -83,24 +91,21 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// the server detached and never awaited it).
 pub async fn serve(
     state: Arc<AppState>,
-    bind: &str,
+    listener: tokio::net::TcpListener,
 ) -> Result<
     (std::net::SocketAddr, tokio::task::JoinHandle<()>),
     Box<dyn std::error::Error + Send + Sync>,
 > {
-    if !state.inference_auth_enabled() {
+    let addr = listener.local_addr()?;
+    if !state.inference_auth_enabled() && !addr.ip().is_loopback() {
         // Open mode on anything but loopback is a live footgun: anyone on
         // the network can spend inference quota. Say so loudly at startup.
-        if !crate::state::bind_is_loopback(bind) {
-            tracing::warn!(
-                "server is open (no API keys configured) on non-loopback address {bind}: \
-                 anyone on the network can use it — set server.api_keys"
-            );
-        }
+        tracing::warn!(
+            "server is open (no API keys configured) on non-loopback address {addr}: \
+             anyone on the network can use it — set server.api_keys"
+        );
     }
     let app = routes::router(state.clone());
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    let addr = listener.local_addr()?;
 
     // Readiness flips to `503 draining` the moment the
     // shutdown signal resolves, before the accept loop

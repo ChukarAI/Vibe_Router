@@ -615,29 +615,59 @@ fn translate_tools(
             // the description so it survives translation.
             let mut desc = description.unwrap_or_default();
             if let Some(format) = tool.get("format").filter(|v| !v.is_null()) {
+                // Wave 76 batch B: a wrong-typed format (or
+                // grammar syntax/definition) used to default
+                // silently — the grammar, the model's only
+                // spec for the input, simply vanished.
+                if !format.is_object() {
+                    return Err(ResponsesError::new(
+                        format!("`tools[{i}].format` must be an object"),
+                        format!("tools[{i}].format"),
+                    ));
+                }
                 match format.get("type").and_then(Value::as_str) {
-                    Some("text") | None => {}
+                    Some("text") => {}
                     Some("grammar") => {
-                        let syntax = format
-                            .get("syntax")
-                            .and_then(Value::as_str)
-                            .unwrap_or("lark");
-                        let definition = format
-                            .get("definition")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if !definition.is_empty() {
-                            if !desc.is_empty() {
-                                desc.push_str("\n\n");
+                        let syntax = match format.get("syntax").filter(|v| !v.is_null()) {
+                            None => "lark",
+                            Some(Value::String(syntax)) => syntax.as_str(),
+                            Some(_) => {
+                                return Err(ResponsesError::new(
+                                    format!("`tools[{i}].format.syntax` must be a string"),
+                                    format!("tools[{i}].format.syntax"),
+                                ));
                             }
-                            desc.push_str(&format!(
-                                "Input format (grammar, syntax: {syntax}):\n{definition}"
-                            ));
+                        };
+                        let definition = match format.get("definition") {
+                            Some(Value::String(definition)) if !definition.is_empty() => {
+                                definition.as_str()
+                            }
+                            _ => {
+                                return Err(ResponsesError::new(
+                                    format!(
+                                        "`tools[{i}].format.definition` is required \
+                                         for grammar format"
+                                    ),
+                                    format!("tools[{i}].format.definition"),
+                                ));
+                            }
+                        };
+                        if !desc.is_empty() {
+                            desc.push_str("\n\n");
                         }
+                        desc.push_str(&format!(
+                            "Input format (grammar, syntax: {syntax}):\n{definition}"
+                        ));
                     }
                     Some(other) => {
                         return Err(ResponsesError::new(
                             format!("custom tool format type `{other}` is not supported"),
+                            format!("tools[{i}].format.type"),
+                        ));
+                    }
+                    None => {
+                        return Err(ResponsesError::new(
+                            format!("`tools[{i}].format.type` is required"),
                             format!("tools[{i}].format.type"),
                         ));
                     }
@@ -812,10 +842,35 @@ fn translate_reasoning(
         canonical["reasoning_effort"] = json!(mapped);
     }
     // `generate_summary` is the deprecated spelling of `summary`.
-    let summary = reasoning
-        .get("summary")
-        .filter(|v| !v.is_null())
-        .or_else(|| reasoning.get("generate_summary").filter(|v| !v.is_null()));
+    // Both spellings validate even when one shadows the
+    // other (wave 76 batch B: a wrong-typed
+    // `generate_summary` beside a valid `summary` vanished),
+    // and conflicting values are loud, never first-wins.
+    let summary = reasoning.get("summary").filter(|v| !v.is_null());
+    let generate_summary = reasoning.get("generate_summary").filter(|v| !v.is_null());
+    if let Some(generate) = generate_summary {
+        let generate = generate.as_str().ok_or_else(|| {
+            ResponsesError::new(
+                "`reasoning.generate_summary` must be a string",
+                "reasoning.generate_summary",
+            )
+        })?;
+        if !matches!(generate, "auto" | "concise" | "detailed") {
+            return Err(ResponsesError::new(
+                format!("`reasoning.generate_summary` value `{generate}` is not supported"),
+                "reasoning.generate_summary",
+            ));
+        }
+        if let Some(summary) = summary.and_then(Value::as_str) {
+            if summary != generate {
+                return Err(ResponsesError::new(
+                    "`reasoning.summary` and `reasoning.generate_summary` disagree",
+                    "reasoning.summary",
+                ));
+            }
+        }
+    }
+    let summary = summary.or(generate_summary);
     if let Some(summary) = summary {
         let summary = summary.as_str().ok_or_else(|| {
             ResponsesError::new("`reasoning.summary` must be a string", "reasoning.summary")
@@ -846,6 +901,12 @@ fn translate_text(
         .ok_or_else(|| ResponsesError::new("`text` must be an object", "text"))?;
     let mut echo = ctx.text.clone();
     if let Some(format) = text.get("format").filter(|v| !v.is_null()) {
+        if !format.is_object() {
+            return Err(ResponsesError::new(
+                "`text.format` must be an object",
+                "text.format",
+            ));
+        }
         let kind = format.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             // Plain text is the canonical default; sending an
@@ -865,11 +926,26 @@ fn translate_text(
                             "text.format.schema",
                         )
                     })?;
-                let name = format
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or("response");
+                // Wave 76 batch B: wrong-typed known nested
+                // fields defaulted silently (name became
+                // "response", description dropped, a string
+                // schema forwarded as-is).
+                if !schema.is_object() {
+                    return Err(ResponsesError::new(
+                        "`text.format.schema` must be an object",
+                        "text.format.schema",
+                    ));
+                }
+                let name = match format.get("name").filter(|v| !v.is_null()) {
+                    None => "response",
+                    Some(Value::String(name)) if !name.is_empty() => name.as_str(),
+                    Some(_) => {
+                        return Err(ResponsesError::new(
+                            "`text.format.name` must be a non-empty string",
+                            "text.format.name",
+                        ));
+                    }
+                };
                 let mut json_schema = json!({"name": name, "schema": schema});
                 if let Some(strict) = format.get("strict").filter(|v| !v.is_null()) {
                     let strict = strict.as_bool().ok_or_else(|| {
@@ -880,7 +956,13 @@ fn translate_text(
                     })?;
                     json_schema["strict"] = json!(strict);
                 }
-                if let Some(desc) = format.get("description").and_then(Value::as_str) {
+                if let Some(desc) = format.get("description").filter(|v| !v.is_null()) {
+                    let desc = desc.as_str().ok_or_else(|| {
+                        ResponsesError::new(
+                            "`text.format.description` must be a string",
+                            "text.format.description",
+                        )
+                    })?;
                     json_schema["description"] = json!(desc);
                 }
                 canonical["response_format"] =
@@ -988,6 +1070,17 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
             ));
         };
         // Easy-input messages omit `type` and carry `role`+`content`.
+        // A present-but-wrong-typed `type` is loud (wave 76
+        // batch B: `type: 42` beside a role silently became
+        // a message).
+        if let Some(kind) = item_obj.get("type").filter(|v| !v.is_null()) {
+            if !kind.is_string() {
+                return Err(ResponsesError::new(
+                    format!("`input[{i}].type` must be a string"),
+                    format!("input[{i}].type"),
+                ));
+            }
+        }
         let kind = item_obj.get("type").and_then(Value::as_str).unwrap_or(
             if item_obj.contains_key("role") {
                 "message"
@@ -1024,14 +1117,47 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                 // encrypted-only item drops whole.
                 let mut pieces: Vec<String> = Vec::new();
                 for field in ["summary", "content"] {
-                    if let Some(parts) = item_obj.get(field).and_then(Value::as_array) {
-                        for part in parts {
-                            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                if !text.is_empty() {
-                                    pieces.push(text.to_string());
-                                }
+                    // Wave 76 batch B: a wrong-typed summary
+                    // (string/object, or a part whose `text`
+                    // is not a string) dropped silently, so
+                    // the history lost the reasoning the
+                    // client stated. Known fields are loud.
+                    let Some(parts) = item_obj.get(field).filter(|v| !v.is_null()) else {
+                        continue;
+                    };
+                    let parts = parts.as_array().ok_or_else(|| {
+                        ResponsesError::new(
+                            format!("`input[{i}].{field}` must be an array of parts"),
+                            format!("input[{i}].{field}"),
+                        )
+                    })?;
+                    for (j, part) in parts.iter().enumerate() {
+                        if !part.is_object() {
+                            return Err(ResponsesError::new(
+                                format!("`input[{i}].{field}[{j}]` must be an object"),
+                                format!("input[{i}].{field}[{j}]"),
+                            ));
+                        }
+                        if let Some(text) = part.get("text").filter(|v| !v.is_null()) {
+                            let text = text.as_str().ok_or_else(|| {
+                                ResponsesError::new(
+                                    format!("`input[{i}].{field}[{j}].text` must be a string"),
+                                    format!("input[{i}].{field}[{j}].text"),
+                                )
+                            })?;
+                            if !text.is_empty() {
+                                pieces.push(text.to_string());
                             }
                         }
+                    }
+                }
+                if let Some(encrypted) = item_obj.get("encrypted_content").filter(|v| !v.is_null())
+                {
+                    if !encrypted.is_string() {
+                        return Err(ResponsesError::new(
+                            format!("`input[{i}].encrypted_content` must be a string"),
+                            format!("input[{i}].encrypted_content"),
+                        ));
                     }
                 }
                 if pieces.is_empty() {
@@ -1196,10 +1322,14 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "text", "text": text}))
         }
         "refusal" => {
-            let refusal = part
-                .get("refusal")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            // Wave 76 batch B: a wrong-typed refusal became
+            // an empty refusal silently.
+            let refusal = part.get("refusal").and_then(Value::as_str).ok_or_else(|| {
+                ResponsesError::new(
+                    format!("`{param}.refusal` is required and must be a string"),
+                    format!("{param}.refusal"),
+                )
+            })?;
             Ok(json!({"type": "refusal", "refusal": refusal}))
         }
         "input_image" => {
@@ -1226,7 +1356,13 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
                 ));
             };
             let mut image_url = json!({"url": url});
-            if let Some(detail) = part.get("detail").and_then(Value::as_str) {
+            if let Some(detail) = part.get("detail").filter(|v| !v.is_null()) {
+                let detail = detail.as_str().ok_or_else(|| {
+                    ResponsesError::new(
+                        format!("`{param}.detail` must be a string"),
+                        format!("{param}.detail"),
+                    )
+                })?;
                 if !detail.is_empty() && detail != "auto" {
                     image_url["detail"] = json!(detail);
                 }
@@ -1262,12 +1398,16 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
                 ));
             };
             let mut file = json!({"file_data": file_data});
-            if let Some(filename) = part
-                .get("filename")
-                .and_then(Value::as_str)
-                .filter(|n| !n.is_empty())
-            {
-                file["filename"] = json!(filename);
+            if let Some(filename) = part.get("filename").filter(|v| !v.is_null()) {
+                let filename = filename.as_str().ok_or_else(|| {
+                    ResponsesError::new(
+                        format!("`{param}.filename` must be a string"),
+                        format!("{param}.filename"),
+                    )
+                })?;
+                if !filename.is_empty() {
+                    file["filename"] = json!(filename);
+                }
             }
             Ok(json!({"type": "file", "file": file}))
         }
@@ -3092,6 +3232,103 @@ mod tests {
 
     fn reject(body: Value) -> ResponsesError {
         responses_to_openai_request(&body).expect_err("rejected")
+    }
+
+    #[test]
+    fn nested_known_field_wrong_types_are_loud_not_defaulted() {
+        // Wave 76 batch B: known nested fields with wrong
+        // types silently defaulted (a grammar `definition:
+        // 42` vanished, `detail: 42` dropped, a reasoning
+        // summary string dropped whole). Each is a loud
+        // error naming its param.
+        for (body, param) in [
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "custom", "name": "t", "format": "grammar"}]}),
+                "tools[0].format",
+            ),
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "custom", "name": "t",
+                     "format": {"type": "grammar", "definition": 42}}]}),
+                "tools[0].format.definition",
+            ),
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "custom", "name": "t",
+                     "format": {"type": "grammar", "syntax": 42,
+                                "definition": "start: \"x\""}}]}),
+                "tools[0].format.syntax",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "json_schema", "name": 42,
+                                           "schema": {"type": "object"}}}}),
+                "text.format.name",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "json_schema",
+                                           "description": 42,
+                                           "schema": {"type": "object"}}}}),
+                "text.format.description",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "text": {"format": {"type": "json_schema",
+                                           "schema": "object"}}}),
+                "text.format.schema",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "reasoning": {"summary": "auto",
+                                     "generate_summary": 42}}),
+                "reasoning.generate_summary",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": 42, "role": "user", "content": "hi"}]}),
+                "input[0].type",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "reasoning", "summary": "thinking"},
+                    {"type": "message", "role": "user", "content": "hi"}]}),
+                "input[0].summary",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "reasoning",
+                     "summary": [{"type": "summary_text", "text": 42}]},
+                    {"type": "message", "role": "user", "content": "hi"}]}),
+                "input[0].summary[0].text",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "assistant",
+                     "content": [{"type": "refusal", "refusal": 42}]}]}),
+                "input[0].content[0].refusal",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_image",
+                                  "image_url": "data:image/png;base64,AA",
+                                  "detail": 42}]}]}),
+                "input[0].content[0].detail",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "user",
+                     "content": [{"type": "input_file",
+                                  "file_data": "data:text/plain;base64,AA",
+                                  "filename": 42}]}]}),
+                "input[0].content[0].filename",
+            ),
+        ] {
+            let err = reject(body);
+            assert_eq!(err.param.as_deref(), Some(param), "{}", err.message);
+        }
     }
 
     #[test]

@@ -562,27 +562,58 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         }
         {
             openai_req["_vibe_output_config"] = output_config.clone();
-            if let Some(format) = output_config.get("format") {
-                if format.get("type").and_then(Value::as_str) == Some("json_schema") {
-                    if let Some(schema) = format.get("schema") {
-                        openai_req["response_format"] = json!({
-                            "type": "json_schema",
-                            "json_schema": {"name": "response", "schema": schema}
-                        });
-                    }
+            // Wave 76 batch B: anything in `output_config`
+            // with no canonical mapping (an unknown effort
+            // spelling, a non-json_schema format, a
+            // json_schema format without its schema, an
+            // unenumerated key) rode verbatim for Anthropic
+            // upstreams but silently vanished toward OpenAI
+            // ones. Like non-standard thinking types, it
+            // requires an Anthropic-format candidate instead
+            // of degrading.
+            let mut unmapped = output_config.as_object().is_some_and(|obj| {
+                obj.iter().any(|(key, value)| {
+                    !matches!(key.as_str(), "effort" | "format") && !value.is_null()
+                })
+            });
+            if let Some(format) = output_config.get("format").filter(|v| !v.is_null()) {
+                let mapped = format.get("type").and_then(Value::as_str) == Some("json_schema")
+                    && format.get("schema").is_some_and(Value::is_object);
+                if mapped {
+                    let schema = format.get("schema").expect("checked above");
+                    openai_req["response_format"] = json!({
+                        "type": "json_schema",
+                        "json_schema": {"name": "response", "schema": schema}
+                    });
+                } else {
+                    unmapped = true;
                 }
             }
-            if openai_req.get("reasoning_effort").is_none() || adaptive_thinking {
-                if let Some(effort) = output_config.get("effort").and_then(Value::as_str) {
-                    let mapped = match effort {
-                        "minimal" | "low" | "medium" | "high" | "xhigh" => Some(effort),
-                        "max" => Some("xhigh"),
-                        _ => None,
-                    };
-                    if let Some(mapped) = mapped {
+            if let Some(effort) = output_config.get("effort").filter(|v| !v.is_null()) {
+                let mapped = match effort.as_str() {
+                    Some(effort @ ("minimal" | "low" | "medium" | "high" | "xhigh")) => {
+                        Some(effort)
+                    }
+                    Some("max") => Some("xhigh"),
+                    _ => None,
+                };
+                match mapped {
+                    Some(mapped)
+                        if openai_req.get("reasoning_effort").is_none() || adaptive_thinking =>
+                    {
                         openai_req["reasoning_effort"] = json!(mapped);
                     }
+                    // Mapped but shadowed by an explicit
+                    // thinking budget: the canonical effort
+                    // already states a level, and the verbatim
+                    // config still reaches Anthropic
+                    // upstreams; not a silent loss.
+                    Some(_) => {}
+                    None => unmapped = true,
                 }
+            }
+            if unmapped {
+                require_anthropic_format = true;
             }
         }
     }
@@ -3094,6 +3125,36 @@ mod tests {
         let out = anthropic_to_openai_request(&forged).unwrap();
         assert!(out.get("_vibe_prewarm").is_none(), "{out}");
         assert!(anthropic_prewarm_error(&forged).is_none());
+    }
+
+    #[test]
+    fn unmapped_output_config_requires_anthropic_format() {
+        // Wave 76 batch B: an effort/format spelling with no
+        // canonical mapping rode verbatim for Anthropic
+        // upstreams but silently vanished toward OpenAI
+        // ones (unlike non-standard thinking types, which
+        // already require Anthropic format). Mapped values
+        // stay routable everywhere.
+        let base = |output_config: Value| {
+            json!({"model": "m", "max_tokens": 64,
+                   "messages": [{"role": "user", "content": "hi"}],
+                   "output_config": output_config})
+        };
+        for output_config in [
+            json!({"effort": "ultra"}),
+            json!({"format": {"type": "regex", "pattern": "x"}}),
+            json!({"format": {"type": "json_schema"}}),
+        ] {
+            let out = anthropic_to_openai_request(&base(output_config.clone())).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"], true,
+                "{output_config}: {out}"
+            );
+            assert_eq!(out["_vibe_output_config"], output_config, "{out}");
+        }
+        let out = anthropic_to_openai_request(&base(json!({"effort": "low"}))).unwrap();
+        assert!(out.get("_vibe_require_anthropic_format").is_none(), "{out}");
+        assert_eq!(out["reasoning_effort"], "low", "{out}");
     }
 
     #[test]

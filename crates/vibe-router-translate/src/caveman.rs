@@ -85,6 +85,46 @@ pub fn apply_caveman(body: &mut Value, directive: &str) {
     }
 }
 
+/// Append `directive` to the system prompt of an
+/// Anthropic-shaped body in place (wave 76 batch B:
+/// `count_tokens` counts the Anthropic body itself, so the
+/// canonical [`apply_caveman`] cannot run on it — it would
+/// insert a `system`-role message Anthropic forbids). The
+/// placement mirrors what a generating request ultimately
+/// sends an Anthropic upstream: a string `system` gets
+/// `"\n\n" + directive`, a block array gets a trailing text
+/// block without `cache_control`, and an absent `system`
+/// becomes the directive. Idempotent, like the canonical
+/// form. A wrong-typed `system` is shape validation's
+/// error to name; it is left alone here.
+pub fn apply_caveman_anthropic(body: &mut Value, directive: &str) {
+    if directive.is_empty() {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("system") {
+        None | Some(Value::Null) => {
+            obj.insert("system".to_string(), Value::String(directive.to_string()));
+        }
+        Some(Value::String(text)) => {
+            if !text.trim_end().ends_with(directive) {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(directive);
+            }
+        }
+        Some(Value::Array(blocks)) => {
+            if !last_text_part_ends_with(blocks, directive) {
+                blocks.push(json!({"type": "text", "text": directive}));
+            }
+        }
+        Some(_) => {}
+    }
+}
+
 /// Append the directive to `_vibe_system_blocks` when present: an
 /// Anthropic upstream replays those blocks verbatim instead of
 /// reconstructing the system prompt from canonical messages, so
@@ -267,5 +307,32 @@ mod tests {
         let before = body.clone();
         apply_caveman(&mut body, "");
         assert_eq!(body, before);
+    }
+
+    #[test]
+    fn anthropic_shape_appends_to_system_never_a_system_message() {
+        // Wave 76 batch B (count_tokens): string system,
+        // block system, and absent system all take the
+        // directive; messages are never touched and the
+        // append is idempotent.
+        let mut body = json!({"system": "sys",
+                              "messages": [{"role": "user", "content": "hi"}]});
+        apply_caveman_anthropic(&mut body, D);
+        assert_eq!(body["system"], format!("sys\n\n{D}"));
+        apply_caveman_anthropic(&mut body, D);
+        assert_eq!(body["system"], format!("sys\n\n{D}"));
+        assert_eq!(body["messages"][0]["content"], "hi");
+
+        let mut body = json!({"system": [{"type": "text", "text": "sys",
+                                          "cache_control": {"type": "ephemeral"}}],
+                              "messages": []});
+        apply_caveman_anthropic(&mut body, D);
+        assert_eq!(body["system"][1], json!({"type": "text", "text": D}));
+        assert!(body["system"][1].get("cache_control").is_none());
+
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        apply_caveman_anthropic(&mut body, D);
+        assert_eq!(body["system"], D);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
     }
 }

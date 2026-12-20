@@ -112,7 +112,7 @@ pub use anthropic::{
 pub use anthropic_upstream::{
     anthropic_to_openai_response, openai_to_anthropic_request, AnthropicToOpenAiStream,
 };
-pub use caveman::apply_caveman;
+pub use caveman::{apply_caveman, apply_caveman_anthropic};
 pub use chat::{
     strip_canonical_extensions, translate_request, translator_for, Translator, OPENAI_IDENTITY,
 };
@@ -145,5 +145,5 @@ pub use responses::{
     responses_stream_error_events_typed, responses_stream_finish_events,
     responses_to_openai_request, ResponsesContext, ResponsesError, ResponsesStreamState,
 };
-pub use rtk::{apply_rtk, RtkConfig, RtkStats};
+pub use rtk::{apply_rtk, apply_rtk_anthropic, RtkConfig, RtkStats};
 pub use sse::{encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator, DONE_TOKEN};

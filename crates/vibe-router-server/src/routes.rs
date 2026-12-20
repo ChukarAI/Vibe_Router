@@ -95,6 +95,44 @@ fn admin_error(status: StatusCode, message: &str, err_type: &str, code: &str) ->
         .into_response()
 }
 
+/// Wave 76 batch B: a GET endpoint that takes no query
+/// parameters must not silently swallow them —
+/// `/api/costs?limit=5` answered 200 as if the limit had
+/// been honoured, and `/api/status?bogus=1` as if `bogus`
+/// meant something. The first stated parameter is a loud
+/// 400 naming it, in the surface envelope, exactly like
+/// the usage endpoints' unknown-parameter rule. Callers
+/// check after auth, so an unauthenticated caller still
+/// gets 401 first. Deliberately tolerant surfaces (health
+/// probes, the dashboard document, static assets) do not
+/// call this: orchestrator and cache-busting queries
+/// there change no meaning. An empty query (`?`) states
+/// no parameter and passes.
+pub(crate) fn reject_unknown_query(uri: &Uri, admin_surface: bool) -> Option<Response> {
+    let query = uri.query()?;
+    let segment = query.split('&').find(|segment| !segment.is_empty())?;
+    let raw_key = segment.split('=').next().unwrap_or_default();
+    let decoded = percent_decode_segment(raw_key);
+    let mut name = String::from_utf8_lossy(&decoded).into_owned();
+    // The name echoes back to its sender only; cap it so a
+    // giant key cannot mint a giant error body.
+    if name.chars().count() > 64 {
+        name = name.chars().take(64).collect();
+    }
+    let message =
+        format!("unknown query parameter: `{name}` (this endpoint takes no query parameters)");
+    Some(if admin_surface {
+        admin_error(
+            StatusCode::BAD_REQUEST,
+            &message,
+            "invalid_request_error",
+            "invalid_request",
+        )
+    } else {
+        openai_error(StatusCode::BAD_REQUEST, &message)
+    })
+}
+
 /// Anthropic-shaped error body: Claude Code parses `error.type` /
 /// `error.message`, not the OpenAI envelope.
 fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Response {
@@ -1013,13 +1051,7 @@ fn apply_rtk_config(
     let Some(cfg) = cfg else {
         return vibe_router_translate::RtkStats::default();
     };
-    let params = vibe_router_translate::RtkConfig {
-        min_bytes: cfg.min_bytes,
-        head_bytes: cfg.head_bytes,
-        tail_bytes: cfg.tail_bytes,
-        dedupe_repeated_lines: cfg.dedupe_repeated_lines,
-        keep_latest: cfg.keep_latest,
-    };
+    let params = rtk_params(cfg);
     let stats = vibe_router_translate::apply_rtk(body, &params);
     if stats.saved_bytes > 0 {
         tracing::info!(
@@ -1031,6 +1063,19 @@ fn apply_rtk_config(
         state.record_rtk_saved(stats.saved_bytes as u64);
     }
     stats
+}
+
+/// Map the operator `[rtk]` config onto the translator's
+/// parameter shape (one definition for the canonical and
+/// Anthropic-shaped applications).
+fn rtk_params(cfg: &vibe_router_config::RtkConfig) -> vibe_router_translate::RtkConfig {
+    vibe_router_translate::RtkConfig {
+        min_bytes: cfg.min_bytes,
+        head_bytes: cfg.head_bytes,
+        tail_bytes: cfg.tail_bytes,
+        dedupe_repeated_lines: cfg.dedupe_repeated_lines,
+        keep_latest: cfg.keep_latest,
+    }
 }
 
 /// Transparency headers for exact RTK saved bytes, on success,
@@ -2346,13 +2391,138 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if present("tools").is_some_and(|v| !v.is_array()) {
         return Some("`tools` must be an array".into());
     }
+    // Wave 76 batch B (hostile hunt): nested known fields
+    // defaulted silently toward Anthropic/Gemini/Ollama
+    // upstreams — `content: 42` became an empty turn, a
+    // tool `description: 42` became empty, `strict: "yes"`
+    // dropped. Wrong types are loud, naming the entry;
+    // unknown fields/parts stay forwarded verbatim.
     for (i, message) in messages.iter().enumerate() {
-        if message
-            .get("tool_calls")
-            .filter(|v| !v.is_null())
-            .is_some_and(|v| !v.is_array())
+        if !message
+            .get("role")
+            .and_then(Value::as_str)
+            .is_some_and(|role| !role.is_empty())
         {
-            return Some(format!("`messages[{i}].tool_calls` must be an array"));
+            return Some(format!("`messages[{i}].role` must be a non-empty string"));
+        }
+        match message.get("content") {
+            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            Some(Value::Array(parts)) => {
+                for (j, part) in parts.iter().enumerate() {
+                    if !part.is_object() {
+                        return Some(format!("`messages[{i}].content[{j}]` must be an object"));
+                    }
+                    if part.get("type").and_then(Value::as_str) == Some("text")
+                        && !part.get("text").is_some_and(Value::is_string)
+                    {
+                        return Some(format!(
+                            "`messages[{i}].content[{j}].text` must be a string"
+                        ));
+                    }
+                    if part.get("type").and_then(Value::as_str) == Some("image_url")
+                        && part
+                            .get("image_url")
+                            .is_some_and(|v| !v.is_object() && !v.is_string() && !v.is_null())
+                    {
+                        return Some(format!(
+                            "`messages[{i}].content[{j}].image_url` must be an object"
+                        ));
+                    }
+                }
+            }
+            Some(_) => {
+                return Some(format!(
+                    "`messages[{i}].content` must be a string or an array of content parts"
+                ));
+            }
+        }
+        if message
+            .get("reasoning_content")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string())
+        {
+            return Some(format!(
+                "`messages[{i}].reasoning_content` must be a string"
+            ));
+        }
+        if let Some(tool_calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
+            let Some(tool_calls) = tool_calls.as_array() else {
+                return Some(format!("`messages[{i}].tool_calls` must be an array"));
+            };
+            for (j, call) in tool_calls.iter().enumerate() {
+                if !call.is_object() {
+                    return Some(format!("`messages[{i}].tool_calls[{j}]` must be an object"));
+                }
+                if call
+                    .get("id")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_string())
+                {
+                    return Some(format!(
+                        "`messages[{i}].tool_calls[{j}].id` must be a string"
+                    ));
+                }
+                if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
+                    if !function.is_object() {
+                        return Some(format!(
+                            "`messages[{i}].tool_calls[{j}].function` must be an object"
+                        ));
+                    }
+                    if function
+                        .get("name")
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.is_string())
+                    {
+                        return Some(format!(
+                            "`messages[{i}].tool_calls[{j}].function.name` must be a string"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tools) = present("tools").and_then(Value::as_array) {
+        for (i, tool) in tools.iter().enumerate() {
+            if !tool.is_object() {
+                return Some(format!("`tools[{i}]` must be an object"));
+            }
+            if tool
+                .get("type")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_string())
+            {
+                return Some(format!("`tools[{i}].type` must be a string"));
+            }
+            if let Some(function) = tool.get("function").filter(|v| !v.is_null()) {
+                if !function.is_object() {
+                    return Some(format!("`tools[{i}].function` must be an object"));
+                }
+                for field in ["name", "description"] {
+                    if function
+                        .get(field)
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.is_string())
+                    {
+                        return Some(format!("`tools[{i}].function.{field}` must be a string"));
+                    }
+                }
+                if function
+                    .get("parameters")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_object())
+                {
+                    return Some(format!(
+                        "`tools[{i}].function.parameters` must be an object"
+                    ));
+                }
+                if function
+                    .get("strict")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_boolean())
+                {
+                    return Some(format!("`tools[{i}].function.strict` must be a boolean"));
+                }
+            }
         }
     }
     // Shared tool_choice validation: required/any/named with no
@@ -2482,11 +2652,177 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
                     ));
                 }
             }
-            if let Some(blocks) = message.get("content").and_then(Value::as_array) {
-                if let Some(message) = bad_text_block(blocks, &format!("messages[{i}].content")) {
-                    return Some(message);
+            // Wave 76 batch B: a wrong-typed `content`
+            // became an empty turn; known blocks with
+            // wrong-typed known fields defaulted (a
+            // tool_use without a string name, a tool_result
+            // `is_error: "yes"` read as not-an-error).
+            // Unknown block types stay verbatim.
+            match message.get("content") {
+                Some(Value::String(_)) | None => {}
+                Some(Value::Array(blocks)) => {
+                    if let Some(message) = bad_text_block(blocks, &format!("messages[{i}].content"))
+                    {
+                        return Some(message);
+                    }
+                    for (j, block) in blocks.iter().enumerate() {
+                        let label = format!("messages[{i}].content[{j}]");
+                        let bad = match block.get("type").and_then(Value::as_str) {
+                            Some("thinking") => {
+                                if !block.get("thinking").is_some_and(Value::is_string) {
+                                    Some(format!("`{label}.thinking` must be a string"))
+                                } else if block
+                                    .get("signature")
+                                    .is_some_and(|v| !v.is_string() && !v.is_null())
+                                {
+                                    Some(format!("`{label}.signature` must be a string"))
+                                } else {
+                                    None
+                                }
+                            }
+                            Some("tool_use") => {
+                                if !block
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| !id.is_empty())
+                                {
+                                    Some(format!("`{label}.id` must be a non-empty string"))
+                                } else if !block
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|name| !name.is_empty())
+                                {
+                                    Some(format!("`{label}.name` must be a non-empty string"))
+                                } else if block
+                                    .get("input")
+                                    .is_some_and(|v| !v.is_object() && !v.is_null())
+                                {
+                                    Some(format!("`{label}.input` must be an object"))
+                                } else {
+                                    None
+                                }
+                            }
+                            Some("tool_result") => {
+                                if !block
+                                    .get("tool_use_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|id| !id.is_empty())
+                                {
+                                    Some(format!(
+                                        "`{label}.tool_use_id` must be a non-empty string"
+                                    ))
+                                } else if block
+                                    .get("is_error")
+                                    .is_some_and(|v| !v.is_boolean() && !v.is_null())
+                                {
+                                    Some(format!("`{label}.is_error` must be a boolean"))
+                                } else if block.get("content").is_some_and(|v| {
+                                    !v.is_string() && !v.is_array() && !v.is_null()
+                                }) {
+                                    Some(format!(
+                                        "`{label}.content` must be a string or an array \
+                                         of content blocks"
+                                    ))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(message) = bad {
+                            return Some(message);
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Some(format!(
+                        "`messages[{i}].content` must be a string or an array of \
+                         content blocks"
+                    ));
                 }
             }
+        }
+    }
+    // Wave 76 batch B: `thinking` / `output_config` / tool
+    // definitions — wrong-typed known nested fields
+    // vanished toward OpenAI-shaped upstreams (a string
+    // `budget_tokens` mapped no effort, `effort: 42`
+    // dropped, a tool `description: 42` became empty,
+    // `strict: "yes"` dropped). Unknown spellings of
+    // string fields (a future thinking type or effort
+    // level) are not wrong types: they stay verbatim and
+    // the translator requires Anthropic format for them.
+    fn present(value: Option<&Value>) -> Option<&Value> {
+        value.filter(|v| !v.is_null())
+    }
+    if let Some(thinking) = present(body.get("thinking")) {
+        if !thinking.is_object() {
+            return Some("`thinking` must be an object".into());
+        }
+        if present(thinking.get("type")).is_some_and(|v| !v.is_string()) {
+            return Some("`thinking.type` must be a string".into());
+        }
+        if present(thinking.get("budget_tokens")).is_some_and(|v| v.as_u64().is_none_or(|n| n == 0))
+        {
+            return Some("`thinking.budget_tokens` must be a positive integer".into());
+        }
+        if present(thinking.get("display")).is_some_and(|v| !v.is_string()) {
+            return Some("`thinking.display` must be a string".into());
+        }
+    }
+    if let Some(output_config) = present(body.get("output_config")) {
+        if !output_config.is_object() {
+            return Some("`output_config` must be an object".into());
+        }
+        if present(output_config.get("effort")).is_some_and(|v| !v.is_string()) {
+            return Some("`output_config.effort` must be a string".into());
+        }
+        if let Some(format) = present(output_config.get("format")) {
+            if !format.is_object() {
+                return Some("`output_config.format` must be an object".into());
+            }
+            if present(format.get("type")).is_some_and(|v| !v.is_string()) {
+                return Some("`output_config.format.type` must be a string".into());
+            }
+            if format.get("type").and_then(Value::as_str) == Some("json_schema")
+                && !format.get("schema").is_some_and(Value::is_object)
+            {
+                return Some(
+                    "`output_config.format.schema` must be an object for \
+                     json_schema format"
+                        .into(),
+                );
+            }
+        }
+    }
+    if let Some(tools) = present(body.get("tools")) {
+        let Some(tools) = tools.as_array() else {
+            return Some("`tools` must be an array".into());
+        };
+        for (i, tool) in tools.iter().enumerate() {
+            if !tool.is_object() {
+                return Some(format!("`tools[{i}]` must be an object"));
+            }
+            if present(tool.get("type")).is_some_and(|v| !v.is_string()) {
+                return Some(format!("`tools[{i}].type` must be a string"));
+            }
+            if present(tool.get("description")).is_some_and(|v| !v.is_string()) {
+                return Some(format!("`tools[{i}].description` must be a string"));
+            }
+            if present(tool.get("strict")).is_some_and(|v| !v.is_boolean()) {
+                return Some(format!("`tools[{i}].strict` must be a boolean"));
+            }
+            if present(tool.get("input_schema")).is_some_and(|v| !v.is_object()) {
+                return Some(format!("`tools[{i}].input_schema` must be an object"));
+            }
+            if present(tool.get("cache_control")).is_some_and(|v| !v.is_object()) {
+                return Some(format!("`tools[{i}].cache_control` must be an object"));
+            }
+        }
+    }
+    if let Some(choice) = present(body.get("tool_choice")) {
+        if present(choice.get("disable_parallel_tool_use")).is_some_and(|v| !v.is_boolean()) {
+            return Some("`tool_choice.disable_parallel_tool_use` must be a boolean".into());
         }
     }
     None
@@ -4339,6 +4675,9 @@ pub async fn anthropic_messages(
 /// `x-vibe-router-served-model` names the selected candidate.
 /// Guardrails applying forces the local estimate — a native
 /// forward must never send an unscanned prompt upstream.
+/// Caveman/RTK resolve and apply as on `/v1/messages`
+/// (wave 76 batch B), so the count matches the generating
+/// request; the transparency headers ride the response.
 #[allow(clippy::too_many_arguments)]
 pub async fn anthropic_count_tokens(
     State(state): State<Arc<AppState>>,
@@ -4478,6 +4817,35 @@ pub async fn anthropic_count_tokens(
     if let Some(obj) = body.as_object_mut() {
         obj.retain(|key, _| !key.starts_with("_vibe_") && key != "provider");
     }
+    // Caveman/RTK resolve and apply exactly as on
+    // `/v1/messages` (wave 76 batch B): the count must
+    // describe the request a generating call would send,
+    // directive and compression included — previously the
+    // headers (even invalid values) and the operator
+    // config were silently ignored here. Applied on the
+    // Anthropic shape itself; a count books no usage, so
+    // the RTK saving is reported on the response header
+    // only, never into the cumulative total.
+    let caveman = match resolve_caveman(&state, &headers) {
+        Ok(level) => level,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    let rtk = match resolve_rtk(&state, &headers) {
+        Ok(cfg) => cfg,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    if let Some(level) = caveman {
+        let directive = state.caveman_directive(level);
+        vibe_router_translate::apply_caveman_anthropic(&mut body, &directive);
+    }
+    let rtk_stats = match rtk.as_ref() {
+        Some(cfg) => vibe_router_translate::apply_rtk_anthropic(&mut body, &rtk_params(cfg)),
+        None => vibe_router_translate::RtkStats::default(),
+    };
     let guardrails = match resolve_guardrails(&state, &headers) {
         Ok(cfg) => cfg,
         Err(message) => {
@@ -4535,6 +4903,8 @@ pub async fn anthropic_count_tokens(
                 "x-vibe-count-tokens",
                 HeaderValue::from_static(if native { "native" } else { "estimate" }),
             );
+            attach_caveman_headers(&mut resp, caveman);
+            attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
             attach_route_headers(&mut resp, 0, Some(&candidate), count_combo_strategy);
             resp
         }
@@ -11111,6 +11481,9 @@ pub async fn model_retrieve(
     if let Some(err) = check_auth_readonly(&state, &headers) {
         return err;
     }
+    if let Some(err) = reject_unknown_query(&uri, false) {
+        return err;
+    }
     let raw = uri.path().strip_prefix("/v1/models/").unwrap_or_default();
     let id = match String::from_utf8(percent_decode_segment(raw)) {
         Ok(id) => id,
@@ -11272,7 +11645,13 @@ fn router_registry(state: &Arc<AppState>) -> Arc<vibe_router_providers::Registry
 // ---------------------------------------------------------------- /api (dashboard)
 
 /// `GET /api/status` — return full payload of active providers, combos, and health metrics.
-pub async fn api_status(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_status(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let health = state.health.snapshot();
     // `auth_required` describes this admin surface: with distinct
     // admin keys configured it is true even when inference is open.
@@ -11658,7 +12037,13 @@ fn connect_model(state: &Arc<AppState>) -> Option<String> {
 /// route. Snippets reference the inference key by env-var name or
 /// placeholder; no literal key — and never the admin key — is in
 /// the payload.
-pub async fn api_connect(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_connect(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let root = state
         .endpoint_url
         .strip_suffix("/v1")
@@ -11703,7 +12088,13 @@ pub async fn api_connect(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// `GET /api/cache/stats` — cache metrics for dashboards and agents.
-pub async fn api_cache_stats(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_cache_stats(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     Json(state.cache.stats()).into_response()
 }
 
@@ -11765,7 +12156,13 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
 }
 
 /// `GET /api/providers` — providers with per-model health.
-pub async fn api_providers(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_providers(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let registry = state.registry.clone();
     let health = state.health.snapshot();
     // Stored runtime providers carry the operator's enabled flag;
@@ -12656,7 +13053,13 @@ fn combo_json(
 }
 
 /// `GET /api/combos` — file and runtime combos with provenance.
-pub async fn api_combos(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_combos(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let registry = state.registry.clone();
     let auto_combos: std::collections::HashSet<String> =
         registry.auto_combo_names().into_iter().collect();
@@ -13523,7 +13926,13 @@ pub async fn api_usage_export(
 }
 
 /// `GET /api/usage/totals`
-pub async fn api_usage_totals(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_usage_totals(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     match state.totals_cached().await {
         Ok(t) => Json(json!({
             "requests": t.requests,
@@ -13700,7 +14109,13 @@ pub async fn api_usage_daily(
 /// when unpriced rows are present, and
 /// `retention_truncated` when folded history exists
 /// beyond the raw rows it covers.
-pub async fn api_costs(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_costs(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     // TTL-cached (10s) + single-flight: breakdown+metrics scan
     // all usage rows (~307ms CPU/poll at 100k rows) and the
     // dashboard polls every 5s.
@@ -13772,7 +14187,13 @@ fn concrete_models(state: &Arc<AppState>) -> Vec<ModelInfo> {
 /// the daily budget and used to be invisible. Frontier figures
 /// are estimates, not stated prices: they appear here flagged
 /// `source: "frontier"` and are never advertised on `/v1/models`.
-pub async fn api_rates(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_rates(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let persisted = match state.backend.get_rates().await {
         Ok(rates) => rates,
         Err(e) => return persistence_error(&e.to_string()),
@@ -14137,7 +14558,13 @@ fn provider_rollup_json(
 const MAX_HEALTH_MODELS: usize = 1024;
 const MAX_HEALTH_CIRCUITS: usize = 512;
 
-pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_health(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let circuits = state.health.circuit_snapshots();
     let models = state.health.snapshot();
     let now = Instant::now();
@@ -14641,7 +15068,13 @@ fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
 /// [`free_tiers_json`] for the honesty rules). Unknown quota is
 /// stated as unknown; nothing here is measured, observed, or
 /// invented.
-pub async fn api_free_tiers(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_free_tiers(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let registry = state.registry.clone();
     let mut seeds = Vec::new();
     for id in registry.provider_ids() {
@@ -14899,7 +15332,13 @@ mod free_tiers_tests {
 }
 
 /// `GET /api/aliases` — list all model aliases.
-pub async fn api_aliases_list(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_aliases_list(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let aliases = state.registry.aliases();
     Json(json!({ "aliases": aliases })).into_response()
 }
@@ -14995,7 +15434,13 @@ pub async fn api_alias_delete(
 }
 
 /// `GET /api/proxies` — list all registered tagged proxies.
-pub async fn api_proxies_list(State(state): State<Arc<AppState>>) -> Response {
+pub async fn api_proxies_list(
+    State(state): State<Arc<AppState>>,
+    OriginalUri(uri): OriginalUri,
+) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     // Proxy URLs routinely embed credentials (auto-discovered env proxies
     // included), in userinfo or the query string; the admin API
     // must never echo either back.
@@ -15142,7 +15587,10 @@ pub async fn api_proxy_delete(
 }
 
 /// `GET /api/relay/worker.js` — Cloudflare Worker reverse-proxy script.
-pub async fn api_relay_worker_script() -> Response {
+pub async fn api_relay_worker_script(OriginalUri(uri): OriginalUri) -> Response {
+    if let Some(err) = reject_unknown_query(&uri, true) {
+        return err;
+    }
     let mut resp = Response::new(Body::from(vibe_router_providers::CLOUDFLARE_WORKER_SCRIPT));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -15406,12 +15854,31 @@ async fn unknown_path(
             &format!("no such endpoint: {path}"),
             "not_found",
         ),
-        Surface::Other => admin_error(
-            StatusCode::NOT_FOUND,
-            &format!("no such endpoint: {path}"),
-            "not_found_error",
-            "not_found",
-        ),
+        Surface::Other => {
+            // Wave 76 batch B: a wrong method on a known
+            // embedded asset (`POST /app.js`) is a 405 with
+            // Allow, like every other known path — it used
+            // to answer 404 for a path that plainly exists.
+            // Unknown paths stay 404.
+            if vibe_router_ui::get(path.trim_start_matches('/')).is_some() {
+                let mut resp = admin_error(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    &format!("method not allowed: {method} {path}"),
+                    "invalid_request_error",
+                    "method_not_allowed",
+                );
+                resp.headers_mut()
+                    .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+                resp
+            } else {
+                admin_error(
+                    StatusCode::NOT_FOUND,
+                    &format!("no such endpoint: {path}"),
+                    "not_found_error",
+                    "not_found",
+                )
+            }
+        }
     }
 }
 
@@ -16551,6 +17018,314 @@ mod panic_guard_tests {
 }
 
 #[cfg(test)]
+mod wave76_batch_b_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn open_state() -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        };
+        router(state)
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[test]
+    fn anthropic_thinking_output_config_tool_nested_wrong_types_are_loud() {
+        // Wave 76 batch B: wrong-typed known nested fields
+        // used to vanish (budget `"1024"` mapped no effort,
+        // effort `42` dropped, a tool description `42`
+        // became empty). Each names its entry; legit
+        // unknown/future shapes stay verbatim.
+        let base = json!({
+            "model": "a/m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 1024},
+            "output_config": {"effort": "high",
+                              "format": {"type": "json_schema",
+                                         "schema": {"type": "object"}}},
+            "tools": [{"name": "t", "description": "d", "strict": true,
+                       "input_schema": {"type": "object"}}],
+        });
+        assert_eq!(validate_anthropic_shape(&base), None, "{base}");
+        // Future thinking type + unknown effort spelling are
+        // not wrong types: preserved, not locally rejected.
+        let mut future = base.clone();
+        future["thinking"] = json!({"type": "between_tools"});
+        future["output_config"] = json!({"effort": "ultra"});
+        assert_eq!(validate_anthropic_shape(&future), None, "{future}");
+        for (mut body, needle) in [
+            (base.clone(), "thinking.budget_tokens"),
+            (base.clone(), "thinking.type"),
+            (base.clone(), "thinking.display"),
+            (base.clone(), "output_config.effort"),
+            (base.clone(), "output_config.format"),
+            (base.clone(), "output_config.format.schema"),
+            (base.clone(), "tools[0].description"),
+            (base.clone(), "tools[0].strict"),
+            (base.clone(), "tools[0].type"),
+            (base.clone(), "tools[0].input_schema"),
+            (base.clone(), "tools[0]"),
+            (base.clone(), "tool_choice.disable_parallel_tool_use"),
+            (base.clone(), "messages[0].content"),
+        ] {
+            match needle {
+                "thinking.budget_tokens" => body["thinking"]["budget_tokens"] = json!("1024"),
+                "thinking.type" => body["thinking"]["type"] = json!(42),
+                "thinking.display" => body["thinking"]["display"] = json!(42),
+                "output_config.effort" => body["output_config"]["effort"] = json!(42),
+                "output_config.format" => body["output_config"]["format"] = json!("json"),
+                "output_config.format.schema" => {
+                    body["output_config"]["format"]["schema"] = json!("object")
+                }
+                "tools[0].description" => body["tools"][0]["description"] = json!(42),
+                "tools[0].strict" => body["tools"][0]["strict"] = json!("yes"),
+                "tools[0].type" => body["tools"][0]["type"] = json!(42),
+                "tools[0].input_schema" => body["tools"][0]["input_schema"] = json!("object"),
+                "tools[0]" => body["tools"] = json!([42]),
+                "tool_choice.disable_parallel_tool_use" => {
+                    body["tool_choice"] =
+                        json!({"type": "auto", "disable_parallel_tool_use": "yes"})
+                }
+                "messages[0].content" => body["messages"][0]["content"] = json!(42),
+                _ => unreachable!(),
+            }
+            let message = validate_anthropic_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+    }
+
+    #[test]
+    fn chat_nested_wrong_types_are_loud_shape_errors() {
+        // Wave 76 batch B hostile hunt: nested chat fields
+        // defaulted silently toward non-OpenAI upstreams.
+        let base = json!({"model": "a/m", "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            "tools": [{"type": "function", "function": {
+                "name": "t", "description": "d", "strict": true,
+                "parameters": {"type": "object"}}}]});
+        assert_eq!(validate_chat_shape(&base), None, "{base}");
+        for (mut body, needle) in [
+            (base.clone(), "messages[0].role"),
+            (base.clone(), "messages[0].content"),
+            (base.clone(), "messages[0].content[0].text"),
+            (base.clone(), "messages[0].reasoning_content"),
+            (base.clone(), "tools[0].function.description"),
+            (base.clone(), "tools[0].function.strict"),
+            (base.clone(), "tools[0].function.parameters"),
+        ] {
+            match needle {
+                "messages[0].role" => body["messages"][0]["role"] = json!(42),
+                "messages[0].content" => body["messages"][0]["content"] = json!(42),
+                "messages[0].content[0].text" => {
+                    body["messages"][0]["content"][0]["text"] = json!(42)
+                }
+                "messages[0].reasoning_content" => {
+                    body["messages"][0]["reasoning_content"] = json!(42)
+                }
+                "tools[0].function.description" => {
+                    body["tools"][0]["function"]["description"] = json!(42)
+                }
+                "tools[0].function.strict" => body["tools"][0]["function"]["strict"] = json!("yes"),
+                "tools[0].function.parameters" => {
+                    body["tools"][0]["function"]["parameters"] = json!("object")
+                }
+                _ => unreachable!(),
+            }
+            let message = validate_chat_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn garbage_query_params_on_no_param_gets_are_loud() {
+        // Wave 76 batch B: `GET /api/status?bogus=1` and
+        // `/api/costs?limit=5` answered 200 as if the
+        // parameter had been honoured. No-param dashboard /
+        // API GETs now name the unknown parameter; probes,
+        // the dashboard document, and assets stay tolerant
+        // (orchestrator / cache-busting queries).
+        let state = open_state().await;
+        for path in [
+            "/api/status?bogus=1",
+            "/api/costs?limit=5",
+            "/api/providers?bogus",
+            "/api/usage/totals?days=7",
+            "/api/assignment?bogus=1",
+            "/v1/assignment?bogus=1",
+            "/v1/models/p%2Fm?bogus=1",
+        ] {
+            let resp = request(state.clone(), "GET", path, &[], Value::Null).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("unknown query parameter"),
+                "{path}: {body}"
+            );
+        }
+        for path in [
+            "/api/status",
+            "/api/status?",
+            "/health/live?probe=1",
+            "/?v=2",
+            "/app.js?v=2",
+        ] {
+            let resp = request(state.clone(), "GET", path, &[], Value::Null).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn known_asset_wrong_method_is_405_unknown_stays_404() {
+        // Wave 76 batch B: `POST /app.js` answered 404
+        // (with an Allow header) for a path that exists.
+        let state = open_state().await;
+        let resp = request(state.clone(), "POST", "/app.js", &[], Value::Null).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let allow = resp
+            .headers()
+            .get(header::ALLOW)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(allow.contains("GET"), "allow: {allow}");
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "method_not_allowed", "{body}");
+        let resp = request(state, "POST", "/nope.js", &[], Value::Null).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn count_tokens_resolves_caveman_and_rtk_like_messages() {
+        // Wave 76 batch B: count_tokens ignored the
+        // caveman/RTK headers entirely (even invalid
+        // values), so the count described a different
+        // request than /v1/messages would send.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"127.0.0.1\"\nauto_discover_proxies = false\n\
+             [rtk]\nmin_bytes = 8192\nhead_bytes = 1024\ntail_bytes = 1024\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let plain = json!({"model": "p/m",
+                           "messages": [{"role": "user", "content": "hi"}]});
+        // Invalid header values are the same loud 400 as
+        // /v1/messages, before any model lookup.
+        for (name, value) in [("x-vibe-caveman", "banana"), ("x-vibe-rtk", "maybe")] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &[(name, value)],
+                plain.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{name}");
+            let body = body_json(resp).await;
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(name),
+                "{body}"
+            );
+        }
+        let count = |headers: &[(&str, &str)], body: Value| {
+            let state = state.clone();
+            let headers: Vec<(String, String)> = headers
+                .iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+            async move {
+                let refs: Vec<(&str, &str)> = headers
+                    .iter()
+                    .map(|(n, v)| (n.as_str(), v.as_str()))
+                    .collect();
+                let resp = request(state, "POST", "/v1/messages/count_tokens", &refs, body).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let caveman = resp
+                    .headers()
+                    .get("x-vibe-router-caveman")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let rtk_saved = resp
+                    .headers()
+                    .get("x-vibe-router-rtk-saved-bytes")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = body_json(resp).await;
+                (
+                    body["input_tokens"].as_u64().expect("input_tokens"),
+                    caveman,
+                    rtk_saved,
+                )
+            }
+        };
+        let (off, caveman, _) = count(&[("x-vibe-caveman", "off")], plain.clone()).await;
+        assert_eq!(caveman, None);
+        let (full, caveman, _) = count(&[("x-vibe-caveman", "full")], plain).await;
+        assert_eq!(caveman.as_deref(), Some("full"));
+        assert!(full > off, "directive counted: full {full} vs off {off}");
+        // RTK: an oversized tool result counts compressed.
+        let big: String = (0..220)
+            .map(|i| format!("line {i:03} {}\n", "x".repeat(32)))
+            .collect();
+        let with_tool = json!({"model": "p/m", "messages": [
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": big}]},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "continue"},
+        ]});
+        let (raw, _, saved) = count(&[("x-vibe-rtk", "off")], with_tool.clone()).await;
+        assert_eq!(saved, None);
+        let (compressed, _, saved) = count(&[("x-vibe-rtk", "on")], with_tool).await;
+        assert!(saved.is_some(), "rtk saved header present");
+        assert!(
+            compressed < raw,
+            "compression counted: {compressed} vs {raw}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod host_guard_tests {
     use super::*;
     use tower::ServiceExt as _;
@@ -16815,13 +17590,13 @@ mod storage_error_tests {
     #[tokio::test]
     async fn storage_errors_are_500_not_fabricated_zeros() {
         let state = failing_state().await;
-        let resp = api_costs(State(state.clone())).await;
+        let resp = api_costs(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(
             resp.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
             "/api/costs"
         );
-        let resp = api_status(State(state.clone())).await;
+        let resp = api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(
             resp.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -16847,13 +17622,13 @@ mod storage_error_tests {
         assert_eq!(v["error"]["code"], "persistence_failed");
         assert_eq!(v["error"]["type"], "server_error");
         assert!(v["error"]["param"].is_null(), "{v}");
-        let resp = api_rates(State(state.clone())).await;
+        let resp = api_rates(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(
             resp.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
             "/api/rates"
         );
-        let resp = api_providers(State(state)).await;
+        let resp = api_providers(State(state), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(
             resp.status(),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -16869,7 +17644,7 @@ mod storage_error_tests {
     async fn api_health_degrades_measured_on_storage_error() {
         let state = failing_state().await;
         let _ = state.health.reserve("p/m");
-        let resp = api_health(State(state.clone())).await;
+        let resp = api_health(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(resp.status(), StatusCode::OK, "health stays up");
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -16897,7 +17672,8 @@ mod storage_error_tests {
     async fn metrics_degrades_on_storage_error() {
         let state = failing_state().await;
         state.note_failed_auth("admin");
-        let resp = crate::metrics::api_metrics(State(state)).await;
+        let resp =
+            crate::metrics::api_metrics(State(state), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(resp.status(), StatusCode::OK, "metrics stays up");
         assert_eq!(
             resp.headers()[header::CONTENT_TYPE],
@@ -17425,7 +18201,10 @@ mod batch3_tests {
         // the totals/recent/status asserts below prove it.
         assert!(state.record_usage(rec).await.is_none());
 
-        let totals = body_json(api_usage_totals(State(state.clone())).await).await;
+        let totals = body_json(
+            api_usage_totals(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+        )
+        .await;
         assert_eq!(totals["prompt_tokens"], 1_000, "{totals}");
         assert_eq!(totals["cache_read_input_tokens"], 800, "{totals}");
         assert_eq!(totals["cache_creation_input_tokens"], 100, "{totals}");
@@ -17438,7 +18217,8 @@ mod batch3_tests {
         assert_eq!(rows[0]["cache_read_input_tokens"], 800, "{recent}");
         assert_eq!(rows[0]["cache_creation_input_tokens"], 100, "{recent}");
 
-        let status = body_json(api_status(State(state)).await).await;
+        let status =
+            body_json(api_status(State(state), OriginalUri(Uri::from_static("/"))).await).await;
         assert_eq!(status["totals"]["cache_read_input_tokens"], 800, "{status}");
         assert_eq!(
             status["totals"]["cache_creation_input_tokens"], 100,
@@ -17815,7 +18595,7 @@ mod batch3_tests {
         state
             .registry
             .set_runtime_combo(vibe_router_core::Combo::new("chain", vec!["p/m".into()]));
-        let resp = api_combos(State(state.clone())).await;
+        let resp = api_combos(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
         let body = body_json(resp).await;
         let chain = body
             .as_array()
@@ -17837,8 +18617,8 @@ mod batch3_tests {
         )
         .await;
         for resp in [
-            api_status(State(state.clone())).await,
-            api_providers(State(state.clone())).await,
+            api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+            api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
         ] {
             let body = body_json(resp).await;
             assert!(
@@ -17849,7 +18629,9 @@ mod batch3_tests {
         }
         // models_tracked counts registry models: the one declared
         // model plus the five generated auto models.
-        let body = body_json(api_status(State(state.clone())).await).await;
+        let body =
+            body_json(api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         assert_eq!(body["models_tracked"], 6);
     }
 
@@ -17953,15 +18735,22 @@ mod batch3_tests {
         )
         .await;
         // No traffic yet: unknown, not healthy.
-        let body = body_json(api_providers(State(state.clone())).await).await;
+        let body = body_json(
+            api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+        )
+        .await;
         assert_eq!(body[0]["models"][0]["health"], "unknown", "{body}");
         state
             .health
             .record("p/m", vibe_router_core::Outcome::fallback(503));
-        let body = body_json(api_providers(State(state.clone())).await).await;
+        let body = body_json(
+            api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+        )
+        .await;
         assert_eq!(body[0]["models"][0]["health"], "cooling", "{body}");
         state.health.clear("p/m");
-        let body = body_json(api_providers(State(state)).await).await;
+        let body =
+            body_json(api_providers(State(state), OriginalUri(Uri::from_static("/"))).await).await;
         assert_eq!(
             body[0]["models"][0]["health"], "degraded",
             "cooldown cleared, failure still freshest verdict: {body}"
@@ -18601,9 +19390,9 @@ mod second_pass_audit_tests {
                 origin: vibe_router_providers::ProxyOrigin::Stored,
             });
         for resp in [
-            api_status(State(state.clone())).await,
-            api_providers(State(state.clone())).await,
-            api_proxies_list(State(state.clone())).await,
+            api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+            api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+            api_proxies_list(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
         ] {
             let body = body_json(resp).await;
             let text = body.to_string();
@@ -18903,7 +19692,10 @@ mod wave24_admin_tests {
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED);
         let body = body_json(resp).await;
-        let list = body_json(api_providers(State(state.clone())).await).await;
+        let list = body_json(
+            api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+        )
+        .await;
         let listed = list
             .as_array()
             .unwrap()
@@ -19007,7 +19799,9 @@ mod wave24_admin_tests {
         let state = state_from(WITH_MODEL).await;
         // Unbounded reserve: raw tracker count is 1, limit 0.
         let _ = state.health.reserve("p/m");
-        let body = body_json(api_health(State(state.clone())).await).await;
+        let body =
+            body_json(api_health(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         let entry = body["models"]
             .as_array()
             .unwrap()
@@ -19100,7 +19894,9 @@ mod wave24_admin_tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         // The generated `auto` combo is listed as auto-origin and
         // deleting it is a 409 (it would regenerate).
-        let combos = body_json(api_combos(State(state.clone())).await).await;
+        let combos =
+            body_json(api_combos(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         let auto = combos
             .as_array()
             .unwrap()
@@ -19413,7 +20209,7 @@ mod wave28_quota_tests {
             .key_pool
             .mark_cooldown(0, Some(Duration::from_secs(60)));
 
-        let resp = api_health(State(state.clone())).await;
+        let resp = api_health(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_json(resp).await;
         assert_eq!(body["measured_window_secs"], 86_400, "{body}");
@@ -19524,7 +20320,9 @@ mod wave28_quota_tests {
     async fn health_measured_pools_served_keys_only() {
         let state = state_from(WITH_PROVIDERS).await;
         // No rows: measured null everywhere, but available.
-        let body = body_json(api_health(State(state.clone())).await).await;
+        let body =
+            body_json(api_health(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         assert_eq!(body["measured_available"], true);
         assert_eq!(find(&body["providers"], "id", "p")["measured"], Value::Null);
 
@@ -19552,7 +20350,9 @@ mod wave28_quota_tests {
         let _ = state.health.reserve("p/m2");
         state.invalidate_aggregates_cache().await;
 
-        let body = body_json(api_health(State(state.clone())).await).await;
+        let body =
+            body_json(api_health(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         let m1 = find(&body["models"], "model", "p/m1");
         assert_eq!(m1["measured"]["samples"], 2, "{m1}");
         assert_eq!(m1["measured"]["success_samples"], 1, "{m1}");
@@ -19600,7 +20400,9 @@ mod wave28_quota_tests {
         assert_eq!(resp.status(), StatusCode::CREATED);
         assert!(state.registry.provider("dyn").is_none(), "not serving");
 
-        let body = body_json(api_health(State(state.clone())).await).await;
+        let body =
+            body_json(api_health(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         let dynp = find(&body["providers"], "id", "dyn");
         assert_eq!(dynp["enabled"], false, "{dynp}");
         assert_eq!(dynp["keys"]["healthy"], 0, "{dynp}");
@@ -19626,7 +20428,9 @@ mod wave28_quota_tests {
     #[tokio::test]
     async fn status_daily_budget_null_unknown_then_known() {
         let state = state_from(WITH_PROVIDERS).await;
-        let body = body_json(api_status(State(state.clone())).await).await;
+        let body =
+            body_json(api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         assert_eq!(body["daily_budget"], Value::Null, "no cap: {body}");
 
         let with_budget = "[storage]\nsqlite_path = \"\"\n\
@@ -19635,7 +20439,10 @@ mod wave28_quota_tests {
             [[providers.models]]\nid = \"m\"\n";
         let state = state_from(with_budget).await;
         for poll in 0..2 {
-            let body = body_json(api_status(State(state.clone())).await).await;
+            let body = body_json(
+                api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await,
+            )
+            .await;
             let budget = &body["daily_budget"];
             assert_eq!(budget["cap_micros"], 1_000_000, "poll {poll}: {body}");
             assert_eq!(
@@ -19652,7 +20459,9 @@ mod wave28_quota_tests {
         // The request path refreshes; note_spend folds after it.
         state.budget.refresh(&state.backend).await;
         state.budget.note_spend(250_000);
-        let body = body_json(api_status(State(state.clone())).await).await;
+        let body =
+            body_json(api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         let budget = &body["daily_budget"];
         assert_eq!(budget["spent_today_micros"], 250_000, "{body}");
         assert_eq!(budget["remaining_micros"], 750_000, "{body}");
@@ -19668,7 +20477,9 @@ mod wave28_quota_tests {
         let state = state_from(WITH_PROVIDERS).await;
         let resp = api_alerts_test(State(state.clone())).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let body = body_json(api_status(State(state.clone())).await).await;
+        let body =
+            body_json(api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         assert_eq!(body["alerts"]["configured"], false, "{body}");
         assert_eq!(body["alerts"]["queued_total"], 0, "{body}");
 
@@ -19696,7 +20507,9 @@ mod wave28_quota_tests {
         let resp = api_alerts_test(State(state.clone())).await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(resp.headers().contains_key(header::RETRY_AFTER));
-        let body = body_json(api_status(State(state.clone())).await).await;
+        let body =
+            body_json(api_status(State(state.clone()), OriginalUri(Uri::from_static("/"))).await)
+                .await;
         assert_eq!(body["alerts"]["configured"], true, "{body}");
         assert_eq!(body["alerts"]["budget_threshold_pct"], 80, "{body}");
         assert_eq!(body["alerts"]["provider_events"], true, "{body}");
@@ -19729,7 +20542,8 @@ mod wave28_quota_tests {
             [[providers.models]]\nid = \"m\"\n";
         let unrestricted = format!("[storage]\nsqlite_path = \"\"\n{providers}");
         let state = state_from(&unrestricted).await;
-        let body = body_json(api_status(State(state)).await).await;
+        let body =
+            body_json(api_status(State(state), OriginalUri(Uri::from_static("/"))).await).await;
         let policy = &body["data_policy"];
         assert_eq!(policy["requirement"], Value::Null, "{body}");
         assert_eq!(policy["providers_declared"], 2, "{body}");
@@ -19752,7 +20566,8 @@ mod wave28_quota_tests {
              max_retention = \"zero\"\n{providers}"
         );
         let state = state_from(&restricted).await;
-        let body = body_json(api_status(State(state)).await).await;
+        let body =
+            body_json(api_status(State(state), OriginalUri(Uri::from_static("/"))).await).await;
         let policy = &body["data_policy"];
         assert_eq!(policy["requirement"]["require_no_training"], true, "{body}");
         assert_eq!(policy["requirement"]["max_retention"], "zero", "{body}");

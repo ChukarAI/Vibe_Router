@@ -11,7 +11,8 @@ $ErrorActionPreference = "Stop"
 
 $Repo = "ChukarAI/Vibe_Router"
 $InstallDir = if ($env:VIBE_ROUTER_INSTALL_DIR) { $env:VIBE_ROUTER_INSTALL_DIR }
-              else { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
+              elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
+              else { throw "install: LOCALAPPDATA is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install" }
 $Target = "x86_64-pc-windows-msvc"
 
 $Version = $env:VIBE_ROUTER_VERSION
