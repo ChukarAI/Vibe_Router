@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use serde_json::{json, Value};
 
 use crate::common::{
-    base64_encode, budget_to_effort, copy_cache_control, frame, is_server_tool_block,
-    merge_identity_fragment, merge_name_fragment, parse_tool_arguments, server_tool_placeholder,
-    ToolArguments,
+    base64_encode, budget_to_effort, copy_cache_control, first_usable_choice, frame,
+    is_server_tool_block, merge_identity_fragment, merge_name_fragment, parse_tool_arguments,
+    select_stream_choice, server_tool_placeholder, ChoiceIdentity, ToolArguments,
 };
 
 /// Bounds on upstream-controlled tool-call state in one stream.
@@ -134,6 +134,11 @@ pub struct AnthropicStreamState {
     text_tail: String,
     /// True once an error event has been emitted for this stream.
     pub errored: bool,
+    /// The streamed choice this message converts (wave 78
+    /// audit): locked onto the first usable choice, so
+    /// content stated only on choice 1 is not lost and a
+    /// usable sibling never mixes in.
+    locked_choice: Option<ChoiceIdentity>,
 }
 
 /// One verbatim (server-tool) block: this stream's current block
@@ -212,6 +217,7 @@ impl AnthropicStreamState {
             requested_stops: Vec::new(),
             text_tail: String::new(),
             errored: false,
+            locked_choice: None,
         }
     }
 
@@ -1511,7 +1517,7 @@ pub fn openai_to_anthropic_response_with_stops(
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("chatcmpl-default");
-    let choice = openai.get("choices").and_then(|c| c.get(0));
+    let choice = first_usable_choice(openai);
     let message = choice
         .and_then(|c| c.get("message"))
         .cloned()
@@ -1725,49 +1731,21 @@ pub fn openai_to_anthropic_response_with_stops(
         "end_turn"
     };
 
-    // Usage semantics differ: OpenAI `prompt_tokens` *includes*
-    // cached tokens; Anthropic `input_tokens` *excludes* cache reads
-    // and creations, which are reported separately. Subtract, or a
-    // cache-heavy prompt is double-counted by Anthropic clients.
+    // Usage semantics differ: the canonical prompt total
+    // *includes* cached tokens; Anthropic `input_tokens`
+    // *excludes* cache reads and creations, which are
+    // reported separately. Subtract, or a cache-heavy
+    // prompt is double-counted by Anthropic clients. One
+    // canonical reader for every spelling (wave 78 audit:
+    // input/output-stated usage reported 0/0 here).
     let usage_src = openai.get("usage");
-    let prompt_tokens = usage_src
-        .and_then(|u| u.get("prompt_tokens"))
-        .and_then(Value::as_u64)
+    let canonical = usage_src.map(vibe_router_core::read_canonical_usage);
+    let prompt_tokens = canonical.and_then(|u| u.prompt_tokens).unwrap_or(0);
+    let completion_tokens = canonical.and_then(|u| u.completion_tokens).unwrap_or(0);
+    let read = canonical.map(|u| u.cache_read_input_tokens).unwrap_or(0);
+    let creation = canonical
+        .map(|u| u.cache_creation_input_tokens)
         .unwrap_or(0);
-    let completion_tokens = usage_src
-        .and_then(|u| u.get("completion_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    // Every cache spelling recording accepts (wave 45/46):
-    // Anthropic top-level, OpenAI `prompt_tokens_details`,
-    // Responses `input_tokens_details`, top-level
-    // `cache_write_tokens` — display must not drop what the
-    // stored row counts, or input_tokens double-counts it.
-    let detail = |details: &str, field: &str| {
-        usage_src
-            .and_then(|u| u.get(details))
-            .and_then(|d| d.get(field))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let read = usage_src
-        .and_then(|u| u.get("cache_read_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .max(detail("prompt_tokens_details", "cached_tokens"))
-        .max(detail("input_tokens_details", "cached_tokens"));
-    let creation = usage_src
-        .and_then(|u| u.get("cache_creation_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        .max(detail("prompt_tokens_details", "cache_write_tokens"))
-        .max(detail("input_tokens_details", "cache_write_tokens"))
-        .max(
-            usage_src
-                .and_then(|u| u.get("cache_write_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-        );
     let input_tokens = prompt_tokens.saturating_sub(read).saturating_sub(creation);
     let mut usage = json!({"input_tokens": input_tokens, "output_tokens": completion_tokens});
     if read > 0 {
@@ -2035,10 +2013,16 @@ pub fn openai_chunk_to_anthropic_events(
     // An OpenAI-shaped in-stream error payload surfaces as an
     // Anthropic error event instead of being silently dropped for
     // having no choices.
-    if let Some(err) = parsed.get("error").filter(|e| !e.is_null()) {
+    // Shared top-level-error predicate (wave 78 audit):
+    // a bare `type: "error"` chunk is the error it states,
+    // and `error: false` beside usable content is a
+    // success envelope, not a stream error.
+    if vibe_router_core::body_has_top_level_error(&parsed) {
+        let err = parsed.get("error").cloned().unwrap_or_else(|| json!({}));
         let message = err
             .get("message")
             .and_then(Value::as_str)
+            .or_else(|| err.as_str())
             .unwrap_or("upstream stream error");
         let err_type = err
             .get("type")
@@ -2056,61 +2040,27 @@ pub fn openai_chunk_to_anthropic_events(
     // input side, so the client never learned its prompt cost.
     let mut saw_usage = false;
     if let Some(u) = parsed.get("usage") {
-        saw_usage = u.get("prompt_tokens").is_some() || u.get("completion_tokens").is_some();
+        // One canonical reader (wave 78 audit): the
+        // input/output spelling captures too, with the
+        // Anthropic cache fields added back into the
+        // reported input total.
+        let canonical = vibe_router_core::read_canonical_usage(u);
+        saw_usage = canonical.stated;
         let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-        if let Some(p) = u.get("prompt_tokens").and_then(Value::as_u64) {
+        if let Some(p) = canonical.prompt_tokens {
             state.reported_input_tokens = Some(sat(p));
         }
-        if let Some(c) = u.get("completion_tokens").and_then(Value::as_u64) {
+        if let Some(c) = canonical.completion_tokens {
             state.reported_output_tokens = Some(sat(c));
         }
-        let read = u
-            .get("cache_read_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(
-                u.get("prompt_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .max(
-                u.get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-        if read > 0 {
-            state.reported_cache_read = sat(read);
+        if canonical.cache_read_input_tokens > 0 {
+            state.reported_cache_read = sat(canonical.cache_read_input_tokens);
         }
         // Wave 44 audit B6: a trailing 0 must not overwrite a
         // stated creation count (the cache-read guard above
-        // already works this way). The OpenAI spelling
-        // `prompt_tokens_details.cache_write_tokens` states
-        // the same quantity.
-        let creation = u
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(
-                u.get("prompt_tokens_details")
-                    .and_then(|d| d.get("cache_write_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .max(
-                u.get("input_tokens_details")
-                    .and_then(|d| d.get("cache_write_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .max(
-                u.get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-        if creation > 0 {
-            state.reported_cache_creation = sat(creation);
+        // already works this way).
+        if canonical.cache_creation_input_tokens > 0 {
+            state.reported_cache_creation = sat(canonical.cache_creation_input_tokens);
         }
         if let Some(v) = u.get("server_tool_use") {
             state.server_tool_use = Some(v.clone());
@@ -2143,7 +2093,7 @@ pub fn openai_chunk_to_anthropic_events(
         return out;
     }
 
-    let choice = parsed.get("choices").and_then(|c| c.get(0));
+    let choice = select_stream_choice(&parsed, &mut state.locked_choice);
     let delta = choice.and_then(|c| c.get("delta"));
 
     // Reasoning delta -> thinking content block. `reasoning_content`
@@ -3738,6 +3688,124 @@ mod tests {
             assert_eq!(out["usage"]["cache_read_input_tokens"], 40, "{out}");
             assert_eq!(out["usage"]["cache_creation_input_tokens"], 25, "{out}");
         }
+    }
+
+    #[test]
+    fn wave78_input_output_usage_and_choice_one() {
+        // Usage stated only in the input/output spelling
+        // (Responses/Anthropic-shaped gateway): non-stream
+        // conversion used to report 0/0. Anthropic top-level
+        // cache fields mean input excludes cache, so the
+        // uncached remainder round-trips as stated.
+        let openai = json!({
+            "id": "cmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "hi"},
+                         "finish_reason": "stop"}],
+            "usage": {"input_tokens": 60, "output_tokens": 5,
+                      "cache_read_input_tokens": 30,
+                      "cache_creation_input_tokens": 10}
+        });
+        let out = openai_to_anthropic_response(&openai, "m");
+        assert_eq!(out["usage"]["input_tokens"], 60, "{out}");
+        assert_eq!(out["usage"]["output_tokens"], 5, "{out}");
+        assert_eq!(out["usage"]["cache_read_input_tokens"], 30, "{out}");
+        assert_eq!(out["usage"]["cache_creation_input_tokens"], 10, "{out}");
+
+        // Responses spelling: input includes cached tokens.
+        let openai = json!({
+            "id": "cmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "hi"},
+                         "finish_reason": "stop"}],
+            "usage": {"input_tokens": 100, "output_tokens": 5,
+                      "input_tokens_details": {"cached_tokens": 40,
+                                               "cache_write_tokens": 25}}
+        });
+        let out = openai_to_anthropic_response(&openai, "m");
+        assert_eq!(out["usage"]["input_tokens"], 35, "{out}");
+        assert_eq!(out["usage"]["output_tokens"], 5, "{out}");
+
+        // Stream capture, same spelling blindness.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}],
+                   "usage": {"input_tokens": 60, "output_tokens": 5,
+                             "cache_read_input_tokens": 30,
+                             "cache_creation_input_tokens": 10}}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        let joined = all.join("");
+        assert!(joined.contains("\"input_tokens\":60"), "{joined}");
+        assert!(joined.contains("\"output_tokens\":5"), "{joined}");
+
+        // Content only on choice 1: the usable predicate
+        // accepts any choice, so conversion must not emit a
+        // clean empty message from choice 0.
+        let openai = json!({
+            "id": "cmpl-1",
+            "choices": [
+                {"index": 0, "message": {"role": "assistant", "content": ""},
+                 "finish_reason": "stop"},
+                {"index": 1, "message": {"role": "assistant", "content": "second"},
+                 "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+        });
+        let out = openai_to_anthropic_response(&openai, "m");
+        assert!(
+            out.to_string().contains("second"),
+            "choice-1 content lost: {out}"
+        );
+
+        // Streaming: lock onto the first usable choice and
+        // stay there (later chunks carry it alone, then
+        // beside a usable sibling that must not mix in).
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": ""}},
+                {"index": 1, "delta": {"content": "sec"}}
+            ]}),
+            json!({"choices": [
+                {"index": 1, "delta": {"content": "ond"}}
+            ]}),
+            json!({"choices": [
+                {"index": 0, "delta": {"content": "WRONG"}},
+                {"index": 1, "delta": {}, "finish_reason": "stop"}
+            ], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        let joined = all.join("");
+        assert!(joined.contains("sec"), "{joined}");
+        assert!(joined.contains("ond"), "{joined}");
+        assert!(!joined.contains("WRONG"), "{joined}");
+        assert!(joined.contains("message_stop"), "{joined}");
+
+        // `error: false` beside usable content is a success
+        // envelope (shared predicate), not a stream error.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        let chunk = json!({"error": false,
+                   "choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 3, "completion_tokens": 1}});
+        all.extend(openai_chunk_to_anthropic_events(
+            &chunk.to_string(),
+            &mut state,
+        ));
+        let joined = all.join("");
+        assert!(joined.contains("hi"), "{joined}");
+        assert!(!joined.contains("\"type\":\"error\""), "{joined}");
+        assert!(!state.errored, "{joined}");
     }
 
     #[test]

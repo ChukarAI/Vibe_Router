@@ -934,3 +934,105 @@ pub(crate) fn openai_usage_chunk(id: &str, model: &str, usage: Value) -> String 
 pub(crate) fn openai_error_payload(message: &str, err_type: &str) -> String {
     json!({"error": {"message": message, "type": err_type, "code": err_type}}).to_string()
 }
+
+/// An OpenAI-shaped error payload preserving the upstream
+/// error's typed classification fields (wave 78 audit: the
+/// native converters rebuilt the error from message/type
+/// alone, dropping a numeric `code`/`status` and
+/// `retry_after`, so a streamed 429/529 classified as a
+/// generic 502 with no cooldown or stated wait). `code`
+/// keeps its stated JSON value (numeric or string);
+/// `status` and `retry_after` ride along when stated.
+pub(crate) fn openai_error_payload_typed(error: &Value, default_type: &str) -> String {
+    let message = error
+        .get("message")
+        .and_then(Value::as_str)
+        .or_else(|| error.as_str())
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("upstream stream error");
+    let err_type = error
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("status").and_then(Value::as_str))
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or(default_type);
+    let mut out = json!({"message": message, "type": err_type});
+    match error.get("code") {
+        Some(code) if !code.is_null() => out["code"] = code.clone(),
+        _ => out["code"] = json!(err_type),
+    }
+    for field in ["status", "retry_after"] {
+        if let Some(value) = error.get(field).filter(|v| !v.is_null()) {
+            out[field] = value.clone();
+        }
+    }
+    json!({"error": out}).to_string()
+}
+
+/// Identity of one streamed choice across chunks: the stated
+/// `index` when present, else its array position (the
+/// `FinishLockedChoice` rule — position alone is not an
+/// identity for interleaved choices, and an explicit 0 is
+/// distinct from a positional 0).
+pub(crate) type ChoiceIdentity = (bool, u64);
+
+fn choice_identity(position: usize, choice: &Value) -> ChoiceIdentity {
+    match choice.get("index").and_then(Value::as_u64) {
+        Some(index) => (true, index),
+        None => (false, position as u64),
+    }
+}
+
+/// The choice a single-choice surface (Anthropic/Responses)
+/// converts from a complete body: the first *usable* choice
+/// (wave 78 audit: conversion read `choices[0]` while the
+/// usable predicate accepts any choice, so content stated
+/// only on choice 1 became a clean empty success), else
+/// `choices[0]` for envelope/finish handling.
+pub(crate) fn first_usable_choice(body: &Value) -> Option<&Value> {
+    let choices = body.get("choices").and_then(Value::as_array)?;
+    choices
+        .iter()
+        .find(|choice| vibe_router_core::openai_choice_usable(choice))
+        .or_else(|| choices.first())
+}
+
+/// The choice a single-choice surface converts from one
+/// streamed chunk, locking onto the first usable choice's
+/// identity for the rest of the stream so a usable sibling
+/// never mixes into the message. Before any usable choice,
+/// `choices[0]` carries envelope/finish handling as before.
+/// A locked choice absent from a multi-choice chunk yields
+/// `None` (nothing of another choice is converted); a
+/// single-choice chunk is the locked choice continuing
+/// under a shifted position / dropped index.
+pub(crate) fn select_stream_choice<'a>(
+    body: &'a Value,
+    locked: &mut Option<ChoiceIdentity>,
+) -> Option<&'a Value> {
+    let choices = body.get("choices").and_then(Value::as_array)?;
+    if let Some(identity) = *locked {
+        if let Some(choice) = choices
+            .iter()
+            .enumerate()
+            .find(|(pos, choice)| choice_identity(*pos, choice) == identity)
+            .map(|(_, choice)| choice)
+        {
+            return Some(choice);
+        }
+        return if choices.len() == 1 {
+            choices.first()
+        } else {
+            None
+        };
+    }
+    if let Some((pos, choice)) = choices
+        .iter()
+        .enumerate()
+        .find(|(_, choice)| vibe_router_core::openai_choice_usable(choice))
+    {
+        *locked = Some(choice_identity(pos, choice));
+        return Some(choice);
+    }
+    choices.first()
+}

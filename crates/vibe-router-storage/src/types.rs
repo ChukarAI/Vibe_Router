@@ -283,6 +283,16 @@ pub struct UsageRecord {
     /// This flag is what keeps an estimate from masquerading as a report.
     #[serde(default)]
     pub usage_estimated: bool,
+    /// True when the provider stated a token field in an
+    /// unreadable spelling (float/string/negative, wave 78
+    /// audit): the readable counts are recorded, but pricing
+    /// books the row unpriced — the same verdict the
+    /// non-streaming extractor gives that bill — instead of
+    /// pricing the readable side alone. Transient pricing
+    /// input like `usage_estimated`; the persisted verdict
+    /// is `unpriced`.
+    #[serde(default)]
+    pub usage_unreadable: bool,
     /// Wall-clock time from request receipt to response completion.
     #[serde(default, with = "duration_secs")]
     pub latency: Duration,
@@ -678,6 +688,7 @@ impl Default for UsageRecord {
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
             usage_estimated: false,
+            usage_unreadable: false,
             latency: Duration::ZERO,
             failovers: 0,
             cost_micros: 0,

@@ -24,9 +24,19 @@ use crate::anthropic::{
 };
 use crate::common::{
     allowed_tools_parts, base64_decode, copy_cache_control, effort_to_budget,
-    explicit_reasoning_effort, history_tool_input, is_server_tool_block, reject_inexpressible,
-    server_tool_placeholder, tool_choice_entry_name, validate_canonical_tool_choice,
+    explicit_reasoning_effort, history_tool_input, is_server_tool_block,
+    openai_error_payload_typed, reject_inexpressible, server_tool_placeholder,
+    tool_choice_entry_name, validate_canonical_tool_choice,
 };
+
+/// Total retained block-start tool input across a stream
+/// (wave 78 audit): the per-block dedup copy is bounded in
+/// aggregate, not just by the 256-block count — 256 blocks
+/// carrying multi-MiB inputs retained ~1 GiB. Inputs past
+/// the cap still emit as arguments; only the dedup copy is
+/// dropped, and every entry evicts after its first delta
+/// or at block stop.
+const MAX_START_INPUT_BYTES_TOTAL: usize = 4 * 1024 * 1024;
 
 /// Convert an OpenAI chat-completions request to an Anthropic Messages request.
 pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
@@ -1354,6 +1364,9 @@ pub struct AnthropicToOpenAiStream {
     /// Block-start input already emitted as arguments, per block
     /// index, so a delta repeating it is not duplicated.
     start_input: HashMap<u64, String>,
+    /// Sum of `start_input` value lengths, capped at
+    /// [`MAX_START_INPUT_BYTES_TOTAL`].
+    start_input_bytes: usize,
     /// Upstream indices of verbatim server-tool blocks.
     server_blocks: std::collections::HashSet<u64>,
 }
@@ -1461,6 +1474,40 @@ impl AnthropicToOpenAiStream {
         chunk.to_string()
     }
 
+    fn has_usage(&self) -> bool {
+        self.input_tokens > 0
+            || self.output_tokens > 0
+            || self.cache_read > 0
+            || self.cache_creation > 0
+    }
+
+    /// Usage chunk first, then the error payload (wave 78
+    /// audit): known usage must not vanish on an error
+    /// terminal.
+    fn error_chunks(&self, error_payload: String) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.has_usage() {
+            out.push(self.usage_chunk());
+        }
+        out.push(error_payload);
+        out
+    }
+
+    fn retain_start_input(&mut self, block_idx: u64, arguments: &str) {
+        self.evict_start_input(block_idx);
+        if self.start_input_bytes.saturating_add(arguments.len()) > MAX_START_INPUT_BYTES_TOTAL {
+            return;
+        }
+        self.start_input_bytes += arguments.len();
+        self.start_input.insert(block_idx, arguments.to_string());
+    }
+
+    fn evict_start_input(&mut self, block_idx: u64) {
+        if let Some(evicted) = self.start_input.remove(&block_idx) {
+            self.start_input_bytes = self.start_input_bytes.saturating_sub(evicted.len());
+        }
+    }
+
     fn capture_usage(&mut self, usage: &Value) {
         if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
             self.input_tokens = v;
@@ -1503,11 +1550,7 @@ impl AnthropicToOpenAiStream {
         self.finished = true;
         let reason = self.effective_finish_reason().to_string();
         let mut out = vec![self.chunk(json!({}), Some(&reason))];
-        if self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read > 0
-            || self.cache_creation > 0
-        {
+        if self.has_usage() {
             out.push(self.usage_chunk());
         }
         out
@@ -1524,11 +1567,7 @@ impl AnthropicToOpenAiStream {
             return Vec::new();
         }
         self.finished = true;
-        if self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read > 0
-            || self.cache_creation > 0
-        {
+        if self.has_usage() {
             vec![self.usage_chunk()]
         } else {
             Vec::new()
@@ -1584,14 +1623,14 @@ impl AnthropicToOpenAiStream {
                             && self.server_blocks.len() >= MAX_TOOL_CALLS_PER_STREAM
                         {
                             self.finished = true;
-                            out.push(
+                            out.extend(self.error_chunks(
                                 json!({"error": {
                                     "message": "upstream exceeded the per-stream server-tool block limit",
                                     "type": "api_error",
                                     "code": "api_error"
                                 }})
                                 .to_string(),
-                            );
+                            ));
                             return out;
                         }
                         self.server_blocks.insert(block_idx);
@@ -1618,14 +1657,14 @@ impl AnthropicToOpenAiStream {
                                 && self.tool_indices.len() >= MAX_TOOL_CALLS_PER_STREAM)
                         {
                             self.finished = true;
-                            out.push(
+                            out.extend(self.error_chunks(
                                 json!({"error": {
                                     "message": "upstream exceeded the per-stream tool-call limit",
                                     "type": "api_error",
                                     "code": "api_error"
                                 }})
                                 .to_string(),
-                            );
+                            ));
                             return out;
                         }
                         // Only a complete identity promotes the
@@ -1646,7 +1685,7 @@ impl AnthropicToOpenAiStream {
                             serde_json::to_string(&input).unwrap_or_default()
                         };
                         if !arguments.is_empty() {
-                            self.start_input.insert(block_idx, arguments.clone());
+                            self.retain_start_input(block_idx, &arguments);
                         }
                         // A nameless block with no input is a
                         // header, not a call (wave 72 audit):
@@ -1744,7 +1783,14 @@ impl AnthropicToOpenAiStream {
                                     Some(start) if pj == start => "",
                                     Some(start) => pj.strip_prefix(start.as_str()).unwrap_or(pj),
                                     None => pj,
-                                };
+                                }
+                                .to_string();
+                                // First delta consumed the dedup
+                                // copy (wave 78 audit): evict it
+                                // instead of retaining whole tool
+                                // inputs for the stream's life.
+                                self.evict_start_input(block_idx);
+                                let pj = pj.as_str();
                                 if !pj.is_empty() {
                                     out.push(self.chunk(
                                         json!({"tool_calls": [{"index": tool_idx, "function": {"arguments": pj}}]}),
@@ -1789,26 +1835,25 @@ impl AnthropicToOpenAiStream {
                     self.capture_usage(u);
                 }
             }
+            "content_block_stop" => {
+                let block_idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0);
+                self.evict_start_input(block_idx);
+            }
             "error" => {
                 // Surface the upstream failure as an OpenAI error
                 // payload instead of dropping it: the client (and the
                 // relay's completion accounting) must see the stream
                 // died. Terminal: no success finish chunk follows,
-                // and later deltas are not forwarded.
+                // and later deltas are not forwarded. Captured
+                // usage rides before the error and the typed
+                // code/status/retry_after survive (wave 78
+                // audit).
                 self.finished = true;
+                if let Some(u) = ev.get("usage") {
+                    self.capture_usage(u);
+                }
                 let err = ev.get("error").cloned().unwrap_or(json!({}));
-                let message = err
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream stream error");
-                let err_type = err
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("api_error");
-                out.push(
-                    json!({"error": {"message": message, "type": err_type, "code": err_type}})
-                        .to_string(),
-                );
+                out.extend(self.error_chunks(openai_error_payload_typed(&err, "api_error")));
             }
             "message_stop" => {
                 self.finished = true;
@@ -2165,6 +2210,105 @@ mod tests {
         assert!(s.finish().is_empty());
         let stop = json!({"type": "message_stop"}).to_string();
         assert!(s.push(&stop).is_empty());
+    }
+
+    #[test]
+    fn wave78_error_preserves_usage_and_typed_fields() {
+        // Captured message_start/message_delta usage used to
+        // vanish on the error branch, and the typed error's
+        // numeric code/status/retry_after were downgraded
+        // away (429 classification/cooldown lost).
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(
+            &json!({"type": "message_start", "message": {"id": "msg_1",
+                    "usage": {"input_tokens": 60, "output_tokens": 0,
+                              "cache_read_input_tokens": 30,
+                              "cache_creation_input_tokens": 10}}})
+            .to_string(),
+        );
+        s.push(
+            &json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": "hi"}})
+            .to_string(),
+        );
+        s.push(
+            &json!({"type": "message_delta", "delta": {},
+                    "usage": {"output_tokens": 7}})
+            .to_string(),
+        );
+        let chunks = s.push(
+            &json!({"type": "error", "error": {
+                "type": "rate_limit_error", "message": "slow down",
+                "code": 429, "status": 429, "retry_after": 17}})
+            .to_string(),
+        );
+        assert_eq!(chunks.len(), 2, "usage chunk + error: {chunks:?}");
+        let usage: Value = serde_json::from_str(&chunks[0]).unwrap();
+        assert_eq!(usage["usage"]["prompt_tokens"], 100, "{usage}");
+        assert_eq!(usage["usage"]["completion_tokens"], 7, "{usage}");
+        let err: Value = serde_json::from_str(&chunks[1]).unwrap();
+        assert_eq!(err["error"]["code"], 429, "{err}");
+        assert_eq!(err["error"]["status"], 429, "{err}");
+        assert_eq!(err["error"]["retry_after"], 17, "{err}");
+        assert_eq!(err["error"]["type"], "rate_limit_error", "{err}");
+    }
+
+    #[test]
+    fn wave78_start_input_bounded_and_evicted() {
+        // Whole tool inputs retained per block for dedup:
+        // 256 blocks x multi-MiB frames was ~1 GiB. Total
+        // retained bytes are capped, and an entry is evicted
+        // after its first delta / block stop.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        let big = "x".repeat(1024 * 1024);
+        for i in 0..16u64 {
+            s.push(
+                &json!({"type": "content_block_start", "index": i,
+                        "content_block": {"type": "tool_use", "id": format!("c{i}"),
+                                          "name": "f",
+                                          "input": {"data": big}}})
+                .to_string(),
+            );
+        }
+        let retained: usize = s.start_input.values().map(|v| v.len()).sum();
+        assert!(
+            retained <= 4 * 1024 * 1024,
+            "retained start_input unbounded: {retained}"
+        );
+
+        // Eviction after first input delta and block stop.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(&json!({"type": "message_start", "message": {"id": "msg_1"}}).to_string());
+        s.push(
+            &json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": "c0",
+                                      "name": "f", "input": {"a": 1}}})
+            .to_string(),
+        );
+        assert!(s.start_input.contains_key(&0));
+        s.push(
+            &json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "input_json_delta",
+                              "partial_json": "{\"a\":1}"}})
+            .to_string(),
+        );
+        assert!(
+            !s.start_input.contains_key(&0),
+            "start_input not evicted after first delta"
+        );
+        s.push(
+            &json!({"type": "content_block_start", "index": 1,
+                    "content_block": {"type": "tool_use", "id": "c1",
+                                      "name": "f", "input": {"b": 2}}})
+            .to_string(),
+        );
+        assert!(s.start_input.contains_key(&1));
+        s.push(&json!({"type": "content_block_stop", "index": 1}).to_string());
+        assert!(
+            !s.start_input.contains_key(&1),
+            "start_input not evicted at block stop"
+        );
     }
 
     #[test]

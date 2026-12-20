@@ -35,7 +35,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use vibe_router_core::{
-    in_stream_error_status, openai_body_usable, Candidate, StreamEvent, UpstreamResponse, Usage,
+    body_has_top_level_error, in_stream_error_status, openai_body_usable, Candidate, StreamEvent,
+    UpstreamResponse, Usage,
 };
 use vibe_router_translate::{
     encode_frame, ToolFinishStreamNormalizer, UsageAccumulator, DONE_TOKEN,
@@ -712,8 +713,10 @@ pub(crate) async fn relay_with_heartbeat(
 
 /// One chunk's inspection, in a single parse.
 struct InspectedChunk {
-    /// OpenAI-shaped in-stream error: a JSON object whose
-    /// top-level `error` is present and non-null.
+    /// OpenAI-shaped in-stream error under the shared
+    /// top-level-error predicate (wave 78 audit): a bare
+    /// `type: "error"` chunk is an error; empty/false/blank
+    /// `error` beside usable payload is not.
     is_error: bool,
     /// The error payload's typed classification, when
     /// `is_error` (core's shared verdict).
@@ -743,11 +746,11 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
             has_usage_object: false,
         };
     };
-    let error_status = v
-        .get("error")
-        .filter(|e| !e.is_null())
-        .map(|e| in_stream_error_status(e).0);
-    let is_error = error_status.is_some();
+    let is_error = body_has_top_level_error(&v);
+    let error_status = is_error.then(|| {
+        let generic = serde_json::json!({"type": "api_error"});
+        in_stream_error_status(v.get("error").unwrap_or(&generic)).0
+    });
     // Scan every choice (wave 74 audit): first-non-blank
     // let choice 0's `stop` mask choice 1's `error` in
     // the same chunk, booking a failed n=2 stream clean
@@ -1003,6 +1006,37 @@ mod tests {
         assert_eq!(frames.last().unwrap(), "data: [DONE]");
         // Usage reported, not estimated.
         assert_eq!(outcome.usage, Usage::reported(4, 2));
+    }
+
+    #[tokio::test]
+    async fn wave78_bare_type_error_and_false_error_relay() {
+        // Bare {"type":"error"} after content used to
+        // complete as fake success (stream-cache eligible).
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(r#"{"type":"error"}"#.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(!outcome.completed, "bare type:error must not complete");
+
+        // `error: false` beside usable content is a success
+        // envelope, not a relay error.
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"error":false,"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(outcome.completed, "error:false beside content completes");
     }
 
     #[tokio::test]

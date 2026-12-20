@@ -24,8 +24,9 @@ use crate::anthropic::{
 };
 use crate::common::{
     content_text, explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
-    openai_chunk_finish_locked, openai_error_payload, openai_usage_chunk, parse_data_uri,
-    reject_inexpressible, stop_sequences, synthesized_id, validate_canonical_tool_choice,
+    openai_chunk_finish_locked, openai_error_payload, openai_error_payload_typed,
+    openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences, synthesized_id,
+    validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to an Ollama
@@ -755,20 +756,40 @@ impl OllamaToOpenAiStream {
         out
     }
 
+    /// Usage chunk first, then the error payload (wave 78
+    /// audit): known counts must not vanish on an error or
+    /// truncation terminal.
+    fn error_chunks(&mut self, error_payload: String) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(usage) = self.usage.take() {
+            out.push(openai_usage_chunk(&self.id, &self.model, usage));
+        }
+        out.push(error_payload);
+        out
+    }
+
     /// The upstream closed without `done: true`: the stream
     /// is truncated, so this emits an error payload — never a
     /// fabricated `finish_reason: "stop"` over a partial
-    /// answer (wave 31 M2). Idempotent; a stream that already
+    /// answer (wave 31 M2) — with any known counts before it
+    /// (wave 78 audit). Idempotent; a stream that already
     /// terminated (`done: true`/error) emits nothing.
     pub fn finish(&mut self) -> Vec<String> {
         if self.finished {
             return Vec::new();
         }
         self.finished = true;
-        vec![openai_error_payload(
+        self.error_chunks(openai_error_payload(
             "upstream Ollama stream truncated: connection closed without done:true",
             "api_error",
-        )]
+        ))
+    }
+
+    /// Terminal chunks for a truncated EOF, mirroring the
+    /// Anthropic converter's `finish_truncated`: known
+    /// counts survive beside the truncation error.
+    pub fn finish_truncated(&mut self) -> Vec<String> {
+        self.finish()
     }
 
     /// Convert one NDJSON line into zero or more OpenAI chunk
@@ -784,17 +805,19 @@ impl OllamaToOpenAiStream {
             Ok(v) => v,
             Err(_) => return out,
         };
-        if let Some(error) = chunk
-            .get("error")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            self.finished = true;
-            out.push(openai_error_payload(error, "api_error"));
-            return out;
-        }
+        // Capture counts before the error branch: same-line
+        // counts beside an error are known usage (wave 78
+        // audit). The shared predicate aligns the shapes:
+        // an error object fails, a blank-string error beside
+        // content succeeds (the non-stream rule).
         if let Some(usage) = usage_from_counts(&chunk) {
             self.usage = Some(usage);
+        }
+        if vibe_router_core::body_has_top_level_error(&chunk) {
+            self.finished = true;
+            let error = chunk.get("error").cloned().unwrap_or_else(|| json!({}));
+            out.extend(self.error_chunks(openai_error_payload_typed(&error, "api_error")));
+            return out;
         }
         let message = chunk.get("message").cloned().unwrap_or(json!({}));
         let mut delta = json!({});
@@ -826,10 +849,10 @@ impl OllamaToOpenAiStream {
                     || self.next_tool_index >= MAX_TOOL_CALLS_PER_STREAM
                 {
                     self.finished = true;
-                    out.push(openai_error_payload(
+                    out.extend(self.error_chunks(openai_error_payload(
                         "upstream exceeded the per-stream tool-call limit",
                         "api_error",
-                    ));
+                    )));
                     return out;
                 }
                 let index = self.next_tool_index;
@@ -1273,6 +1296,58 @@ mod tests {
     }
 
     #[test]
+    fn wave78_error_object_blank_and_usage_preservation() {
+        // Error OBJECT (not just string) is an error; known
+        // counts ride before it, same-line counts included.
+        let mut s = OllamaToOpenAiStream::new("m");
+        s.push(
+            &json!({"message": {"content": "hi"}, "done": false,
+                    "prompt_eval_count": 10, "eval_count": 3})
+            .to_string(),
+        );
+        let out = s.push(
+            &json!({"error": {"message": "boom", "code": 503},
+                    "prompt_eval_count": 10, "eval_count": 4})
+            .to_string(),
+        );
+        assert_eq!(out.len(), 2, "usage + error: {out:?}");
+        assert!(out[0].contains("\"prompt_tokens\":10"), "{out:?}");
+        assert!(out[0].contains("\"completion_tokens\":4"), "{out:?}");
+        let err: Value = serde_json::from_str(&out[1]).unwrap();
+        assert_eq!(err["error"]["message"], "boom", "{err}");
+        assert_eq!(err["error"]["code"], 503, "{err}");
+
+        // Blank-string error beside content succeeds (the
+        // non-stream predicate's rule).
+        let mut s = OllamaToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"error": "  ",
+                    "message": {"content": "hi"}, "done": true,
+                    "done_reason": "stop",
+                    "prompt_eval_count": 3, "eval_count": 2})
+            .to_string(),
+        );
+        assert!(
+            out.iter().any(|c| c.contains("hi")),
+            "blank error beside content must convert: {out:?}"
+        );
+        assert!(!out.iter().any(|c| c.contains("\"error\"")), "{out:?}");
+
+        // Truncation via finish(): counts survive beside
+        // the truncation error.
+        let mut s = OllamaToOpenAiStream::new("m");
+        s.push(
+            &json!({"message": {"content": "hi"}, "done": false,
+                    "prompt_eval_count": 10, "eval_count": 3})
+            .to_string(),
+        );
+        let tail = s.finish();
+        assert_eq!(tail.len(), 2, "usage + truncation: {tail:?}");
+        assert!(tail[0].contains("\"prompt_tokens\":10"), "{tail:?}");
+        assert!(tail[1].contains("truncated"), "{tail:?}");
+    }
+
+    #[test]
     fn stream_deltas_done_and_error() {
         let mut s = OllamaToOpenAiStream::new("m");
         let first = s.push(
@@ -1306,8 +1381,9 @@ mod tests {
             .push(&json!({"message": {"content": "late"}, "done": false}).to_string())
             .is_empty());
 
-        // EOF without done is truncation (wave 31 M2): one
-        // error payload, no fabricated stop.
+        // EOF without done is truncation (wave 31 M2):
+        // known counts, then one error payload, no
+        // fabricated stop (wave 78 audit).
         let mut s = OllamaToOpenAiStream::new("m");
         s.push(
             &json!({"message": {"content": "hi"}, "done": false,
@@ -1315,8 +1391,9 @@ mod tests {
             .to_string(),
         );
         let tail = s.finish();
-        assert_eq!(tail.len(), 1, "{tail:?}");
-        assert!(tail[0].contains("truncated"), "{tail:?}");
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert!(tail[0].contains("\"prompt_tokens\":2"), "{tail:?}");
+        assert!(tail[1].contains("truncated"), "{tail:?}");
 
         let mut s = OllamaToOpenAiStream::new("m");
         let out = s.push(&json!({"error": "model not found"}).to_string());

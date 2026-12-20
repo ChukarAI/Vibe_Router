@@ -306,11 +306,18 @@ fn gemini_part_usable(part: &Value) -> bool {
 /// A Gemini `generateContent` body (or one streamed chunk): the
 /// first candidate — the one conversion reads — carries at least
 /// one usable part. Thought-only and function-call-only answers
-/// are usable; a blocked prompt (`promptFeedback.blockReason`
-/// with no candidate), a finish-reason-only candidate, and a
+/// are usable; a blocked prompt (`promptFeedback.blockReason`,
+/// with or without a candidate beside it — wave 78 audit: the
+/// stream path terminal-errors on the block, the JSON body
+/// booked success), a finish-reason-only candidate, and a
 /// usage-only chunk are not.
 pub fn gemini_body_usable(body: &Value) -> bool {
     !body_has_top_level_error(body)
+        && !body
+            .get("promptFeedback")
+            .and_then(|f| f.get("blockReason"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
         && body
             .get("candidates")
             .and_then(Value::as_array)
@@ -352,6 +359,128 @@ pub fn ollama_body_usable(body: &Value) -> bool {
                     })
             })
         })
+}
+
+/// A stated token field in a spelling `as_u64` cannot read —
+/// float (`40.0`), string (`"40"`), negative, boolean — is a
+/// stated bill, not an absent one (wave 55/56 audit, moved to
+/// core wave 78 so stream and non-stream share it). Only a
+/// provably-zero spelling (`0.0`, `"0"`) is zero; absent and
+/// `null` state nothing.
+pub fn token_field_unreadable(field: Option<&Value>) -> bool {
+    match field {
+        None | Some(Value::Null) => false,
+        Some(value) if value.as_u64().is_some() => false,
+        Some(Value::Number(n)) => n.as_f64().is_none_or(|v| v != 0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>() != Ok(0.0),
+        Some(_) => true,
+    }
+}
+
+/// One usage object read into canonical prompt/completion
+/// terms, whichever spelling stated it (wave 78 audit: the
+/// stream accumulator and the Anthropic/Responses translators
+/// read only `prompt_tokens`/`completion_tokens`, so an
+/// input/output-spelled bill recorded prompt 0 beside its
+/// cache counts and priced the row on that fabrication).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CanonicalUsage {
+    /// Canonical prompt total, cache included. `None` when
+    /// neither spelling stated a readable count.
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    /// Cache-read subset of the prompt total (every spelling
+    /// recording accepts, max wins — they state one quantity).
+    pub cache_read_input_tokens: u64,
+    /// Cache-creation subset of the prompt total.
+    pub cache_creation_input_tokens: u64,
+    /// A prompt/completion field key was present at all (the
+    /// translators' trailing-usage deferral test).
+    pub stated: bool,
+    /// Some stated token field was unreadable (see
+    /// [`token_field_unreadable`]): the bill is stated but
+    /// cannot be priced from what was read — book unpriced,
+    /// never the readable side alone.
+    pub unreadable: bool,
+}
+
+/// Read one `usage` object canonically. The prompt/completion
+/// spelling wins when readable; input/output is the fallback;
+/// the two are never added. Cache invariant: cache tokens are
+/// a subset of the canonical prompt. Anthropic
+/// `input_tokens` *excludes* its top-level
+/// `cache_creation_input_tokens`/`cache_read_input_tokens`,
+/// so when the prompt came from `input_tokens` beside those
+/// fields the canonical total adds them back; Responses
+/// `input_tokens` already includes cache (its detail rides
+/// `input_tokens_details.cached_tokens`), and OpenAI
+/// `prompt_tokens` includes it too.
+pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
+    let get = |field: &str| usage.get(field).and_then(Value::as_u64);
+    let detail = |details: &str, field: &str| {
+        usage
+            .get(details)
+            .and_then(|d| d.get(field))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let cache_read = get("cache_read_input_tokens")
+        .unwrap_or(0)
+        .max(detail("prompt_tokens_details", "cached_tokens"))
+        .max(detail("input_tokens_details", "cached_tokens"));
+    let cache_creation = get("cache_creation_input_tokens")
+        .unwrap_or(0)
+        .max(detail("prompt_tokens_details", "cache_write_tokens"))
+        .max(detail("input_tokens_details", "cache_write_tokens"))
+        .max(get("cache_write_tokens").unwrap_or(0));
+    let prompt_tokens = match get("prompt_tokens") {
+        Some(prompt) => Some(prompt),
+        None => get("input_tokens").map(|input| {
+            // Anthropic top-level cache fields beside
+            // `input_tokens`: the input excludes them.
+            let anthropic_cache = get("cache_read_input_tokens")
+                .unwrap_or(0)
+                .saturating_add(get("cache_creation_input_tokens").unwrap_or(0));
+            input.saturating_add(anthropic_cache)
+        }),
+    };
+    let completion_tokens = get("completion_tokens").or_else(|| get("output_tokens"));
+    let stated = [
+        "prompt_tokens",
+        "input_tokens",
+        "completion_tokens",
+        "output_tokens",
+    ]
+    .iter()
+    .any(|field| usage.get(field).is_some());
+    let unreadable = [
+        "prompt_tokens",
+        "input_tokens",
+        "completion_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "cache_write_tokens",
+    ]
+    .iter()
+    .any(|field| token_field_unreadable(usage.get(field)))
+        || ["prompt_tokens_details", "input_tokens_details"]
+            .iter()
+            .any(|details| {
+                usage.get(details).is_some_and(|d| {
+                    token_field_unreadable(d.get("cached_tokens"))
+                        || token_field_unreadable(d.get("cache_write_tokens"))
+                })
+            });
+    CanonicalUsage {
+        prompt_tokens,
+        completion_tokens,
+        cache_read_input_tokens: cache_read,
+        cache_creation_input_tokens: cache_creation,
+        stated,
+        unreadable,
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +632,13 @@ mod tests {
                 {"functionCall": {"name": "", "args": {}}}]}}]}),
             // Blocked prompt: feedback, no candidate.
             json!({"promptFeedback": {"blockReason": "SAFETY"}}),
+            // Wave 78 audit: a safety block beside a usable
+            // candidate is still a block — the stream path
+            // terminal-errors on it; the JSON body used to
+            // book success.
+            json!({"promptFeedback": {"blockReason": "SAFETY"},
+                   "candidates": [{"content": {"parts": [{"text": "hi"}]},
+                                   "finishReason": "STOP"}]}),
             json!({"usageMetadata": {"promptTokenCount": 3,
                                       "candidatesTokenCount": 0}}),
             // The second candidate is never read by conversion.

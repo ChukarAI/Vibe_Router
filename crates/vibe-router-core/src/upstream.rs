@@ -474,6 +474,13 @@ pub struct Usage {
     pub speech_input_chars: Option<u32>,
     pub transcription_millis: Option<u64>,
     pub search_units_micro: Option<u64>,
+    /// The provider stated a token field in an unreadable
+    /// spelling (float/string/negative — wave 78 audit):
+    /// the readable counts beside it are kept for display,
+    /// but the row books unpriced exactly as the
+    /// non-streaming extractor treats the same bill, never
+    /// priced on a silently-zeroed side.
+    pub unreadable: bool,
 }
 
 impl Usage {

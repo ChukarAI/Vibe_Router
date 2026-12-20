@@ -9895,6 +9895,10 @@ fn record_for(
         transcription_millis: usage.transcription_millis,
         search_units_micro: usage.search_units_micro,
         usage_estimated: usage.estimated,
+        // Stated-but-unreadable streamed token field: the
+        // row books unpriced (wave 78 audit), never priced
+        // on the readable side alone.
+        usage_unreadable: usage.unreadable,
         latency: started.elapsed(),
         failovers,
         role,
@@ -10595,7 +10599,16 @@ fn typed_error_payload(
     parsed: Option<&Value>,
     error_status: &mut Option<u16>,
 ) -> Option<(String, String, String)> {
-    let error = parsed?.get("error").filter(|e| !e.is_null())?;
+    // Shared top-level-error predicate (wave 78 audit): a
+    // bare `type: "error"` chunk is the error it states;
+    // empty/false/blank `error` beside usable content is a
+    // success envelope.
+    let parsed = parsed?;
+    if !vibe_router_core::body_has_top_level_error(parsed) {
+        return None;
+    }
+    let generic = json!({"type": "api_error"});
+    let error = parsed.get("error").unwrap_or(&generic);
     let status = vibe_router_core::in_stream_error_status(error).0;
     match *error_status {
         None => *error_status = Some(status),

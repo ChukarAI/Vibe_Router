@@ -30,9 +30,9 @@ use crate::anthropic::{
 use crate::common::{
     allowed_tools_parts, content_text, declared_tool_names, effort_to_budget,
     explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
-    openai_chunk_finish_locked, openai_error_payload, openai_usage_chunk, parse_data_uri,
-    reject_inexpressible, stop_sequences, synthesized_id, tool_choice_entry_name,
-    validate_canonical_tool_choice,
+    openai_chunk_finish_locked, openai_error_payload, openai_error_payload_typed,
+    openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences, synthesized_id,
+    tool_choice_entry_name, validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to a Gemini
@@ -1132,10 +1132,30 @@ impl GeminiToOpenAiStream {
         out
     }
 
+    /// Usage chunk first, then the error payload (wave 78
+    /// audit): known usage must not vanish on an error,
+    /// block, or truncation terminal.
+    fn error_chunks(&mut self, error_payload: String) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(usage) = self.usage.take() {
+            out.push(openai_usage_chunk(&self.id, &self.model, usage));
+        }
+        out.push(error_payload);
+        out
+    }
+
+    fn capture_usage(&mut self, chunk: &Value) {
+        if let Some(metadata) = chunk.get("usageMetadata") {
+            // Cumulative: take the last report wholesale.
+            self.usage = Some(usage_from_metadata(Some(metadata)));
+        }
+    }
+
     /// The upstream closed without a `finishReason`: the
     /// stream is truncated, so this emits an error payload —
     /// never a fabricated `finish_reason: "stop"` over a
-    /// partial answer (wave 31 M2). Idempotent; a stream that
+    /// partial answer (wave 31 M2) — with any known usage
+    /// before it (wave 78 audit). Idempotent; a stream that
     /// already terminated (finishReason/error/block) emits
     /// nothing.
     pub fn finish(&mut self) -> Vec<String> {
@@ -1143,10 +1163,17 @@ impl GeminiToOpenAiStream {
             return Vec::new();
         }
         self.finished = true;
-        vec![openai_error_payload(
+        self.error_chunks(openai_error_payload(
             "upstream Gemini stream truncated: connection closed without finishReason",
             "api_error",
-        )]
+        ))
+    }
+
+    /// Terminal chunks for a truncated EOF, mirroring the
+    /// Anthropic converter's `finish_truncated`: known
+    /// usage survives beside the truncation error.
+    pub fn finish_truncated(&mut self) -> Vec<String> {
+        self.finish()
     }
 
     /// Convert one Gemini SSE `data:` payload into zero or more
@@ -1162,24 +1189,23 @@ impl GeminiToOpenAiStream {
             Ok(v) => v,
             Err(_) => return out,
         };
-        if let Some(error) = chunk.get("error").filter(|e| !e.is_null()) {
+        // Capture usage before the terminal branches: a
+        // same-chunk `usageMetadata` beside an error/block
+        // is known usage, not decoration (wave 78 audit).
+        self.capture_usage(&chunk);
+        // Shared top-level-error predicate: `error: false`
+        // beside a usable candidate is a success envelope.
+        if vibe_router_core::body_has_top_level_error(&chunk) {
             self.finished = true;
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("upstream stream error");
-            let err_type = error
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("api_error");
-            out.push(openai_error_payload(message, err_type));
+            let error = chunk.get("error").cloned().unwrap_or_else(|| json!({}));
+            out.extend(self.error_chunks(openai_error_payload_typed(&error, "api_error")));
             return out;
         }
         if let Some(reason) = chunk
             .get("promptFeedback")
             .and_then(|f| f.get("blockReason"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
         {
             self.finished = true;
             let detail = chunk
@@ -1191,7 +1217,7 @@ impl GeminiToOpenAiStream {
                 Some(detail) => format!("Gemini blocked the prompt ({reason}): {detail}"),
                 None => format!("Gemini blocked the prompt ({reason})"),
             };
-            out.push(openai_error_payload(&message, "content_filter"));
+            out.extend(self.error_chunks(openai_error_payload(&message, "content_filter")));
             return out;
         }
         if let Some(id) = chunk
@@ -1203,11 +1229,6 @@ impl GeminiToOpenAiStream {
                 self.id = id.to_string();
             }
         }
-        if let Some(metadata) = chunk.get("usageMetadata") {
-            // Cumulative: take the last report wholesale.
-            self.usage = Some(usage_from_metadata(Some(metadata)));
-        }
-
         let candidate = chunk
             .get("candidates")
             .and_then(Value::as_array)
@@ -1247,10 +1268,10 @@ impl GeminiToOpenAiStream {
                         || self.next_tool_index >= MAX_TOOL_CALLS_PER_STREAM
                     {
                         self.finished = true;
-                        out.push(openai_error_payload(
+                        out.extend(self.error_chunks(openai_error_payload(
                             "upstream exceeded the per-stream tool-call limit",
                             "api_error",
-                        ));
+                        )));
                         return out;
                     }
                     // Gemini sends each functionCall whole: one
@@ -1955,6 +1976,80 @@ mod tests {
     }
 
     #[test]
+    fn wave78_error_block_truncation_preserve_usage_and_code() {
+        // Error after usage: usage chunk rides before the
+        // error payload; the numeric code survives for
+        // 429 classification/cooldown.
+        let mut s = GeminiToOpenAiStream::new("m");
+        s.push(
+            &json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                    "usageMetadata": {"promptTokenCount": 10,
+                                      "candidatesTokenCount": 3}})
+            .to_string(),
+        );
+        let out = s.push(
+            &json!({"error": {"code": 429, "message": "quota",
+                              "status": "RESOURCE_EXHAUSTED",
+                              "retry_after": 9}})
+            .to_string(),
+        );
+        assert_eq!(out.len(), 2, "usage + error: {out:?}");
+        let usage: Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!(usage["usage"]["prompt_tokens"], 10, "{usage}");
+        assert_eq!(usage["usage"]["completion_tokens"], 3, "{usage}");
+        let err: Value = serde_json::from_str(&out[1]).unwrap();
+        assert_eq!(err["error"]["code"], 429, "{err}");
+        assert_eq!(err["error"]["retry_after"], 9, "{err}");
+
+        // Same-chunk usageMetadata beside a block: the block
+        // branch ran before capture and dropped it.
+        let mut s = GeminiToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"promptFeedback": {"blockReason": "SAFETY"},
+                    "usageMetadata": {"promptTokenCount": 10,
+                                      "candidatesTokenCount": 0}})
+            .to_string(),
+        );
+        assert_eq!(out.len(), 2, "usage + block error: {out:?}");
+        assert!(out[0].contains("\"prompt_tokens\":10"), "{out:?}");
+        assert!(out[1].contains("SAFETY"), "{out:?}");
+
+        // Truncation via finish(): usage survives beside
+        // the truncation error.
+        let mut s = GeminiToOpenAiStream::new("m");
+        s.push(
+            &json!({"candidates": [{"content": {"parts": [{"text": "hi"}]}}],
+                    "usageMetadata": {"promptTokenCount": 10,
+                                      "candidatesTokenCount": 3}})
+            .to_string(),
+        );
+        let tail = s.finish();
+        assert_eq!(tail.len(), 2, "usage + truncation: {tail:?}");
+        assert!(tail[0].contains("\"prompt_tokens\":10"), "{tail:?}");
+        assert!(tail[1].contains("truncated"), "{tail:?}");
+
+        // `error: false` / empty error beside a usable
+        // candidate is a success envelope, not terminal.
+        for error in [json!(false), json!({}), json!("")] {
+            let mut s = GeminiToOpenAiStream::new("m");
+            let out = s.push(
+                &json!({"error": error,
+                        "candidates": [{"content": {"parts": [{"text": "hi"}]},
+                                        "finishReason": "STOP"}]})
+                .to_string(),
+            );
+            assert!(
+                out.iter().any(|c| c.contains("hi")),
+                "error {error} beside content must convert: {out:?}"
+            );
+            assert!(
+                !out.iter().any(|c| c.contains("\"error\"")),
+                "error {error} beside content must not error: {out:?}"
+            );
+        }
+    }
+
+    #[test]
     fn stream_eof_finish_and_error_and_block() {
         let mut s = GeminiToOpenAiStream::new("m");
         s.push(
@@ -1964,10 +2059,12 @@ mod tests {
             .to_string(),
         );
         // EOF without finishReason is truncation (wave 31 M2):
-        // one error payload, no fabricated stop/usage terminal.
+        // known usage, then one error payload, no fabricated
+        // stop terminal (wave 78 audit).
         let tail = s.finish();
-        assert_eq!(tail.len(), 1, "{tail:?}");
-        assert!(tail[0].contains("truncated"), "{tail:?}");
+        assert_eq!(tail.len(), 2, "{tail:?}");
+        assert!(tail[0].contains("\"prompt_tokens\":2"), "{tail:?}");
+        assert!(tail[1].contains("truncated"), "{tail:?}");
         assert!(s.finish().is_empty());
 
         let mut s = GeminiToOpenAiStream::new("m");

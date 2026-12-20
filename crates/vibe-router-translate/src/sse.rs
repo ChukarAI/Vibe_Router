@@ -377,6 +377,9 @@ pub struct UsageAccumulator {
     completion: u32,
     cache_read: u32,
     cache_creation: u32,
+    /// A stated token field arrived in an unreadable
+    /// spelling (wave 78 audit): the row books unpriced.
+    unreadable: bool,
     /// Characters of assistant text seen, for the fallback estimate.
     content_chars: usize,
     reasoning_chars: usize,
@@ -444,77 +447,29 @@ impl UsageAccumulator {
             }
         }
         if let Some(u) = value.get("usage") {
-            let p = u
-                .get("prompt_tokens")
-                .and_then(Value::as_u64)
-                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-                .unwrap_or(0);
-            let c = u
-                .get("completion_tokens")
-                .and_then(Value::as_u64)
-                .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
-                .unwrap_or(0);
-            // Last non-zero wins; some providers report 0 on early chunks.
-            if p > 0 {
-                self.prompt = p;
-            }
-            if c > 0 {
-                self.completion = c;
-            }
-            // Cache tokens ride the same usage object (Anthropic
-            // spelling, or OpenAI's prompt_tokens_details): record
-            // them instead of dropping the cached share.
+            // One canonical reader for every spelling (wave
+            // 78 audit): prompt/completion preferred,
+            // input/output fallback, Anthropic top-level
+            // cache added back into the prompt total,
+            // stated-but-unreadable fields flagged for
+            // unpriced booking instead of silently zeroed.
+            let read = vibe_router_core::read_canonical_usage(u);
             let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-            let read = u
-                .get("cache_read_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .max(
-                    u.get("prompt_tokens_details")
-                        .and_then(|d| d.get("cached_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                )
-                .max(
-                    u.get("input_tokens_details")
-                        .and_then(|d| d.get("cached_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                );
-            if read > 0 {
-                self.cache_read = sat(read);
+            // Last non-zero wins; some providers report 0 on
+            // early chunks.
+            if let Some(p) = read.prompt_tokens.filter(|p| *p > 0) {
+                self.prompt = sat(p);
             }
-            // Cache-write spellings: Anthropic
-            // `cache_creation_input_tokens`, OpenAI
-            // `prompt_tokens_details.cache_write_tokens`
-            // (Responses: `input_tokens_details`), or a
-            // top-level `cache_write_tokens`. Displayed to
-            // clients since wave 44 — record it too, or the
-            // stored row and its cost understate the write.
-            let creation = u
-                .get("cache_creation_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0)
-                .max(
-                    u.get("prompt_tokens_details")
-                        .and_then(|d| d.get("cache_write_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                )
-                .max(
-                    u.get("input_tokens_details")
-                        .and_then(|d| d.get("cache_write_tokens"))
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                )
-                .max(
-                    u.get("cache_write_tokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0),
-                );
-            if creation > 0 {
-                self.cache_creation = sat(creation);
+            if let Some(c) = read.completion_tokens.filter(|c| *c > 0) {
+                self.completion = sat(c);
             }
+            if read.cache_read_input_tokens > 0 {
+                self.cache_read = sat(read.cache_read_input_tokens);
+            }
+            if read.cache_creation_input_tokens > 0 {
+                self.cache_creation = sat(read.cache_creation_input_tokens);
+            }
+            self.unreadable |= read.unreadable;
         }
     }
 
@@ -540,6 +495,7 @@ impl UsageAccumulator {
             estimated,
             cache_read_input_tokens: self.cache_read,
             cache_creation_input_tokens: self.cache_creation,
+            unreadable: self.unreadable,
             ..Default::default()
         }
     }
@@ -821,8 +777,86 @@ mod tests {
             .to_string(),
         );
         let usage = acc.finish();
+        // Wave 78 audit: the input/output spelling is the
+        // bill, not just its cache detail — prompt/completion
+        // used to record 0 beside the cache counts. Responses
+        // `input_tokens` already includes cached tokens, so
+        // no addition here.
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 5);
         assert_eq!(usage.cache_read_input_tokens, 40);
         assert_eq!(usage.cache_creation_input_tokens, 25);
+        assert!(!usage.estimated);
+    }
+
+    #[test]
+    fn streamed_usage_spelling_preference_and_anthropic_cache() {
+        // Anthropic spelling: `input_tokens` excludes cache
+        // reads/creations (top-level fields), so the
+        // canonical prompt total adds them back — cache is a
+        // subset of prompt, never beside it.
+        let mut acc = UsageAccumulator::new();
+        acc.observe(
+            &json!({"choices": [], "usage": {
+                "input_tokens": 60, "output_tokens": 5,
+                "cache_read_input_tokens": 30,
+                "cache_creation_input_tokens": 10
+            }})
+            .to_string(),
+        );
+        let usage = acc.finish();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.cache_read_input_tokens, 30);
+        assert_eq!(usage.cache_creation_input_tokens, 10);
+
+        // Both spellings stated: prompt/completion wins,
+        // never added to input/output.
+        let mut acc = UsageAccumulator::new();
+        acc.observe(
+            &json!({"choices": [], "usage": {
+                "prompt_tokens": 100, "completion_tokens": 5,
+                "input_tokens": 60, "output_tokens": 3,
+                "cache_read_input_tokens": 30
+            }})
+            .to_string(),
+        );
+        let usage = acc.finish();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.completion_tokens, 5);
+    }
+
+    #[test]
+    fn streamed_unreadable_token_fields_flag_unpriced() {
+        // Wave 78 audit: a stated-but-unreadable token field
+        // (float/string/negative) silently zeroed and the
+        // row priced on the other side; non-stream books
+        // the same bill unpriced. The flag carries that
+        // verdict to storage.
+        for usage in [
+            json!({"prompt_tokens": 40.0, "completion_tokens": 5}),
+            json!({"prompt_tokens": "40", "completion_tokens": 5}),
+            json!({"prompt_tokens": 40, "completion_tokens": -5}),
+            json!({"input_tokens": 40.0, "output_tokens": 5}),
+            json!({"prompt_tokens": 40, "completion_tokens": 5,
+                   "cache_read_input_tokens": "30"}),
+        ] {
+            let mut acc = UsageAccumulator::new();
+            acc.observe(&json!({"choices": [], "usage": usage}).to_string());
+            assert!(acc.finish().unreadable, "{usage}");
+        }
+        // Provably-zero spellings and plain integers are
+        // readable bills, not unreadable ones.
+        for usage in [
+            json!({"prompt_tokens": 0.0, "completion_tokens": 5}),
+            json!({"prompt_tokens": "0", "completion_tokens": 5}),
+            json!({"prompt_tokens": 40, "completion_tokens": 5}),
+            json!({"prompt_tokens": null, "completion_tokens": 5}),
+        ] {
+            let mut acc = UsageAccumulator::new();
+            acc.observe(&json!({"choices": [], "usage": usage}).to_string());
+            assert!(!acc.finish().unreadable, "{usage}");
+        }
     }
 
     #[test]

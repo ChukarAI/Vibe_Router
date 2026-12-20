@@ -47,10 +47,11 @@ use tokio::sync::mpsc;
 use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_detail,
-    in_stream_error_status, ollama_body_usable, openai_body_usable, Auth, ContactSignal,
-    ErrorClassifier, HeaderScheme, MultipartPart, Outcome, ProviderEvent, ProviderEventKind,
-    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    in_stream_error_status, ollama_body_usable, openai_body_usable, read_canonical_usage,
+    token_field_unreadable, Auth, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
+    Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent,
+    TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -1360,29 +1361,13 @@ async fn gate_stream(
                 }
                 let parsed = serde_json::from_str::<serde_json::Value>(&data).ok();
                 if let Some(value) = &parsed {
-                    if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-                        let (status, retry_after) = in_stream_error_status(error);
-                        let mut body = value.clone();
-                        // Carry the type as the code when the
-                        // payload states no code, so the
-                        // driver's classifier text rules see
-                        // `overloaded_error` & friends exactly
-                        // as they would on a pre-stream error.
-                        if body.pointer("/error/code").is_none() {
-                            if let Some(err_type) =
-                                error.get("type").and_then(serde_json::Value::as_str)
-                            {
-                                body["error"]["code"] =
-                                    serde_json::Value::String(err_type.to_string());
-                            }
-                        }
-                        return Err(Box::new(UpstreamResponse::Json {
-                            status,
-                            body,
-                            usage: None,
-                            retry_after,
-                            dropped_fields: dropped_fields.to_vec(),
-                        }));
+                    // Shared top-level-error predicate (wave
+                    // 78 audit): a bare `type: "error"` chunk
+                    // fails the gate like the JSON path, and
+                    // `error: false` beside usable content
+                    // releases it.
+                    if let Some(error) = top_level_error_response(value, dropped_fields) {
+                        return Err(Box::new(error));
                     }
                     if openai_body_usable(value) {
                         // Release: replay the buffered envelope
@@ -1660,8 +1645,11 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
         }
         WireFormat::Ollama => match body
             .get("error")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
+            .and_then(|e| {
+                e.as_str()
+                    .or_else(|| e.get("message").and_then(serde_json::Value::as_str))
+            })
+            .filter(|s| !s.trim().is_empty())
         {
             Some(error) => format!("upstream Ollama returned an error: {error}"),
             None => "upstream returned a 2xx response without a usable chat completion".to_string(),
@@ -2675,7 +2663,7 @@ fn stamp_ttft(ttft: &TtftSignal, attempt_started: Instant, chunk: &str) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
         return;
     };
-    if value.get("error").is_some_and(|e| !e.is_null()) {
+    if body_has_top_level_error(&value) {
         return;
     }
     if openai_body_usable(&value) {
@@ -2803,6 +2791,24 @@ impl StreamVerdict {
         }
     }
 
+    /// Record a chunk's top-level error under the shared
+    /// predicate (wave 78 audit): a bare `type: "error"`
+    /// chunk and an Ollama error object are failures;
+    /// empty/false/blank `error` beside usable payload is
+    /// a success envelope. Returns whether an error was
+    /// stated.
+    fn note_top_level_error(&mut self, body: &serde_json::Value) -> bool {
+        if !body_has_top_level_error(body) {
+            return false;
+        }
+        match body.get("error") {
+            Some(error) => self.note_error(error),
+            // Bare `type: "error"` envelope: generic verdict.
+            None => self.note_error(&serde_json::json!({"type": "api_error"})),
+        }
+        true
+    }
+
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
         self.format = Some(format);
         match format {
@@ -2813,8 +2819,7 @@ impl StreamVerdict {
                 } else {
                     match serde_json::from_str::<serde_json::Value>(data) {
                         Ok(v) => {
-                            if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
-                                self.note_error(error);
+                            if self.note_top_level_error(&v) {
                             } else {
                                 // Terminal evidence: any
                                 // non-blank finish_reason (an
@@ -2868,13 +2873,12 @@ impl StreamVerdict {
                 // verdict doc), not the native parts.
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
-                        if let Some(error) = v.get("error").filter(|e| !e.is_null()) {
-                            self.note_error(error);
+                        if self.note_top_level_error(&v) {
                         } else if v
                             .get("promptFeedback")
                             .and_then(|f| f.get("blockReason"))
                             .and_then(serde_json::Value::as_str)
-                            .is_some_and(|s| !s.is_empty())
+                            .is_some_and(|s| !s.trim().is_empty())
                         {
                             // A content block is a candidate-scoped
                             // 502 (see core's verdict), never a
@@ -2901,11 +2905,7 @@ impl StreamVerdict {
                 // chunk (see the verdict doc).
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
-                        if let Some(error) = v
-                            .get("error")
-                            .filter(|e| e.as_str().is_some_and(|s| !s.is_empty()))
-                        {
-                            self.note_error(error);
+                        if self.note_top_level_error(&v) {
                         } else {
                             if v.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
                                 self.saw_terminal = true;
@@ -3018,8 +3018,7 @@ impl StreamVerdict {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
             return;
         };
-        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-            self.note_error(error);
+        if self.note_top_level_error(&value) {
             return;
         }
         if openai_body_usable(&value) {
@@ -3067,13 +3066,14 @@ fn anthropic_event_kind(event: Option<&str>, data: &str) -> Option<String> {
     }
 }
 
-/// An OpenAI-shaped in-stream error event: a JSON object whose
-/// top-level `error` is present and non-null.
+/// An OpenAI-shaped in-stream error event, under the
+/// shared top-level-error predicate (wave 78 audit): a bare
+/// `type: "error"` chunk is terminal error; empty/false/
+/// blank `error` beside usable payload is not.
 fn is_error_payload(data: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(data)
         .ok()
-        .and_then(|v| v.get("error").cloned())
-        .is_some_and(|e| !e.is_null())
+        .is_some_and(|v| body_has_top_level_error(&v))
 }
 
 /// How one upstream frame terminates the stream, per format.
@@ -3112,11 +3112,11 @@ fn frame_terminal(format: WireFormat, event: Option<&str>, data: &str) -> FrameT
             let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                 return FrameTerminal::None;
             };
-            if v.get("error").is_some_and(|e| !e.is_null())
+            if body_has_top_level_error(&v)
                 || v.get("promptFeedback")
                     .and_then(|f| f.get("blockReason"))
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
+                    .is_some_and(|s| !s.trim().is_empty())
             {
                 FrameTerminal::Error
             } else if v
@@ -3136,10 +3136,7 @@ fn frame_terminal(format: WireFormat, event: Option<&str>, data: &str) -> FrameT
             let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
                 return FrameTerminal::None;
             };
-            if v.get("error")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-            {
+            if body_has_top_level_error(&v) {
                 FrameTerminal::Error
             } else if v.get("done").and_then(serde_json::Value::as_bool) == Some(true) {
                 FrameTerminal::Finish
@@ -3266,14 +3263,14 @@ impl UpstreamStream {
     /// Terminal chunks for a truncated EOF (content, no
     /// terminal evidence): Anthropic keeps its reported usage
     /// but fabricates no finish chunk; Gemini/Ollama keep
-    /// their converter error payload (wave 31); OpenAI has
-    /// nothing to add.
+    /// their known usage beside the converter error payload
+    /// (wave 78 audit); OpenAI has nothing to add.
     fn finish_truncated(&mut self) -> Vec<String> {
         match self {
             UpstreamStream::OpenAi => Vec::new(),
             UpstreamStream::Anthropic(stream) => stream.finish_truncated(),
-            UpstreamStream::Gemini(stream) => stream.finish(),
-            UpstreamStream::Ollama(stream) => stream.finish(),
+            UpstreamStream::Gemini(stream) => stream.finish_truncated(),
+            UpstreamStream::Ollama(stream) => stream.finish_truncated(),
         }
     }
 }
@@ -3919,54 +3916,11 @@ fn extract_unit_quantities(
     Ok(unit)
 }
 
-/// Wave 55 audit R1 (rerank), widened wave 56 to every
-/// operation: a stated token field in a
-/// spelling `as_u64` cannot read — float (`40.0`), string
-/// (`"40"`), negative, boolean — is a stated bill, not an
-/// absent one. Reading it as unstated priced the other side
-/// alone and silently zeroed this side. Mirror the
-/// `search_units` rule: only a provably-zero spelling
-/// (`0.0`, `"0"`) is zero; anything else stated-but-
-/// unreadable makes the whole bill unpriced (`None`).
-/// Absent and `null` state nothing.
-fn token_field_unreadable(field: Option<&serde_json::Value>) -> bool {
-    match field {
-        None | Some(serde_json::Value::Null) => false,
-        Some(value) if value.as_u64().is_some() => false,
-        Some(serde_json::Value::Number(n)) => n.as_f64().is_none_or(|v| v != 0.0),
-        Some(serde_json::Value::String(text)) => text.trim().parse::<f64>() != Ok(0.0),
-        Some(_) => true,
-    }
-}
-
-/// Any stated-but-unreadable token field in a top-level
-/// `usage` object (prompt/input, completion/output, total,
-/// and the cache spellings the extractor reads), for every
-/// operation (wave 56 audit). The rerank meta bill is
-/// checked in `extract_rerank_meta_usage`, where
-/// billed-vs-tokens precedence lives.
-fn usage_tokens_unreadable(usage: &serde_json::Value) -> bool {
-    [
-        "prompt_tokens",
-        "input_tokens",
-        "completion_tokens",
-        "output_tokens",
-        "total_tokens",
-        "cache_creation_input_tokens",
-        "cache_read_input_tokens",
-        "cache_write_tokens",
-    ]
-    .iter()
-    .any(|field| token_field_unreadable(usage.get(field)))
-        || ["prompt_tokens_details", "input_tokens_details"]
-            .iter()
-            .any(|details| {
-                usage.get(details).is_some_and(|d| {
-                    token_field_unreadable(d.get("cached_tokens"))
-                        || token_field_unreadable(d.get("cache_write_tokens"))
-                })
-            })
-}
+// Stated-but-unreadable token fields (wave 55/56 audit)
+// are core's `token_field_unreadable` /
+// `read_canonical_usage` since wave 78, shared with the
+// stream accumulator so both paths give the same bill the
+// same verdict.
 
 /// Whether a `meta.billed_units` value states a bill at
 /// all: at least one of `input_tokens` / `output_tokens` /
@@ -4096,7 +4050,10 @@ fn extract_token_usage_for(
     // the stated side zeroed. Provably-zero spellings
     // (`0.0`, `"0"`) and `null` are not unreadable (see
     // `token_field_unreadable`).
-    if body.get("usage").is_some_and(usage_tokens_unreadable) {
+    if body
+        .get("usage")
+        .is_some_and(|u| read_canonical_usage(u).unreadable)
+    {
         return Err(());
     }
     // Rerank upstreams in the Cohere shape state usage only
@@ -4124,14 +4081,12 @@ fn extract_token_usage_for(
     // split counts as prompt-side input for side operations
     // (that is what an embeddings total is), while chat keeps
     // its established prompt/completion-only reading.
-    let stated_p = u
-        .get("prompt_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .or_else(|| u.get("input_tokens").and_then(serde_json::Value::as_u64));
-    let stated_c = u
-        .get("completion_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .or_else(|| u.get("output_tokens").and_then(serde_json::Value::as_u64));
+    // One canonical reader (wave 78 audit): Anthropic
+    // top-level cache fields beside `input_tokens` add
+    // back into the prompt total, cache a subset of it.
+    let canonical = read_canonical_usage(u);
+    let stated_p = canonical.prompt_tokens;
+    let stated_c = canonical.completion_tokens;
     // Side operations (wave 52 audit): one stated side plus
     // `total_tokens` states the missing side by saturating
     // subtraction; a total alone is prompt-side (above). An
@@ -4147,47 +4102,9 @@ fn extract_token_usage_for(
         (None, None, Some(total)) => (Some(total), None),
         (p, c, _) => (p, c),
     };
-    // Cache-write spellings, as in the stream accumulator:
-    // Anthropic `cache_creation_input_tokens`, OpenAI
-    // `prompt_tokens_details.cache_write_tokens` (Responses:
-    // `input_tokens_details`), top-level `cache_write_tokens`.
-    let creation = u
-        .get("cache_creation_input_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-        .max(
-            u.get("prompt_tokens_details")
-                .and_then(|d| d.get("cache_write_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        )
-        .max(
-            u.get("input_tokens_details")
-                .and_then(|d| d.get("cache_write_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        )
-        .max(
-            u.get("cache_write_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        );
-    let read_anthropic = u
-        .get("cache_read_input_tokens")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let read_openai = u
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-        .max(
-            u.get("input_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
-        );
-    if p.is_none() && c.is_none() && creation == 0 && read_anthropic == 0 && read_openai == 0 {
+    let creation = canonical.cache_creation_input_tokens;
+    let read = canonical.cache_read_input_tokens;
+    if p.is_none() && c.is_none() && creation == 0 && read == 0 {
         return if operation == UpstreamOperation::Rerank {
             extract_rerank_meta_usage(body)
         } else {
@@ -4207,8 +4124,7 @@ fn extract_token_usage_for(
         && p.unwrap_or(0) == 0
         && c.unwrap_or(0) == 0
         && creation == 0
-        && read_anthropic == 0
-        && read_openai == 0
+        && read == 0
         && body.get("meta").is_some_and(|meta| {
             meta.get("billed_units")
                 .is_some_and(rerank_billed_units_authoritative)
@@ -4226,7 +4142,7 @@ fn extract_token_usage_for(
         sat(p.unwrap_or(0)),
         sat(c.unwrap_or(0)),
         sat(creation),
-        sat(read_anthropic.max(read_openai)),
+        sat(read),
     )))
 }
 
@@ -5967,6 +5883,85 @@ mod tests {
         let mut v = StreamVerdict::default();
         v.observe(WireFormat::Anthropic, Some("message_stop"), "{}");
         assert!(v.is_failure(), "bare message_stop delivered no completion");
+    }
+
+    #[test]
+    fn wave78_shapeless_error_divergence() {
+        // Bare {"type":"error"} after content: fake success
+        // before (and stream-cache eligible); the shared
+        // predicate calls it the error it states.
+        let v = verdict(
+            WireFormat::OpenAi,
+            &[
+                (None, r#"{"choices":[{"delta":{"content":"hi"}}]}"#),
+                (None, r#"{"type":"error"}"#),
+                (None, "[DONE]"),
+            ],
+        );
+        assert!(v.is_failure() && v.saw_error, "bare type:error must fail");
+        assert_eq!(
+            frame_terminal(WireFormat::OpenAi, None, r#"{"type":"error"}"#),
+            FrameTerminal::Error
+        );
+
+        // Empty/false/blank error beside usable payload is
+        // a success envelope (non-stream rule), not a
+        // terminal stream failure.
+        for chunk in [
+            r#"{"error":false,"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            r#"{"error":{},"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            r#"{"error":"  ","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+        ] {
+            let v = verdict(WireFormat::OpenAi, &[(None, chunk), (None, "[DONE]")]);
+            assert!(!v.is_failure(), "shapeless error beside content: {chunk}");
+            assert_eq!(
+                frame_terminal(WireFormat::OpenAi, None, chunk),
+                FrameTerminal::None,
+                "{chunk}"
+            );
+        }
+
+        // Ollama: error object fails, blank-string error
+        // beside content succeeds.
+        let v = verdict(
+            WireFormat::Ollama,
+            &[
+                (None, r#"{"message":{"content":"hi"},"done":false}"#),
+                (None, r#"{"error":{"message":"boom","code":503}}"#),
+            ],
+        );
+        assert!(v.is_failure() && v.saw_error, "ollama error object");
+        assert_eq!(
+            frame_terminal(WireFormat::Ollama, None, r#"{"error":{"message":"boom"}}"#),
+            FrameTerminal::Error
+        );
+        let v = verdict(
+            WireFormat::Ollama,
+            &[(
+                None,
+                r#"{"error":"  ","message":{"content":"hi"},"done":true,"done_reason":"stop"}"#,
+            )],
+        );
+        assert!(!v.is_failure(), "ollama blank error beside content");
+
+        // Gemini block beside a usable candidate fails on
+        // both paths (non-stream usable predicate included).
+        let body: serde_json::Value = serde_json::from_str(
+            r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
+        )
+        .unwrap();
+        assert!(!usable_json_completion(WireFormat::Gemini, &body));
+        let v = verdict(
+            WireFormat::Gemini,
+            &[(
+                None,
+                r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
+            )],
+        );
+        assert!(
+            v.is_failure() && v.saw_error,
+            "gemini block beside candidate"
+        );
     }
 
     #[test]

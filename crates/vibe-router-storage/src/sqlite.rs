@@ -2102,6 +2102,13 @@ impl SqliteStore {
         if record.cached {
             return (0, false);
         }
+        // Wave 78 audit: a stated-but-unreadable token field
+        // is a stated bill that cannot be priced from the
+        // readable side — unpriced at any rate, the
+        // non-streaming extractor's verdict on the same bill.
+        if record.usage_unreadable {
+            return (0, true);
+        }
         let keys = price_keys(record);
         let rate = [persisted, declared, frontier_rates()]
             .into_iter()
@@ -5679,6 +5686,9 @@ fn row_to_stored(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredUsage> {
         prompt_tokens: r.get::<_, i64>(8)?.clamp(0, u32::MAX as i64) as u32,
         completion_tokens: r.get::<_, i64>(9)?.clamp(0, u32::MAX as i64) as u32,
         usage_estimated: r.get::<_, i64>(10)? != 0,
+        // Pricing input only; the persisted verdict is the
+        // `unpriced` column below.
+        usage_unreadable: false,
         latency: Duration::from_millis(clamped_u64(r.get::<_, i64>(11)?)),
         failovers: r.get::<_, i64>(12)?.clamp(0, u32::MAX as i64) as u32,
         cost_micros: clamped_u64(r.get::<_, i64>(13)?),
@@ -6294,6 +6304,26 @@ mod tests {
             completion_micros: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn wave78_unreadable_usage_books_unpriced() {
+        // A stated-but-unreadable token field (streamed
+        // float/string spelling) books unpriced at any rate,
+        // exactly like the non-streaming extractor's verdict
+        // on the same bill — never priced on the readable
+        // side alone.
+        let mut record = priced_record("paid", "paid/m");
+        record.usage_unreadable = true;
+        let declared: HashMap<String, Rates> = [("paid/m".to_string(), rate(2_500_000))]
+            .into_iter()
+            .collect();
+        let (cost, unpriced) = SqliteStore::price(&record, &HashMap::new(), &declared);
+        assert_eq!((cost, unpriced), (0, true));
+        // The same record readable prices normally.
+        record.usage_unreadable = false;
+        let (cost, unpriced) = SqliteStore::price(&record, &HashMap::new(), &declared);
+        assert_eq!((cost, unpriced), (2_500_000, false));
     }
 
     #[test]

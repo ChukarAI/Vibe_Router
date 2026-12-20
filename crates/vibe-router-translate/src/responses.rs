@@ -46,7 +46,10 @@ use crate::anthropic::{
     ensure_object_schema, reasoning_text, MAX_TOOL_CALLS_PER_STREAM, MAX_TOOL_ID_BYTES,
     MAX_TOOL_NAME_BYTES,
 };
-use crate::common::{frame, merge_identity_fragment, merge_name_fragment};
+use crate::common::{
+    first_usable_choice, frame, merge_identity_fragment, merge_name_fragment, select_stream_choice,
+    ChoiceIdentity,
+};
 
 /// Buffered-argument caps for one stream, mirroring the Anthropic
 /// translator: a provider withholding tool identity (or a custom
@@ -55,6 +58,17 @@ use crate::common::{frame, merge_identity_fragment, merge_name_fragment};
 /// the terminal response snapshot share the total cap.
 const MAX_BUFFERED_ARGS_BYTES_PER_CALL: usize = 8 * 1024 * 1024;
 const MAX_RETAINED_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Retained-item caps (wave 78 audit): alternating 1-char
+/// reasoning/text deltas mint a new retained item per delta
+/// while charging only the delta bytes, so items (and the
+/// per-delta scans over them) grew without limit inside the
+/// byte cap. Content items cap like tool calls, every item
+/// charges a fixed overhead against the retained budget,
+/// and total items cap so tool reopening cannot mint
+/// unbounded items either.
+const MAX_CONTENT_ITEMS_PER_STREAM: usize = 256;
+const MAX_STREAM_ITEMS: usize = 1024;
+const RETAINED_ITEM_OVERHEAD_BYTES: usize = 1024;
 
 /// A rejected Responses request: the OpenAI error envelope's
 /// `message` / `param` / `code`, shaped by the server into a 400.
@@ -1609,27 +1623,21 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
 /// Usage in Responses shape from a canonical usage object. Honest
 /// zeros when the upstream reported nothing — never estimated.
 fn responses_usage(usage: Option<&Value>) -> Value {
-    let get = |path: &[&str]| -> u64 {
-        let mut cur = usage;
-        for key in path {
-            cur = cur.and_then(|v| v.get(key));
-        }
-        cur.and_then(Value::as_u64).unwrap_or(0)
-    };
-    let input = get(&["prompt_tokens"]);
-    let output = get(&["completion_tokens"]);
-    let cached = get(&["prompt_tokens_details", "cached_tokens"])
-        .max(get(&["input_tokens_details", "cached_tokens"]))
-        .max(get(&["cache_read_input_tokens"]));
-    // Cache-write (creation) tokens are the other half of the
-    // prompt-cache detail; Anthropic-shaped upstreams report
-    // them as `cache_creation_input_tokens`, others top-level
-    // `cache_write_tokens` — every spelling recording accepts.
-    let cache_write = get(&["prompt_tokens_details", "cache_write_tokens"])
-        .max(get(&["input_tokens_details", "cache_write_tokens"]))
-        .max(get(&["cache_creation_input_tokens"]))
-        .max(get(&["cache_write_tokens"]));
-    let reasoning = get(&["completion_tokens_details", "reasoning_tokens"]);
+    // One canonical reader (wave 78 audit): input/output-
+    // stated usage reported 0/0 here, and Anthropic
+    // top-level cache fields add back into the input total.
+    let canonical = usage.map(vibe_router_core::read_canonical_usage);
+    let input = canonical.and_then(|u| u.prompt_tokens).unwrap_or(0);
+    let output = canonical.and_then(|u| u.completion_tokens).unwrap_or(0);
+    let cached = canonical.map(|u| u.cache_read_input_tokens).unwrap_or(0);
+    let cache_write = canonical
+        .map(|u| u.cache_creation_input_tokens)
+        .unwrap_or(0);
+    let reasoning = usage
+        .and_then(|u| u.get("completion_tokens_details"))
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     json!({
         "input_tokens": input,
         "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": cache_write},
@@ -1858,7 +1866,7 @@ fn reasoning_item(ctx: &ResponsesContext, id: String, summary: Value) -> Value {
 /// `incomplete_details.reason`; `"error"` becomes
 /// `status: "failed"`.
 pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> Value {
-    let choice = openai.get("choices").and_then(|c| c.get(0));
+    let choice = first_usable_choice(openai);
     let message = choice
         .and_then(|c| c.get("message"))
         .cloned()
@@ -1993,6 +2001,9 @@ struct StreamItem {
     /// custom input buffers whole and emits once at close).
     emitted_args: usize,
     identity_stable: bool,
+    /// Counted in the state's pending-tool total (created
+    /// unopened, not yet flushed/opened/discarded).
+    counted_pending: bool,
 }
 
 impl StreamItem {
@@ -2015,6 +2026,7 @@ impl StreamItem {
             arguments: String::new(),
             emitted_args: 0,
             identity_stable: false,
+            counted_pending: false,
         }
     }
 
@@ -2064,6 +2076,23 @@ pub struct ResponsesStreamState {
     cache_write_tokens: u64,
     reasoning_tokens: u64,
     retained_bytes: usize,
+    /// The streamed choice this response converts (wave 78
+    /// audit), locked onto the first usable choice.
+    locked_choice: Option<ChoiceIdentity>,
+    /// Positions of currently open items, so closing by
+    /// kind scans open items only, never every retained
+    /// item per delta.
+    open_items: Vec<usize>,
+    /// Open reasoning/message item position, if any (at
+    /// most one of each is open at a time).
+    open_reasoning: Option<usize>,
+    open_message: Option<usize>,
+    /// Reasoning/message items minted this stream.
+    content_items: usize,
+    /// Tool items created unopened and not yet flushed:
+    /// flushing is a no-op while this is zero, instead of
+    /// sorting every tool key per text delta.
+    pending_tools: usize,
 }
 
 impl ResponsesStreamState {
@@ -2090,6 +2119,12 @@ impl ResponsesStreamState {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             retained_bytes: 0,
+            locked_choice: None,
+            open_items: Vec::new(),
+            open_reasoning: None,
+            open_message: None,
+            content_items: 0,
+            pending_tools: 0,
         }
     }
 
@@ -2179,6 +2214,16 @@ impl ResponsesStreamState {
         let item = &mut self.items[pos];
         item.output_index = output_index;
         item.open = true;
+        if item.counted_pending {
+            item.counted_pending = false;
+            self.pending_tools = self.pending_tools.saturating_sub(1);
+        }
+        self.open_items.push(pos);
+        match item.kind {
+            ItemKind::Reasoning => self.open_reasoning = Some(pos),
+            ItemKind::Message => self.open_message = Some(pos),
+            ItemKind::Tool => {}
+        }
         item.id = match item.kind {
             ItemKind::Reasoning => format!("rs_{output_index}"),
             ItemKind::Message => format!("msg_{output_index}"),
@@ -2304,6 +2349,13 @@ impl ResponsesStreamState {
                 }
             }
         }
+        self.open_items.retain(|&open| open != pos);
+        if self.open_reasoning == Some(pos) {
+            self.open_reasoning = None;
+        }
+        if self.open_message == Some(pos) {
+            self.open_message = None;
+        }
         let item = &mut self.items[pos];
         item.open = false;
         item.done = true;
@@ -2376,11 +2428,10 @@ impl ResponsesStreamState {
     /// Close every open item of the given kinds, in output order.
     fn close_kinds(&mut self, out: &mut Vec<String>, kinds: &[ItemKind], status: &str) {
         let mut positions: Vec<usize> = self
-            .items
+            .open_items
             .iter()
-            .enumerate()
-            .filter(|(_, item)| item.open && kinds.contains(&item.kind))
-            .map(|(pos, _)| pos)
+            .copied()
+            .filter(|&pos| kinds.contains(&self.items[pos].kind))
             .collect();
         positions.sort_by_key(|&pos| self.items[pos].output_index);
         for pos in positions {
@@ -2394,20 +2445,31 @@ impl ResponsesStreamState {
     }
 
     /// The open (or newly created) item of `kind` for
-    /// reasoning/message content. A closed item of the same kind
-    /// is not reopened: later content is a new item.
-    fn ensure_content_item(&mut self, out: &mut Vec<String>, kind: ItemKind) -> usize {
-        if let Some(pos) = self
-            .items
-            .iter()
-            .rposition(|item| item.kind == kind && item.open)
-        {
-            return pos;
+    /// reasoning/message content. A closed item of the same
+    /// kind is not reopened: later content is a new item.
+    /// `None` when a retained-item cap is exceeded (wave 78
+    /// audit): the caller fails the stream instead of
+    /// minting items without limit.
+    fn ensure_content_item(&mut self, out: &mut Vec<String>, kind: ItemKind) -> Option<usize> {
+        let open = match kind {
+            ItemKind::Reasoning => self.open_reasoning,
+            ItemKind::Message => self.open_message,
+            ItemKind::Tool => None,
+        };
+        if let Some(pos) = open {
+            return Some(pos);
         }
+        if self.content_items >= MAX_CONTENT_ITEMS_PER_STREAM
+            || self.items.len() >= MAX_STREAM_ITEMS
+            || !self.retain(RETAINED_ITEM_OVERHEAD_BYTES)
+        {
+            return None;
+        }
+        self.content_items += 1;
         self.items.push(StreamItem::new(kind));
         let pos = self.items.len() - 1;
         self.open_item(out, pos);
-        pos
+        Some(pos)
     }
 
     fn push_reasoning(&mut self, out: &mut Vec<String>, delta: &str) -> bool {
@@ -2419,7 +2481,9 @@ impl ResponsesStreamState {
         }
         self.flush_pending_tools(out);
         self.close_kinds(out, &[ItemKind::Tool, ItemKind::Message], "completed");
-        let pos = self.ensure_content_item(out, ItemKind::Reasoning);
+        let Some(pos) = self.ensure_content_item(out, ItemKind::Reasoning) else {
+            return false;
+        };
         if !self.items[pos].text_part_open {
             self.items[pos].text_part_open = true;
             self.items[pos].text_part_started = true;
@@ -2456,7 +2520,9 @@ impl ResponsesStreamState {
         }
         self.flush_pending_tools(out);
         self.close_kinds(out, &[ItemKind::Tool, ItemKind::Reasoning], "completed");
-        let pos = self.ensure_content_item(out, ItemKind::Message);
+        let Some(pos) = self.ensure_content_item(out, ItemKind::Message) else {
+            return false;
+        };
         let (id, output_index) = (self.items[pos].id.clone(), self.items[pos].output_index);
         if refusal {
             // Parts are sequential: close an open text part first.
@@ -2534,6 +2600,9 @@ impl ResponsesStreamState {
     /// as an incomplete-call message instead of a tool item with
     /// an empty name.
     fn flush_pending_tools(&mut self, out: &mut Vec<String>) {
+        if self.pending_tools == 0 {
+            return;
+        }
         let mut keys: Vec<u64> = self.tool_keys.keys().copied().collect();
         keys.sort_by_key(|key| self.tool_keys[key]);
         for key in keys {
@@ -2545,6 +2614,10 @@ impl ResponsesStreamState {
                 let args = std::mem::take(&mut self.items[pos].arguments);
                 self.items[pos].done = true;
                 self.items[pos].discarded = true;
+                if self.items[pos].counted_pending {
+                    self.items[pos].counted_pending = false;
+                    self.pending_tools = self.pending_tools.saturating_sub(1);
+                }
                 if !args.is_empty() {
                     self.push_text(out, &format!("[incomplete tool call: ({args})]"), false);
                 }
@@ -2655,6 +2728,10 @@ impl ResponsesStreamState {
                 } else {
                     self.items[pos].done = true;
                     self.items[pos].discarded = true;
+                    if self.items[pos].counted_pending {
+                        self.items[pos].counted_pending = false;
+                        self.pending_tools = self.pending_tools.saturating_sub(1);
+                    }
                 }
                 self.tool_keys.remove(&key);
             }
@@ -2663,11 +2740,15 @@ impl ResponsesStreamState {
         let pos = match self.tool_keys.get(&key) {
             Some(&pos) => pos,
             None => {
-                if self.tool_keys.len() >= MAX_TOOL_CALLS_PER_STREAM {
+                if self.tool_keys.len() >= MAX_TOOL_CALLS_PER_STREAM
+                    || self.items.len() >= MAX_STREAM_ITEMS
+                {
                     return Some("upstream exceeded the per-stream tool-call limit");
                 }
                 self.items.push(StreamItem::new(ItemKind::Tool));
                 let pos = self.items.len() - 1;
+                self.items[pos].counted_pending = true;
+                self.pending_tools += 1;
                 self.tool_keys.insert(key, pos);
                 pos
             }
@@ -2686,6 +2767,10 @@ impl ResponsesStreamState {
         if self.items[pos].discarded && !merged_name.is_empty() {
             self.items[pos].discarded = false;
             self.items[pos].done = false;
+            if !self.items[pos].counted_pending {
+                self.items[pos].counted_pending = true;
+                self.pending_tools += 1;
+            }
         }
         self.items[pos].call_id = merged_id;
         self.items[pos].name = merged_name;
@@ -2708,6 +2793,9 @@ impl ResponsesStreamState {
             // identity: close it and reopen corrected under a new
             // output index. Arguments already emitted stay with
             // the old item; the new item starts fresh.
+            if self.items.len() >= MAX_STREAM_ITEMS {
+                return Some("upstream exceeded the per-stream tool-call limit");
+            }
             self.close_item(out, pos, "completed");
             let (call_id, name) = (
                 self.items[pos].call_id.clone(),
@@ -2785,8 +2873,9 @@ impl ResponsesStreamState {
             // Nothing usable became an item (e.g. reasoning the
             // client did not ask to see): an empty message item,
             // not an empty output.
-            let pos = self.ensure_content_item(out, ItemKind::Message);
-            self.close_item(out, pos, item_status);
+            if let Some(pos) = self.ensure_content_item(out, ItemKind::Message) {
+                self.close_item(out, pos, item_status);
+            }
         }
         let (status, event, details, error) = match self.finish_reason.as_deref() {
             Some("length") => (
@@ -2856,10 +2945,15 @@ pub fn openai_chunk_to_responses_events(
     };
     state.ensure_started(&mut out);
 
-    if let Some(err) = parsed.get("error").filter(|e| !e.is_null()) {
+    // Shared top-level-error predicate (wave 78 audit):
+    // bare `type: "error"` fails; `error: false` beside
+    // usable content is a success envelope.
+    if vibe_router_core::body_has_top_level_error(&parsed) {
+        let err = parsed.get("error").cloned().unwrap_or_else(|| json!({}));
         let message = err
             .get("message")
             .and_then(Value::as_str)
+            .or_else(|| err.as_str())
             .unwrap_or("upstream stream error");
         let code = err
             .get("code")
@@ -2874,66 +2968,24 @@ pub fn openai_chunk_to_responses_events(
     // event is deferred for it (see finish handling below).
     let mut saw_usage = false;
     if let Some(usage) = parsed.get("usage").filter(|u| u.is_object()) {
-        saw_usage =
-            usage.get("prompt_tokens").is_some() || usage.get("completion_tokens").is_some();
-        if let Some(v) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+        // One canonical reader (wave 78 audit): the
+        // input/output spelling captures too, Anthropic
+        // cache fields added back into the prompt total.
+        // A trailing 0 cache count does not overwrite a
+        // stated one (wave 44 audit B4).
+        let canonical = vibe_router_core::read_canonical_usage(usage);
+        saw_usage = canonical.stated;
+        if let Some(v) = canonical.prompt_tokens {
             state.prompt_tokens = v;
         }
-        if let Some(v) = usage.get("completion_tokens").and_then(Value::as_u64) {
+        if let Some(v) = canonical.completion_tokens {
             state.completion_tokens = v;
         }
-        let cached = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cached_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(
-                usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .max(
-                usage
-                    .get("cache_read_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-        if cached > 0 {
-            state.cached_tokens = cached;
+        if canonical.cache_read_input_tokens > 0 {
+            state.cached_tokens = canonical.cache_read_input_tokens;
         }
-        // Wave 44 audit B4: cache-write was never captured on
-        // the streaming path, so the terminal usage always
-        // reported `cache_write_tokens: 0`. Both spellings
-        // state the same quantity; a trailing 0 does not
-        // overwrite a stated count.
-        let cache_write = usage
-            .get("prompt_tokens_details")
-            .and_then(|d| d.get("cache_write_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .max(
-                usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cache_write_tokens"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .max(
-                usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            )
-            .max(
-                usage
-                    .get("cache_write_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-            );
-        if cache_write > 0 {
-            state.cache_write_tokens = cache_write;
+        if canonical.cache_creation_input_tokens > 0 {
+            state.cache_write_tokens = canonical.cache_creation_input_tokens;
         }
         if let Some(v) = usage
             .get("completion_tokens_details")
@@ -2957,7 +3009,7 @@ pub fn openai_chunk_to_responses_events(
         return out;
     }
 
-    let choice = parsed.get("choices").and_then(|c| c.get(0));
+    let choice = select_stream_choice(&parsed, &mut state.locked_choice);
     let delta = choice.and_then(|c| c.get("delta"));
 
     if let Some(delta) = delta {
@@ -3880,6 +3932,102 @@ mod tests {
         assert_eq!(
             resp["usage"]["input_tokens_details"]["cache_write_tokens"], 25,
             "{resp}"
+        );
+    }
+
+    #[test]
+    fn wave78_input_output_usage_choice_one_and_item_cap() {
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
+        // Non-stream usage in the input/output spelling,
+        // Anthropic cache fields beside it: canonical input
+        // includes cache (60 + 30 + 10).
+        let resp = openai_to_responses_response(
+            &json!({
+                "choices": [{"message": {"role": "assistant", "content": "hi"},
+                             "finish_reason": "stop"}],
+                "usage": {"input_tokens": 60, "output_tokens": 5,
+                          "cache_read_input_tokens": 30,
+                          "cache_creation_input_tokens": 10}
+            }),
+            &ctx,
+        );
+        assert_eq!(resp["usage"]["input_tokens"], 100, "{resp}");
+        assert_eq!(resp["usage"]["output_tokens"], 5, "{resp}");
+        assert_eq!(resp["usage"]["input_tokens_details"]["cached_tokens"], 30);
+        assert_eq!(
+            resp["usage"]["input_tokens_details"]["cache_write_tokens"],
+            10
+        );
+
+        // Content only on choice 1 (non-stream).
+        let resp = openai_to_responses_response(
+            &json!({
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": ""},
+                     "finish_reason": "stop"},
+                    {"index": 1, "message": {"role": "assistant", "content": "second"},
+                     "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+            }),
+            &ctx,
+        );
+        assert!(resp.to_string().contains("second"), "{resp}");
+
+        // Stream: choice-1 lock + input/output usage capture
+        // + `error: false` beside content is success.
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi", "stream": true
+        }));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            r#"{"error":false,"choices":[{"index":0,"delta":{"role":"assistant","content":""}},{"index":1,"delta":{"content":"sec"}}]}"#,
+            r#"{"choices":[{"index":1,"delta":{"content":"ond"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"WRONG"}},{"index":1,"delta":{},"finish_reason":"stop"}],"usage":{"input_tokens":60,"output_tokens":5,"cache_read_input_tokens":30,"cache_creation_input_tokens":10}}"#,
+            "[DONE]",
+        ] {
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+        }
+        let joined = frames.join("");
+        assert!(joined.contains("sec"), "{joined}");
+        assert!(joined.contains("ond"), "{joined}");
+        assert!(!joined.contains("WRONG"), "{joined}");
+        assert!(joined.contains("response.completed"), "{joined}");
+        let events = parse_events(&frames);
+        let completed = events.last().unwrap();
+        assert_eq!(completed["response"]["usage"]["input_tokens"], 100);
+        assert_eq!(completed["response"]["usage"]["output_tokens"], 5);
+
+        // Alternating 1-char reasoning/text deltas mint a
+        // new retained item per delta: bounded like tool
+        // calls, the stream fails instead of growing items
+        // (and quadratic scans) without limit.
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi", "stream": true,
+            "reasoning": {"effort": "low", "summary": "auto"}
+        }));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for i in 0..600 {
+            let chunk = if i % 2 == 0 {
+                r#"{"choices":[{"delta":{"reasoning_content":"r"}}]}"#
+            } else {
+                r#"{"choices":[{"delta":{"content":"t"}}]}"#
+            };
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+            if state.finished {
+                break;
+            }
+        }
+        assert!(
+            state.items.len() <= 300,
+            "retained items unbounded: {}",
+            state.items.len()
+        );
+        assert!(
+            frames.join("").contains("response.failed"),
+            "item cap must fail the stream loudly"
         );
     }
 
