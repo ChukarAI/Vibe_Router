@@ -19737,6 +19737,29 @@ async fn response_healing_rejections_are_loud_and_local_e2e() {
         "{v}"
     );
 
+    // Duplicate header values: loud 400, never first-wins
+    // (wave 74 audit; deadline/traceparent already refuse).
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-response-healing", "on")
+        .header("x-vibe-response-healing", "off")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "duplicate healing header");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("x-vibe-response-healing"),
+        "{v}"
+    );
+
     // Invalid header value: loud 400.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
@@ -21107,11 +21130,13 @@ async fn client_deadline_parse_matrix_clamp_echo_and_counters_e2e() {
     assert!(expose.contains("x-vibe-deadline-ms"), "{expose}");
     let _ = resp.text().await.unwrap();
 
-    // Counters: accepted headers only — chat valid,
-    // clamped, messages, responses, count_tokens,
-    // shape-rejected, wrong-method, cross-origin = 8 set,
-    // 1 clamped, none exhausted. Malformed/duplicate/
-    // preflight counted none.
+    // Counters: accepted headers on authenticated
+    // inference outcomes only (wave 74 audit) — chat
+    // valid, clamped, messages, responses, count_tokens,
+    // shape-rejected, cross-origin = 7 set, 1 clamped,
+    // none exhausted. Malformed/duplicate/preflight/
+    // wrong-method counted none (the wrong-method echo
+    // above still rides; only the counter is scoped).
     let status: serde_json::Value = c
         .get(format!("{base}/api/status"))
         .send()
@@ -21121,7 +21146,7 @@ async fn client_deadline_parse_matrix_clamp_echo_and_counters_e2e() {
         .await
         .unwrap();
     assert_eq!(status["deadline"]["allow_client"], true, "{status}");
-    assert_eq!(status["deadline"]["client_set_total"], 8, "{status}");
+    assert_eq!(status["deadline"]["client_set_total"], 7, "{status}");
     assert_eq!(status["deadline"]["client_clamped_total"], 1, "{status}");
     assert_eq!(
         status["deadline"]["client_deadline_exhausted_total"], 0,
@@ -21830,4 +21855,122 @@ async fn rate_limit_headers_concurrency_rejection_burns_nothing_e2e() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "4");
     let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn rate_limit_headers_reflect_stamp_time_not_booking_time_e2e() {
+    // Wave 74 audit: reset/remaining were booking-time
+    // figures stamped at response time. A slow first
+    // request books remaining 1 with a ~60s reset; while
+    // it waits, a second request on the same key exhausts
+    // the window. The first response's headers must state
+    // the window as of header time: remaining 0 and a
+    // reset that has visibly counted down.
+    let mock = MockUpstream::sequence(vec![
+        Reply::DelayedJson {
+            status: 200,
+            body: OK_BODY.into(),
+            header_delay: Duration::from_millis(1500),
+            body_delay: Duration::ZERO,
+        },
+        Reply::Json(200, OK_BODY.into()),
+    ])
+    .await;
+    let (base, _state) = spawn_server(&per_key_cfg(&mock.url(), &mock.url(), None, Some(2))).await;
+    let first = {
+        let base = base.clone();
+        tokio::spawn(async move { chat_with_key(&base, "sk-a").send().await.unwrap() })
+    };
+    wait_in_flight_keyed(&base, 1).await;
+    let resp = chat_with_key(&base, "sk-a").send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-ratelimit-remaining-requests"], "0");
+    let _ = resp.text().await.unwrap();
+    let resp = first.await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["x-ratelimit-remaining-requests"],
+        "0",
+        "remaining at response-header time, not booking time"
+    );
+    let reset = resp.headers()["x-ratelimit-reset-requests"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let secs: u64 = reset
+        .strip_suffix('s')
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("reset counted down below a minute: {reset}"));
+    assert!(secs <= 59, "reset at header time, not booking: {reset}");
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn deadline_trace_counters_scope_to_authenticated_inference_e2e() {
+    // Wave 74 audit: the ingress counters booked
+    // unauthenticated and wrong-method presentations, so
+    // anyone could move them without ever reaching
+    // inference. Only authenticated inference outcomes
+    // count (open mode passes auth, so it still counts).
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&per_key_cfg(&mock.url(), &mock.url(), None, None)).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Unauthenticated: 401, counters must not move.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-deadline-ms", "2000")
+        .header("traceparent", traceparent_in("01"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let _ = resp.text().await.unwrap();
+
+    // Wrong method (even with a valid key): 405, no count.
+    let resp = c
+        .get(format!("{base}/v1/chat/completions"))
+        .header("authorization", "Bearer sk-a")
+        .header("x-vibe-deadline-ms", "2000")
+        .header("traceparent", traceparent_in("01"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 405);
+    let _ = resp.text().await.unwrap();
+
+    // Authenticated inference: counts once each.
+    let resp = chat_with_key(&base, "sk-a")
+        .header("x-vibe-deadline-ms", "2000")
+        .header("traceparent", traceparent_in("01"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let resp = chat_with_key(&base, "sk-a")
+        .header("traceparent", "garbage")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+
+    let status: serde_json::Value = c
+        .get(format!("{base}/api/status"))
+        .header("authorization", "Bearer sk-a")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["deadline"]["client_set_total"], 1, "{status}");
+    assert_eq!(status["trace_context"]["valid"], 1, "{status}");
+    assert_eq!(status["trace_context"]["invalid"], 1, "{status}");
 }

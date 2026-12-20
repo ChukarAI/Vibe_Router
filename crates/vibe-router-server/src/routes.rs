@@ -450,6 +450,15 @@ impl FromRequestParts<Arc<AppState>> for InferenceAuth {
             Ok((identity, gate)) => {
                 parts.extensions.insert(ClientKeyId(identity.slot));
                 parts.extensions.insert(PerKeyGateHandle(gate));
+                // Counter scope (wave 74 audit): this
+                // request is an authenticated inference
+                // outcome for the ingress counters.
+                if let Some(marker) = parts
+                    .extensions
+                    .get::<crate::request_id::AuthenticatedInference>()
+                {
+                    marker.mark();
+                }
                 Ok(InferenceAuth(identity))
             }
             Err(err) => Err(*err),
@@ -473,6 +482,12 @@ impl FromRequestParts<Arc<AppState>> for AnthropicAuth {
             Ok((identity, gate)) => {
                 parts.extensions.insert(ClientKeyId(identity.slot));
                 parts.extensions.insert(PerKeyGateHandle(gate));
+                if let Some(marker) = parts
+                    .extensions
+                    .get::<crate::request_id::AuthenticatedInference>()
+                {
+                    marker.mark();
+                }
                 Ok(AnthropicAuth(identity))
             }
             Err(err) => Err(*err),
@@ -526,21 +541,23 @@ fn acquire_request_permit(
     let key = parts.extensions.get::<ClientKeyId>().and_then(|id| id.0);
     let gate = parts.extensions.get::<PerKeyGateHandle>();
     // Gateway-own rate-limit headers (wave 73 batch B):
-    // record the presenting key's RPM window into the
-    // ingress cell on every outcome from here on — after
-    // booking on success, as-is on a pre-booking
-    // concurrency rejection (nothing was burned, and the
-    // figures say so), `remaining` 0 on the RPM 429. The
-    // middleware stamps them; an absent cell (direct
-    // handler calls in tests) or no RPM cap records
-    // nothing and no headers ride.
+    // record the presenting key's RPM window identity
+    // into the ingress cell on every outcome from here
+    // on — after booking on success, as-is on a
+    // pre-booking concurrency rejection (nothing was
+    // burned, and the figures say so), `remaining` 0 on
+    // the RPM 429. The middleware re-reads the window
+    // and stamps the figures at response-header time
+    // (wave 74 audit); an absent cell (direct handler
+    // calls in tests) or no RPM cap records nothing and
+    // no headers ride.
     let report = parts
         .extensions
         .get::<crate::request_id::RateLimitReport>()
         .cloned();
     let record = |gate: Option<&PerKeyGateHandle>| {
         if let Some(report) = &report {
-            report.record(gate.and_then(|handle| handle.0.rpm_snapshot(key)));
+            report.record(gate.map(|handle| handle.0.clone()), key);
         }
     };
     // 1. Per-key concurrency (no-op in open mode / no caps
@@ -1358,17 +1375,28 @@ fn parse_plugins(body: &mut Value) -> Result<Option<bool>, String> {
 /// (every surface), then body `plugins` (chat / Anthropic
 /// / Responses), then the `[response_healing]
 /// enabled` operator default. An
-/// unrecognized header value is `Err(message)` — the caller
-/// answers its surface's 400 rather than silently serving
-/// healed or unhealed text the client did not ask for.
+/// unrecognized header value, or duplicate/multiple
+/// header values (wave 74 audit: first-wins silently
+/// served the opposite of a later stated value), is
+/// `Err(message)` — the caller answers its surface's 400
+/// rather than silently serving healed or unhealed text
+/// the client did not ask for.
 fn resolve_response_healing(
     state: &AppState,
     headers: &axum::http::HeaderMap,
     body_plugins: Option<bool>,
     content_mode: Option<vibe_router_translate::HealingContentMode>,
 ) -> Result<HealingRequest, String> {
-    let (enabled, source) = match headers.get("x-vibe-response-healing") {
-        Some(value) => {
+    let mut healing_values = headers.get_all("x-vibe-response-healing").iter();
+    let (enabled, source) = match (healing_values.next(), healing_values.next()) {
+        (Some(_), Some(_)) => {
+            return Err(
+                "`x-vibe-response-healing` header must appear exactly once; \
+                 duplicate or multiple values are not merged"
+                    .into(),
+            );
+        }
+        (Some(value), None) => {
             let raw = value.to_str().map_err(|_| {
                 "`x-vibe-response-healing` header must be one of off|on".to_string()
             })?;
@@ -1378,7 +1406,7 @@ fn resolve_response_healing(
                 _ => return Err("`x-vibe-response-healing` header must be one of off|on".into()),
             }
         }
-        None => match body_plugins {
+        (None, _) => match body_plugins {
             Some(requested) => (requested, "plugins"),
             None => (state.response_healing_enabled(), "response_healing"),
         },

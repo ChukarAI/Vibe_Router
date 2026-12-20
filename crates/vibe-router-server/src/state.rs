@@ -687,8 +687,8 @@ pub struct ClientRateLimit {
     /// margin: the operator's fairness policy).
     pub limit: u32,
     /// Requests still admissible in the current fixed
-    /// window, this request included in the count when it
-    /// was booked.
+    /// window at snapshot time (response-header time for
+    /// the stamped headers, wave 74 audit).
     pub remaining: u32,
     /// Time until the window rolls over and `remaining`
     /// refills to `limit` in full (fixed window, not a

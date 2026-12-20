@@ -9,8 +9,14 @@
 //! seen), or a legacy `function_call` with a name. Nothing is
 //! invented or repaired: a nameless/id-less call, malformed
 //! arguments, and every other finish (`length`,
-//! `content_filter`, `error`, …) pass through exactly as sent,
-//! so a truncated call never becomes callable by relabelling.
+//! `content_filter`, `error`, …) keep their meaning, so a
+//! truncated call never becomes callable by relabelling.
+//! Wave 74 audit: padded canonical labels (`" length "`) are
+//! trimmed on egress — every judging consumer already trims,
+//! so the untrimmed spelling only disagreed with them — and
+//! a blank label beside a complete call promotes like
+//! `stop` (blank is absent, the wave-73 rule), while blank
+//! without a call stays blank: no stop is invented.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -147,6 +153,45 @@ fn message_has_complete_tool_call(message: &Value) -> bool {
         .is_some_and(|call| nonempty_str(call, "name").is_some())
 }
 
+/// One choice's finish label as the egress surfaces may
+/// state it: the trimmed canonical label when the stated
+/// label trims to one (`stop`, `length`, `tool_calls`,
+/// `content_filter`, `error`, `function_call`), and
+/// whether the stated label was blank (`""` / whitespace
+/// only — absent, wave-73 rule). Unknown labels are
+/// neither: they pass through exactly as sent.
+fn finish_label_state(choice: &Value) -> (Option<&'static str>, bool) {
+    let Some(raw) = choice.get("finish_reason").and_then(Value::as_str) else {
+        return (None, false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, true);
+    }
+    let canonical = match trimmed {
+        "stop" => Some("stop"),
+        "length" => Some("length"),
+        "tool_calls" => Some("tool_calls"),
+        "content_filter" => Some("content_filter"),
+        "error" => Some("error"),
+        "function_call" => Some("function_call"),
+        _ => None,
+    };
+    (canonical, false)
+}
+
+/// Rewrite a padded canonical label to its trimmed
+/// spelling in place (wave 74 audit). Promotion is the
+/// caller's decision; this never changes the label's
+/// meaning and never touches blank or unknown labels.
+fn trim_canonical_finish(choice: &mut Value, canonical: Option<&str>) {
+    if let Some(canonical) = canonical {
+        if choice.get("finish_reason").and_then(Value::as_str) != Some(canonical) {
+            choice["finish_reason"] = Value::String(canonical.to_string());
+        }
+    }
+}
+
 /// Outcome of one normalization pass: whether any choice
 /// was promoted, and the identities of the finish-locked
 /// choices (cache-entry metadata; the markers themselves
@@ -171,29 +216,31 @@ pub fn normalize_tool_finish_reason_report(body: &mut Value) -> FinishNormalizat
         return report;
     };
     for (position, choice) in choices.iter_mut().enumerate() {
+        let (canonical, blank) = finish_label_state(choice);
         if choice_finish_locked(choice) {
             report
                 .locked_choices
                 .push(FinishLockedChoice::BodyPosition(position));
+            // Trimming a locked label changes no meaning
+            // and never promotes it.
+            trim_canonical_finish(choice, canonical);
             continue;
         }
         // Trimmed (wave 73 audit): a padded `" stop "` is
         // the stop it states; exact-matching left a
         // complete call unpromoted for OpenAI clients.
-        if choice
-            .get("finish_reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            != Some("stop")
-        {
-            continue;
-        }
+        // Blank beside a complete call promotes the same
+        // way (wave 74 audit: blank is absent); blank
+        // without one stays blank, and every other
+        // canonical label is trimmed, not relabelled.
         let complete = choice
             .get("message")
             .is_some_and(message_has_complete_tool_call);
-        if complete {
+        if complete && (canonical == Some("stop") || blank) {
             choice["finish_reason"] = Value::String("tool_calls".to_string());
             report.promoted = true;
+        } else {
+            trim_canonical_finish(choice, canonical);
         }
     }
     report
@@ -358,6 +405,10 @@ impl ToolFinishStreamNormalizer {
                         value: key.1,
                     });
                 }
+                // Trim only: a locked label never promotes,
+                // blank included.
+                let (canonical, _) = finish_label_state(choice);
+                trim_canonical_finish(choice, canonical);
                 continue;
             }
             if !self.choices.contains_key(&key) && self.choices.len() >= MAX_TRACKED_CHOICES {
@@ -368,15 +419,12 @@ impl ToolFinishStreamNormalizer {
                         .get(field)
                         .is_some_and(message_has_complete_tool_call)
                 });
-                if complete_in_chunk
-                    && choice
-                        .get("finish_reason")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        == Some("stop")
-                {
+                let (canonical, blank) = finish_label_state(choice);
+                if complete_in_chunk && (canonical == Some("stop") || blank) {
                     choice["finish_reason"] = Value::String("tool_calls".to_string());
                     promoted = true;
+                } else {
+                    trim_canonical_finish(choice, canonical);
                 }
                 continue;
             }
@@ -389,15 +437,12 @@ impl ToolFinishStreamNormalizer {
                     state.note_message(message);
                 }
             }
-            if state.complete
-                && choice
-                    .get("finish_reason")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    == Some("stop")
-            {
+            let (canonical, blank) = finish_label_state(choice);
+            if state.complete && (canonical == Some("stop") || blank) {
                 choice["finish_reason"] = Value::String("tool_calls".to_string());
                 promoted = true;
+            } else {
+                trim_canonical_finish(choice, canonical);
             }
         }
         promoted
@@ -430,6 +475,72 @@ mod tests {
             "finish_reason": " stop "}]});
         assert!(normalizer.observe_chunk(&mut fin));
         assert_eq!(fin["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn padded_canonical_labels_trim_and_blank_promotes_only_beside_call() {
+        // Wave 74 audit: the promoter rewrote only on
+        // promotion, so padded canonical labels reached
+        // OpenAI clients untrimmed while every judging
+        // consumer trimmed them. Blank beside a complete
+        // call is absent (wave-73 rule) and promotes like
+        // stop; blank without a call stays blank — no
+        // invented stop.
+        let mut body = json!({"choices": [
+            {"index": 0, "message": {"content": "hi"}, "finish_reason": " stop "},
+            {"index": 1, "message": {"tool_calls": [
+                {"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+             "finish_reason": " length "},
+            {"index": 2, "message": {"tool_calls": [
+                {"id": "c2", "function": {"name": "g", "arguments": "{}"}}]},
+             "finish_reason": "  "},
+            {"index": 3, "message": {"content": "hi"}, "finish_reason": "  "},
+            {"index": 4, "message": {"content": "hi"}, "finish_reason": ""},
+            {"index": 5, "message": {"content": "hi"}, "finish_reason": " tool_calls "},
+            {"index": 6, "message": {"content": "hi"}, "finish_reason": " content_filter "},
+            {"index": 7, "message": {"content": "hi"}, "finish_reason": " error "}
+        ]});
+        assert!(normalize_tool_finish_reason(&mut body));
+        let reasons: Vec<&str> = body["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["finish_reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "stop",
+                "length",
+                "tool_calls",
+                "  ",
+                "",
+                "tool_calls",
+                "content_filter",
+                "error"
+            ]
+        );
+
+        // Streaming: same rules per chunk.
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        let mut call = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": null}]});
+        assert!(!normalizer.observe_chunk(&mut call));
+        let mut fin = json!({"choices": [
+            {"index": 0, "delta": {}, "finish_reason": " "},
+            {"index": 1, "delta": {}, "finish_reason": " length "},
+            {"index": 2, "delta": {}, "finish_reason": " stop "}
+        ]});
+        assert!(normalizer.observe_chunk(&mut fin));
+        assert_eq!(fin["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(fin["choices"][1]["finish_reason"], "length");
+        assert_eq!(fin["choices"][2]["finish_reason"], "stop");
+        // Blank without a call in the stream stays blank.
+        let mut blank = json!({"choices": [{"index": 3, "delta": {},
+            "finish_reason": "  "}]});
+        assert!(!normalizer.observe_chunk(&mut blank));
+        assert_eq!(blank["choices"][0]["finish_reason"], "  ");
     }
 
     #[test]

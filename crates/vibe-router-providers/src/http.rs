@@ -2792,24 +2792,31 @@ impl StreamVerdict {
                                 // tool_calls, content_filter, ...)
                                 // proves the provider finished,
                                 // even when it then closes
-                                // without `[DONE]`.
-                                match v
-                                    .get("choices")
-                                    .and_then(serde_json::Value::as_array)
-                                    .and_then(|choices| {
-                                        choices.iter().find_map(|c| {
-                                            c.get("finish_reason")
-                                                .and_then(serde_json::Value::as_str)
-                                                .map(str::trim)
-                                                .filter(|f| !f.is_empty())
-                                        })
-                                    }) {
-                                    Some("error") => {
-                                        self.saw_error = true;
-                                        self.saw_error_finish = true;
+                                // without `[DONE]`. Every
+                                // choice is scanned (wave 74
+                                // audit): an error finish on
+                                // any choice wins over a clean
+                                // sibling's stop/length in the
+                                // same chunk — first-non-blank
+                                // masked an n=2 error as clean.
+                                if let Some(choices) =
+                                    v.get("choices").and_then(serde_json::Value::as_array)
+                                {
+                                    for choice in choices {
+                                        match choice
+                                            .get("finish_reason")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|f| !f.is_empty())
+                                        {
+                                            Some("error") => {
+                                                self.saw_error = true;
+                                                self.saw_error_finish = true;
+                                            }
+                                            Some(_) => self.saw_terminal = true,
+                                            None => {}
+                                        }
                                     }
-                                    Some(_) => self.saw_terminal = true,
-                                    None => {}
                                 }
                             }
                         }
@@ -5808,6 +5815,34 @@ mod tests {
         let mut v = StreamVerdict::default();
         v.observe(WireFormat::Anthropic, Some("message_stop"), "{}");
         assert!(v.is_failure(), "bare message_stop delivered no completion");
+    }
+
+    #[test]
+    fn multi_choice_error_finish_wins_over_earlier_stop() {
+        // Wave 74 audit: an n=2 stream whose finish chunk
+        // states stop on choice 0 and error on choice 1
+        // booked clean because the verdict took the first
+        // non-blank finish. Any error-class finish on any
+        // choice is the failure it states, however clean a
+        // sibling choice ended.
+        for finish in [
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"error"}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"},{"index":1,"delta":{},"finish_reason":" error "}]}"#,
+        ] {
+            let v = verdict(
+                WireFormat::OpenAi,
+                &[
+                    (
+                        None,
+                        r#"{"choices":[{"index":0,"delta":{"content":"a"}},{"index":1,"delta":{"content":"b"}}]}"#,
+                    ),
+                    (None, finish),
+                    (None, "[DONE]"),
+                ],
+            );
+            assert!(v.is_failure(), "{finish}");
+            assert!(v.saw_error_finish, "{finish}");
+        }
     }
 
     #[test]

@@ -68,8 +68,12 @@
 //! header) with zero upstream contact and no echo — a
 //! rejected deadline was never accepted, so echoing one
 //! would claim a bound that does not apply. Accepted
-//! headers book the status counters here, once, at
-//! ingress.
+//! headers book the status counters once the request is
+//! known to be an authenticated inference outcome (wave
+//! 74 audit: ingress counting let unauthenticated and
+//! wrong-method presentations move them); the trace
+//! counters share that scope. Echoes keep their
+//! every-outcome scope either way.
 //!
 //! The same ingress also stamps the gateway-own
 //! rate-limit headers (wave 73 batch B): when
@@ -82,11 +86,16 @@
 //! `x-ratelimit-reset-requests` (a duration, OpenAI-style)
 //! on the OpenAI surfaces, `anthropic-ratelimit-requests-
 //! limit` / `-remaining` / `-reset` (an RFC 3339 instant)
-//! on `/v1/messages` and `count_tokens`. The snapshot is
-//! taken by the permit extractor (after this request is
-//! booked, or as-is on a pre-booking concurrency
-//! rejection; `remaining` 0 on the RPM 429 itself) and
-//! handed here through a [`RateLimitReport`] cell, so
+//! on `/v1/messages` and `count_tokens`. The permit
+//! extractor identifies the presenting key's window
+//! (after this request is booked, or as-is on a
+//! pre-booking concurrency rejection; `remaining` 0 on
+//! the RPM 429 itself) through a [`RateLimitReport`]
+//! cell, and the figures are re-read from that window
+//! when the headers are stamped (wave 74 audit: booking-
+//! time figures stamped at response time overstated both
+//! `remaining` and the reset wait on any slow request),
+//! so
 //! success, stream, early-commit, cache hit, routed
 //! error, and permit rejections all carry it, while an
 //! unauthenticated request (identity never verified), open
@@ -119,7 +128,7 @@
 //! with a row this run books.
 
 use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -132,7 +141,7 @@ use axum::response::Response;
 use sha2::{Digest, Sha256};
 use vibe_router_core::{ClientDeadline, TraceContext};
 
-use crate::state::{AppState, ClientRateLimit};
+use crate::state::{AppState, ClientRateLimit, PerKeyGate};
 
 /// The correlation id minted for one inference request,
 /// inserted as a request extension by [`request_id_layer`]
@@ -251,27 +260,67 @@ pub struct InferenceDeadline(pub Result<Option<ClientDeadline>, String>);
 /// [`request_id_layer`] and filled by the permit
 /// extractor once the presenting key is authenticated and
 /// its RPM window is known (booked, or read as-is on a
-/// pre-booking rejection). The middleware stamps the
-/// headers from it after the handler returns, so every
-/// outcome the permit stage reached carries them —
-/// including extractor rejections, which never reach a
-/// handler. Still empty (unauthenticated, open mode, no
-/// RPM cap configured, wrong method) means no headers:
-/// the absence is the honest signal, and the middleware
-/// strips the names so nothing downstream can invent
-/// them.
-#[derive(Debug, Clone, Default)]
-pub struct RateLimitReport(pub Arc<parking_lot::Mutex<Option<ClientRateLimit>>>);
+/// pre-booking rejection). It carries the window's
+/// identity — the gate generation that booked this
+/// request plus the key slot — not booking-time figures:
+/// the middleware re-reads the window when it stamps the
+/// headers after the handler returns (wave 74 audit), so
+/// `remaining` and the reset describe response-header
+/// time, including bookings other requests on the same
+/// key made while this one ran and a window that rolled
+/// over meanwhile. Every outcome the permit stage
+/// reached carries them, extractor rejections included.
+/// Still empty (unauthenticated, open mode, no RPM cap
+/// configured at booking, wrong method) means no
+/// headers: the absence is the honest signal, and the
+/// middleware strips the names so nothing downstream can
+/// invent them. A cap removed by reload mid-request
+/// re-reads as absent, the current truth; a cap added
+/// mid-request never appears, because this request was
+/// never booked against it.
+/// The booked window's identity: gate generation + key slot.
+type RateLimitSource = (Arc<PerKeyGate>, Option<usize>);
+
+#[derive(Clone, Default)]
+pub struct RateLimitReport(pub Arc<parking_lot::Mutex<Option<RateLimitSource>>>);
 
 impl RateLimitReport {
-    /// Record the presenting key's window state. Called
-    /// once, by the permit extractor.
-    pub fn record(&self, snapshot: Option<ClientRateLimit>) {
-        *self.0.lock() = snapshot;
+    /// Record the presenting key's window identity.
+    /// Called once, by the permit extractor; records
+    /// nothing when no RPM cap applied to this request.
+    pub fn record(&self, gate: Option<Arc<PerKeyGate>>, key: Option<usize>) {
+        let source = gate.filter(|gate| gate.rpm_snapshot(key).is_some());
+        *self.0.lock() = source.map(|gate| (gate, key));
     }
 
+    /// The window's state right now, at stamp time.
     fn snapshot(&self) -> Option<ClientRateLimit> {
-        *self.0.lock()
+        let source = self.0.lock().clone()?;
+        source.0.rpm_snapshot(source.1)
+    }
+}
+
+/// Authenticated-inference marker for one request (wave
+/// 74 audit), inserted unset by [`request_id_layer`] and
+/// set by the auth extractors when they pass (open mode
+/// passes: it is the configured auth verdict). The
+/// middleware books the deadline/trace status counters
+/// only when this is set after the handler returns, so
+/// unauthenticated, wrong-method, preflight, and
+/// guard-rejected presentations — none of which reach an
+/// auth extractor — never move them. Direct handler
+/// calls without the middleware carry no marker and book
+/// nothing, matching the rate-limit cell.
+#[derive(Clone, Default)]
+pub struct AuthenticatedInference(pub Arc<AtomicBool>);
+
+impl AuthenticatedInference {
+    pub fn mark(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn is_marked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -492,6 +541,13 @@ pub async fn request_id_layer(
     // first-wins); a non-UTF8 value is invalid. While
     // disabled the headers are stripped unread: nothing is
     // forwarded, echoed, stored, or counted.
+    // Counter scope (wave 74 audit): presentations are
+    // remembered here and booked after the handler
+    // returns, only for an authenticated inference
+    // outcome (see [`AuthenticatedInference`]).
+    let authenticated = AuthenticatedInference::default();
+    req.extensions_mut().insert(authenticated.clone());
+    let mut trace_presented: Option<bool> = None;
     let trace = if state.trace_context_enabled() {
         let presented: Vec<&str> = req
             .headers()
@@ -506,7 +562,7 @@ pub async fn request_id_layer(
             None
         };
         if presented_count > 0 {
-            state.record_trace_context(parsed.is_some());
+            trace_presented = Some(parsed.is_some());
         }
         parsed.map(|parsed| {
             // `tracestate` forwards verbatim only as a
@@ -542,9 +598,10 @@ pub async fn request_id_layer(
     // stated bounds are a client bug, and silently picking
     // one would apply a bound nobody stated). Resolution
     // is against the ingress snapshot's policy, so the
-    // echo, the counters, and the bound routing applies
-    // all describe the same snapshot even if a reload
-    // lands mid-request.
+    // echo, the counters (booked below, authenticated
+    // outcomes only), and the bound routing applies all
+    // describe the same snapshot even if a reload lands
+    // mid-request.
     let deadline_values: Vec<Option<String>> = req
         .headers()
         .get_all("x-vibe-deadline-ms")
@@ -567,7 +624,6 @@ pub async fn request_id_layer(
                     let operator_ms =
                         u64::try_from(policy.request_budget.as_millis()).unwrap_or(u64::MAX);
                     let resolved = ClientDeadline::resolve(requested, operator_ms);
-                    state.record_client_deadline(resolved.clamped());
                     Ok(Some(resolved))
                 }),
             ),
@@ -592,6 +648,17 @@ pub async fn request_id_layer(
     req.extensions_mut().insert(rate_limit_report.clone());
     let path = req.uri().path().to_string();
     let mut resp = next.run(req).await;
+    // Deadline/trace counters (wave 74 audit): only an
+    // authenticated inference outcome books them. The
+    // echoes below keep their every-outcome scope.
+    if authenticated.is_marked() {
+        if let Some(valid) = trace_presented {
+            state.record_trace_context(valid);
+        }
+        if let Some(Ok(Some(resolved))) = &deadline {
+            state.record_client_deadline(resolved.clamped());
+        }
+    }
     stamp_rate_limit_headers(&mut resp, &path, rate_limit_report.snapshot());
     if let Ok(value) = HeaderValue::from_str(&id) {
         resp.headers_mut()

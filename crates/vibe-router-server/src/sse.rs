@@ -691,8 +691,10 @@ struct InspectedChunk {
     /// OpenAI-shaped in-stream error: a JSON object whose
     /// top-level `error` is present and non-null.
     is_error: bool,
-    /// First choice's non-null `finish_reason`, when any choice
-    /// carries one.
+    /// The chunk's terminal label across all choices: an
+    /// error finish on any choice wins over a clean
+    /// sibling's (wave 74 audit), else the first non-blank
+    /// `finish_reason` any choice carries.
     finish: Option<String>,
     /// Core's usable-payload predicate: envelope-only chunks
     /// (`{"choices":[{}]}`, role/empty/finish-only deltas,
@@ -714,22 +716,33 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         };
     };
     let is_error = v.get("error").is_some_and(|e| !e.is_null());
-    let finish = v
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|choices| {
-            choices.iter().find_map(|c| {
-                c.get("finish_reason")
-                    .and_then(|f| f.as_str())
-                    // Trimmed (wave 71 audit): a
-                    // whitespace-only finish proves
-                    // nothing, and a padded `"error "`
-                    // is the error it states.
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty())
-            })
-        })
-        .map(str::to_string);
+    // Scan every choice (wave 74 audit): first-non-blank
+    // let choice 0's `stop` mask choice 1's `error` in
+    // the same chunk, booking a failed n=2 stream clean
+    // and cache-eligible. An error finish anywhere is
+    // the chunk's label; otherwise the first non-blank
+    // label stands. Trimmed (wave 71 audit): a
+    // whitespace-only finish proves nothing, and a
+    // padded `"error "` is the error it states.
+    let mut finish: Option<String> = None;
+    if let Some(choices) = v.get("choices").and_then(|c| c.as_array()) {
+        for choice in choices {
+            if let Some(label) = choice
+                .get("finish_reason")
+                .and_then(|f| f.as_str())
+                .map(str::trim)
+                .filter(|f| !f.is_empty())
+            {
+                if label == "error" {
+                    finish = Some(label.to_string());
+                    break;
+                }
+                if finish.is_none() {
+                    finish = Some(label.to_string());
+                }
+            }
+        }
+    }
     let usable = !is_error && openai_body_usable(&v);
     let has_usage_object = v.get("usage").is_some_and(|u| u.is_object());
     InspectedChunk {
@@ -1156,6 +1169,37 @@ mod tests {
         )
         .await;
         assert!(outcome.truncated);
+    }
+
+    #[tokio::test]
+    async fn multi_choice_error_finish_wins_over_earlier_stop() {
+        // Wave 74 audit, relay half: stop on choice 0 must
+        // not mask error on choice 1 in the same finish
+        // chunk — no completion, no cache eligibility, an
+        // error frame instead of [DONE].
+        let content = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null},{"index":1,"delta":{"content":"b"},"finish_reason":null}]}"#;
+        let fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"error"}]}"#;
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(content.into()),
+                StreamEvent::Chunk(fin.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(!outcome.completed, "{frames:?}");
+        assert!(
+            !outcome.terminal_marker_seen,
+            "not stream-cache eligible: {frames:?}"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|f| f.contains("upstream stream ended with an error finish_reason")),
+            "{frames:?}"
+        );
+        assert!(!frames.iter().any(|f| f == "data: [DONE]"), "{frames:?}");
     }
 
     #[tokio::test]
