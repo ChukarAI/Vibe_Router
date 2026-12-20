@@ -6,6 +6,40 @@ such change is called out below.
 
 ## Unreleased
 
+- **Model sort suffixes `:nitro` / `:floor`** (wave 66
+  batch B). A trailing `:nitro` or `:floor` on the
+  requested model is the OpenRouter slug shorthand for
+  `provider.sort: "throughput"` / `"price"` — exactly
+  that sort over the base model's own resolved chain
+  (combo, `auto` ladder, same-model group, alias target,
+  or concrete `provider/model`, inert on a single
+  candidate), on chat, Anthropic, Responses, side
+  endpoints (JSON and multipart), and `count_tokens`.
+  No priority/flex tier is invented and the suffix never
+  widens to other providers of the same model. Judging
+  is the sort's own evidence discipline: measured decode
+  throughput p50 (at least 5 samples to move, unknown
+  last, known-bad demoted, inert on side endpoints) for
+  `:nitro`, stated/judged price (known-free/subscription
+  zero marginal, unknown last, never free) for `:floor`;
+  no qualifying data leaves the order standing. Data
+  policy, price ceiling, daily budget,
+  capability/context demotion, and
+  `order`/`only`/`ignore` compose exactly as with the
+  spelled-out sort. An exact declared name wins over the
+  suffix reading (literal `provider/model:nitro`,
+  combo/alias `x:floor`, passthrough upstream ids);
+  an unknown base is a loud `404` naming the suffixed
+  request and the base before any cache lookup or
+  upstream contact; chained suffixes and a conflicting
+  spelled-out `provider.sort` are loud `400`s (the
+  identical sort is redundant and accepted). With
+  `models[]` the suffix may ride `model`/`models[0]` and
+  sorts inside each entry's segment; a fallback-entry
+  suffix is a loud `400`. Echo, usage, and cache
+  identity keep the suffixed spelling; suffixed variants
+  are not listed on `/v1/models`.
+
 - **Wave 66 audit: discovery base canonicalization**
   (batch A). Claimed node bases were validated as parsed
   URLs but registered under the raw claim string, so one

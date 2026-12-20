@@ -1603,6 +1603,125 @@ fn model_list_disabled(
     list.is_some() && !policy.allow_client_model_lists
 }
 
+/// Apply a `:nitro` / `:floor` model suffix (wave 66 batch
+/// B) at ingress, after `apply_model_list_ingress` has
+/// materialised `body["model"]` and the provider
+/// preference has been parsed. Returns the model string
+/// routing resolves (the base model when a suffix applied,
+/// the requested string otherwise), the preference with
+/// the suffix's sort merged in, and the `models[]` list
+/// with a suffixed primary swapped for its base. The
+/// caller keeps the originally requested string for echo,
+/// usage, and the cache key's requested-name component, so
+/// a suffixed request never shares a cache entry or an
+/// echo with the base spelling, while `body["model"]`, the
+/// canonical preference marker, and the list marker all
+/// carry the base + sort the driver enforces — every hard
+/// gate downstream applies exactly as for the spelled-out
+/// `provider.sort`.
+///
+/// Semantics, defined here once for every surface:
+/// - An exact addressable name wins over the suffix
+///   reading: a declared `provider/model:nitro`, a combo
+///   or alias literally named `x:floor`, and a passthrough
+///   provider's upstream id keep their literal meaning
+///   (and a passthrough `:nitro` reaches the upstream that
+///   defines it). Only a suffixed string that names
+///   nothing exactly is read as base + sort.
+/// - The base must itself be an exact addressable name
+///   (combo, alias, `auto` ladder, same-model group, or
+///   concrete `provider/model`): an unknown base is a
+///   loud 404 naming the suffixed request and the base,
+///   answered before any cache lookup or upstream contact
+///   — never a silent route to a near match. The suffix
+///   sorts only the base's own resolved chain; it never
+///   widens to other providers of the same model (address
+///   the same-model combo for that), and on a concrete
+///   single candidate it is inert, exactly like
+///   `provider.sort` on one candidate.
+/// - Suffixes do not chain: `x:nitro:floor` whose base
+///   `x:nitro` names nothing exactly is a loud 400 (when
+///   `x:nitro` is a literal combo, the outer suffix sorts
+///   that combo, like any base).
+/// - A conflicting spelled-out `provider.sort` is a loud
+///   400; the identical sort is redundant and accepted
+///   (see `ProviderPreference::with_model_sort_suffix`).
+///   `order`/`only`/`ignore`, the soft latency/throughput
+///   preferences, data policy, and price ceiling compose
+///   exactly as they compose with `provider.sort`.
+/// - `models[]`: the suffix may ride `model`/`models[0]`
+///   (they must still match exactly) and then sorts inside
+///   each entry's segment, like `provider.sort` — list
+///   order still bounds it. A suffix on a fallback entry
+///   (`models[1..]`) that names nothing exactly is a loud
+///   400: there is no per-entry sort, and silently
+///   applying or dropping it would misstate the ranking
+///   the client wrote.
+fn apply_model_suffix_ingress(
+    state: &AppState,
+    body: &mut Value,
+    requested_model: &str,
+    provider_pref: Option<vibe_router_core::ProviderPreference>,
+    model_list: Option<vibe_router_core::ModelList>,
+) -> Result<
+    (
+        String,
+        Option<vibe_router_core::ProviderPreference>,
+        Option<vibe_router_core::ModelList>,
+    ),
+    RouterError,
+> {
+    if let Some(list) = &model_list {
+        for (rank, entry) in list.entries().iter().enumerate().skip(1) {
+            if vibe_router_core::ModelSortSuffix::parse(entry).is_some()
+                && !state.registry.has_exact_model_name(entry)
+            {
+                return Err(RouterError::BadRequest(format!(
+                    "`models[{rank}]` entry `{entry}` carries a `:nitro`/`:floor` \
+                     suffix: a sort suffix may only ride `model`/`models[0]` \
+                     (it then sorts inside each entry's chain, like \
+                     `provider.sort`); drop the suffix from the fallback entry"
+                )));
+            }
+        }
+    }
+    let Some((base, suffix)) = vibe_router_core::ModelSortSuffix::parse(requested_model) else {
+        return Ok((requested_model.to_string(), provider_pref, model_list));
+    };
+    if state.registry.has_exact_model_name(requested_model) {
+        // Literal declared name: not a sort instruction.
+        return Ok((requested_model.to_string(), provider_pref, model_list));
+    }
+    if vibe_router_core::ModelSortSuffix::parse(base).is_some()
+        && !state.registry.has_exact_model_name(base)
+    {
+        return Err(RouterError::BadRequest(format!(
+            "`model` `{requested_model}` chains sort suffixes: `:nitro` and \
+             `:floor` do not compose; send one suffix on the base model"
+        )));
+    }
+    if !state.registry.has_exact_model_name(base) {
+        return Err(RouterError::ModelNotFound {
+            requested: requested_model.to_string(),
+            detail: format!(
+                "base model `{base}` (before the `:{}` sort suffix) is not a \
+                 configured combo, alias, or `provider/model`; the suffix \
+                 sorts the base model's own chain and cannot create one",
+                suffix.as_str()
+            ),
+        });
+    }
+    let provider_pref = vibe_router_core::ProviderPreference::with_model_sort_suffix(
+        provider_pref,
+        suffix,
+        requested_model,
+    )
+    .map_err(RouterError::BadRequest)?;
+    let model_list = model_list.map(|list| list.with_primary(base));
+    body["model"] = Value::String(base.to_string());
+    Ok((base.to_string(), Some(provider_pref), model_list))
+}
+
 fn inject_price_ceiling_marker(
     body: &mut Value,
     operator_ceiling: &vibe_router_core::PriceCeiling,
@@ -1940,6 +2059,20 @@ pub async fn chat_completions(
         Ok(pref) => pref,
         Err(message) => return error_response(&RouterError::BadRequest(message)),
     };
+    // `:nitro` / `:floor` model suffix (wave 66 batch B):
+    // base model + merged sort, before transforms/cache.
+    // `requested_model` stays the suffixed spelling for
+    // echo/usage/cache identity.
+    let (routing_model, provider_pref, model_list) = match apply_model_suffix_ingress(
+        &state,
+        &mut body,
+        &requested_model,
+        provider_pref,
+        model_list,
+    ) {
+        Ok(triple) => triple,
+        Err(err) => return error_response(&err),
+    };
 
     // Caveman mode: resolve (header overrides `[caveman]`) and
     // inject BEFORE the cache key below, so the directive is part
@@ -2010,7 +2143,7 @@ pub async fn chat_completions(
 
     // Transparent virtual model alias resolution:
     // e.g. "gpt-4o" resolves to "openai/gpt-4o-mini" or a combo chain.
-    let effective_model = state.registry.resolve_alias(&requested_model);
+    let effective_model = state.registry.resolve_alias(&routing_model);
 
     // Session affinity: fingerprint the body as transformed
     // (after Caveman/RTK/guardrails, so the prefix matches
@@ -2705,6 +2838,19 @@ pub async fn anthropic_messages(
     // materialises as `models[0]` when only the list was
     // sent).
     apply_model_list_ingress(&mut body, &model_list);
+    // `:nitro` / `:floor` model suffix (wave 66 batch B),
+    // before translation so the canonical body carries the
+    // base model; errors in the Anthropic envelope.
+    let (routing_model, provider_pref, model_list) = match apply_model_suffix_ingress(
+        &state,
+        &mut body,
+        &requested_model,
+        provider_pref,
+        model_list,
+    ) {
+        Ok(triple) => triple,
+        Err(err) => return anthropic_error_for(&err),
+    };
 
     let caveman = match resolve_caveman(&state, &headers) {
         Ok(level) => level,
@@ -2754,7 +2900,7 @@ pub async fn anthropic_messages(
     // `snapshot_router_with_cache_generation`).
     let (cache_generation, router) =
         snapshot_router_with_cache_generation(|| state.cache.generation(), || state.router());
-    let effective_model = state.registry.resolve_alias(&requested_model);
+    let effective_model = state.registry.resolve_alias(&routing_model);
     // Mutate the translated body in place. Unlike the OpenAI
     // route, this route's cache key is computed on the MUTATED
     // body below (effective model in the body, header beta marker
@@ -3427,6 +3573,19 @@ pub async fn anthropic_count_tokens(
     // carrier are not Anthropic fields: never forward them
     // verbatim, never count them.
     apply_model_list_ingress(&mut body, &model_list);
+    // `:nitro` / `:floor` model suffix (wave 66 batch B):
+    // the count head follows the suffix sort exactly as a
+    // generating request's head would.
+    let (routing_model, provider_pref, model_list) = match apply_model_suffix_ingress(
+        &state,
+        &mut body,
+        &requested_model,
+        provider_pref,
+        model_list,
+    ) {
+        Ok(triple) => triple,
+        Err(err) => return anthropic_error_for(&err),
+    };
     if let Some(obj) = body.as_object_mut() {
         obj.retain(|key, _| !key.starts_with("_vibe_") && key != "provider");
     }
@@ -3463,7 +3622,7 @@ pub async fn anthropic_count_tokens(
     // so it states the strategy like a routed serve / cache
     // hit; a client list never rotates, so it states none.
     let count_combo_strategy = if model_list.is_none() {
-        cache_hit_combo_strategy(&state, &state.registry.resolve_alias(&requested_model))
+        cache_hit_combo_strategy(&state, &state.registry.resolve_alias(&routing_model))
     } else {
         None
     };
@@ -3585,6 +3744,19 @@ pub async fn responses(
     // materialises as `models[0]` when only the list was
     // sent).
     apply_model_list_ingress(&mut body, &model_list);
+    // `:nitro` / `:floor` model suffix (wave 66 batch B),
+    // before translation so the canonical body carries the
+    // base model.
+    let (routing_model, provider_pref, model_list) = match apply_model_suffix_ingress(
+        &state,
+        &mut body,
+        &requested_model,
+        provider_pref,
+        model_list,
+    ) {
+        Ok(triple) => triple,
+        Err(err) => return error_response(&err),
+    };
     if let Some((message, param)) = validate_responses_shape(&body) {
         return responses_error(&vibe_router_translate::ResponsesError {
             message,
@@ -3635,7 +3807,7 @@ pub async fn responses(
     // `snapshot_router_with_cache_generation`).
     let (cache_generation, router) =
         snapshot_router_with_cache_generation(|| state.cache.generation(), || state.router());
-    let effective_model = state.registry.resolve_alias(&requested_model);
+    let effective_model = state.registry.resolve_alias(&routing_model);
     let mut routed_body = openai_body;
     // Caveman injection on the canonical body, before the cache
     // key below, as on the other surfaces.
@@ -4452,25 +4624,46 @@ async fn side_route(
             return resp;
         }
     };
-    inject_price_ceiling_marker(
-        &mut body,
-        &router.policy().price_ceiling,
-        &client_price_ceiling,
-    );
-    inject_provider_pref_marker(&mut body, &provider_pref);
     // `models[]` (wave 48) on JSON side surfaces: strip the
     // client field, inject the marker, honour the opt-in.
     // Multipart transcriptions carry no JSON list (the
     // `provider.max_price` precedent: header/JSON spellings
     // only) and pass `None` here.
     apply_model_list_ingress(&mut body, &model_list);
+    // `:nitro` / `:floor` model suffix (wave 66 batch B):
+    // JSON and multipart side surfaces alike (the multipart
+    // `model` part is the spelling there; the transport
+    // rewrites it per candidate). `:floor` price-sorts the
+    // side chain; `:nitro` is inert here exactly like
+    // `provider.sort: "throughput"` — side endpoints carry
+    // no measured decode samples to judge by.
+    let (routing_model, provider_pref, model_list) = match apply_model_suffix_ingress(
+        &state,
+        &mut body,
+        &requested_model,
+        provider_pref,
+        model_list,
+    ) {
+        Ok(triple) => triple,
+        Err(err) => {
+            let mut resp = error_response(&err);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            return resp;
+        }
+    };
+    inject_price_ceiling_marker(
+        &mut body,
+        &router.policy().price_ceiling,
+        &client_price_ceiling,
+    );
+    inject_provider_pref_marker(&mut body, &provider_pref);
     inject_model_list_marker(&mut body, &model_list);
     if model_list_disabled(&model_list, router.policy()) {
         let mut resp = side_bad_request(vibe_router_routing::MODEL_LIST_DISABLED_MESSAGE.into());
         attach_guardrails_headers(&mut resp, guardrails_stats);
         return resp;
     }
-    let effective_model = state.registry.resolve_alias(&requested_model);
+    let effective_model = state.registry.resolve_alias(&routing_model);
     if effective_model != requested_model {
         body["model"] = Value::String(effective_model);
     }

@@ -63,7 +63,7 @@ pub use provider::{
 };
 pub use provider_event::{ProviderEvent, ProviderEventKind, ProviderEventSink};
 pub use provider_preference::{
-    apply_preferred_max_latency, apply_preferred_min_throughput, sort_candidates,
+    apply_preferred_max_latency, apply_preferred_min_throughput, sort_candidates, ModelSortSuffix,
     ProviderDataCollection, ProviderPreference, ProviderSort, ProviderSortBy,
     ProviderSortPartition,
 };

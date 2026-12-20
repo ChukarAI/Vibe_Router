@@ -3,7 +3,8 @@
 //! `zdr`, and `quantizations` wave 49 batch B;
 //! `preferred_max_latency` / `preferred_min_throughput`
 //! wave 61 batch B; measured throughput judging both
-//! throughput surfaces wave 63 batch B).
+//! throughput surfaces wave 63 batch B; `:nitro` / `:floor`
+//! model suffixes wave 66 batch B).
 //!
 //! OpenRouter-compatible `provider: {order, only, ignore,
 //! allow_fallbacks, sort, require_parameters, data_collection,
@@ -96,6 +97,28 @@
 //!   fabricate the guarantee the client asked for. `null`
 //!   and `[]` spell unset, like the other list fields.
 //!
+//! Model suffixes (wave 66 batch B): a trailing `:nitro` or
+//! `:floor` on the requested model string is the OpenRouter
+//! slug shorthand for `provider.sort: "throughput"` /
+//! `"price"` respectively ([`ModelSortSuffix`]) — exactly
+//! that sort, nothing more: no priority/flex tier is
+//! invented (this router has no such endpoints to unlock),
+//! no candidate outside the base model's resolved chain is
+//! reached, and every hard gate (data policy, price
+//! ceiling, daily budget, capability/context demotion,
+//! `order`/`only`/`ignore`) applies exactly as it does to
+//! the spelled-out sort, because the suffix merges into
+//! this preference before routing. A spelled-out
+//! `provider.sort` that states the same ordering is
+//! redundant and accepted; one that states a different
+//! ordering (another key, or `partition: "model"`) is a
+//! loud conflict, never a silent winner. Whether a
+//! suffixed string is a suffix at all is the server's
+//! ingress call: an exact declared model / combo / alias
+//! literally named `x:nitro` (or a passthrough provider's
+//! upstream id) wins over the suffix reading, so existing
+//! ids keep their meaning.
+//!
 //! Fail-loud discipline: malformed shapes, contradictory
 //! lists, unsupported `provider.*` keys, and `only`/`order`
 //! slugs matching no eligible candidate are errors naming
@@ -169,6 +192,68 @@ pub struct ProviderSort {
     pub partition: ProviderSortPartition,
 }
 
+/// The OpenRouter model-slug sort suffixes (wave 66 batch
+/// B): `:nitro` sorts the base model's resolved chain by
+/// measured decode throughput, `:floor` by stated price —
+/// each exactly the [`ProviderSort`] its `provider.sort`
+/// spelling states (whole-segment partition), judged by
+/// the same evidence rules: unknown throughput/price sorts
+/// last in chain order, never treated as fast/free, and
+/// with no qualifying data the sort is inert, never an
+/// error and never a fabricated figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelSortSuffix {
+    Nitro,
+    Floor,
+}
+
+impl ModelSortSuffix {
+    /// The suffix token as written after the colon.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Nitro => "nitro",
+            Self::Floor => "floor",
+        }
+    }
+
+    /// The `provider.sort` this suffix is shorthand for.
+    pub fn sort(self) -> ProviderSort {
+        ProviderSort {
+            by: match self {
+                Self::Nitro => ProviderSortBy::Throughput,
+                Self::Floor => ProviderSortBy::Price,
+            },
+            partition: ProviderSortPartition::None,
+        }
+    }
+
+    /// Split a trailing `:nitro` / `:floor` off a requested
+    /// model string, returning `(base, suffix)`. The token
+    /// matches case-insensitively (the identity module's
+    /// deal-suffix discipline); the base must be non-empty
+    /// and is returned verbatim (no trimming inside the
+    /// string — `x :nitro` names a base with a trailing
+    /// space, which resolves to nothing loudly rather than
+    /// being silently repaired). Any other trailing
+    /// `:token` (`:free`, a Bedrock `:0` pin, …) is part of
+    /// the model string, not a sort instruction. This is
+    /// syntax only: the caller decides whether an exact
+    /// declared name wins over the suffix reading.
+    pub fn parse(model: &str) -> Option<(&str, Self)> {
+        let (base, token) = model.rsplit_once(':')?;
+        if base.is_empty() {
+            return None;
+        }
+        if token.eq_ignore_ascii_case("nitro") {
+            Some((base, Self::Nitro))
+        } else if token.eq_ignore_ascii_case("floor") {
+            Some((base, Self::Floor))
+        } else {
+            None
+        }
+    }
+}
+
 /// What `provider.data_collection` states. `Deny` tightens
 /// the data-policy gate to declared no-training providers;
 /// `Allow` states no client restriction (and never loosens
@@ -236,6 +321,42 @@ impl ProviderPreference {
             max_retention: (self.zdr == Some(true)).then_some(Retention::Zero),
             regions: None,
         }
+    }
+
+    /// Merge a `:nitro` / `:floor` model suffix into this
+    /// preference (wave 66 batch B): the suffix states the
+    /// sort, so it fills an absent `sort`, agrees silently
+    /// with the identical spelled-out sort, and conflicts
+    /// loudly with any different one — two orderings for
+    /// one request is a client bug, and picking a winner
+    /// silently would route under an ordering the client
+    /// did not unambiguously ask for. `model` is the
+    /// requested string as sent, for the error message.
+    pub fn with_model_sort_suffix(
+        pref: Option<Self>,
+        suffix: ModelSortSuffix,
+        model: &str,
+    ) -> Result<Self, String> {
+        let mut pref = pref.unwrap_or_default();
+        match pref.sort {
+            None => pref.sort = Some(suffix.sort()),
+            Some(sort) if sort == suffix.sort() => {}
+            Some(sort) => {
+                return Err(format!(
+                    "`model` suffix `:{}` conflicts with `provider.sort` \
+                     (\"{}\"{}): the suffix already states the sort; \
+                     drop one of them (model `{model}`)",
+                    suffix.as_str(),
+                    sort.by.as_str(),
+                    if sort.partition == ProviderSortPartition::Model {
+                        ", partition \"model\""
+                    } else {
+                        ""
+                    },
+                ));
+            }
+        }
+        Ok(pref)
     }
 
     /// Parse the `provider` object of a request body. `Ok(None)`
@@ -904,6 +1025,92 @@ mod tests {
         ProviderPreference::parse_body_field(&body)
             .unwrap()
             .unwrap()
+    }
+
+    #[test]
+    fn model_sort_suffix_parse_and_merge() {
+        // Wave 66 batch B: `:nitro` / `:floor` are exactly
+        // the spelled-out sorts, whole-segment partition.
+        assert_eq!(
+            ModelSortSuffix::parse("qwen-3-32b:nitro"),
+            Some(("qwen-3-32b", ModelSortSuffix::Nitro))
+        );
+        assert_eq!(
+            ModelSortSuffix::parse("auto/fast:floor"),
+            Some(("auto/fast", ModelSortSuffix::Floor))
+        );
+        assert_eq!(
+            ModelSortSuffix::parse("combo:NITRO"),
+            Some(("combo", ModelSortSuffix::Nitro)),
+            "token case-insensitive, base verbatim"
+        );
+        assert_eq!(
+            ModelSortSuffix::parse("prov/vendor/model:nitro"),
+            Some(("prov/vendor/model", ModelSortSuffix::Nitro))
+        );
+        // Not sort suffixes: other deal tokens, version pins,
+        // an empty base, no colon at all.
+        for plain in ["x:free", "x:0", "x:thinking", ":nitro", "nitro", "x:"] {
+            assert_eq!(ModelSortSuffix::parse(plain), None, "{plain}");
+        }
+        assert_eq!(ModelSortSuffix::Nitro.sort().by, ProviderSortBy::Throughput);
+        assert_eq!(ModelSortSuffix::Floor.sort().by, ProviderSortBy::Price);
+        assert_eq!(
+            ModelSortSuffix::Nitro.sort().partition,
+            ProviderSortPartition::None
+        );
+
+        // Merge into no preference / a sortless preference:
+        // the canonical marker is the spelled-out sort's, so
+        // cache identity matches `provider.sort` exactly.
+        let merged =
+            ProviderPreference::with_model_sort_suffix(None, ModelSortSuffix::Nitro, "combo:nitro")
+                .unwrap();
+        assert_eq!(
+            merged.canonical(),
+            pref(json!({"provider": {"sort": "throughput"}})).canonical()
+        );
+        let merged = ProviderPreference::with_model_sort_suffix(
+            Some(pref(json!({"provider": {"only": ["a"]}}))),
+            ModelSortSuffix::Floor,
+            "combo:floor",
+        )
+        .unwrap();
+        assert_eq!(merged.only, ["a"], "narrowing fields survive the merge");
+        assert_eq!(merged.sort, Some(ModelSortSuffix::Floor.sort()));
+
+        // The identical spelled-out sort is redundant, not a
+        // conflict; a different key or a model partition is
+        // a loud conflict naming both spellings.
+        let same = ProviderPreference::with_model_sort_suffix(
+            Some(pref(json!({"provider": {"sort": "throughput"}}))),
+            ModelSortSuffix::Nitro,
+            "combo:nitro",
+        )
+        .unwrap();
+        assert_eq!(same.sort, Some(ModelSortSuffix::Nitro.sort()));
+        for (body, suffix, model) in [
+            (
+                json!({"provider": {"sort": "price"}}),
+                ModelSortSuffix::Nitro,
+                "combo:nitro",
+            ),
+            (
+                json!({"provider": {"sort": "latency"}}),
+                ModelSortSuffix::Floor,
+                "combo:floor",
+            ),
+            (
+                json!({"provider": {"sort": {"by": "throughput", "partition": "model"}}}),
+                ModelSortSuffix::Nitro,
+                "combo:nitro",
+            ),
+        ] {
+            let err = ProviderPreference::with_model_sort_suffix(Some(pref(body)), suffix, model)
+                .unwrap_err();
+            assert!(err.contains("conflicts"), "{err}");
+            assert!(err.contains(model), "{err}");
+        }
     }
 
     #[test]

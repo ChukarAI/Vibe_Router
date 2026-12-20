@@ -1242,6 +1242,36 @@ impl Registry {
         self.inner.read().combos.get(name).cloned()
     }
 
+    /// True when `name` is an exact addressable name in its
+    /// own right — a combo (generated included), an alias,
+    /// or a concrete `provider/model` the provider declares
+    /// (or accepts passthrough / with no model list) —
+    /// mirroring `resolve`'s precedence without resolving.
+    /// Existence, not resolvability: an empty combo or an
+    /// alias to a vanished target still owns its name, so
+    /// the `:nitro` / `:floor` suffix reading (wave 66
+    /// batch B) never reinterprets a literal declared id
+    /// like `provider/model:nitro` and never masks a
+    /// broken exact name by sorting its base instead. A
+    /// name this returns false for cannot resolve.
+    pub fn has_exact_model_name(&self, name: &str) -> bool {
+        // Lock order inner -> aliases, matching resolve/list.
+        let data = self.inner.read();
+        if data.combos.contains_key(name) {
+            return true;
+        }
+        if self.aliases.read().contains_key(name) {
+            return true;
+        }
+        match name.split_once('/') {
+            Some((provider_id, model_id)) if !model_id.is_empty() => data
+                .providers
+                .get(provider_id)
+                .is_some_and(|p| p.passthrough || p.models.is_empty() || data.known.contains(name)),
+            _ => false,
+        }
+    }
+
     /// Every provider id.
     pub fn provider_ids(&self) -> Vec<String> {
         let mut ids: Vec<_> = self.inner.read().providers.keys().cloned().collect();
@@ -2173,6 +2203,54 @@ mod tests {
         ));
         assert!(r.resolve("openai/gpt-4o-mini").is_ok());
         assert!(r.resolve("openai/gpt-99999").is_err());
+    }
+
+    #[test]
+    fn has_exact_model_name_mirrors_resolve_precedence() {
+        // Wave 66 batch B: the `:nitro` / `:floor` suffix
+        // reading yields to an exact addressable name, and
+        // an unknown suffix base is loud — both judged by
+        // existence here, never by resolvability.
+        let r = Registry::from_config(&cfg(
+            vec![
+                provider("a", vec!["x", "x:nitro"], false),
+                provider("gw", vec!["known"], true),
+                provider("open", vec![], false),
+            ],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["a/x".into()],
+                ..Default::default()
+            }],
+        ));
+        r.set_alias("alias-x", "a/x");
+        for exact in [
+            "chain",
+            "alias-x",
+            "a/x",
+            "a/x:nitro",
+            "gw/anything:nitro",
+            "open/whatever:floor",
+            "auto",
+        ] {
+            assert!(r.has_exact_model_name(exact), "{exact} is exact");
+        }
+        for not_exact in [
+            "chain:nitro",
+            "alias-x:floor",
+            "a/y",
+            "a/y:nitro",
+            "ghost/x",
+            "nope",
+            "a/",
+            "",
+        ] {
+            assert!(
+                !r.has_exact_model_name(not_exact),
+                "{not_exact} is not exact"
+            );
+        }
     }
 
     #[test]

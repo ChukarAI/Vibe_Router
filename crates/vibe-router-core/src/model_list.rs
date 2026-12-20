@@ -145,6 +145,27 @@ impl ModelList {
         &self.entries[0]
     }
 
+    /// The same list with its primary replaced (wave 66
+    /// batch B): a `:nitro` / `:floor` suffix on
+    /// `models[0]` is a sort instruction on the primary,
+    /// not part of the model to resolve, so ingress swaps
+    /// in the base model before the marker is injected —
+    /// the driver resolves list entries verbatim and must
+    /// never be handed the suffixed spelling. Fallback
+    /// entries are untouched (a suffix there is a loud
+    /// ingress error, not a per-entry sort). Duplicates
+    /// the replacement creates against a fallback entry
+    /// collapse to the primary, like parse-time duplicates.
+    pub fn with_primary(&self, primary: &str) -> Self {
+        let mut entries = vec![primary.to_string()];
+        for entry in &self.entries[1..] {
+            if !entries.iter().any(|seen| seen == entry) {
+                entries.push(entry.clone());
+            }
+        }
+        Self { entries }
+    }
+
     /// Canonical marker form (JSON array) carried in the
     /// internal `_vibe_models` body field: part of the cache
     /// key (a different fallback list is a different routing
@@ -253,6 +274,26 @@ mod tests {
         assert!(parse(json!({"models": at_cap})).unwrap().is_some());
         let long = "x".repeat(MAX_MODEL_LIST_ENTRY_BYTES + 1);
         assert!(parse(json!({"models": [long]})).is_err());
+    }
+
+    #[test]
+    fn with_primary_swaps_suffixed_primary_for_base() {
+        // Wave 66 batch B: ingress replaces a `:nitro` /
+        // `:floor` primary with its base before the marker
+        // is injected; fallbacks ride untouched, and a
+        // fallback duplicating the base collapses into the
+        // primary like a parse-time duplicate.
+        let list = parse(json!({"models": ["combo:nitro", "b/n", "c/o"]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            list.with_primary("combo").entries(),
+            ["combo", "b/n", "c/o"]
+        );
+        let dup = parse(json!({"models": ["combo:floor", "combo", "b/n"]}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(dup.with_primary("combo").entries(), ["combo", "b/n"]);
     }
 
     #[test]

@@ -15661,6 +15661,379 @@ async fn provider_preference_only_order_ignore_and_loud_errors_e2e() {
 }
 
 #[tokio::test]
+async fn model_sort_suffix_nitro_floor_e2e() {
+    // Wave 66 batch B: `:nitro` / `:floor` on the requested
+    // model are exactly `provider.sort` throughput/price
+    // over the base model's own chain. Combo resilient =
+    // [bad/m (price unknown), good/m (stated $1/$1)]; good
+    // also declares a literal `m:nitro` model.
+    let bad_body = OK_BODY.replace("hello", "from-bad");
+    let good_body = OK_BODY.replace("hello", "from-good");
+    let bad = MockUpstream::json(200, "OK", &bad_body).await;
+    let mut good = MockUpstream::json(200, "OK", &good_body).await;
+    let mut cfg = combo_cfg(&good.url(), &bad.url());
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    let mut literal = cfg.providers[1].models[0].clone();
+    literal.id = "m:nitro".into();
+    literal.price_micros = None;
+    cfg.providers[1].models.push(literal);
+    cfg.strategy.allow_client_model_lists = true;
+    cfg.router.strategy.allow_client_model_lists = true;
+    cfg.combos.push(ComboConfig {
+        name: "spread".into(),
+        description: None,
+        models: vec!["bad/m".into(), "good/m".into()],
+        strategy: Some("round_robin".into()),
+        sticky_limit: Some(3),
+    });
+    cfg.router.combos = cfg.combos.clone();
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    state.registry.set_alias("resilient-alias", "resilient");
+    let c = client();
+    let ask = |body: serde_json::Value| {
+        let c = c.clone();
+        let url = format!("{base}/v1/chat/completions");
+        async move {
+            let resp = c.post(url).json(&body).send().await.unwrap();
+            let status = resp.status().as_u16();
+            let v: serde_json::Value = resp.json().await.unwrap();
+            (status, v)
+        }
+    };
+    let chat = |model: &str| {
+        serde_json::json!({
+            "model": model,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    };
+
+    // :floor — stated price ahead of unknown (unknown is
+    // never free), echo keeps the suffixed spelling.
+    let (status, v) = ask(chat("resilient:floor")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "resilient:floor", "echo as sent: {v}");
+    assert_eq!(bad.request_count(), 0, "unknown price sorts last");
+
+    // :nitro with no measured throughput anywhere — both
+    // unknown-tier, chain order stands (unknown is never
+    // fast, no figure is fabricated).
+    let (status, v) = ask(chat("resilient:nitro")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    assert_eq!(v["model"], "resilient:nitro");
+
+    // Feed measured decode throughput for good only:
+    // :nitro now promotes it ahead of the unknown head.
+    let mut stats = std::collections::HashMap::new();
+    stats.insert(
+        "good/m".to_string(),
+        vibe_router_core::MeasuredStats {
+            success_rate: 1.0,
+            latency_p50_ms: Some(100),
+            samples: 10,
+            success_samples: 10,
+            ttft_p50_ms: Some(50),
+            ttft_samples: 10,
+            throughput_p50_tps_milli: Some(50_000),
+            throughput_samples: 10,
+        },
+    );
+    state.registry.refresh_measured_stats(stats);
+    let bad_before = bad.request_count();
+    let (status, v) = ask(chat("resilient:nitro")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(bad.request_count(), bad_before, "measured head serves");
+
+    // A conflicting spelled-out sort is a loud 400; the
+    // identical sort is redundant and accepted.
+    let mut body = chat("resilient:nitro");
+    body["provider"] = serde_json::json!({"sort": "price"});
+    let (status, v) = ask(body).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("conflicts"), "{v}");
+    let mut body = chat("resilient:nitro");
+    body["provider"] = serde_json::json!({"sort": "throughput"});
+    let (status, v) = ask(body).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+
+    // Hard gates still bind: `only` narrows past the sort,
+    // and a price ceiling excludes the stated-price head
+    // and the unknown-price candidate alike (403, nobody
+    // contacted) — the suffix widens nothing.
+    let mut body = chat("resilient:floor");
+    body["provider"] = serde_json::json!({"only": ["bad"]});
+    let (status, v) = ask(body).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    let (bad_before, good_before) = (bad.request_count(), good.request_count());
+    let mut body = chat("resilient:floor");
+    body["provider"] = serde_json::json!({"max_price": {"prompt": 0.5, "completion": 0.5}});
+    let (status, v) = ask(body).await;
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(bad.request_count(), bad_before);
+    assert_eq!(good.request_count(), good_before);
+
+    // Unknown base: loud 404 naming the suffixed request
+    // and the base, nobody contacted. Chained suffixes:
+    // loud 400.
+    let (status, v) = ask(chat("nope:nitro")).await;
+    assert_eq!(status, 404, "{v}");
+    assert!(v.to_string().contains("nope:nitro"), "{v}");
+    assert!(v.to_string().contains("base model `nope`"), "{v}");
+    let (status, v) = ask(chat("resilient:nitro:floor")).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("chains sort suffixes"), "{v}");
+    assert_eq!(bad.request_count(), bad_before);
+    assert_eq!(good.request_count(), good_before);
+
+    // An exact declared id wins over the suffix reading:
+    // `good/m:nitro` is the literal upstream model, sent
+    // upstream verbatim, not a sort of `good/m`.
+    let good_before = good.request_count();
+    let (status, v) = ask(chat("good/m:nitro")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["model"], "good/m:nitro");
+    let sent = good.request_text(good_before).await;
+    assert!(
+        sent.contains(r#""model":"m:nitro""#),
+        "literal id sent: {sent}"
+    );
+
+    // Concrete base: one candidate, sort inert, still 200.
+    let (status, v) = ask(chat("good/m:floor")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+
+    // Generated auto chain: :floor price-sorts its members
+    // (stated-price good/m ahead of the unknown members).
+    let (status, v) = ask(chat("auto:floor")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "auto:floor");
+
+    // Alias base: the suffix sorts the alias target's
+    // chain, echo keeps the suffixed alias spelling.
+    let (status, v) = ask(chat("resilient-alias:floor")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "resilient-alias:floor");
+
+    // Round-robin combo: plain rotation starts at bad;
+    // :floor is an explicit sort and beats the rotation
+    // head on every request, like provider.sort does.
+    let (status, v) = ask(chat("spread")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    for _ in 0..2 {
+        let (status, v) = ask(chat("spread:floor")).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    }
+
+    // models[]: the suffix rides models[0] and sorts inside
+    // each entry's segment; a suffix on a fallback entry
+    // is a loud 400 (no per-entry sort).
+    let (status, v) = ask(serde_json::json!({
+        "model": "resilient:floor",
+        "models": ["resilient:floor", "bad/m"],
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "resilient:floor");
+    let (status, v) = ask(serde_json::json!({
+        "models": ["bad/m", "resilient:floor"],
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.to_string().contains("models[1]"), "{v}");
+
+    // Anthropic + Responses + count_tokens follow the same
+    // suffix; the count head is the floor-sorted head.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "resilient:floor", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.to_string().contains("from-good"), "{v}");
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({"model": "resilient:floor", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.to_string().contains("from-good"), "{v}");
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "resilient:floor",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()["x-vibe-router-served-model"],
+        "good/m",
+        "count head follows :floor"
+    );
+    // Unknown base on the Anthropic surface: 404 envelope.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({
+            "model": "nope:floor", "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    // Side surfaces: :floor price-sorts an embeddings chain
+    // (stated-capable members only), and the multipart
+    // model part carries the suffix the same way.
+    // Side-shaped replies (embeddings data + transcription
+    // text in one body) on fresh mocks: the chat-shaped
+    // OK_BODY is not a valid side response.
+    let side_bad = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"model":"m","text":"from-bad","data":[{"embedding":[0.2]}]}"#,
+    )
+    .await;
+    let side_good = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"model":"m","text":"from-good","data":[{"embedding":[0.1]}]}"#,
+    )
+    .await;
+    let mut side = combo_cfg(&side_good.url(), &side_bad.url());
+    side.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    for p in &mut side.providers {
+        p.models[0].capabilities = vec!["embeddings".into(), "audio_transcriptions".into()];
+    }
+    side.router.providers = side.providers.clone();
+    let (side_base, _state) = spawn_server(&side).await;
+    let bad_before = side_bad.request_count();
+    let resp = c
+        .post(format!("{side_base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "resilient:floor", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v.to_string().contains("from-good"), "{v}");
+    assert_eq!(v["model"], "resilient:floor", "echo as sent: {v}");
+    assert_eq!(
+        side_bad.request_count(),
+        bad_before,
+        "floor head serves side too"
+    );
+    let boundary = "----suffix-boundary";
+    let form = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nresilient:floor\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\
+         Content-Type: audio/wav\r\n\r\nFAKEWAVBYTES\r\n\
+         --{boundary}--\r\n"
+    );
+    let resp = c
+        .post(format!("{side_base}/v1/audio/transcriptions"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(form)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        side_bad.request_count(),
+        bad_before,
+        "multipart floor head serves"
+    );
+}
+
+#[tokio::test]
+async fn model_sort_suffix_cache_identity_e2e() {
+    // Wave 66 batch B: a suffixed request keys its own
+    // cache entry (base body + sort marker + suffixed
+    // requested name) — it never replays the base spelling's
+    // answer, and its repeat replays its own.
+    let bad_body = OK_BODY.replace("hello", "from-bad");
+    let good_body = OK_BODY.replace("hello", "from-good");
+    let bad = MockUpstream::json(200, "OK", &bad_body).await;
+    let good = MockUpstream::json(200, "OK", &good_body).await;
+    let mut cfg = cached_cfg(&good.url(), &bad.url());
+    cfg.providers[1].models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 1_000_000,
+        completion: 1_000_000,
+    });
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let ask = |model: &str| {
+        let c = c.clone();
+        let url = format!("{base}/v1/chat/completions");
+        let model = model.to_string();
+        async move {
+            let resp = c
+                .post(url)
+                .json(&serde_json::json!({
+                    "model": model,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    // Base spelling: chain head bad serves and caches.
+    let v = ask("resilient").await;
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    assert_eq!(bad.request_count(), 1);
+    // Same messages, :floor: a different routing request —
+    // cache miss, floor head good serves, echo suffixed.
+    let v = ask("resilient:floor").await;
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "resilient:floor");
+    assert_eq!(good.request_count(), 1);
+    // Repeat :floor replays its own entry; base repeat
+    // still replays the base entry. Nobody is re-contacted.
+    let v = ask("resilient:floor").await;
+    assert_eq!(v["choices"][0]["message"]["content"], "from-good");
+    assert_eq!(v["model"], "resilient:floor");
+    let v = ask("resilient").await;
+    assert_eq!(v["choices"][0]["message"]["content"], "from-bad");
+    assert_eq!(bad.request_count(), 1);
+    assert_eq!(good.request_count(), 1);
+}
+
+#[tokio::test]
 async fn provider_data_collection_zdr_quantizations_e2e() {
     // Wave 49 batch B: body-field spellings of the data-policy
     // tokens. `bad` undeclared (unknown), `good` declares
