@@ -50,6 +50,33 @@ such change is called out below.
   or the cache key; per-tag budgets are out of scope,
   and unknown cost stays unpriced.
 
+- **Wave 74 numbers sync** (batch C).
+  README/ARCHITECTURE and the introduction brief/demo
+  synced. Numbers (wave 74, batches A-B): binary
+  13,986,424 bytes (13.99 MB / 13.34 MiB), 2120 tests
+  (2119 pass / 1 sandbox UDP fail), 74 waves, sampler
+  2851 live samples assignment 200, RSS mean
+  14.21 MiB, median 13.74 MiB, demo 12 beats exit 0
+  in 4.3 s, live catalog 50 entries (15 stated tier,
+  44 latency, all 50 free), recorded live totals 10
+  succeeded of 177 requests (daily series sums agree:
+  177/10/167; cost_micros 0 with 90 unpriced rows),
+  TTFT/throughput still null/0 samples live (no
+  qualifying streamed sample yet), `/api/status`
+  `deadline` allow_client true with client_set 0 /
+  clamped 0 / exhausted 0, `trace_context` enabled
+  with valid 0 / invalid 0, `usage_tags` enabled with
+  tagged_total 1 and `by_tag` still empty (all 177
+  recorded requests in the untagged bucket),
+  `per_api_key` null (no per-key cap configured live,
+  so no rate-limit headers are emitted there). Batch A
+  audit fixes: multi-choice error finish scans all
+  choices; padded/blank finish labels trimmed and
+  promoted; rate-limit headers report stamp-time
+  truth; a duplicate healing header is a loud `400`;
+  deadline/trace counters scoped to authenticated
+  requests.
+
 - **Wave 73 numbers sync** (batch C).
   README/ARCHITECTURE and the introduction brief/demo
   synced. Numbers (wave 73, batches A-B): binary
