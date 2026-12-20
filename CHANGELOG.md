@@ -30,6 +30,19 @@ such change is called out below.
   real keys land; dry-exercised 9/9 against the zero-key demo.
   Scope freeze for 1.0.0 recorded in `docs/release-1.0.0.md`;
   README startup banner corrected to the real output.
+- **Wave 75 numbers sync** (batch C). README/ARCHITECTURE
+  and the introduction brief/demo synced. Numbers (wave 75,
+  batches A-B): binary 14,006,520 bytes (14.01 MB /
+  13.36 MiB), 2135 tests (2134 pass / 1 sandbox UDP fail),
+  75 waves, sampler 2895 live samples assignment 200
+  (26 further non-200 rows, VM reaps recovered by
+  watchdog), RSS mean 14.23 MiB, median 13.77 MiB, demo
+  12 beats exit 0, proof script 9/9 PASS against the
+  zero-key demo instance, live catalog 50 entries (15
+  stated tier strong 4/standard 8/weak 3, 43 latency,
+  all 50 free), recorded live totals 10 succeeded of 179
+  requests (cost_micros 0 with 90 unpriced rows),
+  TTFT/throughput still null/0 samples live.
 - **Client-stated request tags** (wave 74 batch B).
   `x-vibe-tags: feature=doc-summarizer, env=prod` (with
   `x-litellm-tags` as a migration alias; both present and
