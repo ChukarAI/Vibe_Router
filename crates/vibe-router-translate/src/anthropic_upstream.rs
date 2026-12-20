@@ -1159,9 +1159,15 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         }
     }
 
+    // Trimmed (wave 73 audit, mirroring the wave-72
+    // canonical trim): a padded `" max_tokens "` is the
+    // truncation it states, and a blank label states
+    // nothing, like an absent one.
     let stop_reason = anthropic
         .get("stop_reason")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .unwrap_or("end_turn");
     // Wave 57 batch B: a complete tool_use block under an
     // `end_turn`/`stop_sequence`/`pause_turn` stop is still a
@@ -1753,7 +1759,12 @@ impl AnthropicToOpenAiStream {
             }
             "message_delta" => {
                 if let Some(delta) = ev.get("delta") {
-                    if let Some(sr) = delta.get("stop_reason").and_then(Value::as_str) {
+                    if let Some(sr) = delta
+                        .get("stop_reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
                         self.finish_reason = match sr {
                             "tool_use" => "tool_calls".to_string(),
                             "max_tokens" | "model_context_window_exceeded" => "length".to_string(),
@@ -1814,6 +1825,68 @@ impl AnthropicToOpenAiStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padded_and_blank_native_stop_reasons() {
+        // Wave 73 audit: canonical padded labels were
+        // trimmed wave 72, native Anthropic labels were
+        // exact-matched: `" max_tokens "` read as a clean
+        // locked `stop` (truncation dishonesty), padded
+        // refusal/pause were lost, blank locked like an
+        // unknown label instead of absent.
+        for (raw, expected) in [
+            (" max_tokens ", "length"),
+            (" model_context_window_exceeded ", "length"),
+            (" refusal ", "content_filter"),
+        ] {
+            let out = anthropic_to_openai_response(
+                &json!({"content": [{"type": "text", "text": "hi"}],
+                        "stop_reason": raw}),
+                "m",
+            );
+            assert_eq!(out["choices"][0]["finish_reason"], expected, "{raw}: {out}");
+        }
+        let paused = anthropic_to_openai_response(
+            &json!({"content": [{"type": "text", "text": "hi"}],
+                    "stop_reason": " pause_turn "}),
+            "m",
+        );
+        assert_eq!(
+            paused["choices"][0]["stop_reason"], "pause_turn",
+            "{paused}"
+        );
+        let blank = anthropic_to_openai_response(
+            &json!({"content": [{"type": "tool_use", "id": "t1", "name": "f",
+                                  "input": {}}],
+                    "stop_reason": "  "}),
+            "m",
+        );
+        assert_eq!(
+            blank["choices"][0]["finish_reason"], "tool_calls",
+            "{blank}"
+        );
+        // Streaming message_delta: padded max_tokens is length.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let mut out = Vec::new();
+        for ev in [
+            json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 1}}}),
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "hi"}}),
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": " max_tokens "},
+                   "usage": {"output_tokens": 1}}),
+            json!({"type": "message_stop"}),
+        ] {
+            out.extend(s.push(&ev.to_string()));
+        }
+        assert!(
+            out.iter()
+                .any(|c| c.contains("\"finish_reason\":\"length\"")),
+            "{out:?}"
+        );
+    }
 
     #[test]
     fn roundtrip_request_tools_and_messages() {

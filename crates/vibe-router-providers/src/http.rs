@@ -1572,7 +1572,11 @@ fn prewarm_empty_success(prewarm: bool, format: WireFormat, body: &serde_json::V
             .get("content")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|blocks| blocks.is_empty())
-        && body.get("stop_reason").and_then(serde_json::Value::as_str) == Some("max_tokens")
+        && body
+            .get("stop_reason")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            == Some("max_tokens")
 }
 
 /// Whether an Anthropic body states any usage token count.

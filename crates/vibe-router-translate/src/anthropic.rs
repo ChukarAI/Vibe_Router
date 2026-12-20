@@ -2304,7 +2304,17 @@ pub fn openai_chunk_to_anthropic_events(
             .and_then(Value::as_str)
             .map(str::trim)
             == Some("pause_turn");
+        // Wave 73 audit: restore the exact context-window
+        // stop like the non-streaming converter; the
+        // canonical `length` alone reported `max_tokens`
+        // and lost the stated reason on streamed turns.
+        let context_window_exceeded = choice
+            .and_then(|c| c.get("stop_reason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("model_context_window_exceeded");
         state.stop_reason = match reason {
+            _ if context_window_exceeded => "model_context_window_exceeded".to_string(),
             // A tool_calls finish with no tool call seen is not a
             // tool_use stop: the client would wait for a call
             // that does not exist.
@@ -4883,6 +4893,42 @@ mod tests {
         assert_eq!(back["content"][1], anthropic["content"][1], "{back}");
         assert_eq!(back["content"][2]["text"], "searching", "{back}");
         assert_eq!(back["id"], "msg_1", "no msg_ double prefix: {back}");
+    }
+
+    #[test]
+    fn model_context_window_exceeded_stream_round_trip() {
+        // Wave 73 audit: the non-streaming converter
+        // restores `model_context_window_exceeded` from the
+        // canonical choice, but the stream converter only
+        // restored `pause_turn` and reported `max_tokens`,
+        // losing the stated stop reason on streamed turns.
+        let mut upstream = crate::anthropic_upstream::AnthropicToOpenAiStream::new("m");
+        let mut chunks = Vec::new();
+        for ev in [
+            json!({"type": "message_start", "message": {"id": "msg_1", "usage": {"input_tokens": 3}}}),
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "text_delta", "text": "hi"}}),
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "model_context_window_exceeded",
+                             "stop_sequence": null},
+                   "usage": {"output_tokens": 4}}),
+            json!({"type": "message_stop"}),
+        ] {
+            chunks.extend(upstream.push(&ev.to_string()));
+        }
+        let mut state = AnthropicStreamState::new("m");
+        let mut events = Vec::new();
+        for chunk in &chunks {
+            events.extend(openai_chunk_to_anthropic_events(chunk, &mut state));
+        }
+        events.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = events.join("");
+        assert!(
+            joined.contains("\"stop_reason\":\"model_context_window_exceeded\""),
+            "{joined}"
+        );
     }
 
     #[test]

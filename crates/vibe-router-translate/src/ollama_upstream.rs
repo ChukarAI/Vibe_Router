@@ -659,7 +659,13 @@ pub fn ollama_to_openai_response(ollama: &Value, model: &str) -> Value {
             .and_then(Value::as_str)
             .is_some_and(|name| !name.trim().is_empty())
     });
-    let done_reason = ollama.get("done_reason").and_then(Value::as_str);
+    // Trimmed (wave 73 audit): a padded `" length "` is
+    // the truncation it states; blank states nothing.
+    let done_reason = ollama
+        .get("done_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let finish_reason = match done_reason {
         Some("length") => "length",
         Some("stop") if has_named_tool_call => "tool_calls",
@@ -847,7 +853,12 @@ impl OllamaToOpenAiStream {
             out.push(self.chunk(delta, None));
         }
         if chunk.get("done").and_then(Value::as_bool) == Some(true) {
-            if let Some(reason) = chunk.get("done_reason").and_then(Value::as_str) {
+            if let Some(reason) = chunk
+                .get("done_reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 self.finish_reason = Some(reason.to_string());
             }
             self.finished = true;
@@ -1039,6 +1050,41 @@ mod tests {
         ] {
             assert!(openai_to_ollama_request(&body).is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn padded_native_done_reasons() {
+        // Wave 73 audit: padded Ollama labels exact-matched
+        // to locked `stop`: `" length "` hid truncation and
+        // `" stop "` beside a named call never promoted.
+        let truncated = ollama_to_openai_response(
+            &json!({"message": {"role": "assistant", "content": "hi"},
+                    "done": true, "done_reason": " length "}),
+            "m",
+        );
+        assert_eq!(
+            truncated["choices"][0]["finish_reason"], "length",
+            "{truncated}"
+        );
+        let call = ollama_to_openai_response(
+            &json!({"message": {"role": "assistant", "content": "",
+                                "tool_calls": [{"function": {"name": "f",
+                                                             "arguments": {}}}]},
+                    "done": true, "done_reason": " stop "}),
+            "m",
+        );
+        assert_eq!(call["choices"][0]["finish_reason"], "tool_calls", "{call}");
+        let mut s = OllamaToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"message": {"role": "assistant", "content": "hi"},
+                    "done": true, "done_reason": " length "})
+            .to_string(),
+        );
+        assert!(
+            out.iter()
+                .any(|c| c.contains("\"finish_reason\":\"length\"")),
+            "{out:?}"
+        );
     }
 
     #[test]

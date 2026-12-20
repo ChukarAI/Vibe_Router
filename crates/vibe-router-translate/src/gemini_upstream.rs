@@ -1029,9 +1029,13 @@ pub fn gemini_to_openai_response(gemini: &Value, model: &str) -> Value {
         }
     }
 
+    // Trimmed (wave 73 audit): a padded `" MAX_TOKENS "`
+    // is the truncation it states; blank states nothing.
     let finish_reason_raw = candidate
         .and_then(|c| c.get("finishReason"))
-        .and_then(Value::as_str);
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let finish_reason = map_finish_reason(
         finish_reason_raw,
         tool_calls.iter().any(|call| {
@@ -1323,7 +1327,8 @@ impl GeminiToOpenAiStream {
             // (wave 71 audit): emitting terminal chunks for
             // it would fabricate the finish the pump verdict
             // now refuses to count.
-            .filter(|s| !s.trim().is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             self.finish_reason = Some(reason.to_string());
             self.finished = true;
@@ -1701,6 +1706,51 @@ mod tests {
         assert_eq!(out["usage"]["completion_tokens"], 8);
         assert_eq!(out["usage"]["total_tokens"], 18);
         assert_eq!(out["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
+    }
+
+    #[test]
+    fn padded_and_blank_native_finish_reasons() {
+        // Wave 73 audit: padded Gemini labels exact-matched
+        // to locked `stop`: `" MAX_TOKENS "` hid truncation,
+        // `" SAFETY "` hid filtering, `" STOP "` beside a
+        // call never promoted; blank emitted an empty
+        // stop_reason field absent never does.
+        for (raw, expected) in [
+            (" MAX_TOKENS ", "length"),
+            (" SAFETY ", "content_filter"),
+            (" STOP ", "stop"),
+        ] {
+            let out = gemini_to_openai_response(
+                &json!({"candidates": [{"content": {"parts": [{"text": "hi"}]},
+                                        "finishReason": raw}]}),
+                "m",
+            );
+            assert_eq!(out["choices"][0]["finish_reason"], expected, "{raw}: {out}");
+        }
+        let call = gemini_to_openai_response(
+            &json!({"candidates": [{"content": {"parts": [
+                        {"functionCall": {"name": "f", "args": {}}}]},
+                    "finishReason": " STOP "}]}),
+            "m",
+        );
+        assert_eq!(call["choices"][0]["finish_reason"], "tool_calls", "{call}");
+        let blank = gemini_to_openai_response(
+            &json!({"candidates": [{"content": {"parts": [{"text": "hi"}]},
+                                    "finishReason": "  "}]}),
+            "m",
+        );
+        assert!(blank["choices"][0].get("stop_reason").is_none(), "{blank}");
+        let mut s = GeminiToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"candidates": [{"content": {"parts": [{"text": "hi"}]},
+                                    "finishReason": " MAX_TOKENS "}]})
+            .to_string(),
+        );
+        assert!(
+            out.iter()
+                .any(|c| c.contains("\"finish_reason\":\"length\"")),
+            "{out:?}"
+        );
     }
 
     #[test]

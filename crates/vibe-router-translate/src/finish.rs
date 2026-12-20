@@ -177,7 +177,15 @@ pub fn normalize_tool_finish_reason_report(body: &mut Value) -> FinishNormalizat
                 .push(FinishLockedChoice::BodyPosition(position));
             continue;
         }
-        if choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
+        // Trimmed (wave 73 audit): a padded `" stop "` is
+        // the stop it states; exact-matching left a
+        // complete call unpromoted for OpenAI clients.
+        if choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some("stop")
+        {
             continue;
         }
         let complete = choice
@@ -361,7 +369,11 @@ impl ToolFinishStreamNormalizer {
                         .is_some_and(message_has_complete_tool_call)
                 });
                 if complete_in_chunk
-                    && choice.get("finish_reason").and_then(Value::as_str) == Some("stop")
+                    && choice
+                        .get("finish_reason")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        == Some("stop")
                 {
                     choice["finish_reason"] = Value::String("tool_calls".to_string());
                     promoted = true;
@@ -377,7 +389,12 @@ impl ToolFinishStreamNormalizer {
                     state.note_message(message);
                 }
             }
-            if state.complete && choice.get("finish_reason").and_then(Value::as_str) == Some("stop")
+            if state.complete
+                && choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    == Some("stop")
             {
                 choice["finish_reason"] = Value::String("tool_calls".to_string());
                 promoted = true;
@@ -391,6 +408,29 @@ impl ToolFinishStreamNormalizer {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn padded_stop_promotes_beside_complete_call() {
+        // Wave 73 audit: wave 72 trimmed padded labels at
+        // the judging consumers, but the promoter exact-
+        // matched `stop`, so a padded `" stop "` beside a
+        // complete call reached OpenAI clients unpromoted
+        // (and untrimmed) and the call was dropped.
+        let mut body = json!({"choices": [{"message": {"tool_calls": [
+            {"id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": " stop "}]});
+        assert!(normalize_tool_finish_reason(&mut body));
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        let mut call = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": null}]});
+        assert!(!normalizer.observe_chunk(&mut call));
+        let mut fin = json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": " stop "}]});
+        assert!(normalizer.observe_chunk(&mut fin));
+        assert_eq!(fin["choices"][0]["finish_reason"], "tool_calls");
+    }
 
     #[test]
     fn response_promotion_is_per_choice_and_stop_only() {
