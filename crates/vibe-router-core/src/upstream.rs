@@ -398,6 +398,33 @@ impl Usage {
     }
 }
 
+/// Identity of one finish-locked choice, carried as cache
+/// entry metadata (the stored body/frames never carry the
+/// lock marker itself). A complete JSON body identifies the
+/// choice by its array position — exact even beside a
+/// duplicate stated `index`. A stream identifies it the way
+/// call assembly does: the explicit choice `index` when the
+/// chunk states one, else its array position in the chunk
+/// (`explicit_index` keeps an explicit 0 distinct from a
+/// positional 0 in a mixed stream). Position alone is not a
+/// stream identity: interleaved choices each sit at position
+/// 0 in their own chunk, so a position-keyed lock suppressed
+/// the wrong choice's promotion and let the locked choice
+/// promote from a new position (wave 61 audit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FinishLockedChoice {
+    /// Array position in a complete response body.
+    BodyPosition(usize),
+    /// Streamed choice identity across chunks.
+    StreamChoice {
+        /// True when `value` is the stated choice `index`,
+        /// false when it is the chunk array position.
+        explicit_index: bool,
+        /// The stated index, or the array position.
+        value: u64,
+    },
+}
+
 /// A single event on a streaming response.
 #[derive(Debug, Clone)]
 pub enum StreamEvent {

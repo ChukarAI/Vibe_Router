@@ -3083,7 +3083,7 @@ pub async fn anthropic_messages(
                     // keep any finish lock on the body for the
                     // converter to honor (`end_turn`); the
                     // cache clone strips it and carries the
-                    // locked positions as entry metadata.
+                    // locked identities as entry metadata.
                     let finish_report = vibe_router_translate::normalize_tool_finish_reason_report(
                         &mut final_openai,
                     );
@@ -3885,7 +3885,7 @@ pub async fn responses(
                     // the body for the converter to honor
                     // (`incomplete`, never a completed callable
                     // item); the cache clone strips it and
-                    // carries the locked positions as metadata.
+                    // carries the locked identities as metadata.
                     let finish_report = vibe_router_translate::normalize_tool_finish_reason_report(
                         &mut final_openai,
                     );
@@ -4822,16 +4822,10 @@ async fn side_multipart(
     // stripped. (`response_format` stays a legitimate
     // transcription/translation field; the price-ceiling
     // header remains the multipart spelling for caps.)
-    if let Some(part) = parts.iter().find(|part| {
-        // Wave 60 audit: the `[]` spelling is the same
-        // routing field (`models[]` / `provider[]` /
-        // `_vibe_*[]` forwarded for the upstream to
-        // reinterpret).
-        matches!(
-            part.name.as_str(),
-            "models" | "models[]" | "provider" | "provider[]"
-        ) || part.name.starts_with("_vibe_")
-    }) {
+    if let Some(part) = parts
+        .iter()
+        .find(|part| is_multipart_routing_part(&part.name))
+    {
         return side_bad_request(format!(
             "multipart form part `{}` is not supported on {}: \
              routing fields have no multipart spelling and \
@@ -4876,6 +4870,22 @@ async fn side_multipart(
     .await
 }
 
+/// A multipart part naming a router routing field or a
+/// router-internal marker, in any spelling a form parser
+/// might reinterpret as that field: plain, `[]`, or
+/// bracket-index (`models[0]`, `provider[max_price]`,
+/// `_vibe_retry[0]` — wave 60 audit for `[]`, wave 61 for
+/// the bracket-index forms).
+fn is_multipart_routing_part(name: &str) -> bool {
+    name.starts_with("_vibe_")
+        || ["models", "provider"].iter().any(|field| {
+            name == *field
+                || name
+                    .strip_prefix(field)
+                    .is_some_and(|rest| rest.starts_with('['))
+        })
+}
+
 /// Per-operation multipart shape validation. Extra parts pass
 /// through verbatim — the upstream owns its full schema —
 /// but known singleton fields appear at most once, so no
@@ -4885,10 +4895,12 @@ async fn side_multipart(
 /// `language`/`response_format`/`temperature`/`size`/…
 /// forwarded both copies and the upstream's parser chose).
 /// Array spellings (`image[]`, `timestamp_granularities[]`,
-/// `include[]`) stay repeatable; the `[]` spelling of a
-/// known singleton field is rejected (wave 60 audit: it
-/// forwarded for the upstream parser to reinterpret while
-/// the duplicate singular was a loud 400). Unknown
+/// `include[]`) stay repeatable; every other bracket
+/// spelling of a known field (`model[]`, `model[0]`,
+/// `image[0]`, …) is rejected (wave 60 audit for `[]`,
+/// wave 61 for bracket-index: it forwarded for a
+/// bracket-parsing upstream to reinterpret while the
+/// duplicate singular was a loud 400). Unknown
 /// provider-extension parts still pass verbatim however
 /// often they repeat, and
 /// `stream` must state false (these surfaces do not stream
@@ -4901,6 +4913,21 @@ fn validate_multipart_shape(
     let any = |name: &str| -> Vec<&MultipartPart> {
         parts.iter().filter(|part| part.name == name).collect()
     };
+    // Routing/internal fields in any spelling (the ingress
+    // check in `side_multipart` runs first; this keeps the
+    // shape validator self-contained).
+    if let Some(part) = parts
+        .iter()
+        .find(|part| is_multipart_routing_part(&part.name))
+    {
+        return Some(format!(
+            "multipart form part `{}` is not supported on {}: \
+             routing fields have no multipart spelling and \
+             router-internal `_vibe_*` fields are never forwarded",
+            part.name,
+            operation.name()
+        ));
+    }
     // `stream`: at most one plain part, stating false.
     let stream_parts = any("stream");
     if stream_parts.len() > 1 || stream_parts.first().is_some_and(|p| p.filename.is_some()) {
@@ -4958,48 +4985,72 @@ fn validate_multipart_shape(
             ));
         }
     }
-    // Wave 60 audit: the `[]` spelling of every known
-    // singleton (the individually checked fields included)
-    // is rejected naming the field — only the genuinely
-    // array fields (`image[]`, `timestamp_granularities[]`,
-    // `include[]`, none of them in this list) keep it.
-    let array_spelled: &[&str] = match operation {
+    // Wave 60 audit, widened wave 61: every bracket
+    // spelling of a known field is rejected naming the
+    // part — the `[]` spelling of a singleton (`model[]`)
+    // and every bracket-index spelling (`model[0]`,
+    // `chunking_strategy[type]`, `image[0]`) forwarded for
+    // a bracket-parsing upstream to reinterpret as the
+    // known field beside the router-checked plain part.
+    // Only the exact `[]` spelling of the genuinely array
+    // fields keeps it.
+    let known_fields: &[(&str, bool)] = match operation {
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => &[
-            "model",
-            "stream",
-            "file",
-            "language",
-            "prompt",
-            "response_format",
-            "temperature",
-            "chunking_strategy",
+            ("model", false),
+            ("stream", false),
+            ("file", false),
+            ("language", false),
+            ("prompt", false),
+            ("response_format", false),
+            ("temperature", false),
+            ("chunking_strategy", false),
+            ("timestamp_granularities", true),
+            ("include", true),
+            ("known_speaker_names", true),
+            ("known_speaker_references", true),
         ],
         UpstreamOperation::ImagesEdits => &[
-            "model",
-            "stream",
-            "file",
-            "prompt",
-            "mask",
-            "n",
-            "size",
-            "quality",
-            "response_format",
-            "user",
-            "background",
-            "input_fidelity",
-            "output_format",
-            "output_compression",
-            "partial_images",
+            ("model", false),
+            ("stream", false),
+            ("file", false),
+            ("prompt", false),
+            ("mask", false),
+            ("n", false),
+            ("size", false),
+            ("quality", false),
+            ("response_format", false),
+            ("user", false),
+            ("background", false),
+            ("input_fidelity", false),
+            ("output_format", false),
+            ("output_compression", false),
+            ("partial_images", false),
+            ("image", true),
         ],
         _ => &[],
     };
-    for field in array_spelled {
-        if !any(&format!("{field}[]")).is_empty() {
-            return Some(format!(
-                "`{field}[]` is not supported on {}: `{field}` is a single form field, \
-                 send one `{field}` part",
-                operation.name()
-            ));
+    for part in parts {
+        for (field, array_field) in known_fields {
+            let bracketed = part
+                .name
+                .strip_prefix(field)
+                .is_some_and(|rest| rest.starts_with('['));
+            if bracketed && !(*array_field && part.name == format!("{field}[]")) {
+                return Some(if *array_field {
+                    format!(
+                        "`{}` is not supported on {}: send `{field}` or `{field}[]` parts",
+                        part.name,
+                        operation.name()
+                    )
+                } else {
+                    format!(
+                        "`{}` is not supported on {}: `{field}` is a single form field, \
+                         send one `{field}` part",
+                        part.name,
+                        operation.name()
+                    )
+                });
+            }
         }
     }
     // Wave 59 audit: singular + array spellings of the
@@ -5640,6 +5691,105 @@ mod multipart_part_tests {
         );
         let mut parts = edits;
         parts.push(part("x-provider-option[]", None, "x"));
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts),
+            None
+        );
+    }
+
+    #[test]
+    fn bracket_index_spelling_of_known_fields_is_rejected() {
+        // Wave 61 audit: wave 60 rejected the `[]` spelling
+        // of known singleton/routing fields, but the
+        // bracket-index spellings (`model[0]`,
+        // `provider[max_price]`, `image[0]`, …) still
+        // forwarded verbatim for a bracket-parsing upstream
+        // (PHP/Rails-style form parsers) to reinterpret as
+        // the known field — beside the router-checked plain
+        // part, exactly the ambiguity `[]` was rejected
+        // for. Only the exact `[]` spelling of the genuine
+        // array fields stays; unknown extension brackets
+        // still pass verbatim.
+        let part = |name: &str, filename: Option<&str>, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let audio = vec![
+            part("model", None, "stt/m"),
+            part("file", Some("a.wav"), "WAV"),
+        ];
+        for name in [
+            "model[0]",
+            "stream[0]",
+            "file[0]",
+            "language[0]",
+            "prompt[0]",
+            "response_format[0]",
+            "temperature[0]",
+            "chunking_strategy[type]",
+            "timestamp_granularities[0]",
+            "include[0]",
+            "known_speaker_names[0]",
+            "known_speaker_references[0]",
+        ] {
+            let mut parts = audio.clone();
+            parts.push(part(name, None, "x"));
+            for operation in [
+                UpstreamOperation::AudioTranscriptions,
+                UpstreamOperation::AudioTranslations,
+            ] {
+                let message = validate_multipart_shape(operation, &parts)
+                    .expect("bracket-index spelling of known field rejected");
+                assert!(message.contains(name), "{name}: {message}");
+            }
+        }
+        let edits = vec![
+            part("model", None, "img/m"),
+            part("image", Some("a.png"), "PNG"),
+            part("prompt", None, "edit it"),
+        ];
+        for name in [
+            "model[0]",
+            "stream[0]",
+            "file[0]",
+            "prompt[0]",
+            "mask[0]",
+            "n[0]",
+            "size[0]",
+            "quality[0]",
+            "response_format[0]",
+            "user[0]",
+            "background[0]",
+            "input_fidelity[0]",
+            "output_format[0]",
+            "output_compression[0]",
+            "partial_images[0]",
+            "image[0]",
+        ] {
+            let mut parts = edits.clone();
+            parts.push(part(name, Some("b.png"), "x"));
+            let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts)
+                .expect("bracket-index spelling of known field rejected");
+            assert!(message.contains(name), "{name}: {message}");
+        }
+        // Routing fields in bracket spelling reject too.
+        for name in [
+            "models[0]",
+            "provider[max_price]",
+            "models[]",
+            "_vibe_retry[0]",
+        ] {
+            let mut parts = audio.clone();
+            parts.push(part(name, None, "x"));
+            let message = validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts)
+                .expect("bracket spelling of routing field rejected");
+            assert!(message.contains(name), "{name}: {message}");
+        }
+        // Unknown extension brackets still pass verbatim.
+        let mut parts = edits;
+        parts.push(part("x-provider-option[0]", None, "x"));
         assert_eq!(
             validate_multipart_shape(UpstreamOperation::ImagesEdits, &parts),
             None
@@ -7995,7 +8145,7 @@ fn stream_cost_resolver(
 /// replays as `tool_calls`; the returned flag signals the
 /// promotion for the `x-vibe-finish-reason-normalized` header.
 /// Wave 60 audit: the entry's finish-locked choice
-/// positions seed the normalizer, so a locked recording
+/// identities seed the normalizer, so a locked recording
 /// (whose frames carry no lock marker) replays `stop`,
 /// never re-promoted. Only frames the normalizer or the
 /// cost injection actually rewrote are re-serialized; the
@@ -8003,7 +8153,7 @@ fn stream_cost_resolver(
 fn replay_stream_frames(
     frames: Vec<Vec<u8>>,
     inject_zero: bool,
-    finish_locked_choices: &[usize],
+    finish_locked_choices: &[vibe_router_core::FinishLockedChoice],
 ) -> (Vec<Vec<u8>>, bool) {
     let parse_frame = |frame: &[u8]| -> Option<Value> {
         let text = std::str::from_utf8(frame).ok()?;
@@ -8521,7 +8671,14 @@ mod model_filter_tests {
         // beside the complete call) replays `stop`, never
         // re-promoted — the recorded frames carry no lock
         // marker, the metadata is the lock.
-        let (replayed, normalized) = replay_stream_frames(frames, true, &[0]);
+        let (replayed, normalized) = replay_stream_frames(
+            frames,
+            true,
+            &[vibe_router_core::FinishLockedChoice::StreamChoice {
+                explicit_index: true,
+                value: 0,
+            }],
+        );
         assert!(!normalized);
         let text: Vec<String> = replayed
             .iter()

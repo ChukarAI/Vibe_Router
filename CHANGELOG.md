@@ -6,6 +6,23 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 61 audit fixes** (batch A). The stream finish
+  lock now follows the choice identity (explicit `index`,
+  else chunk position) instead of the array position
+  alone: interleaved choices each sitting at position 0
+  no longer suppress each other's promotion or let a
+  locked choice promote from a new position, live or on
+  stream-cache replay (cache metadata carries the locked
+  choice identities; a huge explicit index no longer
+  wraps into a small choice's identity). Multipart
+  bracket-index spellings of known fields (`model[0]`,
+  `provider[max_price]`, `image[0]`, …) are loud `400`s
+  like the `[]` spellings wave 60 rejected; only the
+  exact `[]` spelling of the genuine array fields stays.
+  A `null` rerank `meta.billed_units.search_units` states
+  nothing and no longer shadows a stated
+  `usage.search_units` bill.
+
 - **Wave 60 numbers sync** (batch C). README/ARCHITECTURE
   and the introduction brief/demo synced; finish-lock
   honesty stated in the normalization feature text

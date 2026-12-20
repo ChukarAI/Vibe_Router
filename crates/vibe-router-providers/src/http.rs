@@ -3287,10 +3287,14 @@ fn extract_unit_quantities(
             )?;
         }
         UpstreamOperation::Rerank => {
+            // A `null` billed value states nothing (wave 61
+            // audit): it must not shadow a stated
+            // `usage.search_units` bill.
             let billed = body
                 .get("meta")
                 .and_then(|meta| meta.get("billed_units"))
-                .and_then(|units| units.get("search_units"));
+                .and_then(|units| units.get("search_units"))
+                .filter(|value| !value.is_null());
             let field = match billed {
                 Some(_) => billed,
                 None => body
@@ -4450,6 +4454,18 @@ mod tests {
         let usage = extract_usage_for(UpstreamOperation::Rerank, &body).unwrap();
         assert_eq!(usage.search_units_micro, Some(250_000));
         assert_eq!(usage.prompt_tokens, 40);
+        // Wave 61 audit: a `null` billed search_units states
+        // nothing (the parse rule everywhere else), so it
+        // must not shadow a stated `usage.search_units`
+        // bill — the quantity read absent and the unit
+        // charge dropped from a token-priced row.
+        let body = serde_json::json!({
+            "results": [{"index": 0}],
+            "usage": {"search_units": 2, "prompt_tokens": 40},
+            "meta": {"billed_units": {"search_units": null, "input_tokens": 40}}
+        });
+        let usage = extract_usage_for(UpstreamOperation::Rerank, &body).unwrap();
+        assert_eq!(usage.search_units_micro, Some(2_000_000));
         // Unreadable search units beside readable tokens:
         // unpriced whole.
         let body = serde_json::json!({

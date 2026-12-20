@@ -72,6 +72,7 @@ pub use runtime::{
     RuntimeProfile,
 };
 pub use upstream::{
-    BinaryResponse, ContactSignal, MultipartPart, StreamEvent, TransportError, TransportErrorKind,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage,
+    BinaryResponse, ContactSignal, FinishLockedChoice, MultipartPart, StreamEvent, TransportError,
+    TransportErrorKind, UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse,
+    Usage,
 };

@@ -12,10 +12,11 @@
 //! `content_filter`, `error`, …) pass through exactly as sent,
 //! so a truncated call never becomes callable by relabelling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 use serde_json::Value;
+use vibe_router_core::FinishLockedChoice;
 
 /// Bounds on tracked stream state. Real completions carry a
 /// handful of choices and parallel calls in the dozens; past
@@ -23,6 +24,11 @@ use serde_json::Value;
 /// miss, state never grows with a hostile stream).
 const MAX_TRACKED_CHOICES: usize = 128;
 const MAX_TRACKED_CALLS_PER_CHOICE: usize = 1024;
+/// Cap on recorded finish-lock identities per stream: past
+/// it a marker still suppresses its own chunk, but the
+/// identity stops being retained (state never grows with a
+/// hostile stream of distinct locked indices).
+const MAX_TRACKED_LOCKED_CHOICES: usize = 4096;
 
 /// Choice-level marker a format translator sets when the
 /// upstream's stated terminal label is outside its promotion
@@ -36,7 +42,7 @@ const MAX_TRACKED_CALLS_PER_CHOICE: usize = 1024;
 /// on tool presence) and before the cache (whose hit/replay
 /// re-promoted). So the report form of the normalizer keeps
 /// it for the converters to honor, the cache carries the
-/// locked choice positions as entry metadata (never in the
+/// locked choice identities as entry metadata (never in the
 /// stored body/frames) and reapplies it on hit/replay, and
 /// every client-bound OpenAI body/frame has it stripped. A
 /// forged marker only suppresses relabelling, never widens
@@ -50,8 +56,8 @@ pub(crate) fn choice_finish_locked(choice: &Value) -> bool {
 
 /// Remove the finish lock from every choice of a canonical
 /// body/chunk: the client-bound OpenAI spelling. Returns
-/// the locked choice positions removed, in order.
-pub fn strip_finish_locked_markers(body: &mut Value) -> Vec<usize> {
+/// the locked choices removed, as body positions, in order.
+pub fn strip_finish_locked_markers(body: &mut Value) -> Vec<FinishLockedChoice> {
     let mut locked = Vec::new();
     if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
         for (position, choice) in choices.iter_mut().enumerate() {
@@ -59,20 +65,43 @@ pub fn strip_finish_locked_markers(body: &mut Value) -> Vec<usize> {
                 .as_object_mut()
                 .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some())
             {
-                locked.push(position);
+                locked.push(FinishLockedChoice::BodyPosition(position));
             }
         }
     }
     locked
 }
 
-/// Reapply finish locks at the given choice positions (the
-/// cache-entry metadata form) so a hit/replay normalizes
-/// and converts exactly like the live answer did.
-pub fn apply_finish_locked_markers(body: &mut Value, locked_choices: &[usize]) {
+/// The stream identity of one choice: its explicit `index`
+/// when stated, else its array position in the chunk. The
+/// tag keeps an explicit index 0 distinct from a positional
+/// 0 in a mixed stream (wave 61 audit: the lock keyed by
+/// position alone, so interleaved choices at position 0
+/// suppressed/promoted each other).
+fn choice_identity(choice: &Value, position: usize) -> (bool, u64) {
+    match choice.get("index").and_then(Value::as_u64) {
+        Some(index) => (true, index),
+        None => (false, position as u64),
+    }
+}
+
+/// Reapply finish locks to the given choices (the
+/// cache-entry metadata form) so a hit normalizes and
+/// converts exactly like the live answer did. Body
+/// positions match by position; stream identities match
+/// the choice stating that identity.
+pub fn apply_finish_locked_markers(body: &mut Value, locked_choices: &[FinishLockedChoice]) {
     if let Some(choices) = body.get_mut("choices").and_then(Value::as_array_mut) {
-        for &position in locked_choices {
-            if let Some(choice) = choices.get_mut(position) {
+        for (position, choice) in choices.iter_mut().enumerate() {
+            let identity = choice_identity(choice, position);
+            let locked = locked_choices.iter().any(|locked| match locked {
+                FinishLockedChoice::BodyPosition(locked_position) => *locked_position == position,
+                FinishLockedChoice::StreamChoice {
+                    explicit_index,
+                    value,
+                } => (*explicit_index, *value) == identity,
+            });
+            if locked {
                 if let Some(obj) = choice.as_object_mut() {
                     obj.insert(FINISH_LOCKED_MARKER.to_string(), Value::Bool(true));
                 }
@@ -119,18 +148,18 @@ fn message_has_complete_tool_call(message: &Value) -> bool {
 }
 
 /// Outcome of one normalization pass: whether any choice
-/// was promoted, and the positions of the finish-locked
+/// was promoted, and the identities of the finish-locked
 /// choices (cache-entry metadata; the markers themselves
 /// stay on the body for the egress converters to honor
 /// until the caller strips them client-bound).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FinishNormalization {
     pub promoted: bool,
-    pub locked_choices: Vec<usize>,
+    pub locked_choices: Vec<FinishLockedChoice>,
 }
 
 /// Normalize a complete OpenAI-shaped response body in place,
-/// per choice, reporting promotions and locked positions.
+/// per choice, reporting promotions and locked choices.
 /// Locked choices keep their marker (wave 60 audit): the
 /// Anthropic/Responses converters honor it (`end_turn` /
 /// `incomplete`), and the caller strips it before an
@@ -143,7 +172,9 @@ pub fn normalize_tool_finish_reason_report(body: &mut Value) -> FinishNormalizat
     };
     for (position, choice) in choices.iter_mut().enumerate() {
         if choice_finish_locked(choice) {
-            report.locked_choices.push(position);
+            report
+                .locked_choices
+                .push(FinishLockedChoice::BodyPosition(position));
             continue;
         }
         if choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
@@ -246,14 +277,17 @@ impl ChoiceState {
 /// in place. Returns true when this chunk was promoted.
 /// Finish-locked choices never promote; the marker is
 /// stripped from the chunk (client/recording-bound) and
-/// the locked position recorded for cache-entry metadata
-/// (wave 60 audit). A replay seeds the recorded positions
-/// with [`Self::with_locked_choices`], so the recorded
-/// frames — which carry no marker — replay locked.
+/// the locked choice identity recorded for cache-entry
+/// metadata (wave 60 audit; identity-keyed wave 61 — a
+/// position-keyed lock crossed interleaved choices). A
+/// replay seeds the recorded identities with
+/// [`Self::with_locked_choices`], so the recorded frames —
+/// which carry no marker — replay locked.
 #[derive(Debug, Default)]
 pub struct ToolFinishStreamNormalizer {
-    choices: HashMap<u64, ChoiceState>,
-    locked_choices: Vec<usize>,
+    choices: HashMap<(bool, u64), ChoiceState>,
+    locked_choices: Vec<FinishLockedChoice>,
+    locked_identities: HashSet<(bool, u64)>,
 }
 
 impl ToolFinishStreamNormalizer {
@@ -262,17 +296,28 @@ impl ToolFinishStreamNormalizer {
     }
 
     /// A replay normalizer pre-locked at the choice
-    /// positions a stream-cache entry recorded.
-    pub fn with_locked_choices(locked_choices: &[usize]) -> Self {
+    /// identities a stream-cache entry recorded.
+    pub fn with_locked_choices(locked_choices: &[FinishLockedChoice]) -> Self {
+        let locked_identities = locked_choices
+            .iter()
+            .map(|locked| match locked {
+                FinishLockedChoice::BodyPosition(position) => (false, *position as u64),
+                FinishLockedChoice::StreamChoice {
+                    explicit_index,
+                    value,
+                } => (*explicit_index, *value),
+            })
+            .collect();
         Self {
             choices: HashMap::new(),
             locked_choices: locked_choices.to_vec(),
+            locked_identities,
         }
     }
 
-    /// Locked choice positions seen (or seeded), in order:
+    /// Locked choice identities seen (or seeded), in order:
     /// the stream-cache entry metadata for this stream.
-    pub fn locked_choices(&self) -> &[usize] {
+    pub fn locked_choices(&self) -> &[FinishLockedChoice] {
         &self.locked_choices
     }
 
@@ -282,26 +327,31 @@ impl ToolFinishStreamNormalizer {
         };
         let mut promoted = false;
         for (position, choice) in choices.iter_mut().enumerate() {
+            // Choice identity: explicit `index`, else
+            // position, tagged so the two never alias (and
+            // never wrap into each other at huge indices).
+            let key = choice_identity(choice, position);
             // Translator-locked terminal label (wave 59
             // audit), or a replay-seeded lock (wave 60):
-            // strip the marker, record the position for
-            // cache-entry metadata, and never promote.
+            // strip the marker, record the identity for
+            // cache-entry metadata, and never promote. The
+            // lock follows the choice identity, not the
+            // array position it happens to sit at in this
+            // chunk (wave 61 audit: interleaved choices).
             let marked = choice
                 .as_object_mut()
                 .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some());
-            if marked || self.locked_choices.contains(&position) {
-                if !self.locked_choices.contains(&position) {
-                    self.locked_choices.push(position);
+            if marked || self.locked_identities.contains(&key) {
+                if self.locked_identities.len() < MAX_TRACKED_LOCKED_CHOICES
+                    && self.locked_identities.insert(key)
+                {
+                    self.locked_choices.push(FinishLockedChoice::StreamChoice {
+                        explicit_index: key.0,
+                        value: key.1,
+                    });
                 }
                 continue;
             }
-            // Choice identity: explicit `index`, else position.
-            // The tag keeps an explicit index 0 distinct from a
-            // positional 0 in a mixed stream.
-            let key = match choice.get("index").and_then(Value::as_u64) {
-                Some(index) => index.wrapping_mul(2).wrapping_add(1),
-                None => (position as u64).wrapping_mul(2),
-            };
             if !self.choices.contains_key(&key) && self.choices.len() >= MAX_TRACKED_CHOICES {
                 // Untracked choice: only a call completed inside
                 // this very chunk can promote it.
@@ -455,6 +505,75 @@ mod tests {
     }
 
     #[test]
+    fn stream_lock_follows_choice_index_not_array_position() {
+        // Wave 61 audit: interleaved choices each sit at
+        // array position 0 in their own chunk, distinguished
+        // only by `index`. The lock was recorded by position,
+        // so a locked choice 1 finishing first suppressed
+        // choice 0's legitimate promotion (and, in the other
+        // order, a locked choice arriving at a new position
+        // promoted). The lock must follow the same choice
+        // identity the call assembly keys on, live and on
+        // cache replay (seeded from the recorded metadata).
+        let call = |index: u64| {
+            json!({"choices": [{"index": index, "delta": {"tool_calls": [
+                {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
+                "finish_reason": null}]})
+        };
+        let mut locked_finish = json!({"choices": [{"index": 1, "delta": {},
+            "finish_reason": "stop"}]});
+        locked_finish["choices"][0][FINISH_LOCKED_MARKER] = json!(true);
+        let plain_finish = json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": "stop"}]});
+
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        let mut recorded = Vec::new();
+        for chunk in [call(0), call(1), locked_finish.clone()] {
+            let mut chunk = chunk;
+            assert!(!normalizer.observe_chunk(&mut chunk), "{chunk}");
+            recorded.push(chunk);
+        }
+        // Choice 0 is not locked: its complete call promotes
+        // even though the locked choice occupied position 0.
+        let mut finish = plain_finish.clone();
+        assert!(normalizer.observe_chunk(&mut finish), "{finish}");
+        assert_eq!(finish["choices"][0]["finish_reason"], "tool_calls");
+        recorded.push(finish);
+
+        // Replay of the recorded (marker-free) frames seeded
+        // with the recorded lock metadata reproduces the
+        // live verdicts exactly: choice 1 stays `stop`,
+        // choice 0 still promotes.
+        let mut replay =
+            ToolFinishStreamNormalizer::with_locked_choices(normalizer.locked_choices());
+        let mut verdicts = Vec::new();
+        for chunk in &recorded {
+            let mut chunk = chunk.clone();
+            // Recorded frames carry the live finish labels;
+            // reset choice 0's promotion so the replay must
+            // re-derive it.
+            if chunk["choices"][0]["index"] == 0
+                && chunk["choices"][0]["finish_reason"] == "tool_calls"
+            {
+                chunk["choices"][0]["finish_reason"] = json!("stop");
+            }
+            verdicts.push(replay.observe_chunk(&mut chunk));
+        }
+        assert_eq!(verdicts, [false, false, false, true]);
+
+        // A huge explicit index must not alias a small one
+        // (the packed key wrapped): choice 2^63 with no call
+        // of its own never promotes on choice 0's call.
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        let mut chunk = call(0);
+        assert!(!normalizer.observe_chunk(&mut chunk));
+        let mut finish = json!({"choices": [{"index": 9223372036854775808u64,
+            "delta": {}, "finish_reason": "stop"}]});
+        assert!(!normalizer.observe_chunk(&mut finish), "{finish}");
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
     fn gemini_other_complete_call_never_callable_on_any_surface() {
         // Wave 60 audit, composed: Gemini `OTHER` beside a
         // complete function call, through the normalizer
@@ -477,7 +596,10 @@ mod tests {
         let mut body = crate::gemini_upstream::gemini_to_openai_response(&gemini, "m");
         let report = normalize_tool_finish_reason_report(&mut body);
         assert!(!report.promoted);
-        assert_eq!(report.locked_choices, vec![0]);
+        assert_eq!(
+            report.locked_choices,
+            vec![FinishLockedChoice::BodyPosition(0)]
+        );
         assert_eq!(body["choices"][0]["finish_reason"], "stop");
         let anthropic = crate::anthropic::openai_to_anthropic_response(&body, "m");
         assert_eq!(anthropic["stop_reason"], "end_turn", "{anthropic}");
@@ -526,10 +648,20 @@ mod tests {
                 "{chunk}"
             );
         }
-        assert_eq!(normalizer.locked_choices(), [0]);
+        assert_eq!(
+            normalizer.locked_choices(),
+            [FinishLockedChoice::StreamChoice {
+                explicit_index: true,
+                value: 0
+            }]
+        );
         // Replay of the recorded (marker-free) frames with
         // the metadata lock: still no promotion.
-        let mut replay = ToolFinishStreamNormalizer::with_locked_choices(&[0]);
+        let mut replay =
+            ToolFinishStreamNormalizer::with_locked_choices(&[FinishLockedChoice::StreamChoice {
+                explicit_index: true,
+                value: 0,
+            }]);
         for raw in &chunks {
             let mut chunk: Value = serde_json::from_str(raw).unwrap();
             strip_finish_locked_markers(&mut chunk);

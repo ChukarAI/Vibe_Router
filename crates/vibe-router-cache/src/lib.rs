@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vibe_router_core::{openai_choice_usable, Usage};
+use vibe_router_core::{openai_choice_usable, FinishLockedChoice, Usage};
 
 /// Request fields that do NOT shape the response and are excluded
 /// from the cache key. Everything else in the body is hashed: the
@@ -599,13 +599,13 @@ pub struct CachedResponse {
     /// `x-vibe-finish-reason-normalized` even though the
     /// stored body itself is already normalized.
     pub finish_reason_normalized: bool,
-    /// Choice positions whose terminal label was
-    /// finish-locked at store time (wave 60 audit): the
+    /// Choices whose terminal label was finish-locked at
+    /// store time (wave 60 audit, identity wave 61): the
     /// stored body carries no lock marker, so a hit
     /// reapplies the lock from this metadata before
     /// normalizing/converting — otherwise the replay
     /// re-promoted a blocked/failed turn to callable.
-    pub finish_locked_choices: Vec<usize>,
+    pub finish_locked_choices: Vec<FinishLockedChoice>,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -620,7 +620,7 @@ pub struct CachedStream {
     /// See [`CachedResponse::finish_locked_choices`]: the
     /// recorded frames carry no lock marker, so a replay
     /// seeds its normalizer from this metadata.
-    pub finish_locked_choices: Vec<usize>,
+    pub finish_locked_choices: Vec<FinishLockedChoice>,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -1090,7 +1090,7 @@ impl PromptCache {
         body: serde_json::Value,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
-        finish_locked_choices: Vec<usize>,
+        finish_locked_choices: Vec<FinishLockedChoice>,
     ) -> (CachedResponse, usize) {
         let body_str = serde_json::to_string(&body).unwrap_or_default();
         // Key + serialized body (capacity: spare heap is retained
@@ -1101,7 +1101,7 @@ impl PromptCache {
             .saturating_add(
                 finish_locked_choices
                     .capacity()
-                    .saturating_mul(size_of::<usize>()),
+                    .saturating_mul(size_of::<FinishLockedChoice>()),
             )
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedResponse {
@@ -1149,7 +1149,7 @@ impl PromptCache {
         body: serde_json::Value,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
-        finish_locked_choices: Vec<usize>,
+        finish_locked_choices: Vec<FinishLockedChoice>,
     ) -> bool {
         if !body_is_cacheable(&body) {
             let mut graveyard = Vec::new();
@@ -1206,7 +1206,7 @@ impl PromptCache {
         frames: Vec<Vec<u8>>,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
-        finish_locked_choices: Vec<usize>,
+        finish_locked_choices: Vec<FinishLockedChoice>,
     ) -> (CachedStream, usize) {
         // Capacity, not length: a frame Vec's spare capacity is
         // heap the cache retains, and counting only len let one
@@ -1227,7 +1227,7 @@ impl PromptCache {
             .saturating_add(
                 finish_locked_choices
                     .capacity()
-                    .saturating_mul(size_of::<usize>()),
+                    .saturating_mul(size_of::<FinishLockedChoice>()),
             )
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedStream {
@@ -1263,7 +1263,7 @@ impl PromptCache {
         frames: Vec<Vec<u8>>,
         usage: Option<Usage>,
         finish_reason_normalized: bool,
-        finish_locked_choices: Vec<usize>,
+        finish_locked_choices: Vec<FinishLockedChoice>,
     ) -> bool {
         let (item, approx_bytes) = Self::stream_item(
             &key,
@@ -2069,7 +2069,7 @@ mod tests {
         // label was promoted at store time, so a replay can
         // signal it; plain puts never claim it. Wave 60
         // audit: the entry likewise remembers the
-        // finish-locked choice positions as metadata (the
+        // finish-locked choice identities as metadata (the
         // stored body/frames carry no lock marker), so a
         // hit/replay reapplies the lock instead of
         // re-promoting a blocked/failed turn.
@@ -2081,22 +2081,40 @@ mod tests {
             test_body("answer"),
             None,
             true,
-            vec![0, 2]
+            vec![
+                FinishLockedChoice::BodyPosition(0),
+                FinishLockedChoice::BodyPosition(2),
+            ]
         ));
         let hit = cache.get("k").unwrap();
         assert!(hit.finish_reason_normalized);
-        assert_eq!(hit.finish_locked_choices, vec![0, 2]);
+        assert_eq!(
+            hit.finish_locked_choices,
+            vec![
+                FinishLockedChoice::BodyPosition(0),
+                FinishLockedChoice::BodyPosition(2)
+            ]
+        );
         assert!(cache.put_stream_if_generation(
             generation,
             "s".into(),
             vec![b"frame".to_vec()],
             None,
             true,
-            vec![1]
+            vec![FinishLockedChoice::StreamChoice {
+                explicit_index: true,
+                value: 1,
+            }]
         ));
         let hit = cache.get_stream("s").unwrap();
         assert!(hit.finish_reason_normalized);
-        assert_eq!(hit.finish_locked_choices, vec![1]);
+        assert_eq!(
+            hit.finish_locked_choices,
+            vec![FinishLockedChoice::StreamChoice {
+                explicit_index: true,
+                value: 1
+            }]
+        );
         cache.put("plain".into(), test_body("answer"), None);
         let hit = cache.get("plain").unwrap();
         assert!(!hit.finish_reason_normalized);

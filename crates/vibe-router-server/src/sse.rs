@@ -93,12 +93,13 @@ pub struct StreamOutcome {
     /// `x-vibe-finish-reason-normalized`; the relay logs it
     /// and the outcome carries it for the caller.
     pub finish_reason_normalized: bool,
-    /// Choice positions whose terminal label was
-    /// finish-locked (wave 60 audit): the relayed/recorded
-    /// frames carry no lock marker, so the stream-cache
-    /// entry carries these positions as metadata and a
-    /// replay seeds its normalizer from them.
-    pub finish_locked_choices: Vec<usize>,
+    /// Choices whose terminal label was finish-locked
+    /// (wave 60 audit, identity wave 61): the
+    /// relayed/recorded frames carry no lock marker, so
+    /// the stream-cache entry carries these identities as
+    /// metadata and a replay seeds its normalizer from
+    /// them.
+    pub finish_locked_choices: Vec<vibe_router_core::FinishLockedChoice>,
 }
 
 /// What the relay knows at the terminal sequence, handed to the
