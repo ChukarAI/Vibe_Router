@@ -3194,11 +3194,17 @@ mod tests {
         );
         assert_eq!(*order.borrow(), vec!["purge", "publish", "purge"]);
         assert!(
-            !cache.put_if_generation(captured_mid_publish.get(), "k".into(), body.clone(), None),
+            !cache.put_if_generation(
+                captured_mid_publish.get(),
+                "k".into(),
+                body.clone(),
+                None,
+                false
+            ),
             "mid-publish capture must not put past the second purge"
         );
         assert!(
-            cache.put_if_generation(cache.generation(), "k".into(), body, None),
+            cache.put_if_generation(cache.generation(), "k".into(), body, None, false),
             "post-publish capture puts normally"
         );
     }

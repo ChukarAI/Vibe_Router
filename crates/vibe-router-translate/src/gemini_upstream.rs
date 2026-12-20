@@ -844,9 +844,11 @@ fn thinking_config(openai: &Value, effort: &str) -> Result<Value, String> {
     }
 }
 
-/// Gemini `finishReason` -> OpenAI `finish_reason`. A function
-/// call under `STOP` is a tool-call finish; safety-family
-/// reasons are content filtering.
+/// Gemini `finishReason` -> OpenAI `finish_reason`. A complete
+/// (named) function call under `STOP` is a tool-call finish
+/// (wave 57 batch B); safety-family reasons are content
+/// filtering, and truncation / a malformed-call finish always
+/// win over promotion.
 fn map_finish_reason(reason: Option<&str>, saw_tool_call: bool) -> &'static str {
     match reason {
         Some("MAX_TOKENS") => "length",
@@ -860,6 +862,7 @@ fn map_finish_reason(reason: Option<&str>, saw_tool_call: bool) -> &'static str 
             | "IMAGE_PROHIBITED_CONTENT"
             | "IMAGE_RECITATION",
         ) => "content_filter",
+        Some("MALFORMED_FUNCTION_CALL") => "stop",
         _ if saw_tool_call => "tool_calls",
         _ => "stop",
     }
@@ -1022,7 +1025,15 @@ pub fn gemini_to_openai_response(gemini: &Value, model: &str) -> Value {
     let finish_reason_raw = candidate
         .and_then(|c| c.get("finishReason"))
         .and_then(Value::as_str);
-    let finish_reason = map_finish_reason(finish_reason_raw, !tool_calls.is_empty());
+    let finish_reason = map_finish_reason(
+        finish_reason_raw,
+        tool_calls.iter().any(|call| {
+            call.get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+        }),
+    );
 
     let mut message = json!({"role": "assistant"});
     if has_media {
@@ -1224,7 +1235,9 @@ impl GeminiToOpenAiStream {
                     // delta per call, index incrementing.
                     let index = self.next_tool_index;
                     self.next_tool_index += 1;
-                    self.saw_tool_call = true;
+                    if !name.is_empty() {
+                        self.saw_tool_call = true;
+                    }
                     let mut tool_call = tool_call_value(call, part_signature, index);
                     tool_call["index"] = json!(index);
                     tool_deltas.push(tool_call);
@@ -1686,6 +1699,45 @@ mod tests {
             );
             assert_eq!(out["choices"][0]["finish_reason"], expected, "{raw}");
         }
+    }
+
+    #[test]
+    fn stop_with_function_call_promotes_only_when_complete() {
+        // Wave 57 batch B pin: STOP beside a named functionCall
+        // is already a tool_calls finish (both shapes); a
+        // nameless call, a truncation, a safety stop, and a
+        // malformed-call finish never promote.
+        let response = |part: Value, finish: &str| {
+            gemini_to_openai_response(
+                &json!({"candidates": [{
+                    "content": {"parts": [part]},
+                    "finishReason": finish
+                }]}),
+                "m",
+            )["choices"][0]["finish_reason"]
+                .clone()
+        };
+        let call = json!({"functionCall": {"name": "f", "args": {}}});
+        assert_eq!(response(call.clone(), "STOP"), "tool_calls");
+        assert_eq!(response(call.clone(), "MAX_TOKENS"), "length");
+        assert_eq!(response(call.clone(), "SAFETY"), "content_filter");
+        assert_eq!(response(call, "MALFORMED_FUNCTION_CALL"), "stop");
+        let nameless = json!({"functionCall": {"args": {}}});
+        assert_eq!(response(nameless, "STOP"), "stop");
+
+        // Streaming: nameless call under STOP stays `stop`.
+        let mut s = GeminiToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"candidates": [{
+                "content": {"parts": [{"functionCall": {"args": {}}}]},
+                "finishReason": "STOP"
+            }]})
+            .to_string(),
+        );
+        assert!(
+            out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{out:?}"
+        );
     }
 
     #[test]

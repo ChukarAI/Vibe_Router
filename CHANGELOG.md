@@ -6,6 +6,36 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 57 tool-call finish-reason normalization** (batch B).
+  Free OpenAI-compatible providers that stream complete tool
+  calls but end `finish_reason: "stop"` no longer stall
+  agents: the terminal label is promoted to `tool_calls`
+  (per choice, identity fragments assembled by index) on
+  OpenAI chat streaming and non-streaming, to
+  `stop_reason: "tool_use"` on the Anthropic surface
+  (streaming and non-streaming), and in Anthropic/Gemini/
+  Ollama upstream translation (`end_turn`/`STOP`/`stop`
+  beside a complete call). The Responses surface has no
+  label to promote (`stop` and `tool_calls` both complete
+  with the function-call item present; pinned by test), and
+  an `error` finish there now fails the response instead of
+  completing a callable item. Only the label moves: a
+  complete call means id and name seen (or a named legacy
+  `function_call`), malformed arguments are never repaired,
+  no ids are synthesized beyond existing behaviour, and
+  `length`/`content_filter`/`error` finishes always win, so
+  a truncated or failed call never becomes callable; a
+  nameless call never promotes. Cached responses store the
+  normalized body/frames and pre-existing cache entries
+  replay normalized. Observable, not silent: non-streaming
+  successes and cache hits (JSON and stream-cache replay)
+  carry `x-vibe-finish-reason-normalized: tool_calls`,
+  consistent with `x-vibe-dropped-fields` and CORS-exposed;
+  live streams cannot carry it (headers precede the
+  terminal chunk, like the cost header), so the relay logs
+  the promotion and flags the stream outcome. Usage, cost,
+  affinity, and budget accounting are unchanged.
+
 - **Wave 57 audit fixes** (batch A). Alert webhooks:
   `provider.exhausted` cooldowns are expiry-based (the
   expiry is stored at reserve), so a new exhaustion after

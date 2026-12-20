@@ -1175,6 +1175,108 @@ async fn route_headers_on_stream_and_cache_hit() {
 }
 
 #[tokio::test]
+async fn stop_finish_with_tool_call_normalized_and_cached_e2e() {
+    // Wave 57 batch B: a complete tool call ending
+    // `finish_reason: "stop"` is served (and cached, and
+    // replayed) as `tool_calls`, with the normalization
+    // signalled by header on the JSON surface; the streaming
+    // surface and its stream-cache replay carry the same
+    // terminal label.
+    const STOP_TOOL_BODY: &str = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#;
+    let mock = MockUpstream::json(200, "OK", STOP_TOOL_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let body = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}]
+    });
+    for round in 0..2 {
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let normalized_header = resp
+            .headers()
+            .get("x-vibe-finish-reason-normalized")
+            .map(|v| v.to_str().unwrap().to_string());
+        if round == 1 {
+            assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+        }
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(
+            normalized_header.as_deref(),
+            Some("tool_calls"),
+            "round {round}: {v}"
+        );
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "{v}");
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["id"], "call_1");
+        // Usage is untouched by the label promotion.
+        assert_eq!(v["usage"]["prompt_tokens"], 7);
+        assert_eq!(v["usage"]["completion_tokens"], 5);
+    }
+    assert_eq!(mock.request_count(), 1, "second round was a cache hit");
+
+    // Streaming + stream-cache replay.
+    let chunks = vec![
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"get_weather","arguments":"{\"city\":"}}]},"finish_reason":null}]}"#
+            .to_string() + "\n\n",
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":"stop"}]}"#
+            .to_string() + "\n\n",
+        r#"data: {"id":"s1","object":"chat.completion.chunk","model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#
+            .to_string() + "\n\n",
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = MockUpstream::sse(chunks).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.cache.stream_cache = true;
+    cfg.router.cache.stream_cache = true;
+    let (base, _state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "stream": true,
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}]
+    });
+    for round in 0..2 {
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        if round == 1 {
+            assert_eq!(resp.headers()["x-vibe-router-cache"], "HIT");
+            assert_eq!(
+                resp.headers()
+                    .get("x-vibe-finish-reason-normalized")
+                    .unwrap(),
+                "tool_calls"
+            );
+        }
+        let text = resp.text().await.unwrap();
+        assert!(
+            text.contains("\"finish_reason\":\"tool_calls\""),
+            "round {round}: {text}"
+        );
+        assert!(
+            !text.contains("\"finish_reason\":\"stop\""),
+            "round {round}: {text}"
+        );
+        // Let the recording land before the replay round.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        mock.request_count(),
+        1,
+        "second round was a stream-cache hit"
+    );
+}
+
+#[tokio::test]
 async fn early_commit_route_headers_absent_but_row_explained() {
     // Headers are sent at commit, before routing resolves:
     // failovers/served-model are honestly absent there, while
@@ -14059,6 +14161,9 @@ async fn cors_opt_in_exact_origin_preflight_and_actual() {
         "x-vibe-router-combo-strategy",
         "x-vr-combo-strategy",
         "x-vibe-count-tokens",
+        // Wave 57 batch B: finish-reason normalization signal.
+        "x-vibe-dropped-fields",
+        "x-vibe-finish-reason-normalized",
     ] {
         assert!(expose.contains(name), "expose missing {name}: {expose}");
     }

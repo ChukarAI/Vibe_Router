@@ -1086,7 +1086,9 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
 /// Stop-reason mapping: `tool_use`→`tool_calls`, `max_tokens`→
 /// `length`, `refusal`→`content_filter` (text in `message.refusal`),
 /// `model_context_window_exceeded`→`length`, and `end_turn` /
-/// `stop_sequence` / `pause_turn`→`stop`. `stop_sequence` and
+/// `stop_sequence` / `pause_turn`→`stop` — unless a complete
+/// tool_use block is present, which promotes the label to
+/// `tool_calls` (wave 57 batch B). `stop_sequence` and
 /// `pause_turn` have no OpenAI finish reason; the exact value rides
 /// the choice as `stop_sequence` / `stop_reason` so an Anthropic
 /// client round trip restores it.
@@ -1161,10 +1163,25 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         .get("stop_reason")
         .and_then(Value::as_str)
         .unwrap_or("end_turn");
+    // Wave 57 batch B: a complete tool_use block under an
+    // `end_turn`/`stop_sequence`/`pause_turn` stop is still a
+    // tool-call finish for OpenAI clients (they drop the call
+    // on `stop`); truncation and refusal win, and pause keeps
+    // its exact value on the choice below.
+    let has_complete_tool_call = tool_calls.iter().any(|call| {
+        call.get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+            && call
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+    });
     let finish_reason = match stop_reason {
-        "tool_use" if !tool_calls.is_empty() => "tool_calls",
         "max_tokens" | "model_context_window_exceeded" => "length",
         "refusal" => "content_filter",
+        _ if has_complete_tool_call => "tool_calls",
         _ => "stop",
     };
 
@@ -1287,8 +1304,7 @@ pub struct AnthropicToOpenAiStream {
     tool_indices: HashMap<u64, u64>,
     next_tool_index: u64,
     finish_reason: String,
-    /// A `message_delta` stated the stop reason explicitly.
-    explicit_finish: bool,
+    /// A complete (id + name) tool_use block was seen.
     saw_tool_use: bool,
     stop_sequence: Option<String>,
     pause_turn: bool,
@@ -1348,12 +1364,14 @@ impl AnthropicToOpenAiStream {
         .to_string()
     }
 
-    /// The finish reason to report: the explicit `message_delta`
-    /// value, else `tool_calls` when a tool_use block was seen
-    /// (a stream that ends without `message_delta` must not report
-    /// a tool call as a plain stop), else `stop`.
+    /// The finish reason to report: `tool_calls` when a
+    /// complete tool_use block was seen and the mapped finish
+    /// is `stop` — explicit `end_turn` included (wave 57
+    /// batch B: clients drop the call on a plain stop), and a
+    /// stream ending without `message_delta` likewise. Length
+    /// and content-filter finishes always win.
     fn effective_finish_reason(&self) -> &str {
-        if !self.explicit_finish && self.saw_tool_use {
+        if self.saw_tool_use && self.finish_reason == "stop" {
             "tool_calls"
         } else {
             &self.finish_reason
@@ -1550,7 +1568,11 @@ impl AnthropicToOpenAiStream {
                             );
                             return out;
                         }
-                        self.saw_tool_use = true;
+                        // Only a complete identity promotes the
+                        // terminal label (wave 57 batch B).
+                        if !id.is_empty() && !name.is_empty() {
+                            self.saw_tool_use = true;
+                        }
                         let tool_idx = self.next_tool_index;
                         self.next_tool_index += 1;
                         self.tool_indices.insert(block_idx, tool_idx);
@@ -1655,7 +1677,6 @@ impl AnthropicToOpenAiStream {
             "message_delta" => {
                 if let Some(delta) = ev.get("delta") {
                     if let Some(sr) = delta.get("stop_reason").and_then(Value::as_str) {
-                        self.explicit_finish = true;
                         self.finish_reason = match sr {
                             "tool_use" => "tool_calls".to_string(),
                             "max_tokens" | "model_context_window_exceeded" => "length".to_string(),
@@ -2533,6 +2554,75 @@ mod tests {
         let back = crate::anthropic::openai_to_anthropic_response(&out, "m");
         assert_eq!(back["stop_reason"], "stop_sequence");
         assert_eq!(back["stop_sequence"], "END");
+    }
+
+    #[test]
+    fn end_turn_with_tool_use_block_reports_tool_calls() {
+        // Wave 57 batch B: an Anthropic-shaped upstream that
+        // ends `end_turn`/`stop_sequence` beside a complete
+        // tool_use block must not reach OpenAI clients as a
+        // plain `stop` (they drop the call). Truncation and
+        // refusal still win; pause_turn keeps its exact value
+        // on the choice for the Anthropic round trip.
+        for (stop_reason, expected) in [
+            ("end_turn", "tool_calls"),
+            ("stop_sequence", "tool_calls"),
+            ("pause_turn", "tool_calls"),
+            ("tool_use", "tool_calls"),
+            ("max_tokens", "length"),
+            ("refusal", "content_filter"),
+        ] {
+            let anth = json!({
+                "id": "msg_1",
+                "content": [{"type": "tool_use", "id": "tu_1",
+                             "name": "f", "input": {"x": 1}}],
+                "stop_reason": stop_reason,
+                "usage": {"input_tokens": 3, "output_tokens": 4}
+            });
+            let out = anthropic_to_openai_response(&anth, "m");
+            assert_eq!(
+                out["choices"][0]["finish_reason"], expected,
+                "{stop_reason}: {out}"
+            );
+            if stop_reason == "pause_turn" {
+                assert_eq!(out["choices"][0]["stop_reason"], "pause_turn");
+            }
+        }
+        // Incomplete identity (empty id or name) never promotes.
+        for block in [
+            json!({"type": "tool_use", "id": "", "name": "f", "input": {}}),
+            json!({"type": "tool_use", "id": "tu_1", "name": "", "input": {}}),
+        ] {
+            let anth = json!({"content": [block], "stop_reason": "end_turn"});
+            let out = anthropic_to_openai_response(&anth, "m");
+            assert_eq!(out["choices"][0]["finish_reason"], "stop", "{out}");
+        }
+
+        // Streaming: explicit end_turn after a tool_use block.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let mut out = Vec::new();
+        for ev in [
+            json!({"type": "message_start", "message": {
+                "id": "msg_1", "usage": {"input_tokens": 3}}}),
+            json!({"type": "content_block_start", "index": 0,
+                   "content_block": {"type": "tool_use", "id": "tu_1",
+                                     "name": "f", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0,
+                   "delta": {"type": "input_json_delta",
+                             "partial_json": "{\"x\":1}"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta",
+                   "delta": {"stop_reason": "end_turn"},
+                   "usage": {"output_tokens": 4}}),
+            json!({"type": "message_stop"}),
+        ] {
+            out.extend(s.push(&ev.to_string()));
+        }
+        assert!(
+            out.iter()
+                .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
+            "{out:?}"
+        );
     }
 
     #[test]

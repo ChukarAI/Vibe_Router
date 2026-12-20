@@ -174,6 +174,7 @@ const CORS_EXPOSE_HEADERS: &str = "retry-after, x-vibe-router-provider, \
     x-vibe-router-cost-micros, x-vibe-router-affinity, \
     x-vibe-router-combo-strategy, x-vr-combo-strategy, \
     x-vibe-count-tokens, x-vibe-dropped-fields, \
+    x-vibe-finish-reason-normalized, \
     x-vibe-router-caveman, x-vibe-router-rtk-saved-bytes, \
     x-vibe-guardrails-action, x-vibe-guardrails-matches, \
     x-vibe-guardrails-kinds, x-vr-provider, x-vr-served-model, \

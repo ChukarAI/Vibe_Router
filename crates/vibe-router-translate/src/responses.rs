@@ -1535,7 +1535,8 @@ fn reasoning_item(ctx: &ResponsesContext, id: String, summary: Value) -> Value {
 /// Convert a canonical (OpenAI chat) response body to a Responses
 /// response object. `finish_reason: "length"` / `"content_filter"`
 /// become `status: "incomplete"` with the matching
-/// `incomplete_details.reason`.
+/// `incomplete_details.reason`; `"error"` becomes
+/// `status: "failed"`.
 pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> Value {
     let choice = openai.get("choices").and_then(|c| c.get(0));
     let message = choice
@@ -1546,15 +1547,33 @@ pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> V
         .and_then(|c| c.get("finish_reason"))
         .and_then(Value::as_str)
         .unwrap_or("stop");
-    let (status, incomplete_details) = match finish {
-        "length" => ("incomplete", json!({"reason": "max_output_tokens"})),
-        "content_filter" => ("incomplete", json!({"reason": "content_filter"})),
-        _ => ("completed", Value::Null),
+    // `stop` and `tool_calls` both complete (the function_call
+    // item is present either way — no label to promote on this
+    // surface, wave 57 batch B). An `error` finish fails the
+    // response: its items must not read as callable.
+    let (status, incomplete_details, error) = match finish {
+        "length" => (
+            "incomplete",
+            json!({"reason": "max_output_tokens"}),
+            Value::Null,
+        ),
+        "content_filter" => (
+            "incomplete",
+            json!({"reason": "content_filter"}),
+            Value::Null,
+        ),
+        "error" => (
+            "failed",
+            Value::Null,
+            json!({"code": "upstream_error",
+                   "message": "upstream finished with an error"}),
+        ),
+        _ => ("completed", Value::Null, Value::Null),
     };
-    let item_status = if status == "incomplete" {
-        "incomplete"
-    } else {
+    let item_status = if status == "completed" {
         "completed"
+    } else {
+        "incomplete"
     };
 
     let mut output: Vec<Value> = Vec::new();
@@ -1595,7 +1614,7 @@ pub fn openai_to_responses_response(openai: &Value, ctx: &ResponsesContext) -> V
         status,
         output,
         responses_usage(openai.get("usage")),
-        Value::Null,
+        error,
         incomplete_details,
     )
 }
@@ -2408,7 +2427,7 @@ impl ResponsesStreamState {
         self.flush_pending_tools(out);
         let incomplete = matches!(
             self.finish_reason.as_deref(),
-            Some("length" | "content_filter")
+            Some("length" | "content_filter" | "error")
         );
         let item_status = if incomplete {
             "incomplete"
@@ -2427,18 +2446,30 @@ impl ResponsesStreamState {
             let pos = self.ensure_content_item(out, ItemKind::Message);
             self.close_item(out, pos, item_status);
         }
-        let (status, event, details) = match self.finish_reason.as_deref() {
+        let (status, event, details, error) = match self.finish_reason.as_deref() {
             Some("length") => (
                 "incomplete",
                 "response.incomplete",
                 json!({"reason": "max_output_tokens"}),
+                Value::Null,
             ),
             Some("content_filter") => (
                 "incomplete",
                 "response.incomplete",
                 json!({"reason": "content_filter"}),
+                Value::Null,
             ),
-            _ => ("completed", "response.completed", Value::Null),
+            // An error finish fails the response; a function
+            // call already streamed must not complete as
+            // callable (wave 57 batch B).
+            Some("error") => (
+                "failed",
+                "response.failed",
+                Value::Null,
+                json!({"code": "upstream_error",
+                       "message": "upstream finished with an error"}),
+            ),
+            _ => ("completed", "response.completed", Value::Null, Value::Null),
         };
         let snapshot = response_snapshot(
             &self.ctx,
@@ -2446,7 +2477,7 @@ impl ResponsesStreamState {
             status,
             self.final_output(item_status),
             self.usage_value(),
-            Value::Null,
+            error,
             details,
         );
         self.finished = true;
@@ -2655,7 +2686,7 @@ pub fn openai_chunk_to_responses_events(
         // Close items now; defer only the terminal event so a
         // trailing usage chunk lands in it.
         state.flush_pending_tools(&mut out);
-        let item_status = if matches!(finish, "length" | "content_filter") {
+        let item_status = if matches!(finish, "length" | "content_filter" | "error") {
             "incomplete"
         } else {
             "completed"
@@ -3428,6 +3459,81 @@ mod tests {
         );
         assert_eq!(resp["output"].as_array().unwrap().len(), 1);
         assert_eq!(resp["output"][0]["type"], "message");
+    }
+
+    #[test]
+    fn stop_finish_with_function_call_completes_and_error_fails() {
+        // Wave 57 batch B: the Responses surface has no
+        // finish-reason label to promote — `stop` and
+        // `tool_calls` both complete, and the function_call
+        // item is present either way (pinned). Truncation /
+        // filter finishes stay incomplete, and an `error`
+        // finish must fail the response instead of completing
+        // a callable item.
+        let (_, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "tools": [{"type": "function", "name": "shell"}]
+        }));
+        let body = |finish: &str| {
+            json!({"choices": [{
+                "message": {"role": "assistant", "content": null,
+                            "tool_calls": [{"id": "call_1", "type": "function",
+                                            "function": {"name": "shell",
+                                                         "arguments": "{}"}}]},
+                "finish_reason": finish
+            }]})
+        };
+        for finish in ["stop", "tool_calls", "function_call"] {
+            let resp = openai_to_responses_response(&body(finish), &ctx);
+            assert_eq!(resp["status"], "completed", "{finish}: {resp}");
+            assert_eq!(resp["output"][0]["type"], "function_call");
+            assert_eq!(resp["output"][0]["status"], "completed");
+            assert!(resp["error"].is_null(), "{resp}");
+        }
+        for (finish, reason) in [
+            ("length", "max_output_tokens"),
+            ("content_filter", "content_filter"),
+        ] {
+            let resp = openai_to_responses_response(&body(finish), &ctx);
+            assert_eq!(resp["status"], "incomplete", "{finish}: {resp}");
+            assert_eq!(resp["incomplete_details"]["reason"], reason);
+            assert_eq!(resp["output"][0]["status"], "incomplete");
+        }
+        let resp = openai_to_responses_response(&body("error"), &ctx);
+        assert_eq!(resp["status"], "failed", "{resp}");
+        assert!(resp["error"].is_object(), "{resp}");
+        assert_eq!(resp["output"][0]["status"], "incomplete", "{resp}");
+
+        // Streaming: stop completes the item; error fails.
+        for (finish, terminal, item_status) in [
+            ("stop", "response.completed", "completed"),
+            ("error", "response.failed", "incomplete"),
+        ] {
+            let (_, ctx) = translate(json!({
+                "model": "m", "input": "hi", "stream": true,
+                "tools": [{"type": "function", "name": "shell"}]
+            }));
+            let mut state = ResponsesStreamState::new(ctx);
+            let mut frames = Vec::new();
+            for chunk in [
+                json!({"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "call_1",
+                     "function": {"name": "shell", "arguments": "{}"}}]},
+                    "finish_reason": null}]})
+                .to_string(),
+                json!({"choices": [{"delta": {}, "finish_reason": finish}]}).to_string(),
+                "[DONE]".to_string(),
+            ] {
+                frames.extend(openai_chunk_to_responses_events(&chunk, &mut state));
+            }
+            let events = parse_events(&frames);
+            let last = events.last().expect("terminal event");
+            assert_eq!(last["type"], terminal, "{finish}: {events:?}");
+            assert_eq!(
+                last["response"]["output"][0]["status"], item_status,
+                "{finish}: {last}"
+            );
+        }
     }
 
     fn parse_events(frames: &[String]) -> Vec<Value> {

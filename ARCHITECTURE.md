@@ -556,6 +556,23 @@ native-format candidate also carry `x-vibe-dropped-fields` when
 translation dropped top-level client fields it cannot express
 (names only, capped/sanitized in the translate crate; absent on
 early-committed streams, cache hits, and routed errors).
+Tool-call finish-reason normalization (wave 57 batch B,
+`vibe-router-translate::finish`): a complete tool call (id and
+name seen, or a named legacy `function_call`) ending under a
+`stop`/`end_turn` terminal label is promoted to the tool-call
+label on every egress surface — OpenAI chat (JSON in the
+handlers before the cache put, streaming in the SSE relay so
+recorded frames are normalized, stream-cache replay
+re-normalizes pre-existing recordings), Anthropic
+(`stop_reason: "tool_use"`), Responses (completed
+function-call items; an `error` finish fails the response),
+and Anthropic/Gemini/Ollama upstream translation. Only the
+label moves; `length`/`content_filter`/`error` always win and
+a nameless call never promotes. Non-streaming successes and
+cache hits signal promotion with
+`x-vibe-finish-reason-normalized: tool_calls`; live streams
+log it and flag the stream outcome (headers precede the
+terminal chunk).
 Terminal-error selection ranks explicit upstream refusals above
 generic/empty/local fallbacks (429 > 401/403 > 402 > 504/408 >
 candidate-scoped 4xx > generic) and preserves an upstream-stated

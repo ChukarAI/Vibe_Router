@@ -2075,8 +2075,14 @@ pub async fn chat_completions(
             // miss; any upstream-sent cost is overwritten here);
             // a hit's true cost is 0, injected into the replayed
             // copy only. Unparseable stored bytes serve raw.
+            let mut finish_normalized = hit.finish_reason_normalized;
             let hit_body = match serde_json::from_str::<Value>(&hit.body) {
                 Ok(mut parsed) => {
+                    // Entries stored before wave 57 batch B may
+                    // carry `stop` beside a complete tool call:
+                    // replay normalized.
+                    finish_normalized |=
+                        vibe_router_translate::normalize_tool_finish_reason(&mut parsed);
                     inject_usage_cost(&mut parsed, Some(0));
                     parsed.to_string()
                 }
@@ -2089,6 +2095,7 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -2114,14 +2121,18 @@ pub async fn chat_completions(
             // Recorded frames are pre-injection; the replay
             // states the hit's true 0 in the terminal usage
             // frame (never the miss's cost).
+            let (replay_frames, replay_normalized) =
+                replay_stream_frames(hit.frames, hold_usage_chunk);
+            let finish_normalized = hit.finish_reason_normalized || replay_normalized;
             let stream = futures_util::stream::iter(
-                replay_stream_frames(hit.frames, hold_usage_chunk)
+                replay_frames
                     .into_iter()
                     .map(Ok::<_, std::convert::Infallible>),
             );
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -2287,6 +2298,11 @@ pub async fn chat_completions(
                     resp_body["model"] = Value::String(requested_model.clone());
                 }
                 ensure_created(&mut resp_body);
+                // Wave 57 batch B: a complete tool call ending
+                // `stop` is served (and cached, below) as
+                // `tool_calls`; only the terminal label moves.
+                let finish_normalized =
+                    vibe_router_translate::normalize_tool_finish_reason(&mut resp_body);
                 // No usage from the upstream is an *estimated* zero, not a
                 // reported zero: the old default recorded it as reported
                 // 0/0, understating cost and hiding the gap.
@@ -2305,6 +2321,7 @@ pub async fn chat_completions(
                             key.clone(),
                             resp_body.clone(),
                             Some(usage),
+                            finish_normalized,
                         );
                     }
                 }
@@ -2345,6 +2362,7 @@ pub async fn chat_completions(
                 let mut resp = (StatusCode::OK, Json(resp_body)).into_response();
                 attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                 attach_dropped_fields_header(&mut resp, &dropped_fields);
+                attach_finish_normalized_header(&mut resp, finish_normalized);
                 attach_route_headers(
                     &mut resp,
                     route_failovers,
@@ -2420,6 +2438,7 @@ pub async fn chat_completions(
                     terminal_marker_seen: false,
                     usage_recorded: false,
                     recorded_cost_micros: None,
+                    finish_reason_normalized: false,
                 });
                 if let Some(key) = s_cache_key {
                     // Never cache a truncated recording: it would
@@ -2437,6 +2456,7 @@ pub async fn chat_completions(
                             key,
                             outcome.recorded_frames,
                             Some(outcome.usage),
+                            outcome.finish_reason_normalized,
                         );
                     }
                 }
@@ -2833,8 +2853,10 @@ pub async fn anthropic_messages(
                 hit_combo,
             );
             // Cached bodies are stored serialized; parse for translation.
-            let hit_body: serde_json::Value =
+            let mut hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
+            let finish_normalized = hit.finish_reason_normalized
+                | vibe_router_translate::normalize_tool_finish_reason(&mut hit_body);
             let mut anthropic_resp = vibe_router_translate::openai_to_anthropic_response_with_stops(
                 &hit_body,
                 &requested_model,
@@ -2843,6 +2865,7 @@ pub async fn anthropic_messages(
             inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -2956,6 +2979,11 @@ pub async fn anthropic_messages(
                     if final_openai.is_object() {
                         final_openai["model"] = Value::String(requested_model.clone());
                     }
+                    // Wave 57 batch B: normalize the canonical
+                    // terminal label before the cache put and
+                    // the Anthropic conversion.
+                    let finish_normalized =
+                        vibe_router_translate::normalize_tool_finish_reason(&mut final_openai);
                     // Absent usage stays unknown (estimated
                     // flag), never reported zeros — for a
                     // pre-warm that is the difference between
@@ -2973,6 +3001,7 @@ pub async fn anthropic_messages(
                                 key.clone(),
                                 final_openai.clone(),
                                 Some(usage),
+                                finish_normalized,
                             );
                         }
                     }
@@ -3029,6 +3058,7 @@ pub async fn anthropic_messages(
                     let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_dropped_fields_header(&mut resp, &dropped_fields);
+                    attach_finish_normalized_header(&mut resp, finish_normalized);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -3598,13 +3628,16 @@ pub async fn responses(
                 hit_combo,
             );
             // Cached bodies are stored serialized; parse for translation.
-            let hit_body: serde_json::Value =
+            let mut hit_body: serde_json::Value =
                 serde_json::from_str(&hit.body).unwrap_or(serde_json::Value::Null);
+            let finish_normalized = hit.finish_reason_normalized
+                | vibe_router_translate::normalize_tool_finish_reason(&mut hit_body);
             let mut responses_resp =
                 vibe_router_translate::openai_to_responses_response(&hit_body, &ctx);
             inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
@@ -3718,6 +3751,12 @@ pub async fn responses(
                     if final_openai.is_object() {
                         final_openai["model"] = Value::String(requested_model.clone());
                     }
+                    // Wave 57 batch B: normalize the canonical
+                    // terminal label before the cache put (the
+                    // Responses output itself is unchanged:
+                    // `stop` and `tool_calls` both complete).
+                    let finish_normalized =
+                        vibe_router_translate::normalize_tool_finish_reason(&mut final_openai);
                     let usage = routed
                         .usage
                         .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -3730,6 +3769,7 @@ pub async fn responses(
                                 key.clone(),
                                 final_openai.clone(),
                                 Some(usage),
+                                finish_normalized,
                             );
                         }
                     }
@@ -3759,6 +3799,7 @@ pub async fn responses(
                     let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
                     attach_dropped_fields_header(&mut resp, &dropped_fields);
+                    attach_finish_normalized_header(&mut resp, finish_normalized);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -5466,6 +5507,7 @@ fn openai_committed_stream(
                                         key.clone(),
                                         outcome.recorded_frames,
                                         Some(outcome.usage),
+                                        outcome.finish_reason_normalized,
                                     );
                                 }
                             }
@@ -5505,6 +5547,11 @@ fn openai_committed_stream(
                             body["model"] = Value::String(requested_model.clone());
                         }
                         ensure_created(&mut body);
+                        if vibe_router_translate::normalize_tool_finish_reason(&mut body) {
+                            tracing::info!(
+                                "finish_reason stop normalized to tool_calls (complete tool call in committed JSON)"
+                            );
+                        }
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -5705,6 +5752,13 @@ fn anthropic_committed_stream(
                         if final_openai.is_object() {
                             final_openai["model"] = Value::String(requested_model.clone());
                         }
+                        // Wave 57 batch B canonical normalization
+                        // (headers already committed; logged).
+                        if vibe_router_translate::normalize_tool_finish_reason(&mut final_openai) {
+                            tracing::info!(
+                                "finish_reason stop normalized to tool_calls (complete tool call in committed JSON)"
+                            );
+                        }
                         let usage = routed
                             .usage
                             .unwrap_or_else(|| vibe_router_core::Usage::estimated(0, 0));
@@ -5897,6 +5951,13 @@ fn responses_committed_stream(
                         let mut final_openai = body;
                         if final_openai.is_object() {
                             final_openai["model"] = Value::String(requested_model.clone());
+                        }
+                        // Wave 57 batch B canonical normalization
+                        // (headers already committed; logged).
+                        if vibe_router_translate::normalize_tool_finish_reason(&mut final_openai) {
+                            tracing::info!(
+                                "finish_reason stop normalized to tool_calls (complete tool call in committed JSON)"
+                            );
                         }
                         let usage = routed
                             .usage
@@ -6565,6 +6626,27 @@ fn attach_dropped_fields_header(resp: &mut Response, dropped_fields: &[String]) 
     }
 }
 
+/// `x-vibe-finish-reason-normalized: tool_calls` (wave 57
+/// batch B): the upstream ended a complete tool call with
+/// `finish_reason: "stop"` and the router promoted only the
+/// terminal label to `tool_calls` — the same signalling
+/// pattern as `x-vibe-dropped-fields`. Present on
+/// non-streaming successes and cache hits (JSON and
+/// stream-cache replay, where the frames are known before
+/// headers) on chat, Anthropic, and Responses surfaces;
+/// absent when nothing was promoted. Live streams cannot
+/// carry it (headers precede the terminal chunk, like the
+/// cost header): the relay logs the promotion and the
+/// stream outcome flags it instead.
+fn attach_finish_normalized_header(resp: &mut Response, normalized: bool) {
+    if normalized {
+        resp.headers_mut().insert(
+            "x-vibe-finish-reason-normalized",
+            HeaderValue::from_static("tool_calls"),
+        );
+    }
+}
+
 fn attach_telemetry_headers(
     resp: &mut Response,
     // `None` = cost unknown (live stream not yet finished/recorded,
@@ -7209,41 +7291,51 @@ fn stream_cost_resolver(
 /// `stream_options`, so a replay always matches the recorded
 /// request's opt-out. Unparseable frames and `[DONE]` pass
 /// through untouched.
-fn replay_stream_frames(frames: Vec<Vec<u8>>, inject_zero: bool) -> Vec<Vec<u8>> {
-    if !inject_zero {
-        return frames;
-    }
+///
+/// Wave 57 batch B: frames also pass through the tool-call
+/// finish normalizer, so a recording stored before
+/// normalization (complete tool-call deltas ending `stop`)
+/// replays as `tool_calls`; the returned flag signals the
+/// promotion for the `x-vibe-finish-reason-normalized` header.
+/// Only frames the normalizer or the cost injection actually
+/// rewrote are re-serialized; the rest replay byte-identical.
+fn replay_stream_frames(frames: Vec<Vec<u8>>, inject_zero: bool) -> (Vec<Vec<u8>>, bool) {
     let parse_frame = |frame: &[u8]| -> Option<Value> {
         let text = std::str::from_utf8(frame).ok()?;
         let payload = text.strip_prefix("data:")?.trim();
-        let value: Value = serde_json::from_str(payload).ok()?;
-        value
-            .get("usage")
-            .is_some_and(|usage| usage.is_object())
-            .then_some(value)
+        serde_json::from_str(payload).ok()
     };
-    let Some(last_usage) = frames
-        .iter()
-        .rposition(|frame| parse_frame(frame).is_some())
-    else {
-        return frames;
+    let last_usage = if inject_zero {
+        frames.iter().rposition(|frame| {
+            parse_frame(frame)
+                .is_some_and(|value| value.get("usage").is_some_and(|usage| usage.is_object()))
+        })
+    } else {
+        None
     };
-    frames
+    let mut normalizer = vibe_router_translate::ToolFinishStreamNormalizer::new();
+    let mut normalized = false;
+    let frames = frames
         .into_iter()
         .enumerate()
         .map(|(index, frame)| {
-            if index != last_usage {
+            let Some(mut value) = parse_frame(&frame) else {
                 return frame;
+            };
+            let promoted = normalizer.observe_chunk(&mut value);
+            normalized |= promoted;
+            let inject = Some(index) == last_usage;
+            if inject {
+                inject_usage_cost(&mut value, Some(0));
             }
-            match parse_frame(&frame) {
-                Some(mut value) => {
-                    inject_usage_cost(&mut value, Some(0));
-                    format!("data: {value}\n\n").into_bytes()
-                }
-                None => frame,
+            if promoted || inject {
+                format!("data: {value}\n\n").into_bytes()
+            } else {
+                frame
             }
         })
-        .collect()
+        .collect();
+    (frames, normalized)
 }
 
 /// Bridge the channel-based SSE relay into an axum response body.
@@ -7668,7 +7760,7 @@ mod model_filter_tests {
             b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n".to_vec(),
             b"data: [DONE]\n\n".to_vec(),
         ];
-        let replayed = replay_stream_frames(frames.clone(), true);
+        let (replayed, _) = replay_stream_frames(frames.clone(), true);
         let text: Vec<String> = replayed
             .iter()
             .map(|f| String::from_utf8_lossy(f).into_owned())
@@ -7677,11 +7769,43 @@ mod model_filter_tests {
         assert!(text[1].contains("\"cost_micros\":0"), "{}", text[1]);
         assert!(text[1].contains("\"cost\":0.0"), "{}", text[1]);
         assert_eq!(text[2], "data: [DONE]\n\n");
-        // Opted out: frames pass through untouched.
-        assert_eq!(replay_stream_frames(frames.clone(), false), frames);
+        // Opted out (and nothing to normalize): frames pass
+        // through untouched.
+        assert_eq!(replay_stream_frames(frames.clone(), false), (frames, false));
         // No usage frame: nothing synthesized.
         let no_usage = vec![b"data: [DONE]\n\n".to_vec()];
-        assert_eq!(replay_stream_frames(no_usage.clone(), true), no_usage);
+        assert_eq!(
+            replay_stream_frames(no_usage.clone(), true),
+            (no_usage, false)
+        );
+    }
+
+    #[test]
+    fn replay_normalizes_stop_finish_after_tool_call() {
+        // Wave 57 batch B: a stream recording stored before
+        // finish-reason normalization (complete tool-call
+        // deltas, terminal `stop`) replays as `tool_calls`,
+        // with or without the usage-cost injection.
+        let frames = vec![
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n".to_vec(),
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+                .to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ];
+        for inject_zero in [true, false] {
+            let (replayed, normalized) = replay_stream_frames(frames.clone(), inject_zero);
+            assert!(normalized, "{inject_zero}");
+            let text: Vec<String> = replayed
+                .iter()
+                .map(|f| String::from_utf8_lossy(f).into_owned())
+                .collect();
+            assert!(
+                text[1].contains("\"finish_reason\":\"tool_calls\""),
+                "{inject_zero}: {}",
+                text[1]
+            );
+            assert_eq!(text[2], "data: [DONE]\n\n");
+        }
     }
 }
 
@@ -12313,7 +12437,7 @@ mod panic_guard_tests {
         assert!(
             !state
                 .cache
-                .put_if_generation(generation, "k".to_string(), body, None),
+                .put_if_generation(generation, "k".to_string(), body, None, false),
             "put from before the purge must be discarded"
         );
     }

@@ -95,7 +95,16 @@ pub struct AnthropicStreamState {
     /// terminal events flush on the usage chunk, on `[DONE]`, or at
     /// stream end via [`anthropic_stream_finish_events`].
     finish_pending: bool,
-    saw_tool_calls: bool,
+    /// A complete (named) tool_use block has been emitted:
+    /// the evidence for a `tool_use` terminal label when the
+    /// upstream finish says `stop` (wave 57 batch B). A
+    /// nameless call surfaces as incomplete text and never
+    /// sets this.
+    saw_tool_use_block: bool,
+    /// The upstream finish was `error`: it wins over any
+    /// tool_use block already emitted, so the terminal label
+    /// stays `end_turn`, never a callable `tool_use`.
+    finish_error: bool,
     /// Verbatim Anthropic blocks (server tools) by upstream block
     /// index. Distinct indices retained are capped like tool
     /// calls (see `MAX_TOOL_CALLS_PER_STREAM`); the start block is
@@ -185,7 +194,8 @@ impl AnthropicStreamState {
             stop_reason: "end_turn".to_string(),
             stop_sequence: None,
             finish_pending: false,
-            saw_tool_calls: false,
+            saw_tool_use_block: false,
+            finish_error: false,
             verbatim_blocks: HashMap::new(),
             container: None,
             server_tool_use: None,
@@ -1356,8 +1366,10 @@ fn translate_tool_choice(choice: &Value) -> Option<Value> {
 ///
 /// Stop-reason precedence: `length` always wins (`max_tokens`) — a
 /// truncated tool call must never be masked as a callable `tool_use`
-/// — then refusal/content-filter, then a real tool call, then a stop
-/// sequence, then `end_turn`.
+/// — then refusal/content-filter, then an `error` finish, then
+/// pause, then a real tool call (so a complete call under a
+/// `stop` finish still ends `tool_use`, wave 57 batch B), then a
+/// stop sequence, then `end_turn`.
 pub fn openai_to_anthropic_response(openai: &Value, model_name: &str) -> Value {
     openai_to_anthropic_response_with_stops(openai, model_name, &[])
 }
@@ -1487,6 +1499,21 @@ pub fn openai_to_anthropic_response_with_stops(
             };
             let func = tc.get("function").cloned().unwrap_or(json!({}));
             let name = func.get("name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() {
+                // A nameless call is not a callable tool_use
+                // (streaming parity): surface it as incomplete
+                // text and never promote the stop reason.
+                let raw = match func.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => String::new(),
+                };
+                content_blocks.push(json!({
+                    "type": "text",
+                    "text": format!("[incomplete tool call: ({raw})]")
+                }));
+                continue;
+            }
             match parse_tool_arguments(func.get("arguments")) {
                 ToolArguments::Object(input) => {
                     content_blocks.push(
@@ -1536,6 +1563,10 @@ pub fn openai_to_anthropic_response_with_stops(
         "max_tokens"
     } else if finish_reason == "content_filter" || !refusal.is_empty() {
         "refusal"
+    } else if finish_reason == "error" {
+        // An error finish wins over a tool call in the body:
+        // the terminal label must not read as callable.
+        "end_turn"
     } else if pause_turn {
         // Server-tool turn paused mid-flight: the client resumes
         // by sending the content back; end_turn would end it.
@@ -2230,11 +2261,18 @@ pub fn openai_chunk_to_anthropic_events(
             // A tool_calls finish with no tool call seen is not a
             // tool_use stop: the client would wait for a call
             // that does not exist.
-            "tool_calls" | "function_call" if state.saw_tool_calls => "tool_use".to_string(),
+            "tool_calls" | "function_call" if state.saw_tool_use_block => "tool_use".to_string(),
             // Length wins over any tool call in flight: the call is
             // truncated and must not read as callable.
             "length" => "max_tokens".to_string(),
             "content_filter" => "refusal".to_string(),
+            // An error finish wins over a tool call already
+            // emitted (and over pause/stop-sequence): the
+            // terminal label must not read as callable.
+            "error" => {
+                state.finish_error = true;
+                "end_turn".to_string()
+            }
             _ if pause_turn => "pause_turn".to_string(),
             _ if state.stop_sequence.is_some() => "stop_sequence".to_string(),
             _ => "end_turn".to_string(),
@@ -2365,7 +2403,6 @@ fn process_tool_delta(
         });
         state.tool_order.push(key);
     }
-    state.saw_tool_calls = true;
 
     let call = state.tool_calls.get_mut(&key).expect("just inserted");
     let id_resent = !incoming_id.is_empty() && incoming_id == call.id;
@@ -2470,6 +2507,9 @@ fn open_tool_block(state: &mut AnthropicStreamState, out: &mut Vec<String>, key:
         call.id = format!("toolu_{key:016x}");
     }
     call.block_index = Some(idx);
+    if !call.name.is_empty() {
+        state.saw_tool_use_block = true;
+    }
     let (id, name) = (call.id.clone(), call.name.clone());
     out.push(frame(
         "content_block_start",
@@ -2705,7 +2745,7 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
     // refusal, pause, and tool finishes keep their precedence.
     if state.stop_sequence.is_none()
         && state.stop_reason == "end_turn"
-        && !state.saw_tool_calls
+        && !state.saw_tool_use_block
         && !state.requested_stops.is_empty()
     {
         state.stop_sequence = state
@@ -2718,7 +2758,15 @@ fn finish_stream(state: &mut AnthropicStreamState, out: &mut Vec<String>) {
             state.stop_reason = "stop_sequence".to_string();
         }
     }
-    let stop_reason = if state.saw_tool_calls && state.stop_reason == "end_turn" {
+    // Wave 57 batch B: a complete tool_use block under a
+    // `stop` finish (mapped to `end_turn`, or `stop_sequence`
+    // when the upstream stated one) still ends `tool_use` —
+    // clients drop the call on any other label. Length,
+    // refusal, pause, and error finishes keep precedence.
+    let stop_reason = if state.saw_tool_use_block
+        && !state.finish_error
+        && matches!(state.stop_reason.as_str(), "end_turn" | "stop_sequence")
+    {
         "tool_use"
     } else {
         state.stop_reason.as_str()
@@ -3059,6 +3107,109 @@ mod tests {
         assert_eq!(out["content"][0]["type"], "tool_use");
         assert_eq!(out["content"][0]["name"], "get_weather");
         assert_eq!(out["content"][0]["input"]["city"], "Paris");
+    }
+
+    #[test]
+    fn stop_finish_with_tool_call_reports_tool_use() {
+        // Wave 57 batch B: free OpenAI-compatible providers
+        // stream complete tool calls but end `finish_reason:
+        // "stop"`; the Anthropic terminal label must still be
+        // `tool_use` or clients drop the call and the agent
+        // stalls. Length/content_filter/error finishes always
+        // win, and a nameless call never promotes.
+        let tool = json!([{"id": "call_1", "type": "function",
+                           "function": {"name": "f", "arguments": "{}"}}]);
+        for (finish, expected) in [
+            ("stop", "tool_use"),
+            ("tool_calls", "tool_use"),
+            ("length", "max_tokens"),
+            ("content_filter", "refusal"),
+            ("error", "end_turn"),
+        ] {
+            let resp = json!({"choices": [{"message": {
+                "role": "assistant", "content": null, "tool_calls": tool},
+                "finish_reason": finish}]});
+            let out = openai_to_anthropic_response(&resp, "m");
+            assert_eq!(out["stop_reason"], expected, "{finish}: {out}");
+        }
+        // Legacy function_call under `stop` is a tool call too.
+        let legacy = json!({"choices": [{"message": {
+            "role": "assistant", "content": null,
+            "function_call": {"name": "f", "arguments": "{}"}},
+            "finish_reason": "stop"}]});
+        assert_eq!(
+            openai_to_anthropic_response(&legacy, "m")["stop_reason"],
+            "tool_use"
+        );
+        // An empty-name call is not callable: no promotion.
+        let nameless = json!({"choices": [{"message": {
+            "role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_1", "type": "function",
+                 "function": {"name": "", "arguments": "{}"}}]},
+            "finish_reason": "stop"}]});
+        assert_eq!(
+            openai_to_anthropic_response(&nameless, "m")["stop_reason"],
+            "end_turn"
+        );
+
+        // Streaming: complete deltas, then each terminal label.
+        let stream_stop_reason = |chunks: Vec<Value>| -> String {
+            let mut state = AnthropicStreamState::new("m");
+            let mut all = Vec::new();
+            for chunk in chunks {
+                all.extend(openai_chunk_to_anthropic_events(
+                    &chunk.to_string(),
+                    &mut state,
+                ));
+            }
+            all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+            let delta = all
+                .iter()
+                .find(|e| e.contains("message_delta"))
+                .expect("message_delta");
+            let data: Value = serde_json::from_str(
+                delta
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .expect("data line"),
+            )
+            .unwrap();
+            data["delta"]["stop_reason"].as_str().unwrap().to_string()
+        };
+        let call_delta = json!({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_1",
+             "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": null}]});
+        for (finish, expected) in [
+            ("stop", "tool_use"),
+            ("length", "max_tokens"),
+            ("content_filter", "refusal"),
+            ("error", "end_turn"),
+        ] {
+            let reason = stream_stop_reason(vec![
+                call_delta.clone(),
+                json!({"choices": [{"delta": {}, "finish_reason": finish}]}),
+            ]);
+            assert_eq!(reason, expected, "{finish}");
+        }
+        // A stated stop_sequence beside a complete call does
+        // not demote the tool_use stop (JSON parity).
+        let reason = stream_stop_reason(vec![
+            call_delta.clone(),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop",
+                                "stop_sequence": "END"}]}),
+        ]);
+        assert_eq!(reason, "tool_use");
+        // Nameless streamed call: surfaced as incomplete text,
+        // never a tool_use stop.
+        let reason = stream_stop_reason(vec![
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1",
+                 "function": {"arguments": "{}"}}]},
+                "finish_reason": null}]}),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        ]);
+        assert_eq!(reason, "end_turn");
     }
 
     #[test]

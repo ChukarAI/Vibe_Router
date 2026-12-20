@@ -3,7 +3,9 @@
 //! Responsibilities, in order:
 //!   * relay each chunk, rewriting its `model` field so the client sees the
 //!     model string *it asked for* (a combo name stays a combo name) — the
-//!     same contract the non-streaming path fulfils;
+//!     same contract the non-streaming path fulfils — and promoting a
+//!     terminal `finish_reason: "stop"` after a complete tool call to
+//!     `tool_calls` (wave 57 batch B), recorded frames included;
 //!   * accumulate usage from the stream (last non-zero report wins, else an
 //!     estimate — flagged as such all the way into storage);
 //!   * hold a terminal usage-bearing chunk until `[DONE]`/EOF, have the
@@ -33,7 +35,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use vibe_router_core::{openai_body_usable, Candidate, StreamEvent, UpstreamResponse, Usage};
-use vibe_router_translate::{encode_frame, UsageAccumulator, DONE_TOKEN};
+use vibe_router_translate::{
+    encode_frame, ToolFinishStreamNormalizer, UsageAccumulator, DONE_TOKEN,
+};
 
 /// What happened when the stream finished.
 pub struct StreamOutcome {
@@ -82,6 +86,13 @@ pub struct StreamOutcome {
     /// failed — the held chunk then carries no cost fields,
     /// never a fabricated `0`).
     pub recorded_cost_micros: Option<u64>,
+    /// A terminal `stop` was promoted to `tool_calls` because
+    /// the choice streamed a complete tool call (wave 57
+    /// batch B). Headers precede the terminal chunk, so this
+    /// cannot ride a response header like the non-streaming
+    /// `x-vibe-finish-reason-normalized`; the relay logs it
+    /// and the outcome carries it for the caller.
+    pub finish_reason_normalized: bool,
 }
 
 /// What the relay knows at the terminal sequence, handed to the
@@ -290,6 +301,7 @@ pub(crate) async fn relay_with_heartbeat(
             terminal_marker_seen: false,
             usage_recorded: false,
             recorded_cost_micros: None,
+            finish_reason_normalized: false,
         };
     };
 
@@ -303,6 +315,7 @@ pub(crate) async fn relay_with_heartbeat(
         terminal_marker_seen: false,
         usage_recorded: false,
         recorded_cost_micros: None,
+        finish_reason_normalized: false,
     };
     let mut acc = UsageAccumulator::new();
     // An in-stream error payload (top-level `error`) means the stream
@@ -332,6 +345,10 @@ pub(crate) async fn relay_with_heartbeat(
     // awaiting the terminal sequence. Its stripped frame is
     // already in the recording, in stream order.
     let mut held: Option<serde_json::Value> = None;
+    // Tool-call finish normalization state (wave 57 batch B):
+    // a complete call ending `stop` relays as `tool_calls`,
+    // recorded frames included.
+    let mut finish_normalizer = ToolFinishStreamNormalizer::new();
 
     // Reset-on-send heartbeat: the ticker only fires after a full
     // idle interval with nothing sent, and a failed keep-alive
@@ -393,7 +410,16 @@ pub(crate) async fn relay_with_heartbeat(
                     && !inspected.is_error
                     && (inspected.finish.is_some() || !inspected.usable);
                 if hold_candidate {
-                    if let Some(value) = rewrite_chunk_value(&data, requested_model) {
+                    if let Some((value, normalized)) =
+                        rewrite_chunk_value(&data, requested_model, &mut finish_normalizer)
+                    {
+                        if normalized {
+                            outcome.finish_reason_normalized = true;
+                            tracing::info!(
+                                candidate = %candidate,
+                                "finish_reason stop normalized to tool_calls (complete tool call streamed)"
+                            );
+                        }
                         // A previously held chunk was not terminal
                         // after all: flush it stripped, in order,
                         // before holding this one. Only the chunk
@@ -437,7 +463,15 @@ pub(crate) async fn relay_with_heartbeat(
                         break 'relay;
                     }
                 }
-                let payload = rewrite_model(&data, requested_model);
+                let (payload, normalized) =
+                    rewrite_model(&data, requested_model, &mut finish_normalizer);
+                if normalized {
+                    outcome.finish_reason_normalized = true;
+                    tracing::info!(
+                        candidate = %candidate,
+                        "finish_reason stop normalized to tool_calls (complete tool call streamed)"
+                    );
+                }
                 let frame = encode_frame(&payload);
                 push_recorded(
                     &mut outcome,
@@ -662,9 +696,17 @@ fn push_recorded(
 /// non-streaming body / stream-cache replay by the caller. The
 /// recorded frames inherit the strip, so stream-cache recordings
 /// carry no router cost and a replay states its own true `0`.
-fn rewrite_chunk_value(data: &str, requested_model: &str) -> Option<serde_json::Value> {
+fn rewrite_chunk_value(
+    data: &str,
+    requested_model: &str,
+    finish_normalizer: &mut ToolFinishStreamNormalizer,
+) -> Option<(serde_json::Value, bool)> {
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(mut v) if v.is_object() => {
+            // Promote a terminal `stop` after a complete tool
+            // call to `tool_calls` (wave 57 batch B); every
+            // other label passes through untouched.
+            let normalized = finish_normalizer.observe_chunk(&mut v);
             v["model"] = serde_json::Value::String(requested_model.to_string());
             if let Some(usage) = v.get_mut("usage").and_then(|u| u.as_object_mut()) {
                 usage.remove("cost");
@@ -678,7 +720,7 @@ fn rewrite_chunk_value(data: &str, requested_model: &str) -> Option<serde_json::
                     .unwrap_or(0);
                 v["created"] = serde_json::Value::from(created);
             }
-            Some(v)
+            Some((v, normalized))
         }
         _ => None,
     }
@@ -688,10 +730,14 @@ fn rewrite_chunk_value(data: &str, requested_model: &str) -> Option<serde_json::
 /// parse pass through untouched: dropping a chunk over a cosmetic
 /// rewrite would corrupt the client's view of the conversation far
 /// worse than a mismatched model label.
-fn rewrite_model(data: &str, requested_model: &str) -> String {
-    match rewrite_chunk_value(data, requested_model) {
-        Some(v) => v.to_string(),
-        None => data.to_string(),
+fn rewrite_model(
+    data: &str,
+    requested_model: &str,
+    finish_normalizer: &mut ToolFinishStreamNormalizer,
+) -> (String, bool) {
+    match rewrite_chunk_value(data, requested_model, finish_normalizer) {
+        Some((v, normalized)) => (v.to_string(), normalized),
+        None => (data.to_string(), false),
     }
 }
 
@@ -859,6 +905,81 @@ mod tests {
         for frame in &outcome.recorded_frames {
             let text = String::from_utf8_lossy(frame);
             assert!(!text.contains("cost"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_finish_after_complete_tool_call_is_normalized() {
+        // Wave 57 batch B (9Router issue 6196 shape): complete
+        // tool-call deltas ending `finish_reason: "stop"` reach
+        // OpenAI clients as `tool_calls`, recorded frames
+        // included; a length finish and a nameless call never
+        // promote, and multi-choice promotion is per choice.
+        let call = r#"{"id":"s1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"f","arguments":"{}"}}]},"finish_reason":null},{"index":1,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+        let finish = r#"{"id":"s1","choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"stop"}]}"#;
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(call.into()),
+                StreamEvent::Chunk(finish.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "my-combo",
+        )
+        .await;
+        assert!(outcome.completed);
+        let value: serde_json::Value = frames
+            .iter()
+            .filter_map(|f| f.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .find(|v| v["choices"][0]["finish_reason"].is_string())
+            .expect("terminal chunk");
+        assert_eq!(
+            value["choices"][0]["finish_reason"], "tool_calls",
+            "{value}"
+        );
+        assert_eq!(value["choices"][1]["finish_reason"], "stop", "{value}");
+        // The stream-cache recording carries the normalized label.
+        assert!(
+            outcome
+                .recorded_frames
+                .iter()
+                .any(|f| String::from_utf8_lossy(f).contains("\"finish_reason\":\"tool_calls\"")),
+            "{:?}",
+            outcome.recorded_frames
+        );
+
+        for (chunks, expected) in [
+            (
+                vec![
+                    call.to_string(),
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#.into(),
+                ],
+                "length",
+            ),
+            (
+                vec![
+                    r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]},"finish_reason":null}]}"#.into(),
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.into(),
+                ],
+                "stop",
+            ),
+        ] {
+            let mut events: Vec<StreamEvent> =
+                chunks.into_iter().map(StreamEvent::Chunk).collect();
+            events.push(StreamEvent::Chunk(DONE_TOKEN.into()));
+            let (frames, _) = run(events, "my-combo").await;
+            assert!(
+                frames
+                    .iter()
+                    .any(|f| f.contains(&format!("\"finish_reason\":\"{expected}\""))),
+                "{expected}: {frames:?}"
+            );
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| f.contains("\"finish_reason\":\"tool_calls\"")),
+                "{frames:?}"
+            );
         }
     }
 

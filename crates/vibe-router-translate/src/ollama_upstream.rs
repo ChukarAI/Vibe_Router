@@ -647,9 +647,18 @@ pub fn ollama_to_openai_response(ollama: &Value, model: &str) -> Value {
                 .collect()
         })
         .unwrap_or_default();
+    // Wave 57 batch B: `stop` beside a named tool call is a
+    // tool-call finish; a nameless call and a length finish
+    // never promote.
+    let has_named_tool_call = tool_calls.iter().any(|call| {
+        call.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty())
+    });
     let finish_reason = match ollama.get("done_reason").and_then(Value::as_str) {
         Some("length") => "length",
-        _ if !tool_calls.is_empty() => "tool_calls",
+        _ if has_named_tool_call => "tool_calls",
         _ => "stop",
     };
     let mut message = json!({"role": "assistant"});
@@ -801,7 +810,9 @@ impl OllamaToOpenAiStream {
                 }
                 let index = self.next_tool_index;
                 self.next_tool_index += 1;
-                self.saw_tool_call = true;
+                if !name.is_empty() {
+                    self.saw_tool_call = true;
+                }
                 let mut tool_call = tool_call_value(call, index);
                 tool_call["index"] = json!(index);
                 tool_deltas.push(tool_call);
@@ -1047,6 +1058,47 @@ mod tests {
         );
         assert_eq!(out["choices"][0]["finish_reason"], "length");
         assert!(out.get("usage").is_none(), "{out}");
+    }
+
+    #[test]
+    fn stop_with_tool_call_promotes_only_when_named() {
+        // Wave 57 batch B pin: done_reason `stop` beside a
+        // named tool call is already a tool_calls finish (both
+        // shapes, see the mapping tests); a nameless call and
+        // a length finish never promote.
+        let nameless = ollama_to_openai_response(
+            &json!({
+                "message": {"role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"arguments": {}}}]},
+                "done": true, "done_reason": "stop"
+            }),
+            "m",
+        );
+        assert_eq!(nameless["choices"][0]["finish_reason"], "stop");
+        let truncated = ollama_to_openai_response(
+            &json!({
+                "message": {"role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"name": "f",
+                                                         "arguments": {}}}]},
+                "done": true, "done_reason": "length"
+            }),
+            "m",
+        );
+        assert_eq!(truncated["choices"][0]["finish_reason"], "length");
+
+        let mut s = OllamaToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({
+                "message": {"role": "assistant", "content": "",
+                            "tool_calls": [{"function": {"arguments": {}}}]},
+                "done": true, "done_reason": "stop"
+            })
+            .to_string(),
+        );
+        assert!(
+            out.iter().any(|c| c.contains("\"finish_reason\":\"stop\"")),
+            "{out:?}"
+        );
     }
 
     #[test]
