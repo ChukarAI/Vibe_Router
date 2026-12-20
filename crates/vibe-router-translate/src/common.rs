@@ -895,6 +895,28 @@ pub(crate) fn openai_chunk(
     .to_string()
 }
 
+/// [`openai_chunk`] with the finish-locked marker set
+/// (wave 59 audit): the stated upstream label mapped to
+/// `stop` outside the promotion allowlist, so the generic
+/// stream normalizer must not re-promote it. It strips the
+/// marker before the chunk reaches a client.
+pub(crate) fn openai_chunk_finish_locked(
+    id: &str,
+    model: &str,
+    delta: Value,
+    finish_reason: Option<&str>,
+) -> String {
+    json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "model": model,
+        "created": now_unix_seconds(),
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason,
+                     crate::finish::FINISH_LOCKED_MARKER: true}]
+    })
+    .to_string()
+}
+
 /// The terminal usage-only chunk (`choices: []`).
 pub(crate) fn openai_usage_chunk(id: &str, model: &str, usage: Value) -> String {
     json!({

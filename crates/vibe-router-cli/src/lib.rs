@@ -2032,17 +2032,38 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
     refs
 }
 
-/// Check every `file:` secret reference is readable and
-/// non-empty after trim, without printing contents.
-/// `config validate` used to pass a missing key file and
-/// every request then failed locally at resolve time.
+/// Runtime secret-file read cap (transport + alert sink):
+/// past it resolution fails closed on every use.
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Check every `file:` secret reference is readable,
+/// non-empty after trim, and within the runtime read cap,
+/// without printing contents. `config validate` used to
+/// pass a missing key file and every request then failed
+/// locally at resolve time; wave 59 audit: it also passed
+/// an over-cap webhook secret file the runtime drops on
+/// every alert. The read itself is bounded one byte past
+/// the cap, never whole-file.
 fn validate_file_secrets(cfg: &AppConfig) -> Result<usize> {
+    use std::io::Read;
     let refs = file_secret_refs(cfg);
     let mut problems = Vec::new();
     for (where_, path) in &refs {
         let where_ = sanitize_terminal(where_);
         let path_shown = sanitize_terminal(path);
-        match std::fs::read_to_string(path) {
+        let read = std::fs::File::open(path).and_then(|file| {
+            let mut buf = Vec::new();
+            file.take(MAX_SECRET_FILE_BYTES + 1).read_to_end(&mut buf)?;
+            String::from_utf8(buf)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))
+        });
+        match read {
+            Ok(contents) if contents.len() as u64 > MAX_SECRET_FILE_BYTES => {
+                problems.push(format!(
+                    "{where_} names `{path_shown}`, which exceeds the \
+                     {MAX_SECRET_FILE_BYTES}-byte secret-file cap the runtime enforces"
+                ));
+            }
             Ok(contents) if !contents.trim().is_empty() => {}
             Ok(_) => problems.push(format!("{where_} names `{path_shown}`, which is empty")),
             Err(_) => problems.push(format!(
@@ -6400,6 +6421,16 @@ id = "m"
         let err = validate_file_secrets(&cfg_alerts).unwrap_err();
         assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
         assert!(validate_file_secrets(&cfg).is_err(), "empty file fails");
+        // Wave 59 audit: an over-cap secret file fails
+        // validate naming the reference, instead of passing
+        // and dropping every alert at runtime.
+        std::fs::write(&key, "x".repeat(64 * 1024 + 1)).unwrap();
+        let err = validate_file_secrets(&cfg_alerts).unwrap_err();
+        assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
+        assert!(err.to_string().contains("cap"), "{err}");
+        // Exactly at the cap still resolves.
+        std::fs::write(&key, "x".repeat(64 * 1024)).unwrap();
+        assert_eq!(validate_file_secrets(&cfg_alerts).unwrap(), 2);
         std::fs::remove_file(&key).unwrap();
         let err = validate_file_secrets(&cfg).unwrap_err();
         assert!(err.to_string().contains("cannot be read"), "{err}");

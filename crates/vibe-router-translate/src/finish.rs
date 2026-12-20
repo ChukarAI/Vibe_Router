@@ -24,6 +24,18 @@ use serde_json::Value;
 const MAX_TRACKED_CHOICES: usize = 128;
 const MAX_TRACKED_CALLS_PER_CHOICE: usize = 1024;
 
+/// Choice-level marker a format translator sets when the
+/// upstream's stated terminal label is outside its promotion
+/// allowlist and mapped to `stop` (wave 59 audit): without
+/// it this generic pass re-promoted exactly the labels the
+/// wave-58 allowlists refused (Gemini `OTHER`, Ollama
+/// `load`, an unknown Anthropic stop reason), making a
+/// blocked/failed turn callable downstream. The normalizers
+/// strip it, so it never reaches a client or the cache; a
+/// forged marker only suppresses relabelling, never widens
+/// anything.
+pub(crate) const FINISH_LOCKED_MARKER: &str = "_vibe_finish_locked";
+
 /// A string field of `value` carrying non-whitespace
 /// (wave 58 audit: a whitespace-only id/name is not a
 /// complete identity — it promoted a call no client could
@@ -71,7 +83,10 @@ pub fn normalize_tool_finish_reason(body: &mut Value) -> bool {
     };
     let mut promoted = false;
     for choice in choices {
-        if choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
+        let locked = choice
+            .as_object_mut()
+            .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some());
+        if locked || choice.get("finish_reason").and_then(Value::as_str) != Some("stop") {
             continue;
         }
         let complete = choice
@@ -175,6 +190,14 @@ impl ToolFinishStreamNormalizer {
         };
         let mut promoted = false;
         for (position, choice) in choices.iter_mut().enumerate() {
+            // Translator-locked terminal label (wave 59
+            // audit): strip the marker and never promote.
+            if choice
+                .as_object_mut()
+                .is_some_and(|obj| obj.remove(FINISH_LOCKED_MARKER).is_some())
+            {
+                continue;
+            }
             // Choice identity: explicit `index`, else position.
             // The tag keeps an explicit index 0 distinct from a
             // positional 0 in a mixed stream.

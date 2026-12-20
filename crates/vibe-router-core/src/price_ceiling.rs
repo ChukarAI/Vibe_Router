@@ -375,6 +375,21 @@ impl PriceCeiling {
         if subscription && !persisted.is_some_and(|rate| rate.is_nonzero()) {
             return Ok(());
         }
+        // Wave 59 audit: a nonzero unit side meter-bills in
+        // units a per-token ceiling cannot judge (per image
+        // / char / second / search unit). Judging only the
+        // token sides let a unit-only rate pass even a zero
+        // ceiling and book its unit charge. Fail closed:
+        // under any stated ceiling such a candidate is over
+        // it, since compliance cannot be shown.
+        if persisted.is_some_and(|rate| {
+            rate.image_micros.is_some_and(|r| r > 0)
+                || rate.speech_char_micros.is_some_and(|r| r > 0)
+                || rate.transcription_second_micros.is_some_and(|r| r > 0)
+                || rate.search_unit_micros.is_some_and(|r| r > 0)
+        }) {
+            return Err(PriceCeilingExclusion::OverCeiling);
+        }
         match judged_price(declared, persisted) {
             Some(price) => {
                 let over = self.prompt_micros.is_some_and(|cap| price.prompt > cap)
@@ -1052,6 +1067,24 @@ mod tests {
             },
         ] {
             assert!(rate.is_nonzero(), "{rate:?}");
+            // Wave 59 audit: the ceiling actually judges it
+            // (fail-closed), subscription or not — a zero
+            // per-token ceiling cannot admit a unit charge.
+            let zero = PriceCeiling {
+                prompt_micros: Some(0),
+                completion_micros: Some(0),
+            };
+            for subscription in [false, true] {
+                assert_eq!(
+                    zero.check_judged(None, Some(rate), Some(true), subscription),
+                    Err(PriceCeilingExclusion::OverCeiling),
+                    "{rate:?} subscription={subscription}"
+                );
+            }
+            // No ceiling stated: still eligible.
+            assert!(PriceCeiling::default()
+                .check_judged(None, Some(rate), Some(true), false)
+                .is_ok());
             let candidate = crate::Candidate::direct("paid/m")
                 .with_stated_metadata(None, None, Some(true))
                 .with_persisted_rate(Some(rate));

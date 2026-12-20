@@ -4784,6 +4784,24 @@ fn validate_multipart_shape(
             ));
         }
     }
+    // Wave 59 audit: singular + array spellings of the
+    // audio array fields must not mix either (the image
+    // rule, wave 58): both forwarded and the upstream
+    // parser chose between them.
+    if matches!(
+        operation,
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations
+    ) {
+        for field in ["timestamp_granularities", "include"] {
+            if !any(field).is_empty() && !any(&format!("{field}[]")).is_empty() {
+                return Some(format!(
+                    "use a single `{field}` spelling on {}: one `{field}` part, \
+                     or one or more `{field}[]` parts, not both spellings",
+                    operation.name()
+                ));
+            }
+        }
+    }
     match operation {
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
             // Exactly one `file` part (wave 37 audit): a
@@ -5248,6 +5266,21 @@ mod multipart_part_tests {
                 None,
                 "{field} once"
             );
+        }
+        // Wave 59 audit: singular + array spellings mix
+        // rejects naming the field, both operations.
+        for field in ["timestamp_granularities", "include"] {
+            let mut parts = audio.clone();
+            parts.push(part(field, None, "one"));
+            parts.push(part(&format!("{field}[]"), None, "two"));
+            for operation in [
+                UpstreamOperation::AudioTranscriptions,
+                UpstreamOperation::AudioTranslations,
+            ] {
+                let message =
+                    validate_multipart_shape(operation, &parts).expect("mixed spellings rejected");
+                assert!(message.contains(field), "{field}: {message}");
+            }
         }
         // Array spellings repeat.
         let mut parts = audio.clone();

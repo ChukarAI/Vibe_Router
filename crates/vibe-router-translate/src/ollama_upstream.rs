@@ -24,8 +24,8 @@ use crate::anthropic::{
 };
 use crate::common::{
     content_text, explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
-    openai_error_payload, openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences,
-    synthesized_id, validate_canonical_tool_choice,
+    openai_chunk_finish_locked, openai_error_payload, openai_usage_chunk, parse_data_uri,
+    reject_inexpressible, stop_sequences, synthesized_id, validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to an Ollama
@@ -659,7 +659,8 @@ pub fn ollama_to_openai_response(ollama: &Value, model: &str) -> Value {
             .and_then(Value::as_str)
             .is_some_and(|name| !name.trim().is_empty())
     });
-    let finish_reason = match ollama.get("done_reason").and_then(Value::as_str) {
+    let done_reason = ollama.get("done_reason").and_then(Value::as_str);
+    let finish_reason = match done_reason {
         Some("length") => "length",
         Some("stop") if has_named_tool_call => "tool_calls",
         _ => "stop",
@@ -680,12 +681,18 @@ pub fn ollama_to_openai_response(ollama: &Value, model: &str) -> Value {
     if !tool_calls.is_empty() {
         message["tool_calls"] = json!(tool_calls);
     }
+    let mut choice = json!({"index": 0, "message": message, "finish_reason": finish_reason});
+    // Wave 59 audit: lock a non-allowlisted `stop` against
+    // the generic normalizer.
+    if finish_reason == "stop" && done_reason != Some("stop") {
+        choice[crate::finish::FINISH_LOCKED_MARKER] = json!(true);
+    }
     let mut response = json!({
         "id": synthesized_id(),
         "object": "chat.completion",
         "model": model,
         "created": now_unix_seconds(),
-        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}]
+        "choices": [choice]
     });
     if let Some(usage) = usage_from_counts(ollama) {
         response["usage"] = usage;
@@ -729,7 +736,13 @@ impl OllamaToOpenAiStream {
             Some("stop") if self.saw_tool_call => "tool_calls",
             _ => "stop",
         };
-        let mut out = vec![self.chunk(json!({}), Some(reason))];
+        // Wave 59 audit: lock a non-allowlisted `stop`.
+        let terminal = if reason == "stop" && self.finish_reason.as_deref() != Some("stop") {
+            openai_chunk_finish_locked(&self.id, &self.model, json!({}), Some(reason))
+        } else {
+            self.chunk(json!({}), Some(reason))
+        };
+        let mut out = vec![terminal];
         if let Some(usage) = self.usage.take() {
             out.push(openai_usage_chunk(&self.id, &self.model, usage));
         }
@@ -1104,11 +1117,18 @@ mod tests {
             if let Some(reason) = done_reason {
                 body["done_reason"] = json!(reason);
             }
-            let out = ollama_to_openai_response(&body, "m");
+            let mut out = ollama_to_openai_response(&body, "m");
             assert_eq!(
                 out["choices"][0]["finish_reason"], "stop",
                 "{done_reason:?}: {out}"
             );
+            // Wave 59 audit: composed pipeline stays `stop`
+            // through the generic normalizer, marker stripped.
+            assert!(!crate::finish::normalize_tool_finish_reason(&mut out));
+            assert_eq!(out["choices"][0]["finish_reason"], "stop");
+            assert!(out["choices"][0]
+                .get(crate::finish::FINISH_LOCKED_MARKER)
+                .is_none());
         }
         let blank = ollama_to_openai_response(
             &json!({

@@ -30,8 +30,9 @@ use crate::anthropic::{
 use crate::common::{
     allowed_tools_parts, content_text, declared_tool_names, effort_to_budget,
     explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
-    openai_error_payload, openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences,
-    synthesized_id, tool_choice_entry_name, validate_canonical_tool_choice,
+    openai_chunk_finish_locked, openai_error_payload, openai_usage_chunk, parse_data_uri,
+    reject_inexpressible, stop_sequences, synthesized_id, tool_choice_entry_name,
+    validate_canonical_tool_choice,
 };
 
 /// Convert an OpenAI chat-completions request to a Gemini
@@ -1060,6 +1061,11 @@ pub fn gemini_to_openai_response(gemini: &Value, model: &str) -> Value {
     }
 
     let mut choice = json!({"index": 0, "message": message, "finish_reason": finish_reason});
+    // Wave 59 audit: a non-allowlisted label mapped to
+    // `stop` stays locked against the generic normalizer.
+    if finish_reason == "stop" && finish_reason_raw != Some("STOP") {
+        choice[crate::finish::FINISH_LOCKED_MARKER] = json!(true);
+    }
     if let Some(raw) = finish_reason_raw {
         if !matches!(raw, "STOP" | "MAX_TOKENS") {
             choice["stop_reason"] = json!(raw);
@@ -1109,7 +1115,13 @@ impl GeminiToOpenAiStream {
 
     fn terminal_chunks(&mut self) -> Vec<String> {
         let reason = map_finish_reason(self.finish_reason.as_deref(), self.saw_tool_call);
-        let mut out = vec![self.chunk(json!({}), Some(reason))];
+        // Wave 59 audit: lock a non-allowlisted `stop`.
+        let terminal = if reason == "stop" && self.finish_reason.as_deref() != Some("STOP") {
+            openai_chunk_finish_locked(&self.id, &self.model, json!({}), Some(reason))
+        } else {
+            self.chunk(json!({}), Some(reason))
+        };
+        let mut out = vec![terminal];
         if let Some(usage) = self.usage.take() {
             out.push(openai_usage_chunk(&self.id, &self.model, usage));
         }
@@ -1742,6 +1754,22 @@ mod tests {
         ] {
             assert_eq!(response(call.clone(), finish), "stop", "{finish}");
         }
+        // Wave 59 audit: the composed pipeline — translator
+        // output through the generic normalizer — must also
+        // stay `stop` (the allowlist was defeated downstream)
+        // and the lock marker must not survive.
+        let mut composed = gemini_to_openai_response(
+            &json!({"candidates": [{
+                "content": {"parts": [call.clone()]},
+                "finishReason": "OTHER"
+            }]}),
+            "m",
+        );
+        assert!(!crate::finish::normalize_tool_finish_reason(&mut composed));
+        assert_eq!(composed["choices"][0]["finish_reason"], "stop");
+        assert!(composed["choices"][0]
+            .get(crate::finish::FINISH_LOCKED_MARKER)
+            .is_none());
         let nameless = json!({"functionCall": {"args": {}}});
         assert_eq!(response(nameless, "STOP"), "stop");
         // Whitespace-only name is not complete (wave 58).
@@ -1780,6 +1808,26 @@ mod tests {
                 .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
             "{out:?}"
         );
+        // Wave 59 audit: composed streaming pipeline — the
+        // generic stream normalizer must not re-promote the
+        // locked terminal chunk, and strips the marker.
+        let mut normalizer = crate::finish::ToolFinishStreamNormalizer::new();
+        for raw in &out {
+            let mut chunk: Value = serde_json::from_str(raw).unwrap();
+            assert!(!normalizer.observe_chunk(&mut chunk), "{chunk}");
+            assert!(
+                !chunk
+                    .to_string()
+                    .contains("\"finish_reason\":\"tool_calls\""),
+                "{chunk}"
+            );
+            assert!(
+                !chunk
+                    .to_string()
+                    .contains(crate::finish::FINISH_LOCKED_MARKER),
+                "{chunk}"
+            );
+        }
     }
 
     #[test]

@@ -3753,33 +3753,43 @@ pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
 }
 
 /// A 2xx side-endpoint answer carries usable payload for its
-/// operation: embeddings a non-empty `data` array, images
+/// operation: embeddings a `data` entry with a non-empty
+/// numeric `embedding` array or base64 string, images
 /// (generations and edits) a `data` entry carrying a
 /// non-empty `b64_json` or `url` (wave 58 audit: `data:[{}]`
 /// and blank spellings passed as a fabricated empty
-/// success), rerank/moderations a non-empty `results` array
-/// (rerank also accepts the `data` spelling some upstreams
-/// state), transcriptions/translations a `text` string
+/// success), rerank a `results`/`data` entry with numeric
+/// `index` and score, moderations a `results` entry with a
+/// boolean `flagged` (wave 59 audit: junk entries `[{}]` /
+/// `[null]` passed for all three), transcriptions a `text`
 /// (possibly empty for silence) or a non-empty `segments`
 /// array with a text-bearing segment (wave 58 audit:
 /// `segments: []` / `[{}]` passed with no text at all).
 /// Anything else is a broken upstream (502, fail over), never
 /// a fabricated empty success.
 fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> bool {
-    let non_empty_array = |key: &str| {
-        body.get(key)
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|items| !items.is_empty())
-    };
     let non_blank_str = |value: &serde_json::Value, key: &str| {
         value
             .get(key)
             .and_then(serde_json::Value::as_str)
             .is_some_and(|text| !text.trim().is_empty())
     };
+    let any_entry = |key: &str, usable: &dyn Fn(&serde_json::Value) -> bool| {
+        body.get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| items.iter().any(usable))
+    };
     match operation {
         UpstreamOperation::Chat => false,
-        UpstreamOperation::Embeddings => non_empty_array("data"),
+        UpstreamOperation::Embeddings => any_entry("data", &|item| {
+            non_blank_str(item, "embedding")
+                || item
+                    .get("embedding")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|values| {
+                        !values.is_empty() && values.iter().all(serde_json::Value::is_number)
+                    })
+        }),
         UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => body
             .get("data")
             .and_then(serde_json::Value::as_array)
@@ -3788,8 +3798,19 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
                     .iter()
                     .any(|item| non_blank_str(item, "b64_json") || non_blank_str(item, "url"))
             }),
-        UpstreamOperation::Rerank => non_empty_array("results") || non_empty_array("data"),
-        UpstreamOperation::Moderations => non_empty_array("results"),
+        UpstreamOperation::Rerank => {
+            let usable = |item: &serde_json::Value| {
+                item.get("index").is_some_and(serde_json::Value::is_number)
+                    && ["relevance_score", "score"]
+                        .iter()
+                        .any(|key| item.get(key).is_some_and(serde_json::Value::is_number))
+            };
+            any_entry("results", &usable) || any_entry("data", &usable)
+        }
+        UpstreamOperation::Moderations => any_entry("results", &|item| {
+            item.get("flagged")
+                .is_some_and(serde_json::Value::is_boolean)
+        }),
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
             body.get("text").is_some_and(serde_json::Value::is_string)
                 || body
@@ -4615,15 +4636,62 @@ mod tests {
                 assert!(usable_side_json(operation, &body), "{operation:?} {body}");
             }
         }
-        // Embeddings keep the non-empty-data rule (an entry
-        // needs no image spelling).
+        // Wave 59 audit: embeddings/rerank/moderations junk
+        // entries are not usable payload either.
+        for body in [
+            serde_json::json!({"data": []}),
+            serde_json::json!({"data": [{}]}),
+            serde_json::json!({"data": [{"embedding": []}]}),
+            serde_json::json!({"data": [{"embedding": ["x"]}]}),
+            serde_json::json!({"data": [{"embedding": ""}]}),
+            serde_json::json!({"data": [null]}),
+        ] {
+            assert!(
+                !usable_side_json(UpstreamOperation::Embeddings, &body),
+                "{body}"
+            );
+        }
+        for body in [
+            serde_json::json!({"data": [{"embedding": [0.0]}]}),
+            serde_json::json!({"data": [{"embedding": "QUJD"}]}),
+        ] {
+            assert!(
+                usable_side_json(UpstreamOperation::Embeddings, &body),
+                "{body}"
+            );
+        }
+        for body in [
+            serde_json::json!({"results": []}),
+            serde_json::json!({"results": [{}]}),
+            serde_json::json!({"results": [{"index": 0}]}),
+            serde_json::json!({"results": [{"relevance_score": 0.5}]}),
+            serde_json::json!({"data": [null]}),
+        ] {
+            assert!(
+                !usable_side_json(UpstreamOperation::Rerank, &body),
+                "{body}"
+            );
+        }
+        for body in [
+            serde_json::json!({"results": [{"index": 0, "relevance_score": 0.5}]}),
+            serde_json::json!({"data": [{"index": 1, "score": 0.25}]}),
+        ] {
+            assert!(usable_side_json(UpstreamOperation::Rerank, &body), "{body}");
+        }
+        for body in [
+            serde_json::json!({"results": []}),
+            serde_json::json!({"results": [{}]}),
+            serde_json::json!({"results": [null]}),
+            serde_json::json!({"results": [{"flagged": "yes"}]}),
+        ] {
+            assert!(
+                !usable_side_json(UpstreamOperation::Moderations, &body),
+                "{body}"
+            );
+        }
         assert!(usable_side_json(
-            UpstreamOperation::Embeddings,
-            &serde_json::json!({"data": [{"embedding": [0.0]}]})
-        ));
-        assert!(!usable_side_json(
-            UpstreamOperation::Embeddings,
-            &serde_json::json!({"data": []})
+            UpstreamOperation::Moderations,
+            &serde_json::json!({"results": [{"flagged": false}]})
         ));
     }
 

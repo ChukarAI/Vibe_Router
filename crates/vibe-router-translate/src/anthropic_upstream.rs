@@ -1274,6 +1274,16 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
     }
 
     let mut choice = json!({"index": 0, "message": message, "finish_reason": finish_reason});
+    // Wave 59 audit: lock a non-allowlisted `stop` against
+    // the generic normalizer.
+    if finish_reason == "stop"
+        && !matches!(
+            stop_reason,
+            "end_turn" | "stop_sequence" | "pause_turn" | "tool_use"
+        )
+    {
+        choice[crate::finish::FINISH_LOCKED_MARKER] = json!(true);
+    }
     if let Some(seq) = anthropic.get("stop_sequence").and_then(Value::as_str) {
         choice["stop_sequence"] = json!(seq);
     }
@@ -1360,6 +1370,11 @@ impl AnthropicToOpenAiStream {
 
     fn chunk(&self, delta: Value, finish_reason: Option<&str>) -> String {
         let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish_reason});
+        // Wave 59 audit: lock a non-allowlisted `stop`
+        // against the generic stream normalizer.
+        if finish_reason == Some("stop") && self.stop_reason_not_promotable {
+            choice[crate::finish::FINISH_LOCKED_MARKER] = json!(true);
+        }
         if finish_reason.is_some() {
             if let Some(seq) = &self.stop_sequence {
                 choice["stop_sequence"] = json!(seq);
@@ -2603,11 +2618,22 @@ mod tests {
                 "stop_reason": stop_reason,
                 "usage": {"input_tokens": 3, "output_tokens": 4}
             });
-            let out = anthropic_to_openai_response(&anth, "m");
+            let mut out = anthropic_to_openai_response(&anth, "m");
             assert_eq!(
                 out["choices"][0]["finish_reason"], expected,
                 "{stop_reason}: {out}"
             );
+            // Wave 59 audit: composed pipeline — the generic
+            // normalizer must not re-promote a locked `stop`,
+            // and strips the marker.
+            crate::finish::normalize_tool_finish_reason(&mut out);
+            assert_eq!(
+                out["choices"][0]["finish_reason"], expected,
+                "composed {stop_reason}: {out}"
+            );
+            assert!(out["choices"][0]
+                .get(crate::finish::FINISH_LOCKED_MARKER)
+                .is_none());
             if stop_reason == "pause_turn" {
                 assert_eq!(out["choices"][0]["stop_reason"], "pause_turn");
             }
@@ -2682,6 +2708,24 @@ mod tests {
                     .any(|c| c.contains("\"finish_reason\":\"tool_calls\"")),
                 "{id:?}/{name:?}/{stop_reason}: {out:?}"
             );
+            // Wave 59 audit: composed streaming pipeline.
+            let mut normalizer = crate::finish::ToolFinishStreamNormalizer::new();
+            for raw in &out {
+                let mut chunk: Value = serde_json::from_str(raw).unwrap();
+                normalizer.observe_chunk(&mut chunk);
+                assert!(
+                    !chunk
+                        .to_string()
+                        .contains("\"finish_reason\":\"tool_calls\""),
+                    "{chunk}"
+                );
+                assert!(
+                    !chunk
+                        .to_string()
+                        .contains(crate::finish::FINISH_LOCKED_MARKER),
+                    "{chunk}"
+                );
+            }
         }
     }
 
