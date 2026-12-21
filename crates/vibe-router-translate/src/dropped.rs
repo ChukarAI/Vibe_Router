@@ -254,6 +254,23 @@ pub(crate) fn stated(value: &Value) -> bool {
     }
 }
 
+/// Whether a document `citations` config object states
+/// something a non-Anthropic shape would lose (wave 85
+/// batch A): `enabled: true`, any other stated key
+/// (`{"enabled": false, "vendor": 1}` vanished
+/// unsignalled), or a stated non-boolean `enabled`.
+/// `enabled: false` alone, and null/empty spellings,
+/// state nothing to lose.
+pub(crate) fn citations_config_meaningful(config: &serde_json::Map<String, Value>) -> bool {
+    config.iter().any(|(key, value)| {
+        if key == "enabled" {
+            value.as_bool() == Some(true) || (stated(value) && !value.is_boolean())
+        } else {
+            stated(value)
+        }
+    })
+}
+
 /// Record one dropped-field signal name, or mark
 /// omission when the name is unsignalable.
 fn push_signal(dropped: &mut Vec<String>, omitted: &mut bool, name: String) {
@@ -972,9 +989,7 @@ fn nested_dropped(format: WireFormat, canonical: &Value) -> (Vec<String>, bool) 
                         .or_else(|| part.get("file").and_then(|file| file.get("citations")));
                     let meaningful = match citations {
                         Some(Value::Array(items)) => !items.is_empty(),
-                        Some(Value::Object(config)) => {
-                            config.get("enabled").and_then(Value::as_bool) == Some(true)
-                        }
+                        Some(Value::Object(config)) => citations_config_meaningful(config),
                         Some(value) => stated(value),
                         None => false,
                     };
@@ -1587,6 +1602,46 @@ mod tests {
             ["tools.function.vendor_fn", "tools.vendor_ext"]
         );
     }
+    #[test]
+    fn citations_config_extras_signal_wave85() {
+        // Wave 85 batch A: `{"enabled": false, "vendor": 1}`
+        // (and a non-boolean `enabled`) vanished toward
+        // non-Anthropic shapes unsignalled, because only
+        // `enabled: true` counted as meaningful. Any
+        // stated extra key, or a stated non-boolean
+        // `enabled`, is a citations loss there; toward
+        // Anthropic the config rides verbatim.
+        for citations in [
+            json!({"enabled": false, "vendor": 1}),
+            json!({"enabled": "yes"}),
+        ] {
+            let body = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": [
+                    {"type": "file",
+                     "file": {"file_data": "data:application/pdf;base64,AA=="},
+                     "citations": citations}
+                ]}]
+            });
+            for format in [WireFormat::Gemini, WireFormat::Ollama] {
+                assert!(
+                    dropped_fields(format, &body, false)
+                        .iter()
+                        .any(|f| f == "citations"),
+                    "{format:?} {citations}: {:?}",
+                    dropped_fields(format, &body, false)
+                );
+            }
+            assert!(
+                !dropped_fields(WireFormat::Anthropic, &body, false)
+                    .iter()
+                    .any(|f| f == "citations"),
+                "anthropic carries it: {:?}",
+                dropped_fields(WireFormat::Anthropic, &body, false)
+            );
+        }
+    }
+
     #[test]
     fn unknown_nested_keys_signal_wave84() {
         // Wave 84 batch D: unknown extra keys on messages,

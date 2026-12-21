@@ -494,33 +494,50 @@ impl UsageAccumulator {
             }
         }
         if let Some(u) = value.get("usage") {
-            // One canonical reader for every spelling (wave
-            // 78 audit): prompt/completion preferred,
-            // input/output fallback, Anthropic top-level
-            // cache added back into the prompt total,
-            // stated-but-unreadable fields flagged for
-            // unpriced booking instead of silently zeroed.
-            let read = vibe_router_core::read_canonical_usage(u);
-            let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-            // Last non-zero wins; some providers report 0 on
-            // early chunks.
-            if let Some(p) = read.prompt_tokens.filter(|p| *p > 0) {
-                self.prompt = sat(p);
-            }
+            self.observe_usage_value(u, false);
+        }
+        // Internal stated-prompt marker (wave 85 batch
+        // A): the Anthropic converter carries the
+        // message_start prompt side on the opening
+        // chunk so booking knows the exact prompt
+        // before any terminal usage. Prompt side only;
+        // the pump strips this key from OpenAI-format
+        // upstream frames, so only the converter can
+        // state it.
+        if let Some(u) = value.get("_vibe_stated_prompt") {
+            self.observe_usage_value(u, true);
+        }
+    }
+
+    fn observe_usage_value(&mut self, u: &Value, prompt_only: bool) {
+        // One canonical reader for every spelling (wave
+        // 78 audit): prompt/completion preferred,
+        // input/output fallback, Anthropic top-level
+        // cache added back into the prompt total,
+        // stated-but-unreadable fields flagged for
+        // unpriced booking instead of silently zeroed.
+        let read = vibe_router_core::read_canonical_usage(u);
+        let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
+        // Last non-zero wins; some providers report 0 on
+        // early chunks.
+        if let Some(p) = read.prompt_tokens.filter(|p| *p > 0) {
+            self.prompt = sat(p);
+        }
+        if !prompt_only {
             if let Some(c) = read.completion_tokens.filter(|c| *c > 0) {
                 self.completion = sat(c);
             }
-            if read.cache_read_input_tokens > 0 {
-                self.cache_read = sat(read.cache_read_input_tokens);
-            }
-            if read.cache_creation_input_tokens > 0 {
-                self.cache_creation = sat(read.cache_creation_input_tokens);
-            }
-            self.prompt_stated |= read.prompt_stated;
             self.completion_stated |= read.completion_stated;
-            self.unreadable |= read.unreadable;
-            self.absurd |= read.absurd;
         }
+        if read.cache_read_input_tokens > 0 {
+            self.cache_read = sat(read.cache_read_input_tokens);
+        }
+        if read.cache_creation_input_tokens > 0 {
+            self.cache_creation = sat(read.cache_creation_input_tokens);
+        }
+        self.prompt_stated |= read.prompt_stated;
+        self.unreadable |= read.unreadable;
+        self.absurd |= read.absurd;
     }
 
     /// Final usage: reported if present, otherwise estimated (~4 chars per
@@ -571,6 +588,37 @@ impl UsageAccumulator {
             unreadable: self.unreadable || self.absurd || partial,
             ..Default::default()
         }
+    }
+
+    /// Usage for a pre-terminal client disconnect (wave
+    /// 85 batch A): no terminal bill will arrive, so a
+    /// one-sided stated bill is not the partial-bill
+    /// unreadable verdict `finish` books for a
+    /// completed stream. A stated prompt stays exact
+    /// (the Anthropic message_start marker included);
+    /// an unstated prompt falls back to the request
+    /// prompt estimate instead of a fabricated 0;
+    /// completion is the stated count or the content
+    /// estimate. Estimated unless both sides were
+    /// stated readably; unreadable only for an
+    /// unreadable/absurd stated field.
+    pub fn finish_disconnected(&self, prompt_estimate: u32) -> vibe_router_core::Usage {
+        let mut usage = self.finish();
+        if !self.prompt_stated {
+            usage.prompt_tokens = prompt_estimate;
+        }
+        let both_stated = self.prompt_stated && self.completion_stated;
+        let content_est = ((self.content_chars + self.reasoning_chars) / 4) as u32;
+        usage.estimated = !(both_stated && !self.unreadable && !self.absurd)
+            || (self.completion == 0 && content_est > 0);
+        usage.unreadable = self.unreadable || self.absurd;
+        // Cache subsets clamp to the (possibly
+        // estimated) prompt total, as in `finish`.
+        usage.cache_read_input_tokens = usage.cache_read_input_tokens.min(usage.prompt_tokens);
+        usage.cache_creation_input_tokens = usage
+            .cache_creation_input_tokens
+            .min(usage.prompt_tokens - usage.cache_read_input_tokens);
+        usage
     }
 
     pub fn estimated(&self) -> bool {
@@ -724,6 +772,49 @@ mod tests {
         assert_eq!(f.prompt_tokens, 0);
         assert_eq!(f.completion_tokens, 5); // 20 chars / 4
         assert!(u.estimated());
+    }
+
+    #[test]
+    fn disconnect_usage_keeps_stated_prompt_and_estimates_rest_wave85() {
+        // Wave 85 batch A: a pre-terminal client
+        // disconnect booked prompt 0 when usage was
+        // terminal-only, and a known Anthropic prompt
+        // (message_start marker) booked partial/
+        // unreadable. Disconnect usage keeps a stated
+        // prompt exactly, falls back to the request
+        // prompt estimate when none was stated,
+        // estimates completion from content seen, and
+        // flags estimated; unreadable only for an
+        // unreadable/absurd stated field.
+        let mut u = UsageAccumulator::new();
+        u.observe(
+            r#"{"choices":[{"delta":{"role":"assistant","content":""}}],"_vibe_stated_prompt":{"prompt_tokens":11,"cache_read_input_tokens":4}}"#,
+        );
+        u.observe(r#"{"choices":[{"delta":{"content":"01234567890123456789"}}]}"#);
+        let f = u.finish_disconnected(999);
+        assert_eq!(f.prompt_tokens, 11, "{f:?}");
+        assert_eq!(f.cache_read_input_tokens, 4, "{f:?}");
+        assert_eq!(f.completion_tokens, 5, "{f:?}");
+        assert!(f.estimated && !f.unreadable, "{f:?}");
+
+        let mut u = UsageAccumulator::new();
+        u.observe(r#"{"choices":[{"delta":{"content":"01234567890123456789"}}]}"#);
+        let f = u.finish_disconnected(42);
+        assert_eq!((f.prompt_tokens, f.completion_tokens), (42, 5), "{f:?}");
+        assert!(f.estimated && !f.unreadable, "{f:?}");
+
+        // Both sides stated readably before the
+        // disconnect: reported, not estimated.
+        let mut u = UsageAccumulator::new();
+        u.observe(r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#);
+        let f = u.finish_disconnected(42);
+        assert_eq!(f, vibe_router_core::Usage::reported(10, 5));
+
+        // An unreadable stated field stays unreadable.
+        let mut u = UsageAccumulator::new();
+        u.observe(r#"{"choices":[],"usage":{"prompt_tokens":"x","completion_tokens":5}}"#);
+        let f = u.finish_disconnected(42);
+        assert!(f.unreadable, "{f:?}");
     }
 
     #[test]

@@ -1669,7 +1669,32 @@ impl AnthropicToOpenAiStream {
                             self.container = Some(container.clone());
                         }
                     }
-                    out.push(self.chunk(json!({"role": "assistant", "content": ""}), None));
+                    let opening = self.chunk(json!({"role": "assistant", "content": ""}), None);
+                    // Carry the stated prompt side on the
+                    // opening chunk as an internal marker
+                    // (wave 85 batch A): booking reads it
+                    // at once, so a mid-stream client
+                    // disconnect keeps the exact prompt
+                    // instead of booking 0/an estimate;
+                    // the relay strips it client-side.
+                    // The initial output count is not the
+                    // completion bill and does not ride.
+                    let stated_prompt = anthropic_usage_value(
+                        &self.input_tokens,
+                        &StatedToken::Absent,
+                        &self.cache_read,
+                        &self.cache_creation,
+                        &[],
+                    );
+                    match stated_prompt {
+                        Some(prompt) => {
+                            let mut chunk: Value =
+                                serde_json::from_str(&opening).unwrap_or_else(|_| json!({}));
+                            chunk["_vibe_stated_prompt"] = prompt;
+                            out.push(chunk.to_string());
+                        }
+                        None => out.push(opening),
+                    }
                 }
             }
             "content_block_start" => {
@@ -2160,6 +2185,49 @@ mod tests {
         assert!(usage.contains("\"prompt_tokens\":7"), "{usage}");
         assert!(usage.contains("\"completion_tokens\":9"), "{usage}");
         assert!(usage.contains("\"total_tokens\":16"), "{usage}");
+    }
+
+    #[test]
+    fn message_start_carries_stated_prompt_marker_wave85() {
+        // Wave 85 batch A: the stated input side was
+        // captured in converter state and only emitted
+        // on the terminal usage chunk, so a client
+        // disconnect mid-stream booked prompt 0 (or an
+        // estimate) despite the exact prompt being
+        // known. The opening chunk now carries it as
+        // an internal marker the booking accumulator
+        // reads and the relay strips client-side; the
+        // initial output count does not ride it (it is
+        // not the completion bill).
+        let mut s = AnthropicToOpenAiStream::new("m");
+        let chunks = s.push(
+            &json!({
+                "type": "message_start",
+                "message": {"id": "msg_1", "usage": {
+                    "input_tokens": 7, "cache_read_input_tokens": 4,
+                    "output_tokens": 1}}
+            })
+            .to_string(),
+        );
+        assert_eq!(chunks.len(), 1, "{chunks:?}");
+        let chunk: Value = serde_json::from_str(&chunks[0]).unwrap();
+        assert_eq!(
+            chunk["_vibe_stated_prompt"]["prompt_tokens"],
+            json!(11),
+            "{chunk}"
+        );
+        assert_eq!(
+            chunk["_vibe_stated_prompt"]["cache_read_input_tokens"],
+            json!(4),
+            "{chunk}"
+        );
+        assert!(
+            chunk["_vibe_stated_prompt"]
+                .get("completion_tokens")
+                .is_none(),
+            "{chunk}"
+        );
+        assert!(chunk.get("usage").is_none(), "{chunk}");
     }
 
     #[test]

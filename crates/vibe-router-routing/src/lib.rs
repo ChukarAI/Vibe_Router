@@ -29,8 +29,9 @@ pub use affinity::{
 };
 pub use budget::{BudgetGate, NoBudget};
 pub use driver::{
-    AttemptExplanation, AttemptOutcomeCode, CountTokensOutcome, RouteExplanation, Routed, Router,
-    VerdictCode, MAX_EXPLAINED_ATTEMPTS, MODEL_LIST_DISABLED_MESSAGE,
+    estimated_input_tokens, AttemptExplanation, AttemptOutcomeCode, CountTokensOutcome,
+    RouteExplanation, Routed, Router, VerdictCode, MAX_EXPLAINED_ATTEMPTS,
+    MODEL_LIST_DISABLED_MESSAGE,
 };
 pub use policy::Policy;
 pub use rotation::{ComboRotationStore, MAX_ROTATION_ENTRIES};

@@ -738,6 +738,38 @@ async fn post_terminal_junk_forever_is_bounded_in_the_pump() {
     assert!(success, "bound finish books health success");
 }
 
+/// Wave 85 batch A: split terminal usage in the pump:
+/// finish chunk prompt-only, trailing chunk
+/// completion-only. The trailing side was dropped as
+/// post-terminal junk before the relay ever saw it.
+#[tokio::test]
+async fn split_terminal_usage_trailing_side_forwarded_wave85() {
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10}}\n\n".into(),
+        "data: {\"choices\":[],\"usage\":{\"completion_tokens\":5}}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(d)) => datas.push(d),
+            Some(StreamEvent::Done) => break,
+            other => panic!("expected clean stream end, got {other:?}"),
+        }
+    }
+    assert!(
+        datas.iter().any(|d| d.contains("completion_tokens")),
+        "trailing completion side forwarded: {datas:?}"
+    );
+}
+
 #[tokio::test]
 async fn stream_stalled_before_first_chunk_is_a_gate_timeout() {
     // Headers arrive, no body bytes ever do within the budget.
@@ -4650,6 +4682,40 @@ async fn gemini_non_stream_url_header_and_body() {
     assert!(body.get("model").is_none(), "no model field: {body}");
     assert!(body.get("stream").is_none(), "no stream field: {body}");
     assert_eq!(body["contents"][0]["parts"][0]["text"], "x");
+}
+
+#[tokio::test]
+async fn dropped_fields_merge_keeps_overflow_sentinel_wave85() {
+    // Wave 85 batch A: the transport merged the
+    // router-owned strip with the converter list by
+    // sort+truncate, so a list already at the cap
+    // lost entries with no `+more` sentinel: the
+    // header looked complete. The merge caps through
+    // `cap_dropped_fields` semantics.
+    let mock = MockUpstream::json(200, "OK", GEMINI_OK).await;
+    let prefix = format!("{}/v1beta", mock_origin(&mock));
+    let mut r = req("mock", false, Duration::from_secs(5));
+    let mut body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": "x"}],
+        "prompt_cache_key": "k"
+    });
+    for i in 1..=16 {
+        body[format!("a{i:02}")] = serde_json::json!(1);
+    }
+    r.body = body;
+    let resp = HttpUpstream::new(registry_for(gemini_provider(&prefix)))
+        .execute(r)
+        .await;
+    let UpstreamResponse::Json { dropped_fields, .. } = resp else {
+        panic!("expected Json, got {resp:?}");
+    };
+    assert_eq!(dropped_fields.len(), 16, "{dropped_fields:?}");
+    assert_eq!(
+        dropped_fields.last().map(String::as_str),
+        Some("+more"),
+        "{dropped_fields:?}"
+    );
 }
 
 #[tokio::test]

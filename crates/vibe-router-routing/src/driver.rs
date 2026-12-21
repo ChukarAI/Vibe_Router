@@ -5253,10 +5253,13 @@ fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
     estimated_tokens(body, true)
 }
 
-/// Input-only estimate for count_tokens: the same estimator
-/// with no output reserve (a count describes the prompt,
-/// never the answer that has not been generated).
-fn estimated_input_tokens(body: &serde_json::Value) -> u64 {
+/// Input-only estimate: the same estimator with no
+/// output reserve (a count describes the prompt, never
+/// the answer that has not been generated). Public for
+/// the server's disconnect booking (wave 85 batch A):
+/// a pre-terminal disconnect carries this prompt
+/// estimate instead of a fabricated reported zero.
+pub fn estimated_input_tokens(body: &serde_json::Value) -> u64 {
     estimated_tokens(body, false)
 }
 

@@ -35,6 +35,12 @@
 //!   `_vibe_anthropic_message_fields` beside them carries the
 //!   Anthropic message object's stated extra fields, restored onto
 //!   the upstream message object;
+//! * `_vibe_stated_prompt` on the opening canonical stream
+//!   chunk from an Anthropic upstream (wave 85 batch A): the
+//!   message_start prompt side, read by booking at once so a
+//!   mid-stream disconnect keeps the exact prompt; stripped
+//!   client-side by the relay and from OpenAI-format upstream
+//!   frames by the pump, so only the converter can state it;
 //! * `_vibe_thinking_blocks` on an assistant message (response side);
 //! * `_vibe_thinking`, `_vibe_output_config`, `_vibe_system_blocks`
 //!   at the top level; `_vibe_anthropic_tool` on a tool definition;

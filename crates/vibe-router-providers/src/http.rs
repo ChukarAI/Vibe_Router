@@ -2230,9 +2230,11 @@ impl UpstreamClient for HttpUpstream {
                 &request_body,
                 provider.allow_ollama_client_options,
             ));
-            dropped_fields.sort();
-            dropped_fields.dedup();
-            dropped_fields.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
+            // Cap through the sentinel discipline (wave 85
+            // batch A): sort+truncate lost entries at the
+            // cap with no `+more`, and displaced an
+            // existing sentinel from the last slot.
+            dropped_fields = vibe_router_translate::cap_dropped_fields(dropped_fields, false);
             if let Some(levels) = provider
                 .models
                 .iter()
@@ -2252,8 +2254,8 @@ impl UpstreamClient for HttpUpstream {
                     }
                 }
                 if !stripped.is_empty() {
-                    dropped_fields.sort();
-                    dropped_fields.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
+                    dropped_fields =
+                        vibe_router_translate::cap_dropped_fields(dropped_fields, false);
                 }
             }
 
@@ -3509,6 +3511,10 @@ struct ConvertedFrameInfo {
     error_finish: bool,
     pure_trailing_usage: bool,
     has_stated_usage: bool,
+    /// Which usage sides the frame stated (wave 85
+    /// batch A split terminal usage).
+    prompt_stated: bool,
+    completion_stated: bool,
 }
 
 fn converted_frame_info(converted: &[String]) -> ConvertedFrameInfo {
@@ -3518,6 +3524,8 @@ fn converted_frame_info(converted: &[String]) -> ConvertedFrameInfo {
         error_finish: false,
         pure_trailing_usage: false,
         has_stated_usage: false,
+        prompt_stated: false,
+        completion_stated: false,
     };
     for chunk in converted {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
@@ -3525,10 +3533,15 @@ fn converted_frame_info(converted: &[String]) -> ConvertedFrameInfo {
         };
         info.is_error |= body_has_top_level_error(&value);
         info.pure_trailing_usage |= chunk_is_pure_trailing_usage(&value);
-        info.has_stated_usage |= value
+        if let Some(usage) = value
             .get("usage")
             .filter(|usage| usage.is_object())
-            .is_some_and(|usage| read_canonical_usage(usage).stated);
+            .map(read_canonical_usage)
+        {
+            info.has_stated_usage |= usage.stated;
+            info.prompt_stated |= usage.prompt_stated;
+            info.completion_stated |= usage.completion_stated;
+        }
         if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
             for (position, choice) in choices.iter().enumerate() {
                 let identity = match choice.get("index").and_then(serde_json::Value::as_u64) {
@@ -3630,7 +3643,10 @@ async fn pump_stream_inner(
     // distinct choice is malformed and finishes from the
     // evidence held, never an unseen reset forever.
     let mut choices = ChoiceTracker::new();
-    let mut terminal_usage_seen = false;
+    // Sides the terminal frame(s) stated (wave 85
+    // batch A): a pure trailing chunk stating only the
+    // missing side completes a split terminal bill.
+    let mut terminal_usage_sides = (false, false);
     // One processing loop for transport chunks and the decoder's
     // EOF flush alike, so a terminal frame in the trailing bytes
     // terminates exactly like one mid-stream.
@@ -3700,7 +3716,24 @@ async fn pump_stream_inner(
             // and a terminal frame may itself carry the
             // content (a Gemini finishReason beside its text
             // part, an Ollama done beside its message).
-            let converted = converter.push(&data);
+            let mut converted = converter.push(&data);
+            if format == WireFormat::OpenAi {
+                // The stated-prompt marker is internal
+                // (wave 85 batch A): only the Anthropic
+                // converter may state it, so an
+                // OpenAI-format upstream cannot forge a
+                // prompt bill into booking.
+                for chunk in &mut converted {
+                    if chunk.contains("_vibe_stated_prompt") {
+                        if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(chunk) {
+                            if let Some(obj) = value.as_object_mut() {
+                                obj.remove("_vibe_stated_prompt");
+                                *chunk = value.to_string();
+                            }
+                        }
+                    }
+                }
+            }
             // Post-terminal classification (wave 83 batch
             // B) before the verdict observes the frame: an
             // ignored frame's content/error must not move
@@ -3719,7 +3752,9 @@ async fn pump_stream_inner(
                 let preserved = info.is_error
                     || info.error_finish
                     || has_unseen
-                    || (info.pure_trailing_usage && !terminal_usage_seen);
+                    || (info.pure_trailing_usage
+                        && ((info.prompt_stated && !terminal_usage_sides.0)
+                            || (info.completion_stated && !terminal_usage_sides.1)));
                 if !preserved {
                     if tx.is_closed() {
                         return PumpOutcome::Abandoned;
@@ -3735,7 +3770,7 @@ async fn pump_stream_inner(
                 }
                 if has_unseen {
                     post_terminal.reset();
-                    terminal_usage_seen = false;
+                    terminal_usage_sides = (false, false);
                 }
             }
             verdict.observe(format, event.as_deref(), &data);
@@ -3785,7 +3820,8 @@ async fn pump_stream_inner(
             if choices.all_finished() {
                 post_terminal.observe_terminal(Instant::now());
                 if info.has_stated_usage || info.pure_trailing_usage {
-                    terminal_usage_seen = true;
+                    terminal_usage_sides.0 |= info.prompt_stated;
+                    terminal_usage_sides.1 |= info.completion_stated;
                 }
             }
             match terminal {

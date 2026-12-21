@@ -566,6 +566,10 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     // exempt from the require-anthropic mark, so a stated tier
     // silently vanished toward an OpenAI-shaped upstream; a
     // wrong-typed tier is a loud error, not a dropped field.
+    // `service_tier: "auto"` is the exception (wave 85
+    // batch A): it is the no-op every shape accepts
+    // (common.rs), so it preserves without requiring an
+    // Anthropic candidate; `standard_only` still does.
     if let Some(tier) = anthropic.get("service_tier").filter(|v| !v.is_null()) {
         if tier.as_str().is_none_or(|t| t.trim().is_empty()) {
             return Err("`service_tier` must be a non-empty string".to_string());
@@ -580,8 +584,11 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         if let Some(value) = anthropic.get(field) {
             if !value.is_null() {
                 openai_req[format!("_vibe_{field}")] = value.clone();
-                // An empty array carries no feature to degrade.
-                if !value.as_array().is_some_and(|items| items.is_empty()) {
+                // An empty array carries no feature to degrade,
+                // and neither does the `auto` tier no-op.
+                if !value.as_array().is_some_and(|items| items.is_empty())
+                    && !(field == "service_tier" && value.as_str() == Some("auto"))
+                {
                     push_anthropic_only_reason(&mut anthropic_only_reasons, format!("`{field}`"));
                 }
             }
@@ -1053,15 +1060,15 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Op
         // but vanished silently toward every other shape
         // (the canonical text/file part carries neither).
         // Require Anthropic format, like an unknown
-        // top-level field. `enabled: false` and an empty
-        // citations array state nothing to lose.
+        // top-level field. `enabled: false` alone and an
+        // empty citations array state nothing to lose;
+        // any other stated config key, or a non-boolean
+        // `enabled`, does (wave 85 batch A).
         match block.get("citations") {
             Some(Value::Array(items)) if !items.is_empty() => {
                 return Some("`citations`".to_string());
             }
-            Some(Value::Object(config))
-                if config.get("enabled").and_then(Value::as_bool) == Some(true) =>
-            {
+            Some(Value::Object(config)) if crate::dropped::citations_config_meaningful(config) => {
                 return Some("document `citations`".to_string());
             }
             _ => {}
@@ -2514,6 +2521,12 @@ pub fn openai_chunk_to_anthropic_events(
     // The old code kept only `completion_tokens` and silently dropped the
     // input side, so the client never learned its prompt cost.
     let mut saw_usage = false;
+    // A finish chunk's usage is final only when it
+    // states both sides (wave 85 batch A): one-sided
+    // defers for the trailing chunk stating the other
+    // side, like no usage. Unreadable/absurd completes
+    // at once: no side of it is emitted either way.
+    let mut usage_final = false;
     if let Some(u) = parsed.get("usage") {
         // One canonical reader (wave 78 audit): the
         // input/output spelling captures too, with the
@@ -2521,6 +2534,9 @@ pub fn openai_chunk_to_anthropic_events(
         // reported input total.
         let canonical = vibe_router_core::read_canonical_usage(u);
         saw_usage = canonical.stated;
+        usage_final = (canonical.prompt_stated && canonical.completion_stated)
+            || canonical.unreadable
+            || canonical.absurd;
         // Unreadable/absurd (wave 83 batch D): the chunk
         // still completes the deferred terminal, but no
         // side of it is emitted — booking's accumulator
@@ -2889,7 +2905,7 @@ pub fn openai_chunk_to_anthropic_events(
         };
         flush_pending_tools(state, &mut out);
         close_open_block(state, &mut out);
-        if saw_usage {
+        if usage_final {
             finish_stream(state, &mut out);
         } else {
             state.finish_pending = true;
@@ -4984,6 +5000,45 @@ mod tests {
     }
 
     #[test]
+    fn split_terminal_usage_defers_for_missing_side_wave85() {
+        // Wave 85 batch A: finish chunk prompt-only
+        // flushed the terminal at once, dropping the
+        // trailing completion-only chunk. A one-sided
+        // finish usage defers like no usage; the
+        // trailing side completes it.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        all.extend(openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {"content": "hi"},
+                                 "finish_reason": null}]})
+            .to_string(),
+            &mut state,
+        ));
+        let finish = openai_chunk_to_anthropic_events(
+            &json!({"choices": [{"delta": {}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10}})
+            .to_string(),
+            &mut state,
+        );
+        assert!(
+            !finish.iter().any(|e| e.contains("message_delta")),
+            "one-sided finish usage must defer: {finish:?}"
+        );
+        all.extend(finish);
+        all.extend(openai_chunk_to_anthropic_events(
+            &json!({"choices": [], "usage": {"completion_tokens": 5}}).to_string(),
+            &mut state,
+        ));
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let delta = all
+            .iter()
+            .find(|e| e.contains("message_delta"))
+            .expect("message_delta");
+        assert!(delta.contains("\"input_tokens\":10"), "{delta}");
+        assert!(delta.contains("\"output_tokens\":5"), "{delta}");
+    }
+
+    #[test]
     fn error_with_open_text_block_closes_the_block_first() {
         // Regression (batch 4a): a mid-stream error emitted
         // error + message_stop with the text block still open, which
@@ -6424,6 +6479,58 @@ mod tests {
                 "{req} must not mark: {out}"
             );
         }
+    }
+
+    #[test]
+    fn citations_config_extras_and_service_tier_auto_wave85() {
+        // Wave 85 batch A: a citations config carrying
+        // anything beyond a boolean `enabled` (an extra
+        // key, or a non-boolean `enabled`) vanished
+        // toward non-Anthropic candidates when
+        // `enabled` was not literally true; it is an
+        // Anthropic-only extra like `enabled: true`.
+        // And `service_tier: "auto"` is the no-op every
+        // shape accepts (common.rs), so it must not
+        // require an Anthropic candidate;
+        // `standard_only` still does.
+        for citations in [
+            json!({"enabled": false, "vendor": 1}),
+            json!({"enabled": "yes"}),
+            json!({"vendor": {"x": 1}}),
+        ] {
+            let out = anthropic_to_openai_request(&json!({
+                "model": "m", "max_tokens": 512,
+                "messages": [{"role": "user", "content": [
+                    {"type": "document",
+                     "source": {"type": "text",
+                                "media_type": "text/plain",
+                                "data": "doc"},
+                     "citations": citations}
+                ]}]
+            }))
+            .unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{citations} must mark: {out}"
+            );
+        }
+        let out = anthropic_to_openai_request(&json!({
+            "model": "m", "max_tokens": 512, "service_tier": "auto",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert!(
+            out.get("_vibe_require_anthropic_format").is_none(),
+            "service_tier auto is a no-op: {out}"
+        );
+        let out = anthropic_to_openai_request(&json!({
+            "model": "m", "max_tokens": 512,
+            "service_tier": "standard_only",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(out["_vibe_require_anthropic_format"], json!(true), "{out}");
     }
 
     #[test]

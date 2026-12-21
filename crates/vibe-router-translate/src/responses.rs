@@ -3615,6 +3615,10 @@ pub fn openai_chunk_to_responses_events(
     // Capture reported usage whenever it arrives; the terminal
     // event is deferred for it (see finish handling below).
     let mut saw_usage = false;
+    // Final only when both sides stated (wave 85
+    // batch A split terminal usage); unreadable/
+    // absurd completes at once.
+    let mut usage_final = false;
     if let Some(usage) = parsed.get("usage").filter(|u| u.is_object()) {
         // One canonical reader (wave 78 audit): the
         // input/output spelling captures too, Anthropic
@@ -3623,6 +3627,9 @@ pub fn openai_chunk_to_responses_events(
         // stated one (wave 44 audit B4).
         let canonical = vibe_router_core::read_canonical_usage(usage);
         saw_usage = canonical.stated;
+        usage_final = (canonical.prompt_stated && canonical.completion_stated)
+            || canonical.unreadable
+            || canonical.absurd;
         // Unreadable/absurd (wave 83 batch D): completes
         // the deferred terminal, emits no side of it.
         let capture_usage = !(canonical.unreadable || canonical.absurd);
@@ -3760,7 +3767,9 @@ pub fn openai_chunk_to_responses_events(
         // chunk itself is final; an earlier partial usage
         // chunk must not defeat the trailing-usage deferral
         // (`[DONE]` / stream end flush with best-known).
-        if saw_usage {
+        // Wave 85 batch A: a one-sided finish usage is
+        // not final either.
+        if usage_final {
             state.finish_terminal(&mut out);
         } else {
             state.finish_pending = true;
@@ -5108,6 +5117,40 @@ mod tests {
                 ["cache_write_tokens"],
             4
         );
+    }
+
+    #[test]
+    fn split_terminal_usage_defers_for_missing_side_wave85() {
+        // Wave 85 batch A, Responses twin: a one-sided
+        // finish usage must defer for the trailing
+        // chunk stating the other side.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        frames.extend(openai_chunk_to_responses_events(
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            &mut state,
+        ));
+        let finish = openai_chunk_to_responses_events(
+            r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10}}"#,
+            &mut state,
+        );
+        assert!(
+            !event_types(&finish)
+                .iter()
+                .any(|t| t == "response.completed"),
+            "one-sided finish usage must defer: {finish:?}"
+        );
+        frames.extend(finish);
+        frames.extend(openai_chunk_to_responses_events(
+            r#"{"choices":[],"usage":{"completion_tokens":5}}"#,
+            &mut state,
+        ));
+        frames.extend(openai_chunk_to_responses_events("[DONE]", &mut state));
+        let events = parse_events(&frames);
+        let usage = &events.last().unwrap()["response"]["usage"];
+        assert_eq!(usage["input_tokens"], 10, "{usage}");
+        assert_eq!(usage["output_tokens"], 5, "{usage}");
     }
 
     #[test]

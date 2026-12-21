@@ -191,6 +191,11 @@ pub struct RelayOptions {
     pub record_cap: Option<usize>,
     pub hold_usage_chunk: bool,
     pub cost_resolver: Option<CostResolver>,
+    /// Request prompt estimate for disconnect booking
+    /// (wave 85 batch A): a pre-terminal disconnect
+    /// with no stated prompt books this estimate
+    /// instead of a fabricated reported zero.
+    pub prompt_estimate: u32,
 }
 
 impl RelayOptions {
@@ -199,6 +204,7 @@ impl RelayOptions {
             record_cap,
             hold_usage_chunk: false,
             cost_resolver: None,
+            prompt_estimate: 0,
         }
     }
 }
@@ -354,6 +360,7 @@ pub(crate) async fn relay_with_heartbeat(
         record_cap,
         hold_usage_chunk,
         mut cost_resolver,
+        prompt_estimate,
     } = options;
     let UpstreamResponse::Stream { mut events, .. } = response else {
         // Callers only invoke this for streams; anything else is a bug.
@@ -432,7 +439,12 @@ pub(crate) async fn relay_with_heartbeat(
     // as unseen and resetting the bound forever.
     let mut choices = ChoiceTracker::new();
     let mut terminal_seen = false;
-    let mut terminal_usage_seen = false;
+    // Sides the terminal frame(s) stated (wave 85
+    // batch A): a pure trailing chunk stating only the
+    // missing side completes a split terminal bill
+    // instead of reading as post-terminal junk; one
+    // merely repeating a stated side stays junk.
+    let mut terminal_usage_sides = (false, false);
     // Post-terminal pin bound (wave 83 batch B): ignored
     // frames after every seen choice finished are bounded
     // by count and elapsed; they no longer reset the
@@ -505,7 +517,9 @@ pub(crate) async fn relay_with_heartbeat(
                     && !inspected.is_error
                     && inspected.finish.as_deref() != Some("error")
                     && !has_unseen_choice
-                    && !(inspected.pure_trailing_usage && !terminal_usage_seen)
+                    && !(inspected.pure_trailing_usage
+                        && ((inspected.prompt_stated && !terminal_usage_sides.0)
+                            || (inspected.completion_stated && !terminal_usage_sides.1)))
                 {
                     // Ignored post-terminal frame: check the
                     // client is still there (no send happens
@@ -530,7 +544,7 @@ pub(crate) async fn relay_with_heartbeat(
                     // A new choice reopens the stream: any
                     // usage stated for the earlier choices
                     // is not the terminal usage yet.
-                    terminal_usage_seen = false;
+                    terminal_usage_sides = (false, false);
                 } else if terminal_seen && post_terminal.note_preserved(Instant::now()) {
                     // A preserved frame (trailing usage /
                     // error) arriving past the elapsed bound
@@ -547,7 +561,8 @@ pub(crate) async fn relay_with_heartbeat(
                     post_terminal.observe_terminal(Instant::now());
                 }
                 if terminal_seen && (inspected.has_stated_usage || inspected.pure_trailing_usage) {
-                    terminal_usage_seen = true;
+                    terminal_usage_sides.0 |= inspected.prompt_stated;
+                    terminal_usage_sides.1 |= inspected.completion_stated;
                 }
                 if inspected.usable {
                     saw_usable = true;
@@ -709,6 +724,20 @@ pub(crate) async fn relay_with_heartbeat(
     // error payload already stated one) with the usage
     // accumulated so far.
     let Some(terminal) = terminal else {
+        // Pre-terminal disconnect with no typed error
+        // verdict (wave 85 batch A): book the
+        // disconnect usage: stated prompt exact,
+        // otherwise the request prompt estimate,
+        // completion estimated from content seen,
+        // never a reported 0/0 or a partial-unreadable
+        // row for a known prompt.
+        if outcome.client_disconnected
+            && outcome.error_status.is_none()
+            && !saw_error
+            && !saw_error_finish
+        {
+            outcome.usage = acc.finish_disconnected(prompt_estimate);
+        }
         return outcome;
     };
     // Truncation: usable content, no terminal evidence, no
@@ -944,6 +973,10 @@ struct InspectedChunk {
     pure_trailing_usage: bool,
     /// The usage object states a token field.
     has_stated_usage: bool,
+    /// Which sides the usage object stated (wave 85
+    /// batch A split terminal usage).
+    prompt_stated: bool,
+    completion_stated: bool,
 }
 
 fn inspect_chunk(data: &str) -> InspectedChunk {
@@ -958,6 +991,8 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
             choices: Vec::new(),
             pure_trailing_usage: false,
             has_stated_usage: false,
+            prompt_stated: false,
+            completion_stated: false,
         };
     };
     let is_error = body_has_top_level_error(&v);
@@ -1035,10 +1070,11 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         })
         .unwrap_or_default();
     let pure_trailing_usage = chunk_is_pure_trailing_usage(&v);
-    let has_stated_usage = v
+    let canonical_usage = v
         .get("usage")
         .filter(|u| u.is_object())
-        .is_some_and(|u| read_canonical_usage(u).stated);
+        .map(read_canonical_usage);
+    let has_stated_usage = canonical_usage.is_some_and(|u| u.stated);
     InspectedChunk {
         is_error,
         error_status,
@@ -1049,6 +1085,8 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         choices,
         pure_trailing_usage,
         has_stated_usage,
+        prompt_stated: canonical_usage.is_some_and(|u| u.prompt_stated),
+        completion_stated: canonical_usage.is_some_and(|u| u.completion_stated),
     }
 }
 
@@ -1105,6 +1143,12 @@ fn rewrite_chunk_value(
             // call to `tool_calls` (wave 57 batch B); every
             // other label passes through untouched.
             let normalized = finish_normalizer.observe_chunk(&mut v);
+            // Internal stated-prompt marker (wave 85
+            // batch A): booking observed it; the client
+            // and the stream cache never see it.
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove("_vibe_stated_prompt");
+            }
             v["model"] = serde_json::Value::String(requested_model.to_string());
             if let Some(usage) = v.get_mut("usage").and_then(|u| u.as_object_mut()) {
                 usage.remove("cost");
@@ -1395,6 +1439,59 @@ mod tests {
         assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
         assert_ne!(outcome.usage.prompt_tokens, 999, "{:?}", outcome.usage);
         assert_ne!(outcome.usage.completion_tokens, 999, "{:?}", outcome.usage);
+    }
+
+    #[tokio::test]
+    async fn split_terminal_usage_combines_sides_wave85() {
+        // Wave 85 batch A: a finish chunk stating only
+        // the prompt side made the trailing
+        // completion-only usage chunk post-terminal
+        // junk, so it was dropped and the row booked
+        // partial/unreadable. A pure trailing chunk
+        // stating a side the terminal frame did not
+        // completes the bill (either order); one
+        // merely repeating a stated side stays junk.
+        for (finish_usage, trailing_usage) in [
+            (r#"{"prompt_tokens":10}"#, r#"{"completion_tokens":5}"#),
+            (r#"{"completion_tokens":5}"#, r#"{"prompt_tokens":10}"#),
+        ] {
+            let (frames, outcome) = run(
+                vec![
+                    StreamEvent::Chunk(format!(
+                        r#"{{"id":"c1","choices":[{{"index":0,"delta":{{"content":"hi"}},"finish_reason":"stop"}}],"usage":{finish_usage}}}"#
+                    )),
+                    StreamEvent::Chunk(format!(
+                        r#"{{"id":"c1","choices":[],"usage":{trailing_usage}}}"#
+                    )),
+                    StreamEvent::Chunk(DONE_TOKEN.into()),
+                ],
+                "m",
+            )
+            .await;
+            assert!(outcome.completed, "{frames:?}");
+            assert_eq!(outcome.usage, Usage::reported(10, 5), "{frames:?}");
+            assert!(
+                frames.iter().any(|f| f.contains(trailing_usage)),
+                "trailing side delivered: {frames:?}"
+            );
+        }
+        // Repeat of the stated side only: still dropped.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[],"usage":{"prompt_tokens":999}}"#.into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert_eq!(outcome.usage, Usage::reported(10, 5), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.contains("999")), "{frames:?}");
     }
 
     #[tokio::test]
@@ -2440,6 +2537,7 @@ mod tests {
         RelayOptions {
             record_cap: Some(MAX_RECORDED_BYTES),
             hold_usage_chunk: true,
+            prompt_estimate: 0,
             cost_resolver: Some(Box::new(move |info: TerminalStreamInfo| {
                 seen.lock()
                     .unwrap()
@@ -2614,6 +2712,7 @@ mod tests {
         let options = RelayOptions {
             record_cap: Some(MAX_RECORDED_BYTES),
             hold_usage_chunk: true,
+            prompt_estimate: 0,
             cost_resolver: Some(Box::new(move |_info: TerminalStreamInfo| {
                 let rx = release_rx.lock().unwrap().take().unwrap();
                 let records = records2.clone();

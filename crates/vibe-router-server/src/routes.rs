@@ -4942,6 +4942,7 @@ pub async fn chat_completions(
     // instead of none. The early-commit race has its own guard,
     // so this one disarms for the race and re-arms if routing
     // resolved inside the grace.
+    let prompt_estimate = prompt_estimate_for(&routed_body);
     let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
         state: state.clone(),
         requested_model: requested_model.clone(),
@@ -4952,6 +4953,7 @@ pub async fn chat_completions(
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
         tags: tags.clone(),
+        prompt_estimate,
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -4983,6 +4985,7 @@ pub async fn chat_completions(
                         request_id: request_id.clone(),
                         trace_id: trace_id.clone(),
                         tags: tags.clone(),
+                        prompt_estimate,
                     },
                     trace.clone(),
                     deadline,
@@ -5001,6 +5004,7 @@ pub async fn chat_completions(
                             request_id: request_id.clone(),
                             trace_id: trace_id.clone(),
                             tags: tags.clone(),
+                            prompt_estimate,
                         });
                         explain = filled;
                         routed
@@ -5022,6 +5026,7 @@ pub async fn chat_completions(
                             request_id,
                             trace_id,
                             tags,
+                            prompt_estimate,
                         )
                     }
                 }
@@ -5247,6 +5252,7 @@ pub async fn chat_completions(
             let options = sse::RelayOptions {
                 record_cap,
                 hold_usage_chunk,
+                prompt_estimate,
                 cost_resolver: hold_usage_chunk.then(|| {
                     stream_cost_resolver(
                         state.clone(),
@@ -5843,6 +5849,7 @@ pub async fn anthropic_messages(
     // Same disconnect accounting as the OpenAI surface: armed
     // after the cache lookup, disarmed on every terminal exit,
     // handed to the early-commit race's own guard in between.
+    let prompt_estimate = prompt_estimate_for(&routed_body);
     let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
         state: state.clone(),
         requested_model: requested_model.clone(),
@@ -5853,6 +5860,7 @@ pub async fn anthropic_messages(
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
         tags: tags.clone(),
+        prompt_estimate,
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -5880,6 +5888,7 @@ pub async fn anthropic_messages(
                         request_id: request_id.clone(),
                         trace_id: trace_id.clone(),
                         tags: tags.clone(),
+                        prompt_estimate,
                     },
                     trace.clone(),
                     deadline,
@@ -5898,6 +5907,7 @@ pub async fn anthropic_messages(
                             request_id: request_id.clone(),
                             trace_id: trace_id.clone(),
                             tags: tags.clone(),
+                            prompt_estimate,
                         });
                         explain = filled;
                         routed
@@ -5917,6 +5927,7 @@ pub async fn anthropic_messages(
                             request_id,
                             trace_id,
                             tags,
+                            prompt_estimate,
                         )
                     }
                 }
@@ -6153,6 +6164,7 @@ pub async fn anthropic_messages(
                             tx,
                             sse::HEARTBEAT_INTERVAL,
                             Some(resolver),
+                            prompt_estimate,
                         )
                         .await;
                         if !usage_recorded {
@@ -6956,6 +6968,7 @@ pub async fn responses(
     // Same disconnect accounting as the other surfaces: armed
     // after the cache lookup, disarmed on every terminal exit,
     // handed to the early-commit race's own guard in between.
+    let prompt_estimate = prompt_estimate_for(&routed_body);
     let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
         state: state.clone(),
         requested_model: requested_model.clone(),
@@ -6966,6 +6979,7 @@ pub async fn responses(
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
         tags: tags.clone(),
+        prompt_estimate,
     });
     // Refresh the cached daily-spend total (throttled) so the
     // budget gate answers from current recorded spend.
@@ -6993,6 +7007,7 @@ pub async fn responses(
                         request_id: request_id.clone(),
                         trace_id: trace_id.clone(),
                         tags: tags.clone(),
+                        prompt_estimate,
                     },
                     trace.clone(),
                     deadline,
@@ -7011,6 +7026,7 @@ pub async fn responses(
                             request_id: request_id.clone(),
                             trace_id: trace_id.clone(),
                             tags: tags.clone(),
+                            prompt_estimate,
                         });
                         explain = filled;
                         routed
@@ -7030,6 +7046,7 @@ pub async fn responses(
                             request_id,
                             trace_id,
                             tags,
+                            prompt_estimate,
                         )
                     }
                 }
@@ -7231,6 +7248,7 @@ pub async fn responses(
                             tx,
                             sse::HEARTBEAT_INTERVAL,
                             Some(resolver),
+                            prompt_estimate,
                         )
                         .await;
                         if !usage_recorded {
@@ -8012,6 +8030,7 @@ async fn side_route(
     if effective_model != requested_model {
         body["model"] = Value::String(effective_model);
     }
+    let prompt_estimate = prompt_estimate_for(&body);
     let mut disconnect_guard = HandlerDisconnectGuard::armed(DisconnectBooking {
         state: state.clone(),
         requested_model: requested_model.clone(),
@@ -8022,6 +8041,7 @@ async fn side_route(
         request_id: request_id.clone(),
         trace_id: trace_id.clone(),
         tags: tags.clone(),
+        prompt_estimate,
     });
     state.refresh_budget().await;
     let mut explain = None;
@@ -9906,6 +9926,27 @@ type RouteTask = tokio::task::JoinHandle<(
     Option<vibe_router_routing::RouteExplanation>,
 )>;
 
+/// Request prompt estimate for disconnect booking
+/// (wave 85 batch A): the routing context estimator
+/// over the canonical messages/tools (the prompt the
+/// upstream would tokenize), or the whole body on
+/// side surfaces. Flagged estimated wherever booked;
+/// never a reported count.
+fn prompt_estimate_for(body: &Value) -> u32 {
+    let estimate = if body.get("messages").is_some_and(Value::is_array) {
+        let mut subset = serde_json::Map::new();
+        for key in ["messages", "tools"] {
+            if let Some(value) = body.get(key) {
+                subset.insert(key.to_string(), value.clone());
+            }
+        }
+        vibe_router_routing::estimated_input_tokens(&Value::Object(subset))
+    } else {
+        vibe_router_routing::estimated_input_tokens(body)
+    };
+    u32::try_from(estimate).unwrap_or(u32::MAX)
+}
+
 /// What to book when the client disconnects before a terminal
 /// row exists: the same 499 row a disconnect during committed
 /// silence books. `streamed` is the request's own shape, so a
@@ -9929,6 +9970,12 @@ struct DisconnectBooking {
     /// the 499 row joins the trace like any other row.
     trace_id: Option<String>,
     tags: Option<Vec<String>>,
+    /// Prompt estimate snapshot (wave 85 batch A):
+    /// contact/served are unknown at guard time, so
+    /// the row books this estimate as unknown usage,
+    /// never a reported 0/0 under the requested
+    /// model as if it had served.
+    prompt_estimate: u32,
 }
 
 impl DisconnectBooking {
@@ -9958,6 +10005,7 @@ impl DisconnectBooking {
                 &self.request_id,
                 self.trace_id.as_deref(),
                 self.tags.as_deref(),
+                self.prompt_estimate,
             );
         }
     }
@@ -10183,14 +10231,28 @@ fn record_committed_disconnect(
     request_id: &str,
     trace_id: Option<&str>,
     tags: Option<&[String]>,
+    prompt_estimate: u32,
 ) {
+    // Unknown consumption, honestly (wave 85 batch
+    // A): contact and the serving candidate are not
+    // known at this point, so served/provider stay
+    // empty (never the requested model fabricated as
+    // served) and usage is the prompt estimate
+    // flagged estimated + unreadable-unknown, never
+    // a reported 0/0 that prices as a true $0.
+    let usage = vibe_router_core::Usage {
+        prompt_tokens: prompt_estimate,
+        estimated: true,
+        unreadable: true,
+        ..Default::default()
+    };
     let mut rec = record_for(
         requested_model,
-        &Candidate::direct(requested_model),
+        &Candidate::direct(""),
         "",
         499,
         streamed,
-        &vibe_router_core::Usage::default(),
+        &usage,
         started,
         0,
         role,
@@ -10261,6 +10323,7 @@ fn openai_committed_stream(
     request_id: String,
     trace_id: Option<String>,
     tags: Option<Vec<String>>,
+    prompt_estimate: u32,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -10279,6 +10342,7 @@ fn openai_committed_stream(
                     &request_id,
                     trace_id.as_deref(),
                     tags.as_deref(),
+                    prompt_estimate,
                 );
                 return;
             }
@@ -10330,6 +10394,7 @@ fn openai_committed_stream(
                         let options = sse::RelayOptions {
                             record_cap,
                             hold_usage_chunk,
+                            prompt_estimate,
                             cost_resolver: hold_usage_chunk.then(|| {
                                 stream_cost_resolver(
                                     state.clone(),
@@ -10543,6 +10608,7 @@ fn anthropic_committed_stream(
     request_id: String,
     trace_id: Option<String>,
     tags: Option<Vec<String>>,
+    prompt_estimate: u32,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -10561,6 +10627,7 @@ fn anthropic_committed_stream(
                     &request_id,
                     trace_id.as_deref(),
                     tags.as_deref(),
+                    prompt_estimate,
                 );
                 return;
             }
@@ -10636,6 +10703,7 @@ fn anthropic_committed_stream(
                             tx,
                             sse::HEARTBEAT_INTERVAL,
                             Some(resolver),
+                            prompt_estimate,
                         )
                         .await;
                         if !usage_recorded {
@@ -10807,6 +10875,7 @@ fn responses_committed_stream(
     request_id: String,
     trace_id: Option<String>,
     tags: Option<Vec<String>>,
+    prompt_estimate: u32,
 ) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
@@ -10825,6 +10894,7 @@ fn responses_committed_stream(
                     &request_id,
                     trace_id.as_deref(),
                     tags.as_deref(),
+                    prompt_estimate,
                 );
                 return;
             }
@@ -10899,6 +10969,7 @@ fn responses_committed_stream(
                             tx,
                             sse::HEARTBEAT_INTERVAL,
                             Some(resolver),
+                            prompt_estimate,
                         )
                         .await;
                         if !usage_recorded {
@@ -11237,6 +11308,23 @@ fn record_cache_hit(
     trace_id: Option<&str>,
     tags: Option<&[String]>,
 ) {
+    state.record_usage_deferred(cache_hit_record(
+        requested, streamed, usage, role, latency, combo, request_id, trace_id, tags,
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cache_hit_record(
+    requested: &str,
+    streamed: bool,
+    usage: Option<vibe_router_core::Usage>,
+    role: Option<String>,
+    latency: std::time::Duration,
+    combo: Option<CacheHitCombo>,
+    request_id: &str,
+    trace_id: Option<&str>,
+    tags: Option<&[String]>,
+) -> vibe_router_storage::UsageRecord {
     let usage = usage.unwrap_or_default();
     let route_explanation = combo.as_ref().map(|combo| {
         let mut value = json!({
@@ -11258,7 +11346,7 @@ fn record_cache_hit(
         }
         value.to_string()
     });
-    let rec = vibe_router_storage::UsageRecord {
+    vibe_router_storage::UsageRecord {
         requested_model: requested.to_string(),
         served_model: "cache".to_string(),
         provider: "cache".to_string(),
@@ -11270,6 +11358,9 @@ fn record_cache_hit(
         cache_read_input_tokens: usage.cache_read_input_tokens,
         cache_creation_input_tokens: usage.cache_creation_input_tokens,
         usage_estimated: usage.estimated,
+        // Wave 85 batch A: copy the unreadable flag
+        // like record_for does on every other path.
+        usage_unreadable: usage.unreadable,
         cached: true,
         // Measured hit latency, not synthetic zero: zero rows
         // dragged avg/p50 latency aggregates toward a 0ms
@@ -11285,8 +11376,7 @@ fn record_cache_hit(
         trace_id: trace_id.map(str::to_string),
         tags: tags.map(<[String]>::to_vec),
         ..vibe_router_storage::UsageRecord::default()
-    };
-    state.record_usage_deferred(rec);
+    }
 }
 
 /// Usage-row status for a finished stream (wave 81 batch
@@ -12242,6 +12332,7 @@ pub(crate) async fn anthropic_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
+    prompt_estimate: u32,
 ) -> (
     bool,
     bool,
@@ -12623,9 +12714,19 @@ pub(crate) async fn anthropic_stream_task(
             client_disconnected = true;
         }
     }
-    let usage = acc.finish();
     let upstream_failed = !upstream_completed
         && (terminal_known || truncated || saw_error_finish || saw_error_payload);
+    // Pre-terminal disconnect with no failure verdict
+    // (wave 85 batch A): disconnect usage (stated
+    // prompt exact / prompt estimate / content
+    // estimate), never reported 0 or partial-unreadable.
+    let usage =
+        if client_disconnected && !upstream_completed && !upstream_failed && error_status.is_none()
+        {
+            acc.finish_disconnected(prompt_estimate)
+        } else {
+            acc.finish()
+        };
     let usage_recorded = flush_held_terminal(
         &tx,
         held_terminal,
@@ -12670,6 +12771,7 @@ pub(crate) async fn responses_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
+    prompt_estimate: u32,
 ) -> (
     bool,
     bool,
@@ -13014,9 +13116,19 @@ pub(crate) async fn responses_stream_task(
             client_disconnected = true;
         }
     }
-    let usage = acc.finish();
     let upstream_failed = !upstream_completed
         && (terminal_known || truncated || saw_error_finish || saw_error_payload);
+    // Pre-terminal disconnect with no failure verdict
+    // (wave 85 batch A): disconnect usage (stated
+    // prompt exact / prompt estimate / content
+    // estimate), never reported 0 or partial-unreadable.
+    let usage =
+        if client_disconnected && !upstream_completed && !upstream_failed && error_status.is_none()
+        {
+            acc.finish_disconnected(prompt_estimate)
+        } else {
+            acc.finish()
+        };
     let usage_recorded = flush_held_terminal(
         &tx,
         held_terminal,
@@ -22111,6 +22223,7 @@ mod batch3_tests {
             tx,
             std::time::Duration::from_millis(20),
             None,
+            0,
         )
         .await;
         assert!(!disconnected);
@@ -22187,6 +22300,7 @@ mod batch3_tests {
                     tx,
                     std::time::Duration::from_millis(20),
                     Some(slow_resolver()),
+                    0,
                 )
                 .await;
             let frames = collector.await.expect("collector ok");
@@ -22238,6 +22352,7 @@ mod batch3_tests {
                     tx,
                     std::time::Duration::from_millis(20),
                     Some(slow_resolver()),
+                    0,
                 )
                 .await;
             let frames = collector.await.expect("collector ok");
@@ -22296,6 +22411,7 @@ mod batch3_tests {
                 tx,
                 std::time::Duration::from_millis(20),
                 None,
+                0,
             )
             .await;
             let frames = collector.await.expect("collector ok");
@@ -22332,7 +22448,7 @@ mod batch3_tests {
                 frames
             });
             let (completed, disconnected, usage, ..) =
-                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None)
+                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None, 0)
                     .await;
             let frames = collector.await.expect("collector ok");
             assert!(completed && !disconnected, "{frames:?}");
@@ -22386,6 +22502,7 @@ mod batch3_tests {
                     tx,
                     std::time::Duration::from_millis(20),
                     None,
+                    0,
                 ),
             )
             .await
@@ -22418,7 +22535,7 @@ mod batch3_tests {
             });
             let (completed, disconnected, usage, ..) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None),
+                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None, 0),
             )
             .await
             .expect("bound ends the responses relay without EOF");
@@ -22472,6 +22589,7 @@ mod batch3_tests {
             tx,
             std::time::Duration::from_millis(20),
             Some(resolver),
+            0,
         )
         .await;
         let frames = collector.await.expect("collector ok");
@@ -22525,6 +22643,7 @@ mod batch3_tests {
                 tx,
                 std::time::Duration::from_millis(20),
                 Some(resolver),
+                0,
             )
             .await;
         let frames = collector.await.expect("collector ok");
@@ -22564,6 +22683,7 @@ mod batch3_tests {
                 tx,
                 std::time::Duration::from_millis(20),
                 None,
+                0,
             )
             .await
         });
@@ -22688,6 +22808,7 @@ mod batch3_tests {
         let options = sse::RelayOptions {
             record_cap: None,
             hold_usage_chunk: true,
+            prompt_estimate: 0,
             cost_resolver: Some(Box::new(move |_info| {
                 records2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async move { Some(1) })
@@ -22784,6 +22905,7 @@ mod batch3_tests {
         let options = sse::RelayOptions {
             record_cap: None,
             hold_usage_chunk: true,
+            prompt_estimate: 0,
             cost_resolver: Some(Box::new(move |info| {
                 assert!(info.truncated, "resolver sees the truncation verdict");
                 records2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -22850,6 +22972,7 @@ mod batch3_tests {
                         tx,
                         std::time::Duration::from_millis(20),
                         Some(resolver),
+                        0,
                     )
                     .await
                 } else {
@@ -22860,6 +22983,7 @@ mod batch3_tests {
                         tx,
                         std::time::Duration::from_millis(20),
                         Some(resolver),
+                        0,
                     )
                     .await
                 }
@@ -22902,8 +23026,15 @@ mod batch3_tests {
                         &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
                     )
                     .expect("responses request translates");
-                    responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None)
-                        .await
+                    responses_stream_task(
+                        erx,
+                        ctx,
+                        tx,
+                        std::time::Duration::from_millis(20),
+                        None,
+                        0,
+                    )
+                    .await
                 } else {
                     anthropic_stream_task(
                         erx,
@@ -22912,6 +23043,7 @@ mod batch3_tests {
                         tx,
                         std::time::Duration::from_millis(20),
                         None,
+                        0,
                     )
                     .await
                 }
@@ -22957,6 +23089,7 @@ mod batch3_tests {
                             tx,
                             std::time::Duration::from_millis(20),
                             resolver,
+                            0,
                         )
                         .await
                     } else {
@@ -22967,6 +23100,7 @@ mod batch3_tests {
                             tx,
                             std::time::Duration::from_millis(20),
                             resolver,
+                            0,
                         )
                         .await
                     }
@@ -23126,6 +23260,7 @@ mod early_commit_guard_tests {
             request_id: "vr_0123456789abcdef0123456789abcdef".into(),
             trace_id: None,
             tags: Some(vec!["env=prod".into()]),
+            prompt_estimate: 42,
         }
     }
 
@@ -23158,6 +23293,61 @@ mod early_commit_guard_tests {
             Some(["env=prod".to_string()].as_slice()),
             "the 499 disconnect row carries the request tags"
         );
+    }
+
+    #[tokio::test]
+    async fn disconnect_row_is_unknown_usage_not_reported_zero_wave85() {
+        // Wave 85 batch A: the pre-terminal disconnect
+        // row booked reported 0/0 with served =
+        // requested and no provider, pricing as a true
+        // $0. It now books the prompt estimate as
+        // estimated + unreadable-unknown (unpriced),
+        // with served/provider empty: contact and the
+        // serving candidate are unknown at guard time.
+        let state = guard_state().await;
+        drop(HandlerDisconnectGuard::armed(booking(&state)));
+        state
+            .drain_deferred_records(std::time::Duration::from_secs(5))
+            .await
+            .expect("drain");
+        // Totals flush the writer queue before recent reads.
+        assert_eq!(state.totals_cached().await.unwrap().requests, 1);
+        let rows = state.store.recent(1).unwrap();
+        let rec = &rows[0].record;
+        assert_eq!(rec.status, 499);
+        assert_eq!(rec.requested_model, "m");
+        assert_eq!(rec.served_model, "", "served unknown, not fabricated");
+        assert_eq!(rec.provider, "");
+        assert_eq!(rec.prompt_tokens, 42, "prompt estimate carried");
+        assert_eq!(rec.completion_tokens, 0);
+        assert!(rec.usage_estimated, "estimate flagged");
+        assert!(rec.unpriced, "unknown consumption is unpriced, not $0");
+    }
+
+    #[test]
+    fn cache_hit_record_copies_unreadable_flag_wave85() {
+        // Wave 85 batch A: the cache-hit row dropped
+        // the unreadable flag every other booking path
+        // copies through record_for.
+        let usage = vibe_router_core::Usage {
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            unreadable: true,
+            ..Default::default()
+        };
+        let rec = cache_hit_record(
+            "m",
+            false,
+            Some(usage),
+            None,
+            std::time::Duration::from_millis(1),
+            None,
+            "vr_0123456789abcdef0123456789abcdef",
+            None,
+            None,
+        );
+        assert!(rec.usage_unreadable);
+        assert!(rec.cached);
     }
 
     #[tokio::test]
@@ -23450,6 +23640,7 @@ mod second_pass_audit_tests {
                 tx,
                 std::time::Duration::from_millis(20),
                 None,
+                0,
             )
             .await
         });
