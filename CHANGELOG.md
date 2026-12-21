@@ -6,7 +6,9 @@ such change is called out below.
 
 ## Unreleased
 
-- **Wave 83 audit fixes** (batch A). Claude Code gateway:
+- **Wave 83 audit fixes + external VM deploy** (batches A-E).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A (Claude Code gateway):
   `POST /v1/messages?beta=true` and
   `count_tokens?beta=true` are accepted (any other query
   parameter/value stays a loud `400`), `GET /v1/models`
@@ -25,7 +27,36 @@ such change is called out below.
   (`unscannable_text` in the kinds) instead of forwarding
   unscanned. Disagreeing `max_tokens` /
   `max_completion_tokens` is a loud `400` naming both
-  (chat and Anthropic; equal/`null` passes).
+  (chat and Anthropic; equal/`null` passes). Batch B:
+  post-terminal stream bound, judged auto ordering,
+  all-error-finished failover, live-owner canary retry,
+  ephemeral in-flight ownership, and bounded affinity
+  prune. Batch C: endpoint validation, duration
+  ceilings, implicit fallback, banner auth, dashboard
+  key lock, `log_dir` warning, stderr logs, and json
+  rejection. Batch D: citations/tool-extras/name
+  dropped signalling, cache-hit dropped recompute,
+  wrong-typed field rejection, and impossible usage
+  normalization. External VM `vibe-router1`: wave-83
+  binary deployed 2026-12-21 (sha256-verified upload,
+  staged config validate passed before swap, wave-82
+  binary kept as backup), authenticated assignment
+  `200` with tier in the role view (boss/code/debug
+  strong `nararouter/glm-5.3-flash-free` 0.605, chat
+  standard Groq `gpt-oss-120b` 0.431, all
+  `observed_success`), unauthenticated `401`; no
+  bounded completion was run this wave. Local
+  assignment verified `200`, catalog 62 entries (25
+  stated tier, 49 latency), all roles
+  `observed_success`. Numbers (wave 83): binary
+  14,563,896 bytes (14.56 MB / 13.89 MiB), 2357 tests
+  (2355 pass / 1 sandbox UDP fail / 1 timing flake
+  under load, passing alone), 83 waves, sampler 4267
+  one-minute samples (4228 assignment 200, 39 non-200
+  rows), RSS mean 14.87 MiB, live catalog 62 entries
+  (25 stated tier strong 9/standard 12/weak 4, 49
+  latency), Rust 210,112 lines, zero-key demo 12
+  beats exit 0.
 
 - **Wave 82 audit fixes + external VM deploy** (batches A-D).
   Proof-and-launch focus continues: no marginal features.
