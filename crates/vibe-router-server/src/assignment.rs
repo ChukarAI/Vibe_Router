@@ -24,6 +24,15 @@
 //! binds the same way, with basis
 //! `price_ceiling_ineligible` when it is the excluding
 //! floor.
+//!
+//! Each role also carries additive `tier` / `quality_score`
+//! fields: the picked model's *stated* metadata (a combo's
+//! advertised guarantee aggregation, an alias's target),
+//! `null` when nothing stated them — never derived.
+//! Unconfigured picks rank proven models (observed success:
+//! health evidence or usage aggregates) ahead of every
+//! never-observed candidate, whatever their stated tier;
+//! configured roles are untouched. See `ranked_pick`.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -185,6 +194,42 @@ fn floor_eligible_model(
     !floor_members(model_str, state, floor, ceiling, policies)
         .1
         .is_empty()
+}
+
+/// True when a model or combo is *proven*: this router has
+/// observed it succeed, either as health evidence in this
+/// process (`last_success_age` present) or as usage
+/// aggregates (`success_samples >= 1`, no sample floor — one
+/// observed success proves the route serves; the floors in
+/// `ranked_pick` still govern success-*rate* and latency
+/// evidence). A combo is proven when any floor-eligible
+/// resolvable member is proven, or when aggregates booked
+/// under the combo's own name show a success and at least
+/// one eligible member can still serve. Evidence from
+/// floor-ineligible members does not count, exactly as in
+/// status/readiness: that route will never serve under the
+/// floor. An unresolvable or fully ineligible model is not
+/// proven, whatever its history.
+fn is_proven_model(
+    model_str: &str,
+    state: &AppState,
+    floor: &DataPolicyRequirement,
+    ceiling: &PriceCeiling,
+    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
+    aggregates: &HashMap<String, ModelUsageAggregate>,
+) -> bool {
+    let (_members, eligible, _policy_any) =
+        floor_members(model_str, state, floor, ceiling, policies);
+    if eligible.is_empty() {
+        return false;
+    }
+    let aggregate_proven = |id: &str| aggregates.get(id).is_some_and(|a| a.success_samples >= 1);
+    if aggregate_proven(model_str) {
+        return true;
+    }
+    eligible
+        .iter()
+        .any(|m| aggregate_proven(m) || state.health.evidence(m).last_success_age.is_some())
 }
 
 /// Query the live health status of a model (either a combo or a single model)
@@ -512,6 +557,22 @@ pub async fn get_assignment(
         status
     };
     let ready = |id: &str| status_of(id) == "ready";
+    // Proven evidence (observed success), snapshotted per id
+    // for the same consistency reason as statuses: a success
+    // landing mid-scan must not make the pick depend on
+    // comparison order. Health evidence plus the aggregates
+    // fetched above; a combo is proven through any eligible
+    // member (see `is_proven_model`).
+    let proven_snapshot: std::cell::RefCell<HashMap<String, bool>> =
+        std::cell::RefCell::new(HashMap::new());
+    let proven = |id: &str| -> bool {
+        if let Some(cached) = proven_snapshot.borrow().get(id) {
+            return *cached;
+        }
+        let proven = is_proven_model(id, &state, &floor, &ceiling, &policies, &aggregates);
+        proven_snapshot.borrow_mut().insert(id.to_string(), proven);
+        proven
+    };
     // Readiness evidence, cached per id for the same consistency
     // reason as statuses: roles sharing a model report identical
     // evidence within one assignment read.
@@ -538,7 +599,7 @@ pub async fn get_assignment(
     // unavailable / data_policy_ineligible — never a silent
     // ready on a provider the floor excludes.
     let pick_unconfigured = |role: Role, heuristic: String| -> String {
-        ranked_pick(role, ranked_infos, &aggregates, &ready, &heuristic)
+        ranked_pick(role, ranked_infos, &aggregates, &ready, &proven, &heuristic)
             .or_else(|| {
                 floor_eligible_model(&heuristic, &state, &floor, &ceiling, &policies)
                     .then(|| heuristic.clone())
@@ -661,6 +722,35 @@ pub async fn get_assignment(
             .and_then(|m| m.name.clone())
     };
 
+    // Stated tier / quality score for a role's model, when a
+    // source stated them. An alias reports its target's
+    // metadata (the alias entry itself states nothing); a
+    // combo reports its advertised guarantee aggregation
+    // (weakest member tier / minimum score, all members
+    // known), which is what the registry list entry already
+    // carries. Unknown stays null, never derived.
+    let tier_quality = |model: &Option<String>| -> (Option<&'static str>, Option<f64>) {
+        let Some(model) = model.as_ref() else {
+            return (None, None);
+        };
+        let target = state.registry.resolve_alias(model);
+        let entry = models_list
+            .iter()
+            .find(|m| m.id == target)
+            .or_else(|| models_list.iter().find(|m| &m.id == model));
+        match entry {
+            Some(m) => (
+                m.tier.map(|t| t.as_str()),
+                m.quality_score_milli.map(|s| f64::from(s) / 1000.0),
+            ),
+            None => (None, None),
+        }
+    };
+    let (boss_tier, boss_quality) = tier_quality(&boss_present);
+    let (code_tier, code_quality) = tier_quality(&code_present);
+    let (debug_tier, debug_quality) = tier_quality(&debug_present);
+    let (chat_tier, chat_quality) = tier_quality(&chat_present);
+
     let refreshed_at = format_iso8601(SystemTime::now());
 
     // `context_window_defaulted` marks the boss/code fallback
@@ -671,6 +761,8 @@ pub async fn get_assignment(
         "model": boss_present,
         "name": display_name(&boss_present),
         "class": boss_class,
+        "tier": boss_tier,
+        "quality_score": boss_quality,
         "context_window": boss_present.as_ref().map(|_| boss_context),
         "context_window_defaulted": boss_present.is_some() && boss_context_known.is_none(),
         "status": if boss_present.is_some() { boss_status.as_str() } else { "unavailable" },
@@ -680,6 +772,8 @@ pub async fn get_assignment(
         "model": code_present,
         "name": display_name(&code_present),
         "class": code_class,
+        "tier": code_tier,
+        "quality_score": code_quality,
         "context_window": code_present.as_ref().map(|_| code_context),
         "context_window_defaulted": code_present.is_some() && code_context_known.is_none(),
         "recommended_ticket_size": code_present.as_ref().map(|_| code_ticket.as_str()),
@@ -693,6 +787,8 @@ pub async fn get_assignment(
         "model": debug_present,
         "name": display_name(&debug_present),
         "class": debug_class,
+        "tier": debug_tier,
+        "quality_score": debug_quality,
         "context_window": debug_present.as_ref().and(debug_context),
         "context_window_defaulted": false,
         "status": if debug_present.is_some() { debug_status.as_str() } else { "unavailable" },
@@ -705,6 +801,8 @@ pub async fn get_assignment(
         "model": chat_present,
         "name": display_name(&chat_present),
         "class": chat_class,
+        "tier": chat_tier,
+        "quality_score": chat_quality,
         "context_window": chat_present.as_ref().and(chat_context),
         "context_window_defaulted": false,
         "status": if chat_present.is_some() { chat_status.as_str() } else { "unavailable" },
@@ -740,28 +838,52 @@ enum Role {
 /// Evidence discipline mirrors the rest of the router: tier/score are
 /// stated only, unknown ranks after every known value, and nothing
 /// is derived from the model id. The name heuristic survives only as
-/// the final tiebreak, and when a role has no usable metadata at all
-/// this returns `None` so the caller keeps the heuristic pick —
-/// metadata-free setups behave exactly as before.
+/// the final tiebreak, and when a role has no usable metadata and
+/// no proven candidate at all this returns `None` so the caller
+/// keeps the heuristic pick — metadata-free, never-observed setups
+/// behave exactly as before.
 ///
-/// Ranking (best first; ready candidates preferred within a rank
-/// class, i.e. after the tier/tool class keys):
-/// * Boss/Debug: tier, ready, quality score, measured success rate.
-/// * Code: tool support class (stated-true, unknown, stated-false),
-///   then as Boss.
-/// * Chat: standard tier first (then weak, strong, unknown), ready,
-///   decent measured success, then measured speed by class (the
-///   wave-63 `auto/fast` tiering): TTFT p50 first, total-duration
-///   p50 behind every TTFT-measured candidate, unknown last.
+/// Proven first (wave 78 batch D): a candidate with observed
+/// success evidence ranks ahead of every never-observed candidate
+/// for all four roles, regardless of tier/quality — a catalog-
+/// strong model this router has never seen succeed (no key, dead
+/// route, wrong dialect) must not beat a standard model that
+/// demonstrably serves. Proven means the `proven` predicate
+/// (health-evidence last success, combo-expanded over eligible
+/// members by the caller) or usage aggregates with
+/// `success_samples >= 1`. There is no sample floor on the proven
+/// class itself: one observed success proves the route serves.
+/// The existence of a proven candidate also makes ranking usable
+/// on its own, so a metadata-free setup with one proven model
+/// picks it over the name heuristic.
 ///
-/// Measured evidence needs a sample floor
+/// Ranking within each class (best first). The unproven class
+/// keeps the historical key order exactly; within the proven
+/// class `ready` moves ahead of the tier key (a proven route
+/// that can serve now beats a proven stronger route that is
+/// cooling), with Code's tool-support class still first:
+/// * Boss/Debug: proven, ready, tier, quality score, measured
+///   success rate (unproven: tier, ready, then as proven).
+/// * Code: proven, tool support class (stated-true, unknown,
+///   stated-false), ready, tier, quality score, measured
+///   success rate (unproven: tools, tier, ready, then as proven).
+/// * Chat: proven, ready, standard tier first (then weak,
+///   strong, unknown), decent measured success, then measured
+///   speed by class (the wave-63 `auto/fast` tiering): TTFT p50
+///   first, total-duration p50 behind every TTFT-measured
+///   candidate, unknown last (unproven: tier preference, ready,
+///   then as proven).
+///
+/// Measured rate/latency evidence still needs a sample floor
 /// ([`MIN_EVIDENCE_SAMPLES`], the same 5 the latency ordering
-/// uses): below it an aggregate is anecdote, treated as unknown
-/// — one lucky success must not outrank a flagship, and one
-/// failure must not activate ranking on its own. Success-rate
-/// evidence counts total samples; *latency* evidence counts
-/// success samples (the p50 is computed over successes only), so
-/// four failures plus one fast success is not a fast model.
+/// uses): below it an aggregate's success *rate* and latency are
+/// anecdote, treated as unknown — one lucky success makes a
+/// model proven, but its 1/1 rate must not outrank a measured
+/// 999/1000 within the proven class, and one failure must not
+/// activate ranking on its own. Success-rate evidence counts
+/// total samples; *latency* evidence counts success samples
+/// (the p50 is computed over successes only), so four failures
+/// plus one fast success is not a fast model.
 ///
 /// Roles are ranked independently with no exclusion, so boss and
 /// debug (identical keys) normally pick the same model, and code
@@ -780,6 +902,7 @@ fn ranked_pick(
     infos: &[ModelInfo],
     aggregates: &HashMap<String, ModelUsageAggregate>,
     ready: &dyn Fn(&str) -> bool,
+    proven: &dyn Fn(&str) -> bool,
     heuristic: &str,
 ) -> Option<String> {
     // Aliases carry no metadata of their own in the registry list;
@@ -828,23 +951,50 @@ fn ranked_pick(
             .filter(|a| a.ttft_samples >= MIN_EVIDENCE_SAMPLES)
             .and_then(|a| a.ttft_p50_ms)
     };
+    // Proven class, decided once per candidate before any
+    // comparison (the caller's predicate is snapshotted per
+    // assignment call; deciding here too keeps one ranked pick
+    // internally consistent). The predicate carries health
+    // evidence (combo-expanded by the caller); aggregates are
+    // judged here so a single recorded success counts even
+    // when this process has observed nothing itself.
+    let candidates: Vec<(&ModelInfo, bool)> = candidates
+        .into_iter()
+        .map(|m| {
+            let proven = proven(&m.id)
+                || aggregates
+                    .get(&m.id)
+                    .is_some_and(|a| a.success_samples >= 1);
+            (m, proven)
+        })
+        .collect();
+    let any_proven = candidates.iter().any(|(_, proven)| *proven);
     let has_quality_evidence = candidates
         .iter()
-        .any(|m| m.tier.is_some() || m.quality_score_milli.is_some() || evidence(m).is_some());
-    let usable = match role {
-        Role::Boss | Role::Debug => has_quality_evidence,
-        Role::Code => {
-            has_quality_evidence || candidates.iter().any(|m| m.supports_tools == Some(true))
-        }
-        Role::Chat => candidates.iter().any(|m| {
-            m.tier.is_some() || latency_evidence(m).is_some() || ttft_evidence(m).is_some()
-        }),
-    };
+        .any(|(m, _)| m.tier.is_some() || m.quality_score_milli.is_some() || evidence(m).is_some());
+    // A proven candidate makes ranking usable by itself: with
+    // no metadata at all the pick must still prefer the model
+    // that demonstrably serves over the name heuristic.
+    let usable = any_proven
+        || match role {
+            Role::Boss | Role::Debug => has_quality_evidence,
+            Role::Code => {
+                has_quality_evidence
+                    || candidates
+                        .iter()
+                        .any(|(m, _)| m.supports_tools == Some(true))
+            }
+            Role::Chat => candidates.iter().any(|(m, _)| {
+                m.tier.is_some() || latency_evidence(m).is_some() || ttft_evidence(m).is_some()
+            }),
+        };
     if !usable {
         return None;
     }
 
-    let key = |m: &ModelInfo| -> Vec<i64> {
+    let key = |(m, proven): &(&ModelInfo, bool)| -> Vec<i64> {
+        let m = *m;
+        let proven_key = i64::from(!proven);
         // Below the sample floor the aggregate is unknown, not
         // evidence: success/latency keys fall back to unknown.
         let agg = evidence(m);
@@ -863,15 +1013,32 @@ fn ranked_pick(
             None => 1,
         };
         let heuristic_key = i64::from(m.id != heuristic);
+        // Proven class first. Within it, ready moves ahead of
+        // tier; within the unproven class the historical
+        // tier-before-ready order is unchanged (the leading
+        // proven key means the two orders never compare
+        // against each other).
         match role {
             Role::Boss | Role::Debug => {
-                vec![
-                    tier_desc,
-                    ready_key,
-                    score_desc,
-                    success_desc,
-                    heuristic_key,
-                ]
+                if *proven {
+                    vec![
+                        proven_key,
+                        ready_key,
+                        tier_desc,
+                        score_desc,
+                        success_desc,
+                        heuristic_key,
+                    ]
+                } else {
+                    vec![
+                        proven_key,
+                        tier_desc,
+                        ready_key,
+                        score_desc,
+                        success_desc,
+                        heuristic_key,
+                    ]
+                }
             }
             Role::Code => {
                 let tools_class = match m.supports_tools {
@@ -879,14 +1046,27 @@ fn ranked_pick(
                     None => 1,
                     Some(false) => 2,
                 };
-                vec![
-                    tools_class,
-                    tier_desc,
-                    ready_key,
-                    score_desc,
-                    success_desc,
-                    heuristic_key,
-                ]
+                if *proven {
+                    vec![
+                        proven_key,
+                        tools_class,
+                        ready_key,
+                        tier_desc,
+                        score_desc,
+                        success_desc,
+                        heuristic_key,
+                    ]
+                } else {
+                    vec![
+                        proven_key,
+                        tools_class,
+                        tier_desc,
+                        ready_key,
+                        score_desc,
+                        success_desc,
+                        heuristic_key,
+                    ]
+                }
             }
             Role::Chat => {
                 let tier_pref = match m.tier {
@@ -915,22 +1095,35 @@ fn ranked_pick(
                         None => (2, i64::MAX / 2),
                     },
                 };
-                vec![
-                    tier_pref,
-                    ready_key,
-                    success_ok,
-                    speed_class,
-                    speed_p50,
-                    heuristic_key,
-                ]
+                if *proven {
+                    vec![
+                        proven_key,
+                        ready_key,
+                        tier_pref,
+                        success_ok,
+                        speed_class,
+                        speed_p50,
+                        heuristic_key,
+                    ]
+                } else {
+                    vec![
+                        proven_key,
+                        tier_pref,
+                        ready_key,
+                        success_ok,
+                        speed_class,
+                        speed_p50,
+                        heuristic_key,
+                    ]
+                }
             }
         }
     };
 
     candidates
         .into_iter()
-        .min_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.id.cmp(&b.id)))
-        .map(|m| m.id.clone())
+        .min_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.0.id.cmp(&b.0.id)))
+        .map(|(m, _)| m.id.clone())
 }
 
 fn pick_boss_model(all_ids: &[&str], state: &AppState) -> String {
@@ -1098,6 +1291,7 @@ mod tests {
             &infos,
             &HashMap::new(),
             &|_| true,
+            &|_| false,
             "openai/gpt-4o",
         );
         assert_eq!(pick.as_deref(), Some("vendor/plain-model"));
@@ -1125,7 +1319,15 @@ mod tests {
         infos.push(plain);
         for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
             assert_eq!(
-                ranked_pick(role, &infos, &HashMap::new(), &|_| true, "vendor/plain").as_deref(),
+                ranked_pick(
+                    role,
+                    &infos,
+                    &HashMap::new(),
+                    &|_| true,
+                    &|_| false,
+                    "vendor/plain"
+                )
+                .as_deref(),
                 Some("vendor/plain"),
                 "{role:?} must not rank-pick an auto model"
             );
@@ -1136,7 +1338,14 @@ mod tests {
         let only_auto = &infos[..4];
         for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
             assert_eq!(
-                ranked_pick(role, only_auto, &HashMap::new(), &|_| true, "auto"),
+                ranked_pick(
+                    role,
+                    only_auto,
+                    &HashMap::new(),
+                    &|_| true,
+                    &|_| false,
+                    "auto"
+                ),
                 None,
                 "{role:?} with only auto models must not rank"
             );
@@ -1148,7 +1357,7 @@ mod tests {
         let infos = vec![info("a/x"), info("b/y")];
         for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
             assert_eq!(
-                ranked_pick(role, &infos, &HashMap::new(), &|_| true, "a/x"),
+                ranked_pick(role, &infos, &HashMap::new(), &|_| true, &|_| false, "a/x"),
                 None,
                 "{role:?} with no metadata must not rank"
             );
@@ -1169,6 +1378,7 @@ mod tests {
             &infos,
             &HashMap::new(),
             &|_| true,
+            &|_| false,
             "vendor/strong",
         );
         assert_eq!(pick.as_deref(), Some("vendor/coder"));
@@ -1188,6 +1398,7 @@ mod tests {
             &infos,
             &HashMap::new(),
             &|id| id == "vendor/ready",
+            &|_| false,
             "vendor/cooling",
         );
         assert_eq!(
@@ -1215,16 +1426,153 @@ mod tests {
             &infos,
             &aggregates,
             &|_| true,
+            &|_| false,
             "vendor/strong-fast",
         );
         assert_eq!(pick.as_deref(), Some("vendor/standard-fast"));
     }
 
     #[test]
-    fn one_sample_model_does_not_outrank_heuristic_flagship() {
-        // A single lucky success (1/1) is anecdote, not evidence:
-        // it must neither activate ranking nor beat the heuristic
-        // flagship pick. 999/1000 would be evidence; 1/1 is not.
+    fn proven_standard_beats_unproven_strong_for_every_role() {
+        // Wave 78 batch D: catalog-strong, tool-capable, high
+        // score, never observed serving vs standard, stated
+        // no-tools, proven. Proven wins every role regardless
+        // of tier/quality/tools; the heuristic names the strong
+        // model and still loses.
+        let mut strong = info("vendor/strong");
+        strong.tier = Some(QualityTier::Strong);
+        strong.quality_score_milli = Some(950);
+        strong.supports_tools = Some(true);
+        let mut standard = info("vendor/standard");
+        standard.tier = Some(QualityTier::Standard);
+        standard.quality_score_milli = Some(400);
+        standard.supports_tools = Some(false);
+        let infos = vec![strong, standard];
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(
+                    role,
+                    &infos,
+                    &HashMap::new(),
+                    &|_| true,
+                    &|id| id == "vendor/standard",
+                    "vendor/strong"
+                )
+                .as_deref(),
+                Some("vendor/standard"),
+                "{role:?}: proven standard must beat unproven strong"
+            );
+        }
+        // Chat tier preference (standard before strong) also
+        // yields to proven: a proven strong model beats an
+        // unproven standard one.
+        assert_eq!(
+            ranked_pick(
+                Role::Chat,
+                &infos,
+                &HashMap::new(),
+                &|_| true,
+                &|id| id == "vendor/strong",
+                "vendor/standard"
+            )
+            .as_deref(),
+            Some("vendor/strong"),
+            "chat: proven strong must beat unproven standard"
+        );
+    }
+
+    #[test]
+    fn proven_combo_candidate_beats_unproven_strong() {
+        // The caller expands combo membership into the proven
+        // predicate (any eligible member proven); a combo so
+        // proven ranks ahead of a never-observed strong model
+        // even though its guarantee tier is weak.
+        let mut strong = info("vendor/strong");
+        strong.tier = Some(QualityTier::Strong);
+        strong.quality_score_milli = Some(950);
+        let mut chain = ModelInfo::unknown("chain", "combo");
+        chain.tier = Some(QualityTier::Weak);
+        let infos = vec![strong, chain];
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(
+                    role,
+                    &infos,
+                    &HashMap::new(),
+                    &|_| true,
+                    &|id| id == "chain",
+                    "vendor/strong"
+                )
+                .as_deref(),
+                Some("chain"),
+                "{role:?}: proven combo must beat unproven strong"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_before_tier_within_proven_unproven_order_unchanged() {
+        let mut strong = info("vendor/strong");
+        strong.tier = Some(QualityTier::Strong);
+        let mut weak = info("vendor/weak");
+        weak.tier = Some(QualityTier::Weak);
+        let infos = vec![strong, weak];
+        // Both proven: ready weak beats cooling strong — ready
+        // comes before tier within the proven class.
+        assert_eq!(
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &HashMap::new(),
+                &|id| id == "vendor/weak",
+                &|_| true,
+                "vendor/strong"
+            )
+            .as_deref(),
+            Some("vendor/weak"),
+            "proven: ready before tier"
+        );
+        // Neither proven: the historical order is unchanged —
+        // cooling strong still beats ready weak (tier first).
+        assert_eq!(
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &HashMap::new(),
+                &|id| id == "vendor/weak",
+                &|_| false,
+                "vendor/weak"
+            )
+            .as_deref(),
+            Some("vendor/strong"),
+            "unproven-only ranking unchanged: tier before ready"
+        );
+        // Unproven-only, both ready: strong beats weak as before.
+        assert_eq!(
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &HashMap::new(),
+                &|_| true,
+                &|_| false,
+                "vendor/weak"
+            )
+            .as_deref(),
+            Some("vendor/strong"),
+            "unproven-only ranking unchanged: tier decides"
+        );
+    }
+
+    #[test]
+    fn one_success_sample_is_proven_but_not_rate_evidence() {
+        // Wave 78 batch D: a single observed success (1/1) makes
+        // a model proven — the route demonstrably serves — so it
+        // activates ranking on its own (no metadata anywhere) and
+        // beats the never-observed heuristic flagship for every
+        // role. What 1/1 still is not: success-*rate* evidence.
+        // Within the proven class its rate ranks as unknown until
+        // the sample floor, so it cannot outrank another proven
+        // model on rate alone.
         let infos = vec![info("openai/gpt-4o"), info("vendor/lucky")];
         let mut aggregates = HashMap::new();
         aggregates.insert(
@@ -1241,32 +1589,91 @@ mod tests {
                 throughput_samples: 0,
             },
         );
-        for role in [Role::Boss, Role::Debug, Role::Chat] {
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
             assert_eq!(
-                ranked_pick(role, &infos, &aggregates, &|_| true, "openai/gpt-4o"),
-                None,
-                "{role:?}: 1 sample must not activate ranking"
+                ranked_pick(
+                    role,
+                    &infos,
+                    &aggregates,
+                    &|_| true,
+                    &|_| false,
+                    "openai/gpt-4o"
+                )
+                .as_deref(),
+                Some("vendor/lucky"),
+                "{role:?}: 1 success sample is proven and beats the heuristic"
             );
         }
-        // With a stated tier activating ranking, the 1-sample
-        // success still ranks as unknown, so the flagship
-        // (heuristic tiebreak) keeps the pick at equal tier.
+        // Both proven at equal tier: the flagship is proven via
+        // the predicate (health evidence), lucky only via its
+        // 1-sample aggregate. Lucky's rate is below the evidence
+        // floor, so it ranks as unknown and the heuristic
+        // tiebreak keeps the flagship.
         let mut flagship = info("openai/gpt-4o");
         flagship.tier = Some(QualityTier::Strong);
         let mut lucky = info("vendor/lucky");
         lucky.tier = Some(QualityTier::Strong);
         let infos = vec![flagship, lucky];
         assert_eq!(
-            ranked_pick(Role::Boss, &infos, &aggregates, &|_| true, "openai/gpt-4o").as_deref(),
-            Some("openai/gpt-4o")
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &aggregates,
+                &|_| true,
+                &|id| id == "openai/gpt-4o",
+                "openai/gpt-4o"
+            )
+            .as_deref(),
+            Some("openai/gpt-4o"),
+            "1/1 rate is anecdote within the proven class"
         );
         // At the floor, the same success rate is evidence and wins.
         aggregates.get_mut("vendor/lucky").unwrap().samples = MIN_EVIDENCE_SAMPLES;
         aggregates.get_mut("vendor/lucky").unwrap().success_samples = MIN_EVIDENCE_SAMPLES;
         assert_eq!(
-            ranked_pick(Role::Boss, &infos, &aggregates, &|_| true, "openai/gpt-4o").as_deref(),
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &aggregates,
+                &|_| true,
+                &|id| id == "openai/gpt-4o",
+                "openai/gpt-4o"
+            )
+            .as_deref(),
             Some("vendor/lucky")
         );
+        // A failure-only aggregate is not proven and does not
+        // activate ranking on its own.
+        let infos = vec![info("openai/gpt-4o"), info("vendor/unlucky")];
+        let mut aggregates = HashMap::new();
+        aggregates.insert(
+            "vendor/unlucky".to_string(),
+            ModelUsageAggregate {
+                model: "vendor/unlucky".into(),
+                latency_p50_ms: None,
+                success_rate: 0.0,
+                samples: 1,
+                success_samples: 0,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
+            },
+        );
+        for role in [Role::Boss, Role::Code, Role::Debug, Role::Chat] {
+            assert_eq!(
+                ranked_pick(
+                    role,
+                    &infos,
+                    &aggregates,
+                    &|_| true,
+                    &|_| false,
+                    "openai/gpt-4o"
+                ),
+                None,
+                "{role:?}: one failure must not activate ranking"
+            );
+        }
     }
 
     #[test]
@@ -1296,7 +1703,14 @@ mod tests {
         // latency separates them. (success_rate 0.2 also demotes
         // lucky-fast via success_ok — set it aside by checking
         // the pure-latency case below too.)
-        let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/steady");
+        let pick = ranked_pick(
+            Role::Chat,
+            &infos,
+            &aggregates,
+            &|_| true,
+            &|_| false,
+            "vendor/steady",
+        );
         assert_eq!(pick.as_deref(), Some("vendor/steady"));
 
         // Pure latency: success rate decent (3/5) but only 3
@@ -1315,6 +1729,7 @@ mod tests {
             &infos,
             &aggregates,
             &|_| true,
+            &|_| false,
             "vendor/lucky-fast",
         );
         assert_eq!(
@@ -1333,7 +1748,14 @@ mod tests {
             .get_mut("vendor/lucky-fast")
             .unwrap()
             .success_rate = 1.0;
-        let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/steady");
+        let pick = ranked_pick(
+            Role::Chat,
+            &infos,
+            &aggregates,
+            &|_| true,
+            &|_| false,
+            "vendor/steady",
+        );
         assert_eq!(pick.as_deref(), Some("vendor/lucky-fast"));
     }
 
@@ -1366,7 +1788,14 @@ mod tests {
         aggregates.insert("vendor/b".to_string(), with_ttft(5000, 50, 5));
         aggregates.insert("vendor/c".to_string(), with_ttft(60, 10, 4));
         aggregates.insert("vendor/d".to_string(), bad);
-        let pick = ranked_pick(Role::Chat, &infos, &aggregates, &|_| true, "vendor/a");
+        let pick = ranked_pick(
+            Role::Chat,
+            &infos,
+            &aggregates,
+            &|_| true,
+            &|_| false,
+            "vendor/a",
+        );
         assert_eq!(
             pick.as_deref(),
             Some("vendor/b"),
@@ -1385,6 +1814,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             &aggregates,
             &|_| true,
+            &|_| false,
             "vendor/a",
         );
         assert_eq!(pick.as_deref(), Some("vendor/c"));
@@ -1396,6 +1826,7 @@ mod tests {
             &[info("vendor/a"), info("vendor/d")],
             &aggregates,
             &|_| true,
+            &|_| false,
             "vendor/d",
         );
         assert_eq!(pick.as_deref(), Some("vendor/a"));
@@ -1413,6 +1844,7 @@ mod tests {
             &[info("vendor/a"), info("vendor/b")],
             &aggregates,
             &|_| true,
+            &|_| false,
             "vendor/a",
         );
         assert_eq!(
@@ -1748,6 +2180,159 @@ mod tests {
             assert_ne!(v["roles"][role]["model"], "p/m", "{role}: {v}");
             assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
         }
+    }
+
+    const PROVEN_TOML: &str = "[storage]\nsqlite_path = \"\"\n\
+        [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+        [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\n\
+        [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+        [[providers.models]]\nid = \"m\"\ntier = \"standard\"\nquality_score = 0.4\n";
+
+    #[tokio::test]
+    async fn assignment_proven_standard_beats_unproven_strong() {
+        // Wave 78 batch D (owner-key proof gap): the catalog-strong
+        // model had never served, the standard one had a recorded
+        // success, yet boss/code/debug picked the unproven strong
+        // model because tier ranked ahead of observed success.
+        // Proven must rank ahead of never-observed for every role,
+        // and each role object must state the picked model's tier
+        // and quality score.
+        let cfg = vibe_router_config::AppConfig::parse_str(PROVEN_TOML).expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state
+            .health
+            .record("q/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["model"], "q/m", "{role}: {v}");
+            assert_eq!(v["roles"][role]["tier"], "standard", "{role}: {v}");
+            assert_eq!(v["roles"][role]["quality_score"], 0.4, "{role}: {v}");
+            assert_eq!(
+                v["roles"][role]["readiness"]["basis"], "observed_success",
+                "{role}: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_configured_role_untouched_by_proven_ranking() {
+        // Proven-first ranking is for unconfigured picks only:
+        // an operator-configured role keeps its model even when
+        // another model is proven and it is not. The role object
+        // still states the configured model's tier/score.
+        let cfg = vibe_router_config::AppConfig::parse_str(&format!(
+            "{PROVEN_TOML}\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"p/m\"\n\
+             [roles.debug]\nmodel = \"p/m\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n"
+        ))
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state
+            .health
+            .record("q/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["model"], "p/m", "{role}: {v}");
+            assert_eq!(v["roles"][role]["tier"], "strong", "{role}: {v}");
+            assert_eq!(v["roles"][role]["quality_score"], 0.9, "{role}: {v}");
+            assert_eq!(
+                v["roles"][role]["readiness"]["basis"], "never_observed",
+                "{role}: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_tier_quality_alias_combo_and_unknown() {
+        // tier/quality_score are stated metadata only: an alias
+        // reports its target's, a combo its guarantee
+        // aggregation (weakest tier, minimum score), and a
+        // model with nothing stated reports nulls.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"standard\"\nquality_score = 0.4\n\
+             [[providers]]\nid = \"r\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"chain\"\n\
+             [roles.debug]\nmodel = \"r/m\"\n\
+             [roles.chat]\nmodel = \"q/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_alias("boss-alias", "p/m");
+        {
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.boss.as_mut().expect("boss").model = "boss-alias".to_string();
+        }
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "boss-alias", "{v}");
+        assert_eq!(v["roles"]["boss"]["tier"], "strong", "alias target: {v}");
+        assert_eq!(v["roles"]["boss"]["quality_score"], 0.9, "{v}");
+        assert_eq!(
+            v["roles"]["code"]["tier"], "standard",
+            "combo guarantee: {v}"
+        );
+        assert_eq!(v["roles"]["code"]["quality_score"], 0.4, "{v}");
+        assert!(v["roles"]["debug"]["tier"].is_null(), "unknown: {v}");
+        assert!(v["roles"]["debug"]["quality_score"].is_null(), "{v}");
+        assert_eq!(v["roles"]["chat"]["tier"], "standard", "{v}");
+        assert_eq!(v["roles"]["chat"]["quality_score"], 0.4, "{v}");
+    }
+
+    #[tokio::test]
+    async fn proven_combo_through_any_eligible_member() {
+        // is_proven_model expansion: a combo is proven when any
+        // resolvable member has observed success (health
+        // evidence or aggregates), and not before.
+        let cfg = vibe_router_config::AppConfig::parse_str(&format!(
+            "{PROVEN_TOML}\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n"
+        ))
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let floor = DataPolicyRequirement::default();
+        let ceiling = PriceCeiling::default();
+        let policies: HashMap<String, Option<Arc<DataPolicy>>> = HashMap::new();
+        let aggregates: HashMap<String, ModelUsageAggregate> = HashMap::new();
+        let proven = |id: &str, aggregates: &HashMap<String, ModelUsageAggregate>| {
+            is_proven_model(id, &state, &floor, &ceiling, &policies, aggregates)
+        };
+        assert!(!proven("chain", &aggregates), "no success observed yet");
+        assert!(!proven("q/m", &aggregates));
+        assert!(!proven("ghost/nope", &aggregates), "unresolvable");
+        // Aggregates-only member success proves the combo.
+        let mut aggregates = HashMap::new();
+        aggregates.insert(
+            "q/m".to_string(),
+            ModelUsageAggregate {
+                model: "q/m".into(),
+                latency_p50_ms: None,
+                success_rate: 1.0,
+                samples: 1,
+                success_samples: 1,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
+            },
+        );
+        assert!(proven("q/m", &aggregates), "1 success sample");
+        assert!(proven("chain", &aggregates), "combo via member aggregate");
+        assert!(!proven("p/m", &aggregates), "strong member still unproven");
+        // Health evidence alone proves it too.
+        let aggregates: HashMap<String, ModelUsageAggregate> = HashMap::new();
+        state
+            .health
+            .record("q/m", vibe_router_core::Outcome::Success);
+        assert!(proven("chain", &aggregates), "combo via member health");
     }
 
     #[tokio::test]
