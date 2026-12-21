@@ -43,7 +43,7 @@ use axum::Json;
 use serde_json::json;
 
 use crate::routes::{is_health_probe_path, surface_of, Surface};
-use crate::state::{bind_is_loopback, AppState};
+use crate::state::AppState;
 
 /// Strict Content-Security-Policy for the embedded dashboard. Scripts load only
 /// from self (no inline scripts exist); inline `style` attributes are permitted.
@@ -428,7 +428,13 @@ pub async fn host_guard(State(state): State<Arc<AppState>>, req: Request, next: 
 /// The rebinding verdict as a value, mirroring
 /// [`admin_auth_failure`]: `Some(response)` rejects with 403.
 fn host_guard_failure(state: &Arc<AppState>, req: &Request) -> Option<Response> {
-    if !bind_is_loopback(&state.bind_addr) {
+    // Judge the recorded listeners, not the configured
+    // spelling (wave 81 batch B): `myhost` resolving only
+    // to loopback is a loopback server however it is
+    // spelled, and the rebinding guard must stay on.
+    // Before serve records the listeners,
+    // `bound_beyond_loopback` falls back to the spelling.
+    if state.bound_beyond_loopback() {
         return None;
     }
     let (inference_keyed, admin_keyed) = state.auth_flags();
@@ -713,6 +719,7 @@ fn embedded_v4(hi: u16, lo: u16) -> std::net::Ipv4Addr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::bind_is_loopback;
 
     #[test]
     fn cors_allow_headers_cover_every_supported_vibe_request_header() {
@@ -930,6 +937,48 @@ mod tests {
         ] {
             assert!(!bind_is_loopback(bad), "{bad} is not loopback");
         }
+    }
+
+    #[tokio::test]
+    async fn host_guard_judges_recorded_listeners_not_bind_spelling() {
+        // Wave 81 batch B: `myhost` resolving only to
+        // loopback served open with the guard off because
+        // the configured spelling is not loopback. The
+        // recorded listeners decide; before serve records
+        // them the spelling is the fallback.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"myhost\"\nport = 20128\n\
+             allow_open_non_loopback = true\nauto_discover_proxies = false\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let req = |host: &str| {
+            axum::http::Request::builder()
+                .uri("/v1/models")
+                .header(header::HOST, host)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        // No recorded listeners yet: spelling fallback
+        // (myhost is not a loopback spelling) leaves the
+        // guard off, exactly as before serve.
+        assert!(host_guard_failure(&state, &req("evil.example")).is_none());
+        // Recorded loopback only: guard on despite spelling.
+        state.record_bound_addrs(&["127.0.0.1:20128".parse().unwrap()]);
+        let failure = host_guard_failure(&state, &req("evil.example"))
+            .expect("rebinding host refused on loopback listeners");
+        assert_eq!(failure.status(), StatusCode::FORBIDDEN);
+        assert!(host_guard_failure(&state, &req("localhost:20128")).is_none());
+        // Recorded LAN listener: deliberate exposure, guard off.
+        state.record_bound_addrs(&["192.168.1.10:20128".parse().unwrap()]);
+        assert!(host_guard_failure(&state, &req("evil.example")).is_none());
+        // Mixed listeners: any beyond loopback is exposure.
+        state.record_bound_addrs(&[
+            "127.0.0.1:20128".parse().unwrap(),
+            "[::1]:20128".parse().unwrap(),
+        ]);
+        assert!(host_guard_failure(&state, &req("evil.example")).is_some());
     }
 
     #[test]

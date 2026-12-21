@@ -481,6 +481,65 @@ impl Entry {
     }
 }
 
+/// The circuit's blocking reopen instant, when it blocks:
+/// an Open breaker reopens at its trip expiry, a HalfOpen
+/// breaker with a live canary at the canary lease expiry
+/// (the old code reported `now` there, which the driver
+/// mislabelled as a 429 with a fabricated 1s Retry-After).
+/// `None` = the circuit admits (Closed, or HalfOpen with
+/// no live probe — the caller may claim the canary).
+fn circuit_blocker(cb: &mut CircuitBreaker) -> Option<Instant> {
+    match cb.current_state() {
+        CircuitState::Open => Some(cb.tripped_until.unwrap_or_else(Instant::now)),
+        CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
+            Some(cb.probe_lease_expiry().unwrap_or_else(Instant::now))
+        }
+        CircuitState::HalfOpen | CircuitState::Closed => None,
+    }
+}
+
+/// The per-model blockers: `(cooldown reopen, RPM reopen)`,
+/// each `None` when that gate admits. RPM is read with
+/// `peek`, never consumed, so a blocked verdict books
+/// nothing. `include_rpm` is false when no RPM charge is
+/// due (`charge_retry` with the reserve's slot covering
+/// the send): the window is then not a blocker at all.
+fn entry_blockers(
+    e: &Entry,
+    now: Instant,
+    include_rpm: bool,
+) -> (Option<Instant>, Option<Instant>) {
+    let rpm = if include_rpm {
+        match e.rpm.peek() {
+            Usability::RateLimited(t) => Some(t),
+            Usability::Ready | Usability::Cooldown(_) => None,
+        }
+    } else {
+        None
+    };
+    (e.active_cooldown(now), rpm)
+}
+
+/// Combine the three blockers into one verdict (wave 81
+/// batch B): the reopen is the *maximum* instant, not
+/// the first blocker found — a 5s cooldown must not mask
+/// a 60s RPM window in `Retry-After`, nor a short circuit
+/// trip a long cooldown. `RateLimited` when the RPM
+/// window is that maximum (ties included: the window is
+/// a real rate limit), else `Cooldown`. `None` = admits.
+fn blocked_usability(
+    circuit: Option<Instant>,
+    cooldown: Option<Instant>,
+    rpm: Option<Instant>,
+) -> Option<Usability> {
+    let reopen = [circuit, cooldown, rpm].into_iter().flatten().max()?;
+    Some(if rpm == Some(reopen) {
+        Usability::RateLimited(reopen)
+    } else {
+        Usability::Cooldown(reopen)
+    })
+}
+
 #[derive(Clone)]
 pub struct HealthState {
     // BTreeMaps, not HashMaps: the amortized prune sweep walks a
@@ -944,65 +1003,44 @@ impl HealthState {
         // `half_open_probe == false` and both be admitted as "the" single
         // canary. Holding one lock across both steps closes that window;
         // the lock order (circuits before inner) matches every other
-        // method, so no cycle is introduced. The claim is released again
-        // below whenever no slot was actually consumed, so a failed
-        // reservation never strands the probe.
+        // method, so no cycle is introduced. The canary is claimed only
+        // once every blocker is known to admit (wave 81 batch B), so a
+        // blocked reservation claims and books nothing.
         let mut cg = self.circuits.write();
         // Hard-cap gate: an ephemeral circuit (cap full of
         // protected breakers, or an over-long provider key)
         // reads as closed — the model is served without
         // breaker state rather than growing the map.
         let mut cb = self.ensure_circuit(&mut cg, provider);
-        if let Some(cb) = &mut cb {
-            match cb.current_state() {
-                CircuitState::Open => {
-                    return (
-                        Usability::Cooldown(cb.tripped_until.unwrap_or_else(Instant::now)),
-                        Reservation::default(),
-                    );
-                }
-                CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
-                    // A canary is already probing; step aside until it
-                    // records an outcome — or its lease expires, which is
-                    // the honest reopen instant to report (the old code
-                    // reported `now`, which the driver mislabelled as a
-                    // 429 with a fabricated 1s Retry-After).
-                    let expiry = cb.probe_lease_expiry().unwrap_or_else(Instant::now);
-                    return (Usability::Cooldown(expiry), Reservation::default());
-                }
-                _ => {}
-            }
-        }
+        let circuit = cb.as_deref_mut().and_then(circuit_blocker);
         let half_open = matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
-        let mut claim = None;
-        if half_open {
-            let cb = cb.as_mut().expect("half_open implies a circuit");
-            // Fresh claim, or stealing an expired lease whose owner
-            // never recorded (abandoned stream, cancelled route —
-            // or is simply still generating past the lease).
-            // Single-canary semantics hold: the steal happens under
-            // the same lock as the check above, and only the new
-            // owner may release the claim. The token carries the
-            // outage episode in its high bits, so the stolen
-            // owner's eventual verdict still counts for this
-            // outage (see `CircuitBreaker::probe_episode`).
-            let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
-            let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
-            cb.claim_probe(token);
-            claim = Some(token);
-        }
-
         let mut g = self.inner.write();
+        if circuit.is_some() {
+            // Blocked by the circuit: still report the max
+            // reopen across cooldown/RPM, but mint no entry
+            // for a model the circuit already refuses.
+            let (cooldown, rpm) = g
+                .get(model)
+                .map_or((None, None), |e| entry_blockers(e, Instant::now(), true));
+            let usability = blocked_usability(circuit, cooldown, rpm).expect("circuit blocks");
+            return (usability, Reservation::default());
+        }
         let Some(e) = self.ensure_entry(&mut g, model) else {
             // Ephemeral entry (hard cap / over-long key):
             // Ready subject to the circuit check above — no
             // cooldown, RPM, or in-flight state exists for
             // this model, and none is minted. A half-open
-            // canary claim taken above stands: the verdict
-            // still lands on the circuit via `record`, which
-            // drops only the per-model half. No RPM slot was
-            // booked, so no generation is issued and a refund
-            // is a no-op.
+            // canary claim still stands: the verdict lands
+            // on the circuit via `record`, which drops only
+            // the per-model half. No RPM slot was booked, so
+            // no generation is issued and a refund is a no-op.
+            let claim = half_open.then(|| {
+                let cb = cb.as_mut().expect("half_open implies a circuit");
+                let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
+                let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
+                cb.claim_probe(token);
+                token
+            });
             return (
                 Usability::Ready,
                 Reservation {
@@ -1013,21 +1051,35 @@ impl HealthState {
         };
         let now = Instant::now();
         e.last_touched = now;
-        if let Some(until) = e.active_cooldown(now) {
-            if half_open {
-                if let Some(cb) = &mut cb {
-                    cb.release_probe_claim();
-                }
-            }
-            return (Usability::Cooldown(until), Reservation::default());
+        let (cooldown, rpm) = entry_blockers(e, now, true);
+        if let Some(usability) = blocked_usability(None, cooldown, rpm) {
+            return (usability, Reservation::default());
         }
         e.cooldown_until = e.cooldown_until.filter(|t| *t > now);
         e.observed_cooldown_until = e.observed_cooldown_until.filter(|t| *t > now);
+        // Every gate admits: claim the canary (fresh claim,
+        // or stealing an expired lease whose owner never
+        // recorded — single-canary semantics hold under the
+        // same lock as the check above, and the token
+        // carries the outage episode, so the stolen owner's
+        // verdict still counts for this outage), then book
+        // the RPM slot. The peek above proved the window
+        // admits under this lock, so the reserve is Ready.
+        let mut claim = None;
+        if half_open {
+            let cb = cb.as_mut().expect("half_open implies a circuit");
+            let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
+            let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
+            cb.claim_probe(token);
+            claim = Some(token);
+        }
         let (usability, rpm_generation) = e.rpm.reserve();
         if matches!(usability, Usability::Ready) {
             e.in_flight = e.in_flight.saturating_add(1);
-        }
-        if half_open && !matches!(usability, Usability::Ready) {
+        } else if half_open {
+            // Defensive: the window filled between peek and
+            // reserve cannot happen under the lock, but a
+            // refused reservation must never strand the probe.
             if let Some(cb) = &mut cb {
                 cb.release_probe_claim();
             }
@@ -1045,34 +1097,16 @@ impl HealthState {
     /// Non-consuming usability read (for `Retry-After` reporting).
     pub fn peek(&self, model: &str) -> Usability {
         let provider = provider_of(model);
-        {
-            let mut cg = self.circuits.write();
-            if let Some(cb) = cg.get_mut(provider) {
-                if !cb.can_execute() {
-                    // Open: reopen at tripped_until. HalfOpen with a
-                    // live canary: reopen when its lease expires
-                    // (tripped_until is in the past by then and used
-                    // to fabricate a 1s Retry-After).
-                    let until = match cb.state {
-                        CircuitState::HalfOpen => cb.probe_lease_expiry(),
-                        _ => cb.tripped_until,
-                    };
-                    if let Some(until) = until {
-                        return Usability::Cooldown(until);
-                    }
-                }
-            }
-        }
-
+        // Lock order circuits before inner, as everywhere;
+        // holding both gives one consistent max-of-blockers
+        // verdict instead of three first-blocker reads.
+        let mut cg = self.circuits.write();
+        let circuit = cg.get_mut(provider).and_then(circuit_blocker);
         let g = self.inner.read();
-        let now = Instant::now();
-        let Some(e) = g.get(model) else {
-            return Usability::Ready;
-        };
-        if let Some(until) = e.active_cooldown(now) {
-            return Usability::Cooldown(until);
-        }
-        e.rpm.peek()
+        let (cooldown, rpm) = g
+            .get(model)
+            .map_or((None, None), |e| entry_blockers(e, Instant::now(), true));
+        blocked_usability(circuit, cooldown, rpm).unwrap_or(Usability::Ready)
     }
 
     /// Readiness evidence for one model, without consuming a
@@ -1218,22 +1252,29 @@ impl HealthState {
         // Ephemeral circuit reads as closed (see
         // `reserve_claim`): no gate, no canary to claim.
         let mut cb = self.ensure_circuit(&mut cg, provider);
-        let mut half_open = false;
-        if claim.is_none() {
-            if let Some(cb) = &mut cb {
-                match cb.current_state() {
-                    CircuitState::Open => {
-                        return Err(cb.tripped_until.unwrap_or_else(Instant::now));
-                    }
-                    CircuitState::HalfOpen if cb.probe_active(Instant::now()) => {
-                        return Err(cb.probe_lease_expiry().unwrap_or_else(Instant::now));
-                    }
-                    CircuitState::HalfOpen => half_open = true,
-                    CircuitState::Closed => {}
-                }
-            }
-        }
+        // A claim owner is exempt from the circuit/cooldown
+        // gate (the probe must finish judging the provider);
+        // only the RPM charge below applies to it.
+        let circuit = if claim.is_none() {
+            cb.as_deref_mut().and_then(circuit_blocker)
+        } else {
+            None
+        };
+        let half_open =
+            claim.is_none() && matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
         let mut g = self.inner.write();
+        if circuit.is_some() {
+            // Report the max reopen; mint no entry and claim
+            // nothing for a send the circuit already refuses.
+            let (cooldown, rpm) = g.get(model).map_or((None, None), |e| {
+                entry_blockers(e, Instant::now(), charge_rpm)
+            });
+            let reopen = match blocked_usability(circuit, cooldown, rpm) {
+                Some(Usability::Cooldown(t) | Usability::RateLimited(t)) => t,
+                _ => Instant::now(),
+            };
+            return Err(reopen);
+        }
         // Ephemeral entry: no cooldown to honour and no RPM
         // config to charge (a configured limit pins an
         // entry), so the send proceeds; generation 0 keeps
@@ -1242,10 +1283,12 @@ impl HealthState {
         let mut e = self.ensure_entry(&mut g, model);
         if let Some(e) = &mut e {
             e.last_touched = Instant::now();
-            if claim.is_none() {
-                if let Some(until) = e.active_cooldown(Instant::now()) {
-                    return Err(until);
-                }
+            let (cooldown, rpm) = entry_blockers(e, Instant::now(), charge_rpm);
+            let cooldown = if claim.is_none() { cooldown } else { None };
+            if let Some(Usability::Cooldown(t) | Usability::RateLimited(t)) =
+                blocked_usability(None, cooldown, rpm)
+            {
+                return Err(t);
             }
         }
         let generation = if charge_rpm {
@@ -3134,6 +3177,118 @@ mod tests {
         assert!(h.reserve("p/m").is_ready());
         assert!(!h.reserve("p/m").is_ready());
         assert!(matches!(h.peek("p/m"), Usability::RateLimited(_)));
+    }
+
+    #[test]
+    fn reopen_is_max_of_blockers_not_first_blocker() {
+        // Wave 81 batch B: peek/reserve/charge_retry
+        // returned the first blocker (circuit, then
+        // cooldown, then RPM), so a 5s cooldown masked a
+        // 60s RPM window and Retry-After promised a
+        // reopen that was still rate-limited. The reopen
+        // is the max instant; RateLimited when RPM is
+        // that max.
+        let remaining = |u: Usability| match u {
+            Usability::Cooldown(t) | Usability::RateLimited(t) => {
+                t.saturating_duration_since(Instant::now())
+            }
+            Usability::Ready => Duration::ZERO,
+        };
+        // RPM window ~60s over a 5s cooldown.
+        let h = HealthState::new(Duration::from_secs(30), Duration::from_secs(120));
+        h.set_rpm("p/m", 1, 100);
+        assert!(h.reserve("p/m").is_ready());
+        h.record(
+            "p/m",
+            Outcome::Fallback(Fallback::new(429).with_cooldown(Duration::from_secs(5))),
+        );
+        let peeked = h.peek("p/m");
+        assert!(
+            matches!(peeked, Usability::RateLimited(_)),
+            "RPM is the max blocker: {peeked:?}"
+        );
+        assert!(remaining(peeked) > Duration::from_secs(50), "{peeked:?}");
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(
+            matches!(usability, Usability::RateLimited(_)),
+            "{usability:?}"
+        );
+        assert!(remaining(usability) > Duration::from_secs(50));
+        assert_eq!(reservation.claim, None);
+        let reopen = h.charge_retry("p/m", None, true).expect_err("blocked");
+        assert!(
+            reopen.saturating_duration_since(Instant::now()) > Duration::from_secs(50),
+            "charge_retry reports the RPM reopen"
+        );
+
+        // Short circuit trip over a long cooldown.
+        let h = HealthState::with_circuit_breaker(
+            Duration::from_secs(30),
+            Duration::from_secs(120),
+            1,
+            Duration::from_secs(5),
+        );
+        h.record(
+            "p/m",
+            Outcome::Fallback(Fallback::new(500).with_cooldown(Duration::from_secs(60))),
+        );
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+        let peeked = h.peek("p/m");
+        assert!(matches!(peeked, Usability::Cooldown(_)), "{peeked:?}");
+        assert!(
+            remaining(peeked) > Duration::from_secs(50),
+            "cooldown outlasts the circuit: {peeked:?}"
+        );
+        let (usability, _) = h.reserve_claim("p/m");
+        assert!(
+            remaining(usability) > Duration::from_secs(50),
+            "{usability:?}"
+        );
+        let reopen = h.charge_retry("p/m", None, true).expect_err("blocked");
+        assert!(reopen.saturating_duration_since(Instant::now()) > Duration::from_secs(50));
+    }
+
+    #[test]
+    fn half_open_blocked_reserve_consumes_no_canary() {
+        // A half-open breaker whose model is also
+        // cooldown/RPM blocked: the blocked reserve and
+        // charge_retry claim nothing, report the max
+        // reopen, and the canary is still there once the
+        // model blockers clear.
+        let h = HealthState::with_circuit_breaker(
+            Duration::from_millis(20),
+            Duration::from_secs(120),
+            1,
+            Duration::from_millis(40),
+        );
+        h.record("p/m", Outcome::fallback(500));
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+        std::thread::sleep(Duration::from_millis(70));
+        assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+        // Fill the RPM window without claiming the canary,
+        // and add a shorter model cooldown.
+        h.set_rpm("p/m", 1, 100);
+        assert!(h.charge_additional("p/m").is_ok());
+        h.inner.write().get_mut("p/m").unwrap().cooldown_until =
+            Some(Instant::now() + Duration::from_secs(5));
+        let peeked = h.peek("p/m");
+        assert!(
+            matches!(peeked, Usability::RateLimited(_)),
+            "max blocker wins in half-open too: {peeked:?}"
+        );
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(
+            matches!(usability, Usability::RateLimited(_)),
+            "{usability:?}"
+        );
+        assert_eq!(reservation.claim, None, "blocked reserve claims nothing");
+        assert!(h.charge_retry("p/m", None, true).is_err());
+        // Clear the model blockers: the canary is intact.
+        h.inner.write().get_mut("p/m").unwrap().cooldown_until = None;
+        h.replace_rate_limits(&HashMap::new());
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready(), "{usability:?}");
+        assert!(reservation.claim.is_some(), "canary still claimable");
     }
 
     // -- pruning ---------------------------------------------------

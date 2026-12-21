@@ -2393,8 +2393,11 @@ impl AppState {
     /// True when serving is (or, before `serve_many` records
     /// the listeners, would be) reachable beyond loopback:
     /// any recorded listener is non-loopback, else the
-    /// configured bind host is judged.
-    fn bound_beyond_loopback(&self) -> bool {
+    /// configured bind host is judged. Shared by the reload
+    /// auth guard and the DNS-rebinding host guard (wave 81
+    /// batch B: a hostname resolving only to loopback must
+    /// not disable the host guard by its spelling).
+    pub(crate) fn bound_beyond_loopback(&self) -> bool {
         let addrs = self.bound_addrs.read();
         if addrs.is_empty() {
             !bind_is_loopback(&self.bind_addr)

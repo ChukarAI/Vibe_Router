@@ -51,12 +51,28 @@ pub struct StreamOutcome {
     /// carrying at least one usable payload chunk. A shapeless
     /// stream (garbage / envelope-only chunks, then `[DONE]`) never
     /// completes: it books 502, not 200, and never enters the cache.
+    /// This is *client receipt* and gates the stream cache: a
+    /// disconnect on the held chunk or `[DONE]` leaves it false
+    /// even when the upstream completed.
     pub completed: bool,
+    /// True when the upstream itself completed (`[DONE]`/EOF
+    /// with terminal evidence, usable payload, no in-stream
+    /// error), whether or not the client stayed to receive
+    /// the terminal frames (wave 81 batch B). Booking judges
+    /// this, not client receipt: the same completion used to
+    /// book 200 when a held usage chunk let the resolver
+    /// record first and 499 when `include_usage: false`
+    /// left the row to the caller after a `[DONE]`-send
+    /// disconnect. Split from `completed` so cache
+    /// eligibility keeps requiring client receipt.
+    pub upstream_completed: bool,
     /// True when the relay stopped because the client went away
-    /// (a send failed), as opposed to an upstream failure. Booked
-    /// as 499/`client_disconnected`, never as a 502 upstream fault:
-    /// a client that hung up (`curl | head`) did not fail the
-    /// provider, and counting it as one corrupts failure rates.
+    /// (a send failed), as opposed to an upstream failure. Books
+    /// 499/`client_disconnected` only when the upstream neither
+    /// completed nor stated a typed terminal error (see
+    /// `routes::stream_status`): a client that hung up
+    /// (`curl | head`) did not fail the provider, and counting
+    /// it as one corrupts failure rates.
     pub client_disconnected: bool,
     /// Data events sent to the client (for logging; not usage).
     pub events_sent: u32,
@@ -124,7 +140,7 @@ pub struct TerminalStreamInfo {
     /// reported on the outcome, but the row booked here keeps
     /// this status — the upstream work finished and its tokens
     /// were spent either way.
-    pub completed: bool,
+    pub upstream_completed: bool,
     pub client_disconnected: bool,
     pub terminal_marker_seen: bool,
     /// Truncated stream (see `StreamOutcome::truncated`): the
@@ -322,6 +338,7 @@ pub(crate) async fn relay_with_heartbeat(
         return StreamOutcome {
             usage: Usage::default(),
             completed: false,
+            upstream_completed: false,
             client_disconnected: false,
             events_sent: 0,
             recorded_frames: Vec::new(),
@@ -339,6 +356,7 @@ pub(crate) async fn relay_with_heartbeat(
     let mut outcome = StreamOutcome {
         usage: Usage::default(),
         completed: false,
+        upstream_completed: false,
         client_disconnected: false,
         events_sent: 0,
         recorded_frames: Vec::new(),
@@ -611,9 +629,12 @@ pub(crate) async fn relay_with_heartbeat(
     outcome.usage = acc.finish();
     outcome.finish_locked_choices = finish_normalizer.locked_choices().to_vec();
 
-    // Terminal sequence. A client disconnect (terminal is None)
-    // skips it entirely: the held chunk is dropped, the resolver
-    // never runs, and the caller books the 499 with the usage
+    // Terminal sequence. A client disconnect before any
+    // terminal event (terminal is None) skips it entirely:
+    // the held chunk is dropped, the resolver never runs,
+    // upstream completion was never observed, and the
+    // caller books 499 (or the typed error status, when an
+    // error payload already stated one) with the usage
     // accumulated so far.
     let Some(terminal) = terminal else {
         return outcome;
@@ -635,13 +656,19 @@ pub(crate) async fn relay_with_heartbeat(
         && !saw_error_finish
         && saw_usable
         && terminal_evidence;
+    // Booking verdict, fixed before any terminal send can
+    // fail: a disconnect on the held chunk, the error
+    // frame, or `[DONE]` cannot rewrite it.
+    outcome.upstream_completed = completed_upstream;
     let mut disconnected_during_hold = false;
     if let Some(mut value) = held.take() {
         if out.is_closed() {
             // The client left while the usage chunk was held
             // (or before it): do not book the row here — the
-            // caller records the disconnect, exactly as a
-            // disconnect before the terminal chunk always has.
+            // caller books exactly one row from
+            // `upstream_completed` / `error_status`, so this
+            // disconnect books the same status as one during
+            // the resolver hold below.
             outcome.client_disconnected = true;
             return outcome;
         }
@@ -657,7 +684,7 @@ pub(crate) async fn relay_with_heartbeat(
             // are simply never sent.
             let info = TerminalStreamInfo {
                 usage: outcome.usage,
-                completed: completed_upstream,
+                upstream_completed: completed_upstream,
                 client_disconnected: false,
                 terminal_marker_seen: outcome.terminal_marker_seen,
                 truncated: outcome.truncated,
@@ -2084,7 +2111,9 @@ mod tests {
             record_cap: Some(MAX_RECORDED_BYTES),
             hold_usage_chunk: true,
             cost_resolver: Some(Box::new(move |info: TerminalStreamInfo| {
-                seen.lock().unwrap().push((info.usage, info.completed));
+                seen.lock()
+                    .unwrap()
+                    .push((info.usage, info.upstream_completed));
                 Box::pin(async move { cost })
             })),
         }

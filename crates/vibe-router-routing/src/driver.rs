@@ -3238,23 +3238,64 @@ where
 
                 attempted.insert(cand.model.clone());
                 // An untried distinct candidate behind this
-                // one is a real alternative to fail over to:
-                // it arms the opt-in per-member elapsed cap
-                // and the Retry-After failover-instead-of-
-                // sleep rule inside `attempt`. The sole/last
-                // member (or one followed only by duplicates
-                // of itself / already-attempted members) has
-                // no alternative and stays uncapped. A
-                // malformed tail member (no `provider/model`
-                // slash, wave 51 audit) is no alternative
-                // either: it can never be contacted, so it
-                // must not cut or fail over away from the
-                // only contactable member.
-                let has_alternative = candidates[pos + 1..].iter().any(|c| {
-                    c.model != cand.model
-                        && !attempted.contains(&c.model)
-                        && split_model(&c.model).is_some()
-                });
+                // one is a real alternative to fail over to
+                // only when it could actually serve next
+                // (wave 81 batch B): it arms the opt-in
+                // per-member elapsed cap and the Retry-After
+                // failover-instead-of-sleep rule inside
+                // `attempt`, so counting an ineligible tail
+                // cut the only serve into a terminal
+                // timeout. Eligible means: the attempt cap
+                // still leaves a send for it after this
+                // candidate's (`attempts_used + 1 <
+                // max_attempts` — residual: same-candidate
+                // retries or key rotation can consume more
+                // than that one send, so an armed cap can
+                // still end at the attempt cap; the verdict
+                // is a bound, not a reservation), a
+                // demotion tier no worse than this
+                // candidate's with a stated window above
+                // the context-overflow floor, health Ready
+                // on a non-consuming peek, a known wire
+                // format (absent provider = no format =
+                // never contactable) that is Anthropic
+                // when the request requires it, and
+                // known-free when the daily budget is over.
+                // The sole/last member (or one followed
+                // only by duplicates, already-attempted, or
+                // malformed members — wave 51 audit) has no
+                // alternative and stays uncapped.
+                let require_anthropic_format = body
+                    .get("_vibe_require_anthropic_format")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || body
+                        .get("_vibe_prewarm")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                let current_tier = tier_rank(&cand);
+                let tail = &candidates[pos + 1..];
+                let over_budget = !tail.is_empty()
+                    && attempts_used + 1 < self.policy.max_attempts
+                    && self.budget.over_budget();
+                let has_alternative = attempts_used + 1 < self.policy.max_attempts
+                    && tail.iter().any(|c| {
+                        c.model != cand.model
+                            && !attempted.contains(&c.model)
+                            && split_model(&c.model).is_some()
+                            && tier_rank(c) <= current_tier
+                            && c.context_length
+                                .is_none_or(|window| window > overflow_floor)
+                            && self.health.peek(c).is_ready()
+                            && match self.registry.candidate_format(c) {
+                                Some(format) => {
+                                    !require_anthropic_format
+                                        || format == vibe_router_core::WireFormat::Anthropic
+                                }
+                                None => false,
+                            }
+                            && (!over_budget || c.free == Some(true))
+                    });
                 match self
                     .attempt(
                         &cand,

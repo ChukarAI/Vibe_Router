@@ -41,7 +41,7 @@
 //! never-observed candidate, whatever their stated tier;
 //! configured roles are untouched. See `ranked_pick`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -51,8 +51,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use vibe_router_core::{
-    DataPolicy, DataPolicyRequirement, ModelInfo, ModelRegistry, PriceCeiling, QualityTier,
-    Resolution,
+    DataPolicyRequirement, ModelInfo, ModelRegistry, PriceCeiling, QualityTier, Resolution,
 };
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_storage::ModelUsageAggregate;
@@ -116,18 +115,39 @@ fn is_leap_year(year: i64) -> bool {
 
 /// Resolvable concrete members behind a model string: an
 /// alias resolves to its target first, a combo expands to
-/// its resolvable members (unresolvable members ignored), a
-/// concrete model is itself. Empty = nothing resolvable.
+/// its concrete members, a concrete model is itself.
+/// Empty = nothing resolvable.
+///
+/// Combo members mirror the driver's invalid-member rules
+/// (wave 81 batch B): a stored member that is malformed
+/// (no `provider/model` slash), names a combo or an
+/// alias, or duplicates an earlier member is dropped,
+/// exactly as `Registry::resolve` drops it when building
+/// the candidate chain. Counting such a member here
+/// reported a role ready through a route the driver
+/// would never contact. A concrete member whose provider
+/// is absent does not resolve and is likewise ignored.
 fn resolvable_members(model_str: &str, state: &AppState) -> Vec<String> {
     let resolved = state.registry.resolve_alias(model_str);
     if let Some(combo) = state.registry.combo(&resolved) {
+        let mut seen: HashSet<&str> = HashSet::new();
         combo
             .models
             .iter()
-            .filter(|m| state.registry.resolve(m).is_ok())
+            .filter(|m| {
+                let malformed = match m.split_once('/') {
+                    Some((provider, rest)) => provider.is_empty() || rest.is_empty(),
+                    None => true,
+                };
+                !malformed
+                    && state.registry.combo(m).is_none()
+                    && state.registry.get_alias(m).is_none()
+                    && seen.insert(m.as_str())
+                    && matches!(state.registry.resolve(m), Ok(Resolution::Single(_)))
+            })
             .cloned()
             .collect()
-    } else if state.registry.resolve(&resolved).is_ok() {
+    } else if matches!(state.registry.resolve(&resolved), Ok(Resolution::Single(_))) {
         vec![resolved]
     } else {
         Vec::new()
@@ -142,46 +162,45 @@ fn resolvable_members(model_str: &str, state: &AppState) -> Vec<String> {
 /// candidate partition: a combo serves through its eligible
 /// members, so one eligible member makes the role eligible
 /// even when the combo's guarantee aggregation states
-/// nothing. `policies` is the registry list's declared
-/// policy per model id (`None` = unknown = ineligible under
-/// any floor that needs the field).
+/// nothing. Policy is judged from the resolved candidate
+/// (wave 81 batch B), like the price ceiling below: the
+/// registry list has no entry for a passthrough model, so
+/// a list-derived policy map read its provider's declared
+/// policy as unknown and reported an eligible passthrough
+/// role unavailable. A member resolving to a chain (or no
+/// longer resolving) states no single policy or price:
+/// ineligible under any non-empty floor or ceiling, the
+/// same unknown-is-not-eligible rule.
 fn floor_members(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
-    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
 ) -> (Vec<String>, Vec<String>, bool) {
     let members = resolvable_members(model_str, state);
     let mut policy_any = false;
     let eligible = members
         .iter()
-        .filter(|m| {
-            let target = state.registry.resolve_alias(m);
-            let policy = policies.get(&target).and_then(|p| p.as_deref());
-            if floor.check(policy).is_err() {
-                return false;
-            }
-            policy_any = true;
-            // Price eligibility is member-level exactly like
-            // the driver's candidate partition: the resolved
-            // candidate carries the stated price / free state
-            // / subscription declaration the gate judges.
-            match state.registry.resolve(&target) {
-                Ok(Resolution::Single(cand)) => ceiling
+        .filter(|m| match state.registry.resolve(m) {
+            Ok(Resolution::Single(cand)) => {
+                if floor.check(cand.data_policy.as_deref()).is_err() {
+                    return false;
+                }
+                policy_any = true;
+                ceiling
                     .check_judged(
                         cand.price_micros,
                         cand.persisted_rate(),
                         cand.free,
                         cand.subscription,
                     )
-                    .is_ok(),
-                // A member that resolves to a chain (stored
-                // data naming a combo) or no longer resolves
-                // states no single price: ineligible under a
-                // ceiling, eligible without one — the same
-                // unknown-is-not-cheap rule.
-                _ => ceiling.is_empty(),
+                    .is_ok()
+            }
+            _ => {
+                if floor.is_empty() {
+                    policy_any = true;
+                }
+                floor.is_empty() && ceiling.is_empty()
             }
         })
         .cloned()
@@ -196,11 +215,8 @@ fn floor_eligible_model(
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
-    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
 ) -> bool {
-    !floor_members(model_str, state, floor, ceiling, policies)
-        .1
-        .is_empty()
+    !floor_members(model_str, state, floor, ceiling).1.is_empty()
 }
 
 /// True when a model or combo is *proven*: this router has
@@ -222,11 +238,9 @@ fn is_proven_model(
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
-    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
     aggregates: &HashMap<String, ModelUsageAggregate>,
 ) -> bool {
-    let (_members, eligible, _policy_any) =
-        floor_members(model_str, state, floor, ceiling, policies);
+    let (_members, eligible, _policy_any) = floor_members(model_str, state, floor, ceiling);
     if eligible.is_empty() {
         return false;
     }
@@ -256,10 +270,8 @@ pub fn get_model_status(
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
-    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
 ) -> String {
-    let (_members, eligible, _policy_any) =
-        floor_members(model_str, state, floor, ceiling, policies);
+    let (_members, eligible, _policy_any) = floor_members(model_str, state, floor, ceiling);
     let mut any_rate_limited = false;
     let mut any_cooling = false;
     for m in &eligible {
@@ -298,10 +310,9 @@ pub fn get_model_readiness(
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
-    policies: &HashMap<String, Option<Arc<DataPolicy>>>,
     aggregates: &HashMap<String, ModelUsageAggregate>,
 ) -> serde_json::Value {
-    let (members, eligible, policy_any) = floor_members(model_str, state, floor, ceiling, policies);
+    let (members, eligible, policy_any) = floor_members(model_str, state, floor, ceiling);
     if members.is_empty() {
         return readiness_json("unavailable", None, None, None);
     }
@@ -482,10 +493,6 @@ pub async fn get_assignment(
     let floor = state.router().policy().data_policy_requirement.clone();
     // Operator price-ceiling floor snapshot, same discipline.
     let ceiling = state.router().policy().price_ceiling;
-    let policies: HashMap<String, Option<Arc<DataPolicy>>> = models_list
-        .iter()
-        .map(|m| (m.id.clone(), m.data_policy.clone()))
-        .collect();
     // Ranked picks rank only floor-eligible entries (a combo
     // entry's advertised policy is its guarantee aggregation,
     // so a combo whose guarantee states nothing is not
@@ -578,7 +585,7 @@ pub async fn get_assignment(
         if let Some(cached) = status_snapshot.borrow().get(id) {
             return cached.clone();
         }
-        let status = get_model_status(id, &state, &floor, &ceiling, &policies);
+        let status = get_model_status(id, &state, &floor, &ceiling);
         status_snapshot
             .borrow_mut()
             .insert(id.to_string(), status.clone());
@@ -597,7 +604,7 @@ pub async fn get_assignment(
         if let Some(cached) = proven_snapshot.borrow().get(id) {
             return *cached;
         }
-        let proven = is_proven_model(id, &state, &floor, &ceiling, &policies, &aggregates);
+        let proven = is_proven_model(id, &state, &floor, &ceiling, &aggregates);
         proven_snapshot.borrow_mut().insert(id.to_string(), proven);
         proven
     };
@@ -613,8 +620,7 @@ pub async fn get_assignment(
         if let Some(cached) = readiness_snapshot.borrow().get(model) {
             return cached.clone();
         }
-        let readiness =
-            get_model_readiness(model, &state, &floor, &ceiling, &policies, &aggregates);
+        let readiness = get_model_readiness(model, &state, &floor, &ceiling, &aggregates);
         readiness_snapshot
             .borrow_mut()
             .insert(model.to_string(), readiness.clone());
@@ -630,7 +636,7 @@ pub async fn get_assignment(
     let pick_unconfigured = |role: Role, heuristic: String| -> String {
         ranked_pick(role, ranked_infos, &aggregates, &ready, &proven, &heuristic)
             .or_else(|| {
-                floor_eligible_model(&heuristic, &state, &floor, &ceiling, &policies)
+                floor_eligible_model(&heuristic, &state, &floor, &ceiling)
                     .then(|| heuristic.clone())
             })
             .or_else(|| {
@@ -2179,6 +2185,101 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_floor_judges_passthrough_and_drops_stored_invalid_members() {
+        // Wave 81 batch B: the policy map came only from
+        // registry.list(), which has no entry for a
+        // passthrough model, so an eligible passthrough
+        // role (and a mixed combo serving through it)
+        // reported unavailable under the floor. The other
+        // direction: a stored combo member naming an alias
+        // or an inner combo counted as a ready member,
+        // though the driver drops such members and the
+        // remaining concrete member is floor-ineligible.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [strategy.data_policy]\nrequire_no_training = true\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             passthrough = true\n\
+             [providers.data_policy]\ntraining = false\n\
+             [[providers]]\nid = \"r\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [providers.data_policy]\ntraining = false\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[combos]]\nname = \"mixed\"\nmodels = [\"p/m\", \"q/anything\"]\n\
+             [[combos]]\nname = \"inner\"\nmodels = [\"r/m\"]\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"p/m\"\n\
+             [roles.debug]\nmodel = \"p/m\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_alias("alias-to-r", "r/m");
+        state.registry.set_alias("pass-alias", "q/anything");
+        // Stored combos bypassing write-time validation,
+        // as a hand-edited store can carry.
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "stored-alias",
+                vec!["alias-to-r".to_string(), "p/m".to_string()],
+            ));
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "stored-inner",
+                vec!["inner".to_string(), "p/m".to_string()],
+            ));
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "stored-junk",
+                vec![
+                    "malformed".to_string(),
+                    "p/m".to_string(),
+                    "p/m".to_string(),
+                ],
+            ));
+        {
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.boss.as_mut().expect("boss").model = "q/anything".to_string();
+            roles.code.as_mut().expect("code").model = "mixed".to_string();
+            roles.debug.as_mut().expect("debug").model = "stored-alias".to_string();
+            roles.chat.as_mut().expect("chat").model = "stored-inner".to_string();
+        }
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "ready", "passthrough: {v}");
+        assert_eq!(v["roles"]["code"]["status"], "ready", "mixed combo: {v}");
+        for role in ["debug", "chat"] {
+            assert_eq!(v["roles"][role]["status"], "unavailable", "{role}: {v}");
+            assert_eq!(
+                v["roles"][role]["readiness"]["basis"], "data_policy_ineligible",
+                "{role}: {v}"
+            );
+        }
+        // Alias onto the passthrough model, and the
+        // malformed/duplicate stored combo.
+        {
+            let mut roles = state.roles.write();
+            let roles = roles.as_mut().expect("roles configured");
+            roles.boss.as_mut().expect("boss").model = "pass-alias".to_string();
+            roles.debug.as_mut().expect("debug").model = "stored-junk".to_string();
+        }
+        let v = assignment_json(&state).await;
+        assert_eq!(
+            v["roles"]["boss"]["status"], "ready",
+            "alias passthrough: {v}"
+        );
+        assert_eq!(v["roles"]["debug"]["status"], "unavailable", "{v}");
+        assert_eq!(
+            v["roles"]["debug"]["readiness"]["basis"], "data_policy_ineligible",
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
     async fn assignment_respects_operator_price_ceiling() {
         // Wave 40 batch B: the operator price ceiling binds
         // assignment like the data-policy floor — a configured
@@ -2345,10 +2446,9 @@ mod tests {
         let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
         let floor = DataPolicyRequirement::default();
         let ceiling = PriceCeiling::default();
-        let policies: HashMap<String, Option<Arc<DataPolicy>>> = HashMap::new();
         let aggregates: HashMap<String, ModelUsageAggregate> = HashMap::new();
         let proven = |id: &str, aggregates: &HashMap<String, ModelUsageAggregate>| {
-            is_proven_model(id, &state, &floor, &ceiling, &policies, aggregates)
+            is_proven_model(id, &state, &floor, &ceiling, aggregates)
         };
         assert!(!proven("chain", &aggregates), "no success observed yet");
         assert!(!proven("q/m", &aggregates));

@@ -50,8 +50,12 @@ pub struct MapRegistry {
     latencies: HashMap<String, u64>,
     /// Stated effort levels per `provider/model`.
     efforts: HashMap<String, Option<Vec<String>>>,
-    /// Wire format per `provider/model`.
+    /// Wire format per `provider/model` (absent = the
+    /// default OpenAI-format provider every scripted
+    /// candidate implicitly is).
     formats: HashMap<String, vibe_router_core::WireFormat>,
+    /// Models whose provider is absent: no wire format.
+    absent_formats: Vec<String>,
 }
 
 impl MapRegistry {
@@ -69,6 +73,7 @@ impl MapRegistry {
             latencies: HashMap::new(),
             efforts: HashMap::new(),
             formats: HashMap::new(),
+            absent_formats: Vec::new(),
         }
     }
 
@@ -142,6 +147,11 @@ impl MapRegistry {
         self
     }
 
+    pub fn without_format(mut self, model: &str) -> Self {
+        self.absent_formats.push(model.to_string());
+        self
+    }
+
     fn annotate(&self, cand: Candidate) -> Candidate {
         let cand = match self.metadata.get(&cand.model) {
             Some(&(tools, vision, free)) => cand.with_stated_metadata(tools, vision, free),
@@ -203,7 +213,15 @@ impl ModelRegistry for MapRegistry {
     }
 
     fn candidate_format(&self, candidate: &Candidate) -> Option<vibe_router_core::WireFormat> {
-        self.formats.get(&candidate.model).copied()
+        if self.absent_formats.contains(&candidate.model) {
+            return None;
+        }
+        Some(
+            self.formats
+                .get(&candidate.model)
+                .copied()
+                .unwrap_or(vibe_router_core::WireFormat::OpenAi),
+        )
     }
 }
 
@@ -863,6 +881,202 @@ async fn malformed_tail_is_not_a_member_budget_alternative() {
         started.elapsed()
     );
     assert_eq!(e.attempts[0].sends, 2);
+}
+
+fn slow_primary_scripts() -> HashMap<String, Vec<Script>> {
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_millis(300),
+            200,
+            ok_body("x"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts
+}
+
+fn slow_primary_chains() -> HashMap<String, Vec<String>> {
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    chains
+}
+
+fn member_cap_policy() -> Policy {
+    Policy {
+        max_member_elapsed: Some(Duration::from_millis(50)),
+        ..quick_policy()
+    }
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_attempt_cap_exhausted_alternative() {
+    // Wave 81 batch B: max_attempts=1 means the slow
+    // primary's send is the only contacted send allowed;
+    // the alternative behind it can never be tried, so
+    // it must not arm the member cap and cut the only
+    // serve into a terminal timeout.
+    let r = router_with(
+        slow_primary_chains(),
+        slow_primary_scripts(),
+        Policy {
+            max_attempts: 1,
+            ..member_cap_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("slow primary serves uncapped").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_cooling_alternative() {
+    // A health-blocked alternative is no alternative:
+    // cutting the slow primary for it only waits out /
+    // terminal-fails on the cooldown.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record(
+        "b/y",
+        Outcome::Fallback(
+            vibe_router_core::Fallback::new(503).with_cooldown(Duration::from_secs(5)),
+        ),
+    );
+    let r = Router::new(
+        Arc::new(MapRegistry::new(slow_primary_chains())),
+        health,
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("slow primary serves").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_demoted_alternative() {
+    // Stated-incapable (tools) and stated-too-small
+    // alternatives sit in a worse demotion tier than
+    // the capable/fitting primary: last resorts, not
+    // a reason to cut the primary.
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (Some(true), None, None));
+    metadata.insert("b/y".to_string(), (Some(false), None, None));
+    let registry = Arc::new(MapRegistry::new(slow_primary_chains()).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    let (routed, e) = explained(&r, body).await;
+    assert_eq!(routed.expect("capable primary serves").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+
+    let mut contexts = HashMap::new();
+    contexts.insert("a/x".to_string(), 100_000);
+    contexts.insert("b/y".to_string(), 10);
+    let registry = Arc::new(MapRegistry::new(slow_primary_chains()).with_contexts(contexts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "x".repeat(4000)}],
+    });
+    let (routed, e) = explained(&r, body).await;
+    assert_eq!(routed.expect("fitting primary serves").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_format_mismatched_alternative() {
+    // The request requires Anthropic format; the
+    // alternative is OpenAI-format and would refuse
+    // locally without contact. Not an alternative.
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    formats.insert("b/y".to_string(), vibe_router_core::WireFormat::OpenAi);
+    let registry = Arc::new(MapRegistry::new(slow_primary_chains()).with_formats(formats));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [],
+        "_vibe_require_anthropic_format": true,
+    });
+    let (routed, e) = explained(&r, body).await;
+    assert_eq!(routed.expect("anthropic primary serves").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_absent_provider_alternative() {
+    // No wire format = the provider is absent from the
+    // registry: the alternative can never be contacted.
+    let registry = Arc::new(MapRegistry::new(slow_primary_chains()).without_format("b/y"));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("slow primary serves").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_budget_ineligible_alternative() {
+    // The budget trips after the route-start filter:
+    // the known-free slow primary may serve, the paid
+    // alternative may not, so it arms no cap.
+    struct TripBudget(std::sync::atomic::AtomicUsize);
+    impl BudgetGate for TripBudget {
+        fn over_budget(&self) -> bool {
+            self.0.fetch_add(1, Ordering::SeqCst) > 0
+        }
+    }
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("b/y".to_string(), (None, None, Some(false)));
+    let registry = Arc::new(MapRegistry::new(slow_primary_chains()).with_metadata(metadata));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    )
+    .with_budget_gate(Arc::new(TripBudget(std::sync::atomic::AtomicUsize::new(0))));
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("known-free primary serves").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
 }
 
 #[tokio::test]
