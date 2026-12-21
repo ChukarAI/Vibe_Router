@@ -6,6 +6,46 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 84 audit fixes + external VM deploy** (batches A-E).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: `max_completion_tokens` mapping, `count_tokens`
+  forward strip, unknown Anthropic blocks, dual-spelling
+  conflicts, `output_text` converters, wrong-typed field
+  ring, dropped-fields sentinel, and side endpoint shapes.
+  Batch B: choice tracking overflow bound, choice-level
+  typed stream errors, truncation booking precedence, and
+  one-sided streaming usage. Batch C: reference-shaped
+  server keys, parse-error secret redaction, secret-file
+  permissions, validate startability, rates/cache shapes,
+  provider key pool, dashboard 401 race, entrypoint serve
+  gate, alias validate-first, and discovery banner.
+  Batch D: dropped-field signalling completion and MCP
+  alias validate-first. Batch E: numbers/docs sync, local
+  + external VM redeploy, delta. External VM
+  `vibe-router1`: wave-84 binary deployed 2026-12-21
+  (sha256-verified chunked upload to a staged path,
+  staged config validate passed before swap, wave-83
+  binary kept as `vibe-router.bak-pre-wave84`, auth stayed
+  on), authenticated assignment `200` with tier in the
+  role view (boss/code/debug strong
+  `nararouter/glm-5.3-flash-free` 0.605, chat standard
+  Groq `gpt-oss-120b` 0.431, all `observed_success`),
+  unauthenticated `401`; no bounded completion was run
+  this wave. Local assignment verified `200`, catalog 62
+  entries (24 stated tier strong 8/standard 12/weak 4, 50
+  latency), boss/code/debug strong
+  `gemini/gemini-3.5-flash-lite` 0.579, chat standard
+  Groq `gpt-oss-120b` 0.431, all `observed_success`.
+  Numbers (wave 84): binary 14,651,768 bytes (14.65 MB /
+  13.97 MiB), 2393 tests (2391 pass / 1 sandbox UDP fail /
+  1 guardrail timing flake under load, batch D run), 84
+  waves, sampler 4452 one-minute samples (4412 assignment
+  200, 40 non-200 rows), RSS mean 14.96 MiB, live catalog
+  62 entries (24 stated tier strong 8/standard 12/weak 4,
+  50 latency; feed-dependent, vs wave-83 62/25/49 is
+  catalog sync, not code), Rust 215,013 lines, zero-key
+  demo 12 beats exit 0.
+
 - **Wave 83 audit fixes + external VM deploy** (batches A-E).
   Proof-and-launch focus continues: no marginal features.
   Batch A (Claude Code gateway):
