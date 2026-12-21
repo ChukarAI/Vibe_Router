@@ -3248,11 +3248,12 @@ where
                 // timeout. Eligible means: the attempt cap
                 // still leaves a send for it after this
                 // candidate's (`attempts_used + 1 <
-                // max_attempts` — residual: same-candidate
-                // retries or key rotation can consume more
-                // than that one send, so an armed cap can
-                // still end at the attempt cap; the verdict
-                // is a bound, not a reservation), a
+                // max_attempts`; a capped member then
+                // reserves that send for the alternative —
+                // wave 82 batch B — so same-candidate
+                // retries / key rotation cannot consume it
+                // and strand the alternative the cap exists
+                // to fail over to), a
                 // demotion tier no worse than this
                 // candidate's with a stated window above
                 // the context-overflow floor, health Ready
@@ -4017,6 +4018,20 @@ where
             _ => deadline,
         };
         let member_capped = member_deadline < deadline;
+        // Wave 82 batch B: a capped member reserves one
+        // contacted send for the alternative it is capped
+        // in favour of. Its execute budget and retry gate
+        // both hold that send back, so the alternative is
+        // guaranteed a try instead of the cap merely
+        // hastening a terminal attempt-cap failure.
+        // Tradeoff: the capped member loses its final
+        // retry / rotation send even when that send might
+        // have served inside the cap, and even if the
+        // alternative later turns ineligible — the
+        // reservation is what makes the cap's failover
+        // promise real, and it binds only when the cap
+        // itself binds (`member_capped`).
+        let reserve = u32::from(member_capped);
         // Set where a per-member bound (elapsed or sends)
         // is the constraint that ends this attempt; the
         // entry builder below stamps it onto whichever
@@ -4408,8 +4423,15 @@ where
             // execute (wave 80 audit): key rotation inside
             // the transport must stop at the same global
             // and per-member caps enforced between
-            // executes, not rotate through every key.
-            let global_remaining = self.policy.max_attempts.saturating_sub(*attempts_used);
+            // executes, not rotate through every key. A
+            // capped member's budget also holds back the
+            // one send reserved for its alternative
+            // (wave 82 batch B).
+            let global_remaining = self
+                .policy
+                .max_attempts
+                .saturating_sub(*attempts_used)
+                .saturating_sub(reserve);
             req.send_budget = Some(match self.policy.max_member_attempts {
                 Some(cap) => global_remaining.min(cap.saturating_sub(sends)),
                 None => global_remaining,
@@ -4662,14 +4684,20 @@ where
                     .policy
                     .max_member_attempts
                     .is_none_or(|cap| sends < cap);
+                // The reservation binds when the retry table
+                // and the global cap would still retry, but
+                // the send it would spend is the one held
+                // for the alternative (wave 82 batch B).
+                let reservation_binds =
+                    attempts_used.saturating_add(reserve) >= self.policy.max_attempts;
                 if failures <= hint.attempts
                     && *attempts_used < self.policy.max_attempts
-                    && !member_attempts_ok
+                    && (!member_attempts_ok || reservation_binds)
                 {
                     member_budget_exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 if failures <= hint.attempts
-                    && *attempts_used < self.policy.max_attempts
+                    && attempts_used.saturating_add(reserve) < self.policy.max_attempts
                     && member_attempts_ok
                 {
                     // Retry-After floor (wave 50 batch B):

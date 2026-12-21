@@ -4389,20 +4389,26 @@ fn served_aggregate_key(provider: &str, served: String) -> String {
 }
 
 /// Error codes for outcomes the model never caused: client
-/// disconnects, local budget/overload gates, unknown-model and
-/// malformed-request rejections. Excluded from measured model
-/// aggregates so they cannot demote a model in assignment or
-/// ordering. Upstream failures (incl. upstream 429) still count.
-const NON_UPSTREAM_ERROR_CODES: &str =
-    "'client_disconnected','daily_budget_exceeded','model_not_found','overloaded','invalid_request'";
+/// disconnects, local budget/overload gates, unknown-model,
+/// malformed-request, and the zero-contact local refusals
+/// (data-policy / price-ceiling / bad-request, wave 82
+/// batch B). Excluded from measured model aggregates so
+/// they cannot demote a model in assignment or ordering.
+/// Upstream failures (incl. upstream 429) still count:
+/// stated upstream codes book `upstream:<stated>`, which
+/// never matches this exact local vocabulary.
+/// (`invalid_request` is dead vocabulary — no booking site
+/// mints it — kept so historical rows stay excluded.)
+const NON_UPSTREAM_ERROR_CODES: &str = "'client_disconnected','daily_budget_exceeded',\
+    'model_not_found','overloaded','invalid_request','data_policy','price_ceiling','bad_request'";
 
 /// [`NON_UPSTREAM_ERROR_CODES`] without the disconnect code:
 /// a disconnect after the first token is not success/latency
 /// evidence, but its TTFT (and a reported-usage throughput)
 /// is real upstream evidence, so disconnect rows enter the
 /// keyed set and count only toward those samples.
-const NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT: &str =
-    "'daily_budget_exceeded','model_not_found','overloaded','invalid_request'";
+const NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT: &str = "'daily_budget_exceeded','model_not_found',\
+    'overloaded','invalid_request','data_policy','price_ceiling','bad_request'";
 
 /// SQL condition for histogram bucket `i` over an expression
 /// against fixed bounds.
@@ -8403,21 +8409,43 @@ mod tests {
             Some("daily_budget_exceeded"),
         );
         // Non-upstream outcomes never count as model failures.
+        // Wave 82 batch B: the zero-contact local refusals
+        // (data-policy / price-ceiling / bad-request) join
+        // the exclusion list — they demoted models they
+        // never contacted.
         for (status, code) in [
             (499, "client_disconnected"),
             (404, "model_not_found"),
             (503, "overloaded"),
             (400, "invalid_request"),
+            (403, "data_policy"),
+            (403, "price_ceiling"),
+            (400, "bad_request"),
         ] {
             insert("p1/m1", "p1/m1", "p1", status, 1, 0, Some(code));
         }
+        // A hostile upstream stating a local exclusion code
+        // books prefixed (`upstream:...`, wave 82 batch B)
+        // and still counts as the failure it is.
+        insert(
+            "p1/m1",
+            "p1/m1",
+            "p1",
+            429,
+            1,
+            0,
+            Some("upstream:daily_budget_exceeded"),
+        );
 
         let aggregates = store
             .get_model_usage_aggregates(Duration::from_secs(24 * 60 * 60))
             .await
             .unwrap();
         let served = &aggregates["p1/m1"];
-        assert_eq!(served.samples, 4);
+        assert_eq!(
+            served.samples, 5,
+            "4 local-evidence rows + the prefixed hostile failure"
+        );
         assert_eq!(served.success_samples, 3);
         assert_eq!(
             served.latency_p50_ms,

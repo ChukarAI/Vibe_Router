@@ -237,6 +237,8 @@ pub struct ScriptedUpstream {
     pub seen_require_free: Mutex<Vec<bool>>,
     /// The upstream body each execute() was handed, in order.
     pub seen_bodies: Mutex<Vec<serde_json::Value>>,
+    /// The send_budget each execute() was handed, in order.
+    pub seen_send_budgets: Mutex<Vec<Option<u32>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -280,6 +282,7 @@ impl ScriptedUpstream {
             seen_connect_timeouts: Mutex::new(Vec::new()),
             seen_require_free: Mutex::new(Vec::new()),
             seen_bodies: Mutex::new(Vec::new()),
+            seen_send_budgets: Mutex::new(Vec::new()),
         }
     }
 
@@ -301,6 +304,7 @@ impl UpstreamClient for ScriptedUpstream {
         self.seen_connect_timeouts.lock().push(req.connect_timeout);
         self.seen_require_free.lock().push(req.require_free);
         self.seen_bodies.lock().push(req.body.clone());
+        self.seen_send_budgets.lock().push(req.send_budget);
         let script = self.next(&req.model);
         // Mirror the real transport: a send that reaches the
         // upstream (JSON answer or transport failure) marks the
@@ -754,6 +758,59 @@ async fn member_elapsed_cap_bounds_slow_first_member_second_serves() {
     );
     assert_eq!(e.attempts[0].sends, 1);
     assert!(!e.attempts[1].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_reserves_one_send_for_the_alternative() {
+    // Wave 82 batch B: max_attempts=2 with the member cap
+    // armed. The capped member's 502 retry used to consume
+    // the last send (cut at the member deadline), so the
+    // alternative the cap existed to fail over to was never
+    // tried and the request terminal-failed 504. The capped
+    // member now reserves one send for the alternative: no
+    // retry, its execute budget is global-remaining minus
+    // the reserve, and the alternative serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![
+            Script::Json(502, err_body("bad gateway")),
+            Script::DelayedJson(Duration::from_millis(300), 200, ok_body("x")),
+        ],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("alternative serves").provider, "b");
+    assert_eq!(e.attempts.len(), 2);
+    assert_eq!(e.attempts[0].sends, 1, "retry refused by the reserve");
+    assert!(
+        e.attempts[0].member_budget_exhausted,
+        "the reservation is the binding member bound"
+    );
+    assert!(!e.attempts[1].member_budget_exhausted);
+    assert_eq!(
+        upstream.seen_send_budgets.lock().clone(),
+        vec![Some(1), Some(1)],
+        "capped execute budget holds one send back; the          alternative then spends the reserved send"
+    );
 }
 
 #[tokio::test]

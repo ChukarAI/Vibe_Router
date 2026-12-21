@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use vibe_router_core::{
     body_has_top_level_error, in_stream_error_status, openai_body_usable, read_canonical_usage,
-    Candidate, StreamEvent, UpstreamResponse, Usage,
+    Candidate, StreamEvent, UpstreamErrorFields, UpstreamResponse, Usage,
 };
 use vibe_router_translate::{
     chunk_is_pure_trailing_usage, encode_frame, ToolFinishStreamNormalizer, UsageAccumulator,
@@ -127,6 +127,15 @@ pub struct StreamOutcome {
     /// failed after first content. `None` for a clean
     /// stream and for untyped failures (stall, truncation).
     pub error_status: Option<u16>,
+    /// The stated code of that same typed error payload
+    /// (wave 82 batch B), bounded, stringified when
+    /// numeric; `None` when it stated none (or no typed
+    /// error arrived). Follows `error_status`'s verdict:
+    /// first typed stands, upgraded only from the generic
+    /// 502, code and status always from the same payload.
+    /// The usage row books `upstream:<stated>`, else
+    /// `upstream_error` for a typed row — never NULL.
+    pub stated_error_code: Option<String>,
 }
 
 /// What the relay knows at the terminal sequence, handed to the
@@ -149,6 +158,9 @@ pub struct TerminalStreamInfo {
     /// Typed in-stream error classification (see
     /// `StreamOutcome::error_status`).
     pub error_status: Option<u16>,
+    /// Stated code of that typed error (see
+    /// `StreamOutcome::stated_error_code`).
+    pub stated_error_code: Option<String>,
 }
 
 /// Records the terminal usage row and returns its priced cost
@@ -350,6 +362,7 @@ pub(crate) async fn relay_with_heartbeat(
             finish_reason_normalized: false,
             finish_locked_choices: Vec::new(),
             error_status: None,
+            stated_error_code: None,
         };
     };
 
@@ -368,6 +381,7 @@ pub(crate) async fn relay_with_heartbeat(
         finish_reason_normalized: false,
         finish_locked_choices: Vec::new(),
         error_status: None,
+        stated_error_code: None,
     };
     let mut acc = UsageAccumulator::new();
     // An in-stream error payload (top-level `error`) means the stream
@@ -498,11 +512,18 @@ pub(crate) async fn relay_with_heartbeat(
                     saw_error = true;
                     // First typed classification stands,
                     // upgraded only from the generic 502
-                    // (the pump's rule, wave 76 audit).
+                    // (the pump's rule, wave 76 audit); the
+                    // stated code rides the same verdict so
+                    // status and code never come from
+                    // different payloads (wave 82 batch B).
                     match (outcome.error_status, inspected.error_status) {
-                        (None, Some(status)) => outcome.error_status = Some(status),
+                        (None, Some(status)) => {
+                            outcome.error_status = Some(status);
+                            outcome.stated_error_code = inspected.stated_error_code.clone();
+                        }
                         (Some(502), Some(status)) if status != 502 => {
-                            outcome.error_status = Some(status)
+                            outcome.error_status = Some(status);
+                            outcome.stated_error_code = inspected.stated_error_code.clone();
                         }
                         _ => {}
                     }
@@ -689,6 +710,7 @@ pub(crate) async fn relay_with_heartbeat(
                 terminal_marker_seen: outcome.terminal_marker_seen,
                 truncated: outcome.truncated,
                 error_status: outcome.error_status,
+                stated_error_code: outcome.stated_error_code.clone(),
             };
             let mut record = resolver(info);
             let cost = loop {
@@ -804,6 +826,9 @@ struct InspectedChunk {
     /// The error payload's typed classification, when
     /// `is_error` (core's shared verdict).
     error_status: Option<u16>,
+    /// The error payload's stated code, bounded and
+    /// stringified, when it stated one.
+    stated_error_code: Option<String>,
     /// The chunk's terminal label across all choices: an
     /// error finish on any choice wins over a clean
     /// sibling's (wave 74 audit), else the first non-blank
@@ -839,6 +864,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         return InspectedChunk {
             is_error: false,
             error_status: None,
+            stated_error_code: None,
             finish: None,
             usable: false,
             has_usage_object: false,
@@ -848,10 +874,16 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         };
     };
     let is_error = body_has_top_level_error(&v);
-    let error_status = is_error.then(|| {
+    let (error_status, stated_error_code) = if is_error {
         let generic = serde_json::json!({"type": "api_error"});
-        in_stream_error_status(v.get("error").unwrap_or(&generic)).0
-    });
+        let error = v.get("error").unwrap_or(&generic);
+        (
+            Some(in_stream_error_status(error).0),
+            UpstreamErrorFields::from_error_value(error).stated_code(),
+        )
+    } else {
+        (None, None)
+    };
     // Scan every choice (wave 74 audit): first-non-blank
     // let choice 0's `stop` mask choice 1's `error` in
     // the same chunk, booking a failed n=2 stream clean
@@ -910,6 +942,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
     InspectedChunk {
         is_error,
         error_status,
+        stated_error_code,
         finish,
         usable,
         has_usage_object,

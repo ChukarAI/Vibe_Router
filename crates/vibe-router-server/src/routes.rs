@@ -4797,6 +4797,7 @@ pub async fn chat_completions(
                     finish_reason_normalized: false,
                     finish_locked_choices: Vec::new(),
                     error_status: None,
+                    stated_error_code: None,
                 });
                 if let Some(key) = s_cache_key {
                     // Never cache a truncated recording: it would
@@ -4844,8 +4845,12 @@ pub async fn chat_completions(
                         trace_id.as_deref(),
                         tags.as_deref(),
                     );
-                    rec.error_code =
-                        stream_error_code(status, outcome.truncated).map(str::to_string);
+                    rec.error_code = stream_error_code(
+                        status,
+                        outcome.truncated,
+                        outcome.error_status,
+                        outcome.stated_error_code.as_deref(),
+                    );
                     rec.ttft_ms = ttft.get_ms();
                     rec.route_explanation = explanation;
                     let _ = state2.record_usage(rec).await;
@@ -4890,10 +4895,12 @@ pub async fn chat_completions(
                 trace_id.as_deref(),
                 tags.as_deref(),
             );
-            // Tag the row with the router error code so measured
+            // Tag the row with the usage error code (the
+            // upstream's stated code prefixed, else the
+            // router's own — wave 82 batch B) so measured
             // aggregates can exclude non-upstream evidence
             // (daily-budget 429s) instead of demoting the model.
-            rec.error_code = Some(err.code().to_string());
+            rec.error_code = Some(err.usage_error_code());
             rec.route_explanation = explanation_json(&explain);
             // Deferred: the error response carries no priced cost
             // header, so it must not wait on storage.
@@ -5619,6 +5626,7 @@ pub async fn anthropic_messages(
                             usage_recorded,
                             truncated,
                             error_status,
+                            stated_error_code,
                         ) = anthropic_stream_task(
                             events,
                             &request_model,
@@ -5650,8 +5658,12 @@ pub async fn anthropic_messages(
                                 trace_id.as_deref(),
                                 tags.as_deref(),
                             );
-                            rec.error_code =
-                                stream_error_code(status, truncated).map(str::to_string);
+                            rec.error_code = stream_error_code(
+                                status,
+                                truncated,
+                                error_status,
+                                stated_error_code.as_deref(),
+                            );
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation;
                             let _ = state2.record_usage(rec).await;
@@ -5721,7 +5733,7 @@ pub async fn anthropic_messages(
                 trace_id.as_deref(),
                 tags.as_deref(),
             );
-            rec.error_code = Some(err.code().to_string());
+            rec.error_code = Some(err.usage_error_code());
             rec.route_explanation = explanation_json(&explain);
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
@@ -6671,6 +6683,7 @@ pub async fn responses(
                             usage_recorded,
                             truncated,
                             error_status,
+                            stated_error_code,
                         ) = responses_stream_task(
                             events,
                             ctx,
@@ -6701,8 +6714,12 @@ pub async fn responses(
                                 trace_id.as_deref(),
                                 tags.as_deref(),
                             );
-                            rec.error_code =
-                                stream_error_code(status, truncated).map(str::to_string);
+                            rec.error_code = stream_error_code(
+                                status,
+                                truncated,
+                                error_status,
+                                stated_error_code.as_deref(),
+                            );
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation;
                             let _ = state2.record_usage(rec).await;
@@ -6767,7 +6784,7 @@ pub async fn responses(
                 trace_id.as_deref(),
                 tags.as_deref(),
             );
-            rec.error_code = Some(err.code().to_string());
+            rec.error_code = Some(err.usage_error_code());
             rec.route_explanation = explanation_json(&explain);
             state.record_usage_deferred(rec);
             disconnect_guard.disarm();
@@ -7505,7 +7522,7 @@ async fn side_route(
                 trace_id.as_deref(),
                 tags.as_deref(),
             );
-            rec.error_code = Some(err.code().to_string());
+            rec.error_code = Some(err.usage_error_code());
             rec.route_explanation = explanation_json(&explain);
             rec.operation = operation.name().to_string();
             state.record_usage_deferred(rec);
@@ -9571,7 +9588,7 @@ async fn record_committed_error(
         tags,
     );
     rec.route_explanation = explanation_json(explain);
-    rec.error_code = Some(err.code().to_string());
+    rec.error_code = Some(err.usage_error_code());
     let _ = state.record_usage(rec).await;
 }
 
@@ -9726,8 +9743,12 @@ fn openai_committed_stream(
                                 trace_id.as_deref(),
                                 tags.as_deref(),
                             );
-                            rec.error_code =
-                                stream_error_code(status, outcome.truncated).map(str::to_string);
+                            rec.error_code = stream_error_code(
+                                status,
+                                outcome.truncated,
+                                outcome.error_status,
+                                outcome.stated_error_code.as_deref(),
+                            );
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
                             let _ = state.record_usage(rec).await;
@@ -9954,6 +9975,7 @@ fn anthropic_committed_stream(
                             usage_recorded,
                             truncated,
                             error_status,
+                            stated_error_code,
                         ) = anthropic_stream_task(
                             events,
                             &requested_model,
@@ -9985,8 +10007,12 @@ fn anthropic_committed_stream(
                                 trace_id.as_deref(),
                                 tags.as_deref(),
                             );
-                            rec.error_code =
-                                stream_error_code(status, truncated).map(str::to_string);
+                            rec.error_code = stream_error_code(
+                                status,
+                                truncated,
+                                error_status,
+                                stated_error_code.as_deref(),
+                            );
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
                             let _ = state.record_usage(rec).await;
@@ -10210,6 +10236,7 @@ fn responses_committed_stream(
                             usage_recorded,
                             truncated,
                             error_status,
+                            stated_error_code,
                         ) = responses_stream_task(
                             events,
                             ctx,
@@ -10240,8 +10267,12 @@ fn responses_committed_stream(
                                 trace_id.as_deref(),
                                 tags.as_deref(),
                             );
-                            rec.error_code =
-                                stream_error_code(status, truncated).map(str::to_string);
+                            rec.error_code = stream_error_code(
+                                status,
+                                truncated,
+                                error_status,
+                                stated_error_code.as_deref(),
+                            );
                             rec.ttft_ms = ttft.get_ms();
                             rec.route_explanation = explanation_json(&explain);
                             let _ = state.record_usage(rec).await;
@@ -10629,13 +10660,29 @@ fn stream_status(
 /// The usage row's error code for a booked stream status:
 /// `client_disconnected` only on the 499 row (a typed
 /// error or an upstream completion that the client missed
-/// is not a disconnect verdict), `stream_truncated` on
-/// the truncated 502 row.
-fn stream_error_code(status: u16, truncated: bool) -> Option<&'static str> {
+/// is not a disconnect verdict); on a typed-error row
+/// (booked status is the typed classification)
+/// `upstream:<stated>` when the payload stated a code,
+/// else `upstream_error` — never NULL (wave 82 batch B:
+/// typed rows booked NULL, so dashboards/aggregates could
+/// not tell a stated quota failure from an untyped one);
+/// `stream_truncated` on the truncated 502 row. Untyped
+/// failures and successes book `None`.
+fn stream_error_code(
+    status: u16,
+    truncated: bool,
+    error_status: Option<u16>,
+    stated_error_code: Option<&str>,
+) -> Option<String> {
     if status == 499 {
-        Some("client_disconnected")
+        Some("client_disconnected".to_string())
+    } else if error_status == Some(status) {
+        Some(match stated_error_code {
+            Some(code) => format!("upstream:{code}"),
+            None => "upstream_error".to_string(),
+        })
     } else if truncated && status == 502 {
-        Some("stream_truncated")
+        Some("stream_truncated".to_string())
     } else {
         None
     }
@@ -11279,6 +11326,7 @@ async fn flush_held_terminal(
     upstream_completed: bool,
     truncated: bool,
     error_status: Option<u16>,
+    stated_error_code: Option<&str>,
     client_disconnected: &mut bool,
     responses: bool,
 ) -> bool {
@@ -11295,6 +11343,7 @@ async fn flush_held_terminal(
         terminal_marker_seen: upstream_completed,
         truncated,
         error_status,
+        stated_error_code: stated_error_code.map(str::to_string),
     });
     let cost = loop {
         match tokio::time::timeout(
@@ -11380,13 +11429,16 @@ fn chunk_terminal_evidence(chunk_data: &str, parsed: Option<&Value>) -> (bool, b
 /// Capture a chunk's typed in-stream error (wave 76
 /// audit): records its classification into `error_status`
 /// (first typed stands, upgraded only from the generic
-/// 502 — the pump/relay rule) and returns
-/// `(message, type, code)` for the surface's error frame,
-/// mirroring the translators' own extraction. `None` when
-/// the chunk states no error.
+/// 502 — the pump/relay rule) and its stated code into
+/// `stated_error_code` on the same verdict (wave 82
+/// batch B), and returns `(message, type, code, param)`
+/// for the surface's error frame, mirroring the
+/// translators' own extraction. `None` when the chunk
+/// states no error.
 fn typed_error_payload(
     parsed: Option<&Value>,
     error_status: &mut Option<u16>,
+    stated_error_code: &mut Option<String>,
 ) -> Option<(String, String, Value, Option<String>)> {
     // Shared top-level-error predicate (wave 78 audit): a
     // bare `type: "error"` chunk is the error it states;
@@ -11399,9 +11451,18 @@ fn typed_error_payload(
     let generic = json!({"type": "api_error"});
     let error = parsed.get("error").unwrap_or(&generic);
     let status = vibe_router_core::in_stream_error_status(error).0;
+    // Bounded stated fields (wave 81 batch A): a numeric
+    // code stays numeric and the param rides along.
+    let fields = vibe_router_core::UpstreamErrorFields::from_error_value(error);
     match *error_status {
-        None => *error_status = Some(status),
-        Some(502) if status != 502 => *error_status = Some(status),
+        None => {
+            *error_status = Some(status);
+            *stated_error_code = fields.stated_code();
+        }
+        Some(502) if status != 502 => {
+            *error_status = Some(status);
+            *stated_error_code = fields.stated_code();
+        }
         _ => {}
     }
     let message = error
@@ -11410,9 +11471,6 @@ fn typed_error_payload(
         .or_else(|| error.as_str())
         .unwrap_or("upstream stream error")
         .to_string();
-    // Bounded stated fields (wave 81 batch A): a numeric
-    // code stays numeric and the param rides along.
-    let fields = vibe_router_core::UpstreamErrorFields::from_error_value(error);
     let err_type = fields
         .err_type
         .clone()
@@ -11443,7 +11501,8 @@ fn typed_error_payload(
 /// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
 /// so a client that stops reading cannot pin the task/permit.
 /// Returns `(upstream_completed, client_disconnected, usage, usage_recorded,
-/// truncated, error_status)`; only termination via `StreamEvent::Done` without
+/// truncated, error_status, stated_error_code)`; only termination via
+/// `StreamEvent::Done` without
 /// an in-stream error, with at least one usable payload chunk
 /// *and* terminal evidence (`[DONE]` or a finish_reason)
 /// completes. A shapeless stream gets an `error` event and books
@@ -11459,7 +11518,15 @@ pub(crate) async fn anthropic_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
-) -> (bool, bool, vibe_router_core::Usage, bool, bool, Option<u16>) {
+) -> (
+    bool,
+    bool,
+    vibe_router_core::Usage,
+    bool,
+    bool,
+    Option<u16>,
+    Option<String>,
+) {
     // Requested stops ride the stream state so a tail-matched
     // stop reports `stop_sequence`, parity with the JSON path.
     let mut stream_state =
@@ -11481,6 +11548,7 @@ pub(crate) async fn anthropic_stream_task(
     // the finish chunk used to vanish into the finished
     // translator and book a clean completion.
     let mut error_status: Option<u16> = None;
+    let mut stated_error_code: Option<String> = None;
     let mut saw_error_payload = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
@@ -11545,7 +11613,8 @@ pub(crate) async fn anthropic_stream_task(
                 // always pass (they terminate the message as an
                 // error); the first usable chunk opens the message.
                 let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
-                let typed_error = typed_error_payload(parsed.as_ref(), &mut error_status);
+                let typed_error =
+                    typed_error_payload(parsed.as_ref(), &mut error_status, &mut stated_error_code);
                 let is_error = typed_error.is_some();
                 saw_error_payload |= is_error;
                 if !is_error
@@ -11785,6 +11854,7 @@ pub(crate) async fn anthropic_stream_task(
         upstream_completed,
         truncated,
         error_status,
+        stated_error_code.as_deref(),
         &mut client_disconnected,
         false,
     )
@@ -11796,6 +11866,7 @@ pub(crate) async fn anthropic_stream_task(
         usage_recorded,
         truncated,
         error_status,
+        stated_error_code,
     )
 }
 
@@ -11815,7 +11886,15 @@ pub(crate) async fn responses_stream_task(
     tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     heartbeat: std::time::Duration,
     mut cost_resolver: Option<sse::CostResolver>,
-) -> (bool, bool, vibe_router_core::Usage, bool, bool, Option<u16>) {
+) -> (
+    bool,
+    bool,
+    vibe_router_core::Usage,
+    bool,
+    bool,
+    Option<u16>,
+    Option<String>,
+) {
     let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
     let mut upstream_completed = false;
@@ -11831,6 +11910,7 @@ pub(crate) async fn responses_stream_task(
     // Typed in-stream error classification (wave 76 audit,
     // as on the Anthropic relay).
     let mut error_status: Option<u16> = None;
+    let mut stated_error_code: Option<String> = None;
     let mut saw_error_payload = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
@@ -11886,7 +11966,8 @@ pub(crate) async fn responses_stream_task(
                 // response as failed); the first usable chunk opens
                 // the response.
                 let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
-                let typed_error = typed_error_payload(parsed.as_ref(), &mut error_status);
+                let typed_error =
+                    typed_error_payload(parsed.as_ref(), &mut error_status, &mut stated_error_code);
                 let is_error = typed_error.is_some();
                 saw_error_payload |= is_error;
                 if !is_error
@@ -12104,6 +12185,7 @@ pub(crate) async fn responses_stream_task(
         upstream_completed,
         truncated,
         error_status,
+        stated_error_code.as_deref(),
         &mut client_disconnected,
         true,
     )
@@ -12115,6 +12197,7 @@ pub(crate) async fn responses_stream_task(
         usage_recorded,
         truncated,
         error_status,
+        stated_error_code,
     )
 }
 
@@ -12187,7 +12270,12 @@ fn stream_cost_resolver(
                 trace_id.as_deref(),
                 tags.as_deref(),
             );
-            rec.error_code = stream_error_code(status, info.truncated).map(str::to_string);
+            rec.error_code = stream_error_code(
+                status,
+                info.truncated,
+                info.error_status,
+                info.stated_error_code.as_deref(),
+            );
             // Measured TTFT (wave 63 batch B): the serving
             // send's first content-bearing chunk, stamped by
             // the transport. Unstamped books NULL.
@@ -21122,7 +21210,7 @@ mod batch3_tests {
             frames
         });
         let resolver: sse::CostResolver = Box::new(|_info| Box::pin(async move { Some(42) }));
-        let (completed, disconnected, _usage, _recorded, _truncated, error_status) =
+        let (completed, disconnected, _usage, _recorded, _truncated, error_status, ..) =
             responses_stream_task(
                 erx,
                 ctx,
@@ -21196,10 +21284,26 @@ mod batch3_tests {
         // own status, not the generic 502.
         assert_eq!(stream_status(false, false, Some(429)), 429);
         assert_eq!(stream_status(false, false, Some(401)), 401);
-        assert_eq!(stream_error_code(499, false), Some("client_disconnected"));
-        assert_eq!(stream_error_code(429, false), None);
-        assert_eq!(stream_error_code(200, false), None);
-        assert_eq!(stream_error_code(502, true), Some("stream_truncated"));
+        assert_eq!(
+            stream_error_code(499, false, None, None).as_deref(),
+            Some("client_disconnected")
+        );
+        // Wave 82 batch B: typed rows book the stated code
+        // prefixed, else `upstream_error` — never NULL.
+        assert_eq!(
+            stream_error_code(429, false, Some(429), Some("insufficient_quota")).as_deref(),
+            Some("upstream:insufficient_quota")
+        );
+        assert_eq!(
+            stream_error_code(429, false, Some(429), None).as_deref(),
+            Some("upstream_error")
+        );
+        assert_eq!(stream_error_code(502, false, None, None), None);
+        assert_eq!(stream_error_code(200, false, None, None), None);
+        assert_eq!(
+            stream_error_code(502, true, None, None).as_deref(),
+            Some("stream_truncated")
+        );
     }
 
     #[tokio::test]
@@ -21320,7 +21424,17 @@ mod batch3_tests {
         assert!(!outcome.upstream_completed && outcome.client_disconnected);
         assert_eq!(outcome.error_status, Some(429));
         assert_eq!(booked(&outcome), 429);
-        assert_eq!(stream_error_code(booked(&outcome), outcome.truncated), None);
+        assert_eq!(
+            stream_error_code(
+                booked(&outcome),
+                outcome.truncated,
+                outcome.error_status,
+                outcome.stated_error_code.as_deref(),
+            )
+            .as_deref(),
+            Some("upstream_error"),
+            "typed row with no stated code books upstream_error, not NULL"
+        );
     }
 
     #[tokio::test]
@@ -21394,7 +21508,7 @@ mod batch3_tests {
                 .expect("entered signal");
             drop(rx);
             let _ = release_tx.send(());
-            let (upstream, disconnected, _usage, recorded, _truncated, error_status) =
+            let (upstream, disconnected, _usage, recorded, _truncated, error_status, ..) =
                 tokio::time::timeout(std::time::Duration::from_secs(2), task)
                     .await
                     .expect("task finishes")
@@ -21438,7 +21552,7 @@ mod batch3_tests {
             drop(rx);
             etx.send(StreamEvent::Chunk(error.into())).await.unwrap();
             etx.send(StreamEvent::Done).await.unwrap();
-            let (upstream, disconnected, _usage, recorded, _truncated, error_status) =
+            let (upstream, disconnected, _usage, recorded, _truncated, error_status, ..) =
                 tokio::time::timeout(std::time::Duration::from_secs(2), task)
                     .await
                     .expect("task finishes")

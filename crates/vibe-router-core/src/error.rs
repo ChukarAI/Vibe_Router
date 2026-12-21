@@ -92,6 +92,28 @@ impl UpstreamErrorFields {
         }
     }
 
+    /// The stated code as a string: a string code as-is, a
+    /// numeric code stringified. Already bounded by
+    /// extraction, so consumers can store/echo it directly.
+    pub fn stated_code(&self) -> Option<String> {
+        match &self.code {
+            Some(serde_json::Value::String(code)) => Some(code.clone()),
+            Some(serde_json::Value::Number(code)) => Some(code.to_string()),
+            _ => None,
+        }
+    }
+
+    /// The usage-row error code for this stated code
+    /// (wave 82 batch B): `upstream:<stated>`. The prefix
+    /// is load-bearing — the bare stated code could spoof
+    /// a local non-upstream code (`daily_budget_exceeded`,
+    /// `model_not_found`, …) and erase the upstream's own
+    /// failure from measured aggregates, whose exclusion
+    /// list matches local codes exactly.
+    pub fn usage_error_code(&self) -> Option<String> {
+        self.stated_code().map(|code| format!("upstream:{code}"))
+    }
+
     /// Nothing stated survived bounding.
     pub fn is_empty(&self) -> bool {
         self.code.is_none() && self.param.is_none() && self.err_type.is_none()
@@ -348,6 +370,20 @@ impl RouterError {
             Some(code) => code,
             None => serde_json::Value::String(self.code().to_string()),
         }
+    }
+
+    /// The usage-row error code for this error (wave 82
+    /// batch B): `upstream:<stated>` when the terminal
+    /// upstream stated a code (see
+    /// [`UpstreamErrorFields::usage_error_code`]), else
+    /// the router's own [`Self::code`]. Booking sites use
+    /// this, never `code()` alone: that destroyed the
+    /// stated classification (`insufficient_quota` booked
+    /// as a plain `rate_limit_exceeded`).
+    pub fn usage_error_code(&self) -> String {
+        self.upstream_fields()
+            .and_then(|fields| fields.usage_error_code())
+            .unwrap_or_else(|| self.code().to_string())
     }
 
     /// The upstream's stated rejected parameter, when it
@@ -632,6 +668,46 @@ mod tests {
         ] {
             assert!(UpstreamErrorFields::from_body(&body).is_empty(), "{body}");
         }
+    }
+
+    #[test]
+    fn usage_error_code_prefixes_the_stated_code() {
+        // Wave 82 batch B: stated string/numeric codes book
+        // prefixed; no stated code keeps the router code.
+        let rate_limited = |body: serde_json::Value| RouterError::RateLimited {
+            requested: "m".into(),
+            retry_after_secs: None,
+            detail: "d".into(),
+            upstream: Box::new(UpstreamErrorFields::from_body(&body)),
+        };
+        assert_eq!(
+            rate_limited(serde_json::json!({"error": {"code": "insufficient_quota"}}))
+                .usage_error_code(),
+            "upstream:insufficient_quota"
+        );
+        assert_eq!(
+            rate_limited(serde_json::json!({"error": {"code": "daily_budget_exceeded"}}))
+                .usage_error_code(),
+            "upstream:daily_budget_exceeded",
+            "a hostile stated code cannot spoof the local exclusion"
+        );
+        assert_eq!(
+            rate_limited(serde_json::json!({"error": {"code": 429}})).usage_error_code(),
+            "upstream:429"
+        );
+        assert_eq!(
+            rate_limited(serde_json::json!({"error": {"message": "slow down"}})).usage_error_code(),
+            "rate_limit_exceeded"
+        );
+        assert_eq!(
+            RouterError::DataPolicy {
+                requested: "m".into(),
+                detail: "d".into(),
+            }
+            .usage_error_code(),
+            "data_policy",
+            "local refusals keep their exact local code"
+        );
     }
 
     #[test]

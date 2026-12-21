@@ -3356,7 +3356,11 @@ pub struct StrategyConfig {
     /// behind the member; the sole/last member is uncapped,
     /// so the cap hastens failover to a real alternative
     /// and never converts a would-be serve into a terminal
-    /// timeout. Absent (the default) = no per-member cap,
+    /// timeout. A capped member also reserves one
+    /// contacted send for that alternative: its retries /
+    /// key rotation cannot spend the last send and strand
+    /// the failover, at the cost of its final retry.
+    /// Absent (the default) = no per-member cap,
     /// today's behaviour. `0` is a config error (omit to
     /// disable).
     #[serde(default, skip_serializing_if = "Option::is_none")]

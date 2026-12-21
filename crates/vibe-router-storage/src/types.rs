@@ -316,11 +316,16 @@ pub struct UsageRecord {
     /// zero cost). Kept distinct from a reported zero-usage upstream response.
     #[serde(default)]
     pub cached: bool,
-    /// Router error code for a failed request (`rate_limit_exceeded`,
-    /// `daily_budget_exceeded`, …), `None` on success. Lets measured
-    /// aggregates exclude rows that are not upstream evidence —
-    /// a budget-exceeded 429 never contacted the model and must
-    /// not demote it in rankings.
+    /// Error code for a failed request, `None` on success:
+    /// the router's own code (`rate_limit_exceeded`,
+    /// `daily_budget_exceeded`, …), or `upstream:<stated>`
+    /// when the terminal upstream stated its own code
+    /// (wave 82 batch B; the prefix keeps a stated code
+    /// from spoofing a local exclusion below). Lets
+    /// measured aggregates exclude rows that are not
+    /// upstream evidence — a budget-exceeded 429 never
+    /// contacted the model and must not demote it in
+    /// rankings.
     #[serde(default)]
     pub error_code: Option<String>,
     /// True when no rate (persisted, declared, or frontier) priced

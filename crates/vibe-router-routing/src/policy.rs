@@ -26,7 +26,11 @@ pub struct Policy {
     /// only while an untried candidate remains behind it:
     /// the sole/last member is never capped, so the cap can
     /// only hasten failover to a real alternative, never
-    /// turn a would-be serve into a terminal timeout.
+    /// turn a would-be serve into a terminal timeout. A
+    /// capped member also reserves one contacted send for
+    /// that alternative (wave 82 batch B): its retries /
+    /// key rotation cannot spend the last send and strand
+    /// the failover — at the cost of its final retry.
     pub max_member_elapsed: Option<Duration>,
     /// Opt-in per-candidate contacted-send cap
     /// (`strategy.max_member_attempts`): total sends to one

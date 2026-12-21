@@ -4408,7 +4408,7 @@ async fn typed_mid_stream_error_books_typed_usage_status() {
     // must carry the real classification: 429.
     let chunks = vec![
         sse_chunks().into_iter().next().unwrap(),
-        "data: {\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"}}\n\n"
+        "data: {\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"insufficient_quota\"}}\n\n"
             .to_string(),
     ];
     for (path, body, frame_needle) in [
@@ -4437,7 +4437,9 @@ async fn typed_mid_stream_error_books_typed_usage_status() {
                 "input": "stream to me",
                 "stream": true
             }),
-            "rate_limit_error",
+            // The Responses error event carries the stated
+            // code in place of the type.
+            "insufficient_quota",
         ),
     ] {
         let mock = MockUpstream::sse(chunks.clone()).await;
@@ -4472,6 +4474,13 @@ async fn typed_mid_stream_error_books_typed_usage_status() {
             "{path}: typed mid-stream error books 429, not generic 502"
         );
         assert!(rows[0].record.streamed, "{path}");
+        // Wave 82 batch B: the typed row also books the
+        // stated code (prefixed), never NULL.
+        assert_eq!(
+            rows[0].record.error_code.as_deref(),
+            Some("upstream:insufficient_quota"),
+            "{path}: typed mid-stream row books the stated code"
+        );
     }
 }
 
@@ -5224,6 +5233,69 @@ async fn upstream_429_and_401_status_preserved() {
         .await
         .unwrap();
     assert_eq!(r2.status(), 401);
+}
+
+#[tokio::test]
+async fn usage_row_books_stated_upstream_error_code_prefixed() {
+    // Wave 82 batch B: the usage row used to book only the
+    // router's own code, destroying the upstream's stated
+    // classification a second time (a 429
+    // `insufficient_quota` read as a plain rate limit in
+    // every aggregate/dashboard). The stated code now
+    // books as `upstream:<stated>`; the prefix is load-
+    // bearing: a hostile upstream stating
+    // `daily_budget_exceeded` must not spoof the local
+    // non-upstream exclusion and erase its own failure
+    // from measured aggregates.
+    for (body, expected) in [
+        (
+            r#"{"error":{"message":"quota gone","code":"insufficient_quota","type":"insufficient_quota"}}"#,
+            "upstream:insufficient_quota",
+        ),
+        (
+            r#"{"error":{"message":"spoof","code":"daily_budget_exceeded","type":"rate_limit_error"}}"#,
+            "upstream:daily_budget_exceeded",
+        ),
+        (
+            r#"{"error":{"message":"numeric","code":429,"type":"rate_limit_error"}}"#,
+            "upstream:429",
+        ),
+        (
+            r#"{"error":{"message":"rate limit exceeded"}}"#,
+            "rate_limit_exceeded",
+        ),
+    ] {
+        let mock = MockUpstream::json(429, "Too Many Requests", body).await;
+        let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "good/m", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 429, "{body}");
+        let _ = resp.text().await.unwrap();
+        let rows = wait_rows(&state, 1).await;
+        assert_eq!(rows[0].record.status, 429, "{body}");
+        assert_eq!(
+            rows[0].record.error_code.as_deref(),
+            Some(expected),
+            "{body}"
+        );
+        if expected == "upstream:daily_budget_exceeded" {
+            state.sqlite.flush().await.unwrap();
+            let aggregates = state
+                .backend
+                .get_model_usage_aggregates(Duration::from_secs(3600))
+                .await
+                .unwrap();
+            let agg = aggregates
+                .get("good/m")
+                .expect("hostile stated code still counts in aggregates");
+            assert_eq!(agg.samples, 1, "prefixed code is upstream evidence");
+            assert_eq!(agg.success_samples, 0);
+        }
+    }
 }
 
 #[tokio::test]
