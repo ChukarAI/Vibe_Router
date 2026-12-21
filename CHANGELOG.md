@@ -6,6 +6,56 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 80 audit fixes + external VM deploy** (batches A-D).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: interleaved `n>1` stream gate tracks seen/finished
+  choices (an error finish is never dropped), a blank
+  `finish_reason` no longer promotes mid-stream, round-robin
+  combos skip the prompt cache, operator cooldowns clamp to
+  their stated maximum including key-pool hints, and the
+  key-rotation send budget counts truthful sends against
+  `max_attempts` / `max_member_attempts`. Batch B: images
+  answers with more entries than requested `n` are gated
+  (short-`n` documented policy kept), rerank answers over
+  `top_n` are gated with `top_n`/speech/embeddings field
+  validation, unknown usage stays honest (Responses
+  `usage: null` and partial sides, Anthropic omitted sides,
+  stated zeros stay stated), Responses tool/`tool_choice`
+  keys are allowlisted with a loud `400`, Anthropic
+  `input_examples` / `eager_input_streaming` require an
+  Anthropic candidate, `tool_use.caller` is preserved, a
+  wrong-typed `custom_tool_call.input` is loud, and
+  conflicting reasoning spellings are loud. Batch C: Docker
+  fresh-start entrypoint writes a default config only when
+  the `/data` config is absent, with the explicit open-bind
+  opt-in inside that file and a README warning (Docker
+  static-validated only, no Docker in the build VM);
+  `anthropic-beta` is handled on chat and Responses
+  including cache identity; a shared reader refuses FIFO
+  secret files; `config validate` checks startability (open
+  bind and unresolvable host fail nonzero); `base_url`
+  authority parsing and scheme casing, broken-symlink config
+  loud, bind-host trailing-dot/underscore spellings,
+  `sqlite_path` tilde expansion, and macOS pid liveness via
+  sysinfo. External VM `vibe-router1`: wave-80 binary
+  deployed 2026-12-21 (sha256-verified upload), remote
+  catalog sync enabled there, authenticated assignment `200`
+  with tier in the role view (boss/code/debug strong
+  `nararouter/glm-5.3-flash-free` 0.605, chat standard Groq
+  `gpt-oss-120b` 0.431, all `observed_success`),
+  unauthenticated `401`, and one bounded completion through
+  the VM answered HTTP `200` with empty content because
+  reasoning consumed the 10-token cap, stated as such.
+  Local redeploy verified assignment `200`, catalog 61
+  entries (23 stated tier, 49 latency), roles
+  `observed_success`. Numbers (wave 80): binary
+  14,354,936 bytes (14.35 MB / 13.69 MiB), 2281 tests
+  (2280 pass / 1 sandbox UDP fail), 80 waves, sampler
+  3636 one-minute samples (3604 assignment 200, 32
+  non-200 rows), RSS mean 14.43 MiB, live catalog 61
+  entries (23 stated tier strong 8/standard 11/weak 4,
+  49 latency), zero-key demo 12 beats exit 0.
+
 - **Wave 79 audit fixes + live Codex/Responses proof** (batches A-D). Codex namespace tools and
   `client_metadata`, native usage honesty, post-terminal stream
   gate, cache-hit dropped-fields, named Anthropic-only refusal,
