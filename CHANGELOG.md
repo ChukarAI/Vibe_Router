@@ -6,6 +6,35 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 81 audit fixes + external VM deploy** (batches A-D).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: upstream error `code`/`param`/`type` are
+  preserved terminally, and converter refusals are format
+  mismatches (`400`). Batch B: the host guard uses the
+  recorded actual listeners, assignment data-policy
+  passthrough covers stored alias/combo members, the
+  member-cap check requires an eligible alternative,
+  health reopen takes the max of blockers, and a stream
+  disconnect on `[DONE]` is booked. Batch C: provider
+  secret presentability is judged by position, wildcard
+  binds warn in endpoint snippets, chat nested fields are
+  validated, nested dropped fields are signalled, and the
+  dashboard tab bar scrolls. External VM `vibe-router1`:
+  wave-81 binary deployed 2026-12-21 (sha256-verified
+  upload), authenticated assignment `200` with tier in
+  the role view (boss/code/debug strong
+  `nararouter/glm-5.3-flash-free` 0.605, chat standard
+  Groq `gpt-oss-120b` 0.431, all `observed_success`),
+  unauthenticated `401`; no bounded completion was run
+  this wave. Local assignment verified `200`, catalog 61
+  entries (23 stated tier, 49 latency). Numbers (wave
+  81): binary 14,390,488 bytes (14.39 MB / 13.72 MiB),
+  2311 tests (2310 pass / 1 sandbox UDP fail), 81 waves,
+  sampler 3818 one-minute samples (3784 assignment 200,
+  34 non-200 rows), RSS mean 14.64 MiB, live catalog 61
+  entries (23 stated tier strong 8/standard 11/weak 4,
+  49 latency), zero-key demo 12 beats exit 0.
+
 - **Wave 80 audit fixes + external VM deploy** (batches A-D).
   Proof-and-launch focus continues: no marginal features.
   Batch A: interleaved `n>1` stream gate tracks seen/finished
