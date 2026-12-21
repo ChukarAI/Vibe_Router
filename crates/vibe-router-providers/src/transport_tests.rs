@@ -889,6 +889,83 @@ async fn anthropic_conversion_reports_dropped_fields() {
 }
 
 #[tokio::test]
+async fn padded_env_secret_is_sent_trimmed() {
+    // Wave 81 batch C: the env branch of `resolve_secret`
+    // sent a padded value verbatim (file secrets trimmed),
+    // so the upstream saw `Bearer   sk-…  ` and rejected a
+    // key validate had accepted.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    std::env::set_var("VIBE_ROUTER_TEST_PADDED_KEY", "  sk-padded  ");
+    let mut p = provider("mock", &mock.url(), "env:VIBE_ROUTER_TEST_PADDED_KEY");
+    p.headers = vec![(
+        "x-tenant".into(),
+        "env:VIBE_ROUTER_TEST_PADDED_HEADER".into(),
+    )];
+    std::env::set_var("VIBE_ROUTER_TEST_PADDED_HEADER", "  tenant a  ");
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    std::env::remove_var("VIBE_ROUTER_TEST_PADDED_KEY");
+    std::env::remove_var("VIBE_ROUTER_TEST_PADDED_HEADER");
+    match resp {
+        UpstreamResponse::Json { status, .. } => assert_eq!(status, 200),
+        other => panic!("expected Json, got {other:?}"),
+    }
+    let text = mock.request_text(0).await;
+    let lines: Vec<&str> = text.lines().collect();
+    let auth = lines
+        .iter()
+        .find(|line| line.starts_with("authorization:"))
+        .unwrap_or(&"");
+    assert_eq!(
+        auth.len(),
+        concat!("authorization: Bearer ", "sk-padded").len(),
+        "auth header sent untrimmed (len {})",
+        auth.len()
+    );
+    assert!(lines.contains(&"x-tenant: tenant a"), "{text:?}");
+}
+
+#[tokio::test]
+async fn anthropic_clamped_temperature_and_image_detail_signal_dropped() {
+    // Wave 81 batch C: nested/altered losses signal like
+    // top-level drops — a temperature clamped into
+    // Anthropic's 0..=1 range and an `image_url.detail`
+    // with no native spelling.
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#,
+    )
+    .await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "temperature": 1.7,
+        "messages": [{"role": "user", "content": [
+            {"type": "image_url",
+             "image_url": {"url": "https://example.test/x.png", "detail": "high"}},
+            {"type": "text", "text": "x"},
+        ]}],
+    });
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            dropped_fields,
+            ..
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(dropped_fields, ["image_url.detail", "temperature"]);
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn prompt_cache_key_and_safety_identifier_never_reach_upstream() {
     // Wave 79 batch C (live Codex blocker): Codex sends
     // `prompt_cache_key`; forwarding it made Groq answer 400

@@ -188,6 +188,18 @@ pub fn presentable_server_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+/// True when a provider auth value is a literal secret that
+/// can never be presented in the auth header (wave 81
+/// batch C): `env:`/`file:` references resolve later and
+/// are judged there, an empty literal is the keyless /
+/// dropped-entry spelling, and a padded literal trims at
+/// presentation like a server key.
+fn literal_auth_secret_unpresentable(value: &str) -> bool {
+    vibe_router_core::parse_secret_reference(value).is_none()
+        && !value.trim().is_empty()
+        && !presentable_server_key(value)
+}
+
 /// Canonical form of one CORS origin, or `None` when the value
 /// is not a bare `http(s)://host[:port]` origin. Shared by
 /// config normalization/validation and the server's request
@@ -1022,7 +1034,13 @@ impl RouterConfig {
             // missing variable produces. Reject it in every secret
             // position. (`secret = ""` stays the documented keyless
             // spelling; empty entries in the rotation lists are
-            // still dropped, as before.)
+            // still dropped, as before.) Beside it, a literal
+            // auth secret that can never be presented in the
+            // auth header (inner space, control, non-ASCII)
+            // is the same class of config error (wave 81
+            // batch C): it configured cleanly and failed
+            // every request. References are judged where
+            // they resolve (`config validate` / serve).
             for (field, values) in [
                 ("auth.secret", std::slice::from_ref(&p.auth.secret)),
                 ("auth.secrets", p.auth.secrets.as_slice()),
@@ -1035,6 +1053,14 @@ impl RouterConfig {
                             "provider `{}` {field} is an empty secret reference \
                              (`env:`/`file:` with nothing after it); name the variable/file, \
                              or use an empty secret for a keyless provider",
+                            p.id
+                        )));
+                    }
+                    if literal_auth_secret_unpresentable(v) {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` {field} contains a secret that cannot be \
+                             presented in an HTTP header (visible ASCII only, no \
+                             spaces or control characters)",
                             p.id
                         )));
                     }
@@ -1051,6 +1077,14 @@ impl RouterConfig {
                         return Err(ConfigError::invalid(format!(
                             "provider `{}` {field} contains an empty secret reference \
                              (`env:`/`file:` with nothing after it)",
+                            p.id
+                        )));
+                    }
+                    if literal_auth_secret_unpresentable(v) {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` {field} contains a secret that cannot be \
+                             presented in an HTTP header (visible ASCII only, no \
+                             spaces or control characters)",
                             p.id
                         )));
                     }
@@ -6474,5 +6508,49 @@ id = "gpt-x"
         // both sides trim, stay valid.
         RouterConfig::parse_str("[server]\napi_keys = [\"  sk-good_123!  \"]\n")
             .expect("presentable key parses");
+    }
+
+    #[test]
+    fn unpresentable_literal_provider_auth_secrets_are_rejected() {
+        // Wave 81 batch C: a literal provider key with an
+        // inner space/newline configured cleanly and then
+        // failed every request on an invalid auth header.
+        // Every auth position is checked; the value never
+        // echoes. Header literals keep internal spaces.
+        for (field, toml) in [
+            (
+                "auth.secret",
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+                 [providers.auth]\nsecret = \"sk two\"\n",
+            ),
+            (
+                "auth.secrets",
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+                 [providers.auth]\nsecrets = [\"sk-ok\", \"sk\\nbad\"]\n",
+            ),
+            (
+                "auth.api_keys",
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+                 [providers.auth]\napi_keys = [\"sk-é\"]\n",
+            ),
+            (
+                "api_keys",
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+                 api_keys = [\"sk\\ttwo\"]\n",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("unpresentable key must reject");
+            assert!(err.to_string().contains(field), "{field}: {err}");
+            assert!(err.to_string().contains("cannot be presented"), "{err}");
+            assert!(!err.to_string().contains("sk"), "key must not echo: {err}");
+        }
+        // Padded literal, env/file references, keyless empty,
+        // and a header value with internal spaces stay valid.
+        RouterConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"  sk-padded  \", \"env:VR_KEY\", \"file:/tmp/k\", \"\"]\n\
+             headers = [[\"x-a\", \"tenant a b\"]]\n",
+        )
+        .expect("presentable provider config parses");
     }
 }

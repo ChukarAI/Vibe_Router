@@ -96,6 +96,12 @@ pub struct AppState {
     /// brackets colon hosts and maps wildcards to loopback.
     /// Restart-only like the bind itself.
     pub endpoint_url: String,
+    /// Wildcard-bind warning for the endpoint above (wave
+    /// 81 batch C): `Some` when the bind is unspecified
+    /// and `endpoint_url` therefore names loopback, so
+    /// `/api/status` and `/api/connect` can say the
+    /// address is local-only. Restart-only like the bind.
+    pub endpoint_warning: Option<String>,
     pub config_path: Option<String>,
     /// Configured role assignments, if specified in configuration.
     pub roles: RwLock<Option<vibe_router_config::RolesConfig>>,
@@ -2205,6 +2211,7 @@ impl AppState {
             bind_addr: cfg.bind_addr(),
             bound_addrs: RwLock::new(Vec::new()),
             endpoint_url: cfg.endpoint_url(),
+            endpoint_warning: cfg.endpoint_warning(),
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
             cache,

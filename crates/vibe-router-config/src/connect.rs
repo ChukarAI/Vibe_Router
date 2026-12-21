@@ -137,6 +137,29 @@ impl KeyRef {
     }
 }
 
+/// Warning for connection snippets rendered from a wildcard
+/// bind (wave 81 batch C): `endpoint_url` maps the
+/// unspecified address to loopback, so the snippet only
+/// reaches the router from this machine — copied elsewhere
+/// it silently points at the wrong host. The URL itself is
+/// deliberately not derived from a request `Host` header
+/// (spoofable); the operator substitutes a reachable
+/// address. `None` for loopback/LAN/hostname binds, whose
+/// snippet address is already the configured one.
+pub fn wildcard_bind_warning(host: &str) -> Option<String> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    let unspecified = host.is_empty()
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified());
+    unspecified.then(|| {
+        "server.host binds all interfaces, so this snippet uses a loopback \
+         address that only reaches the router from this machine; replace it \
+         with an address reachable from the machine running the tool"
+            .to_string()
+    })
+}
+
 /// A name safe to interpolate as `$NAME` / `$env:NAME`: anything
 /// else could smuggle shell syntax through `server.api_key_env`.
 pub fn valid_env_name(name: &str) -> bool {

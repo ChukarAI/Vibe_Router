@@ -3854,12 +3854,18 @@ fn read_secret_file(path: &str) -> Result<String, TransportError> {
 
 fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
     let secret = match r {
-        SecretRef::Env(name) => std::env::var(name).map_err(|_| {
-            transport(
-                TransportErrorKind::NoCredential,
-                format!("environment variable `{name}` is not set"),
-            )
-        })?,
+        // Trimmed like the file branch (wave 81 batch C):
+        // a padded env value used to go out verbatim, so
+        // the upstream saw `Bearer   sk-…  ` and rejected
+        // a key validate had accepted.
+        SecretRef::Env(name) => std::env::var(name)
+            .map(|value| value.trim().to_string())
+            .map_err(|_| {
+                transport(
+                    TransportErrorKind::NoCredential,
+                    format!("environment variable `{name}` is not set"),
+                )
+            })?,
         SecretRef::File(path) => read_secret_file(path)?,
         SecretRef::Literal(value) => value.clone(),
         SecretRef::Empty => {

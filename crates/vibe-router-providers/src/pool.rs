@@ -112,17 +112,22 @@ pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 
 /// Whether a secret reference would resolve right now,
 /// mirroring the transport's `resolve_secret` verdict
-/// (present and non-empty after trim; a secret file
-/// readable, non-empty, within the same 64 KiB cap)
-/// without returning or logging the value. The shared core
-/// reader refuses a FIFO/device before open (wave 80
-/// batch C), so the probe never blocks.
+/// (present and presentable in an auth header — wave 81
+/// batch C: a value with an inner space/newline counted
+/// healthy while every attempt failed on an invalid
+/// header; a secret file readable, non-empty, within the
+/// same 64 KiB cap) without returning or logging the
+/// value. The shared core reader refuses a FIFO/device
+/// before open (wave 80 batch C), so the probe never
+/// blocks.
 fn secret_resolvable(secret: &SecretRef) -> bool {
     match secret {
-        SecretRef::Env(name) => std::env::var(name).is_ok_and(|v| !v.trim().is_empty()),
+        SecretRef::Env(name) => {
+            std::env::var(name).is_ok_and(|v| vibe_router_config::presentable_server_key(&v))
+        }
         SecretRef::File(path) => vibe_router_core::read_secret_file(path)
-            .is_ok_and(|contents| !contents.trim().is_empty()),
-        SecretRef::Literal(value) => !value.trim().is_empty(),
+            .is_ok_and(|contents| vibe_router_config::presentable_server_key(&contents)),
+        SecretRef::Literal(value) => vibe_router_config::presentable_server_key(value),
         SecretRef::Empty => false,
     }
 }
@@ -924,6 +929,33 @@ mod tests {
             pool.release_in_flight(idx);
         }
         assert_eq!(counts, [2, 2], "new key shares load from parity");
+    }
+
+    #[test]
+    fn unpresentable_secrets_are_not_resolvable() {
+        // Wave 81 batch C: a key with an inner space/newline
+        // counted healthy while every attempt failed on an
+        // invalid auth header.
+        assert!(!secret_resolvable(&SecretRef::Literal("sk two".into())));
+        assert!(!secret_resolvable(&SecretRef::Literal("sk\nbad".into())));
+        assert!(secret_resolvable(&SecretRef::Literal(
+            "  sk-padded  ".into()
+        )));
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-pool-presentable-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("k.key");
+        std::fs::write(&key, "sk two\n").unwrap();
+        assert!(!secret_resolvable(&SecretRef::File(
+            key.to_string_lossy().into_owned()
+        )));
+        std::fs::write(&key, "sk-file-ok\n").unwrap();
+        assert!(secret_resolvable(&SecretRef::File(
+            key.to_string_lossy().into_owned()
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

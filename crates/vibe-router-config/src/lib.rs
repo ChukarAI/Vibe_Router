@@ -154,6 +154,14 @@ impl AppConfig {
         format!("http://{host}:{}/v1", self.server.port)
     }
 
+    /// [`connect::wildcard_bind_warning`] for this config's
+    /// bind host: `Some` when [`Self::endpoint_url`] mapped
+    /// a wildcard bind to loopback, so snippet/status
+    /// surfaces can say the address is local-only.
+    pub fn endpoint_warning(&self) -> Option<String> {
+        connect::wildcard_bind_warning(&self.server.host)
+    }
+
     /// Apply CLI `--host`/`--port` overrides on top of a loaded
     /// config. The host normalizes exactly like TOML loading
     /// (`[::1]` → `::1`), and both copies of the server section

@@ -2865,6 +2865,72 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if present("parallel_tool_calls").is_some_and(|v| !v.is_boolean()) {
         return Some("`parallel_tool_calls` must be a boolean".into());
     }
+    // Wave 81 batch C: the next ring of known top-level
+    // fields was type-unchecked, so a wrong type vanished
+    // toward native upstreams (converters read them with
+    // `as_str`/`as_bool`/`as_u64`) or forwarded for an
+    // OpenAI upstream to reject. Type-only, null is unset.
+    if present("user").is_some_and(|v| !v.is_string()) {
+        return Some("`user` must be a string".into());
+    }
+    if present("reasoning_effort")
+        .is_some_and(|v| !v.as_str().is_some_and(|e| !e.trim().is_empty()))
+    {
+        return Some("`reasoning_effort` must be a non-empty string".into());
+    }
+    if let Some(reasoning) = present("reasoning") {
+        if !reasoning.is_object() {
+            return Some("`reasoning` must be an object".into());
+        }
+        if reasoning
+            .get("effort")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.as_str().is_some_and(|e| !e.trim().is_empty()))
+        {
+            return Some("`reasoning.effort` must be a non-empty string".into());
+        }
+    }
+    if present("think").is_some_and(|v| !v.is_boolean() && !v.is_string()) {
+        return Some("`think` must be a boolean or a string".into());
+    }
+    if present("logprobs").is_some_and(|v| !v.is_boolean()) {
+        return Some("`logprobs` must be a boolean".into());
+    }
+    if present("top_logprobs").is_some_and(|v| v.as_u64().is_none()) {
+        return Some("`top_logprobs` must be a non-negative integer".into());
+    }
+    if let Some(options) = present("stream_options") {
+        if !options.is_object() {
+            return Some("`stream_options` must be an object".into());
+        }
+        if options
+            .get("include_usage")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Some("`stream_options.include_usage` must be a boolean".into());
+        }
+    }
+    if present("service_tier").is_some_and(|v| !v.is_string()) {
+        return Some("`service_tier` must be a string".into());
+    }
+    if present("store").is_some_and(|v| !v.is_boolean()) {
+        return Some("`store` must be a boolean".into());
+    }
+    if let Some(metadata) = present("metadata") {
+        let Some(metadata) = metadata.as_object() else {
+            return Some("`metadata` must be an object".into());
+        };
+        for (key, value) in metadata {
+            // `metadata.tags` is the router's own request-tags
+            // spelling (an array, validated loudly at ingress);
+            // every other value is OpenAI metadata, whose
+            // values are strings.
+            if key != "tags" && !value.is_null() && !value.is_string() {
+                return Some(format!("`metadata.{key}` must be a string"));
+            }
+        }
+    }
     // Conflicting reasoning spellings (wave 80 batch B):
     // flat `reasoning_effort` won and a disagreeing
     // nested `reasoning.effort` / Ollama `think` vanished
@@ -3068,14 +3134,111 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                         }
                         _ => {}
                     }
-                    if part.get("type").and_then(Value::as_str) == Some("image_url")
-                        && part
-                            .get("image_url")
-                            .is_some_and(|v| !v.is_object() && !v.is_string() && !v.is_null())
-                    {
-                        return Some(format!(
-                            "`messages[{i}].content[{j}].image_url` must be an object"
-                        ));
+                    // Wave 81 batch C: media/file part shapes.
+                    // The string form of `image_url` (a bare
+                    // URL) is not servable by the native
+                    // converters, which read `.image_url.url`
+                    // and failed per candidate; it is a loud
+                    // 400 here naming the entry instead of a
+                    // chain-wide failure. (`input_image`
+                    // keeps its Responses string spelling,
+                    // which the converters do serve.)
+                    let label = format!("messages[{i}].content[{j}]");
+                    match part.get("type").and_then(Value::as_str) {
+                        Some("image_url") => {
+                            let Some(image) = part.get("image_url").filter(|v| !v.is_null()) else {
+                                return Some(format!(
+                                    "`{label}.image_url` must be an object with a `url` string"
+                                ));
+                            };
+                            if !image.is_object() {
+                                return Some(format!(
+                                    "`{label}.image_url` must be an object with a `url` string"
+                                ));
+                            }
+                            if !image.get("url").is_some_and(Value::is_string) {
+                                return Some(format!("`{label}.image_url.url` must be a string"));
+                            }
+                            if image
+                                .get("detail")
+                                .filter(|v| !v.is_null())
+                                .is_some_and(|v| !v.is_string())
+                            {
+                                return Some(format!(
+                                    "`{label}.image_url.detail` must be a string"
+                                ));
+                            }
+                        }
+                        Some("input_image") => {
+                            if part
+                                .get("file_id")
+                                .filter(|v| !v.is_null())
+                                .is_some_and(|v| !v.is_string())
+                            {
+                                return Some(format!("`{label}.file_id` must be a string"));
+                            }
+                            if part
+                                .get("detail")
+                                .filter(|v| !v.is_null())
+                                .is_some_and(|v| !v.is_string())
+                            {
+                                return Some(format!("`{label}.detail` must be a string"));
+                            }
+                            if let Some(image) = part.get("image_url").filter(|v| !v.is_null()) {
+                                let valid = image.is_string()
+                                    || (image.is_object()
+                                        && image.get("url").is_some_and(Value::is_string));
+                                if !valid {
+                                    return Some(format!(
+                                        "`{label}.image_url` must be a string or an object with a `url` string"
+                                    ));
+                                }
+                                if image
+                                    .get("detail")
+                                    .filter(|v| !v.is_null())
+                                    .is_some_and(|v| !v.is_string())
+                                {
+                                    return Some(format!(
+                                        "`{label}.image_url.detail` must be a string"
+                                    ));
+                                }
+                            }
+                        }
+                        Some("file" | "input_file") => {
+                            // Chat nests under `file`, Responses
+                            // is flat; both spellings' known
+                            // fields are type-checked.
+                            for container in ["file", "input_file"] {
+                                if let Some(obj) = part.get(container).filter(|v| !v.is_null()) {
+                                    if !obj.is_object() {
+                                        return Some(format!(
+                                            "`{label}.{container}` must be an object"
+                                        ));
+                                    }
+                                    for field in ["file_id", "file_data", "filename", "file_url"] {
+                                        if obj
+                                            .get(field)
+                                            .filter(|v| !v.is_null())
+                                            .is_some_and(|v| !v.is_string())
+                                        {
+                                            return Some(format!(
+                                                "`{label}.{container}.{field}` must be a string"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            for field in ["file_id", "file_data", "filename", "file_url"] {
+                                if part
+                                    .get(field)
+                                    .filter(|v| !v.is_null())
+                                    .is_some_and(|v| !v.is_string())
+                                {
+                                    return Some(format!("`{label}.{field}` must be a string"));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -3083,6 +3246,15 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                 return Some(format!(
                     "`messages[{i}].content` must be a string or an array of content parts"
                 ));
+            }
+        }
+        for field in ["name", "tool_call_id"] {
+            if message
+                .get(field)
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_string())
+            {
+                return Some(format!("`messages[{i}].{field}` must be a string"));
             }
         }
         if message
@@ -3148,6 +3320,15 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                         "`messages[{i}].tool_calls[{j}].id` must be a string"
                     ));
                 }
+                if call
+                    .get("type")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_string())
+                {
+                    return Some(format!(
+                        "`messages[{i}].tool_calls[{j}].type` must be a string"
+                    ));
+                }
                 if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
                     if !function.is_object() {
                         return Some(format!(
@@ -3192,18 +3373,51 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
             {
                 return Some(format!("`tools[{i}].type` must be a string"));
             }
-            if let Some(function) = tool.get("function").filter(|v| !v.is_null()) {
+            if tool
+                .get("strict")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Some(format!("`tools[{i}].strict` must be a boolean"));
+            }
+            // Wave 81 batch C: a function tool (stated
+            // `type: "function"`, no type, or a `function`
+            // object present) without a non-empty name
+            // failed per native candidate or forwarded
+            // nameless; name it here. A non-function tool
+            // with no `function` object stays for the
+            // converters/passthrough to judge.
+            let function = tool.get("function").filter(|v| !v.is_null());
+            if function.is_some_and(|f| !f.is_object()) {
+                return Some(format!("`tools[{i}].function` must be an object"));
+            }
+            let needs_name = function.is_some()
+                || matches!(
+                    tool.get("type").and_then(Value::as_str),
+                    None | Some("function")
+                );
+            if needs_name
+                && !function
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty())
+            {
+                return Some(format!(
+                    "`tools[{i}].function.name` must be a non-empty string"
+                ));
+            }
+            if let Some(function) = function {
                 if !function.is_object() {
                     return Some(format!("`tools[{i}].function` must be an object"));
                 }
-                for field in ["name", "description"] {
-                    if function
-                        .get(field)
-                        .filter(|v| !v.is_null())
-                        .is_some_and(|v| !v.is_string())
-                    {
-                        return Some(format!("`tools[{i}].function.{field}` must be a string"));
-                    }
+                if function
+                    .get("description")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_string())
+                {
+                    return Some(format!(
+                        "`tools[{i}].function.description` must be a string"
+                    ));
                 }
                 if function
                     .get("parameters")
@@ -13379,6 +13593,10 @@ pub async fn api_status(
         },
     });
     status["alerts"] = alerts_status;
+    // Wildcard bind: the endpoint is loopback (wave 81
+    // batch C); null on a concrete bind. After the macro
+    // like `alerts` (recursion limit).
+    status["endpoint_warning"] = json!(state.endpoint_warning);
     // Client deadline (`strategy.allow_client_deadline`,
     // wave 72 batch B): the switch state plus cumulative
     // accepted/clamped/exhausted counters since process
@@ -13457,7 +13675,25 @@ pub async fn api_connect(
             &key,
             model.as_deref(),
         ) {
-            Ok((snippet, warnings)) => {
+            Ok((mut snippet, mut warnings)) => {
+                // Wildcard bind (wave 81 batch C): the
+                // snippet endpoint is loopback; warn in the
+                // warnings list and spliced into the snippet
+                // header, like the CLI, so a copied snippet
+                // carries it. The URL is never derived from
+                // the request Host.
+                if let Some(warning) = &state.endpoint_warning {
+                    use vibe_router_config::connect::ConnectTool;
+                    let comment = match tool {
+                        ConnectTool::Cursor | ConnectTool::Cline => "",
+                        ConnectTool::OpenCode => "// ",
+                        _ => "# ",
+                    };
+                    if let Some(pos) = snippet.find("\n\n") {
+                        snippet.insert_str(pos + 1, &format!("{comment}WARNING: {warning}\n"));
+                    }
+                    warnings.push(warning.clone());
+                }
                 tools.insert(
                     tool.id().to_string(),
                     json!({
@@ -18747,6 +18983,161 @@ mod wave76_batch_b_tests {
                 .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
             assert!(message.contains(needle), "{needle} not named: {message}");
         }
+    }
+
+    #[test]
+    fn chat_nested_known_fields_are_type_checked() {
+        // Wave 81 batch C: the next ring of nested known
+        // fields vanished or defaulted toward native
+        // upstreams. Type-only, null is unset, every
+        // rejection names its entry.
+        let base = json!({"model": "a/m", "messages": [
+            {"role": "user", "name": "u", "content": [
+                {"type": "image_url",
+                 "image_url": {"url": "https://x.test/i.png", "detail": "high"}},
+                {"type": "input_image", "file_id": "file_1", "detail": "low"},
+                {"type": "file", "file": {"file_id": "file_2",
+                                          "filename": "a.pdf"}},
+                {"type": "input_file", "filename": "b.txt",
+                 "file_data": "data:text/plain;base64,AA=="},
+            ]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "t", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        ],
+        "user": "u-1", "reasoning_effort": "high",
+        "reasoning": {"effort": "high"}, "think": "high",
+        "logprobs": true, "top_logprobs": 3,
+        "stream_options": {"include_usage": true},
+        "service_tier": "auto", "store": false,
+        "metadata": {"trace": "t-1", "tags": ["team=a"]},
+        "tools": [{"type": "function", "strict": true,
+                   "function": {"name": "t",
+                                "parameters": {"type": "object"}}}]});
+        assert_eq!(validate_chat_shape(&base), None, "{base}");
+        // Null spells unset everywhere.
+        let mut nulls = base.clone();
+        for field in [
+            "user",
+            "reasoning_effort",
+            "reasoning",
+            "think",
+            "logprobs",
+            "top_logprobs",
+            "stream_options",
+            "service_tier",
+            "store",
+            "metadata",
+        ] {
+            nulls[field] = Value::Null;
+        }
+        nulls["messages"][0]["name"] = Value::Null;
+        nulls["messages"][2]["tool_call_id"] = Value::Null;
+        nulls["tools"][0]["strict"] = Value::Null;
+        assert_eq!(validate_chat_shape(&nulls), None, "{nulls}");
+
+        for (mut body, needle) in [
+            (base.clone(), "messages[0].name"),
+            (base.clone(), "messages[2].tool_call_id"),
+            (base.clone(), "messages[0].content[0].image_url"),
+            (base.clone(), "messages[0].content[0].image_url.url"),
+            (base.clone(), "messages[0].content[0].image_url.detail"),
+            (base.clone(), "messages[0].content[1].file_id"),
+            (base.clone(), "messages[0].content[2].file"),
+            (base.clone(), "messages[0].content[2].file.file_id"),
+            (base.clone(), "messages[0].content[2].file.filename"),
+            (base.clone(), "messages[0].content[3].filename"),
+            (base.clone(), "messages[0].content[3].file_data"),
+            (base.clone(), "messages[1].tool_calls[0].type"),
+            (base.clone(), "tools[0].strict"),
+            (base.clone(), "user"),
+            (base.clone(), "reasoning_effort"),
+            (base.clone(), "reasoning"),
+            (base.clone(), "reasoning.effort"),
+            (base.clone(), "think"),
+            (base.clone(), "logprobs"),
+            (base.clone(), "top_logprobs"),
+            (base.clone(), "stream_options"),
+            (base.clone(), "stream_options.include_usage"),
+            (base.clone(), "service_tier"),
+            (base.clone(), "store"),
+            (base.clone(), "metadata"),
+            (base.clone(), "metadata.trace"),
+            (base.clone(), "tools[0].function.name"),
+        ] {
+            match needle {
+                "messages[0].name" => body["messages"][0]["name"] = json!(42),
+                "messages[2].tool_call_id" => body["messages"][2]["tool_call_id"] = json!(42),
+                // String-form image_url: native converters
+                // cannot serve it, so it is loud here rather
+                // than a per-candidate failure (wave 81).
+                "messages[0].content[0].image_url" => {
+                    body["messages"][0]["content"][0]["image_url"] = json!("https://x.test/i.png")
+                }
+                "messages[0].content[0].image_url.url" => {
+                    body["messages"][0]["content"][0]["image_url"]["url"] = json!(42)
+                }
+                "messages[0].content[0].image_url.detail" => {
+                    body["messages"][0]["content"][0]["image_url"]["detail"] = json!(42)
+                }
+                "messages[0].content[1].file_id" => {
+                    body["messages"][0]["content"][1]["file_id"] = json!(42)
+                }
+                "messages[0].content[2].file" => {
+                    body["messages"][0]["content"][2]["file"] = json!("a.pdf")
+                }
+                "messages[0].content[2].file.file_id" => {
+                    body["messages"][0]["content"][2]["file"]["file_id"] = json!(42)
+                }
+                "messages[0].content[2].file.filename" => {
+                    body["messages"][0]["content"][2]["file"]["filename"] = json!(42)
+                }
+                "messages[0].content[3].filename" => {
+                    body["messages"][0]["content"][3]["filename"] = json!(42)
+                }
+                "messages[0].content[3].file_data" => {
+                    body["messages"][0]["content"][3]["file_data"] = json!(42)
+                }
+                "messages[1].tool_calls[0].type" => {
+                    body["messages"][1]["tool_calls"][0]["type"] = json!(42)
+                }
+                "tools[0].strict" => body["tools"][0]["strict"] = json!("yes"),
+                "user" => body["user"] = json!(42),
+                "reasoning_effort" => body["reasoning_effort"] = json!(""),
+                "reasoning" => body["reasoning"] = json!("high"),
+                "reasoning.effort" => body["reasoning"]["effort"] = json!(42),
+                "think" => body["think"] = json!(42),
+                "logprobs" => body["logprobs"] = json!("yes"),
+                "top_logprobs" => body["top_logprobs"] = json!(-1),
+                "stream_options" => body["stream_options"] = json!(true),
+                "stream_options.include_usage" => {
+                    body["stream_options"]["include_usage"] = json!("yes")
+                }
+                "service_tier" => body["service_tier"] = json!(42),
+                "store" => body["store"] = json!("yes"),
+                "metadata" => body["metadata"] = json!(["trace"]),
+                "metadata.trace" => body["metadata"]["trace"] = json!(42),
+                "tools[0].function.name" => body["tools"][0]["function"]["name"] = json!(""),
+                _ => unreachable!(),
+            }
+            let message = validate_chat_shape(&body)
+                .unwrap_or_else(|| panic!("{needle} wrong type accepted: {body}"));
+            assert!(message.contains(needle), "{needle} not named: {message}");
+        }
+        // A function tool with no function object at all
+        // names the missing name; a non-function tool
+        // without one stays for the native converters /
+        // passthrough to judge.
+        let mut body = base.clone();
+        body["tools"] = json!([{"type": "function"}]);
+        let message = validate_chat_shape(&body).expect("nameless function tool accepted");
+        assert!(message.contains("tools[0].function.name"), "{message}");
+        body["tools"] = json!([{"type": "web_search"}]);
+        assert_eq!(validate_chat_shape(&body), None, "{body}");
+        body["tools"] = json!([{}]);
+        let message = validate_chat_shape(&body).expect("typeless nameless tool accepted");
+        assert!(message.contains("tools[0].function.name"), "{message}");
     }
 
     #[tokio::test]

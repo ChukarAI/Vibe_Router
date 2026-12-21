@@ -10,9 +10,14 @@
 //! (names only, never values) so the server can signal them as
 //! `x-vibe-dropped-fields` on the response.
 //!
-//! Scope, deliberately: top-level fields only. Nested drops
-//! (a tool's `strict` toward Ollama, unsigned reasoning toward
-//! Gemini, …) are not enumerated here. Fields that fail loudly
+//! Nested losses are enumerated where they are known
+//! exactly (wave 81 batch C): tool `strict` and
+//! `cache_control` breakpoints toward Gemini/Ollama,
+//! `image_url.detail` toward every native shape, unsigned
+//! `reasoning_content` toward Gemini, and a temperature
+//! clamped into Anthropic's range (signalled as
+//! `temperature`: the header means dropped-or-altered).
+//! Fields that fail loudly
 //! (the converter returns `Err` and the chain fails over) are
 //! not "dropped" and never appear; neither do no-op spellings
 //! (`n: 1`, `logprobs: false`, zero penalties toward Anthropic,
@@ -178,8 +183,116 @@ fn anthropic_effort_dropped(canonical: &Value) -> bool {
     temperature_conflict || max_tokens <= 1024
 }
 
-/// Top-level canonical-body fields conversion toward `format`
-/// drops silently, sorted, deduplicated, capped at
+/// True when a non-null `cache_control` sits anywhere
+/// under `value`, excluding schema subtrees (a
+/// `cache_control` schema *property* is not a breakpoint)
+/// and router-internal `_vibe_*` markers.
+fn cache_control_present(value: &Value) -> bool {
+    match value {
+        Value::Object(obj) => obj.iter().any(|(key, value)| {
+            if key.starts_with("_vibe_")
+                || matches!(key.as_str(), "parameters" | "input_schema" | "schema")
+            {
+                return false;
+            }
+            (key == "cache_control" && !value.is_null()) || cache_control_present(value)
+        }),
+        Value::Array(items) => items.iter().any(cache_control_present),
+        _ => false,
+    }
+}
+
+/// Nested known losses toward `format` (wave 81 batch C),
+/// as signal names. No-op spellings (`strict: false`,
+/// `cache_control: null`, `detail: null`, signed
+/// reasoning, in-range temperature) signal nothing.
+fn nested_dropped(format: WireFormat, canonical: &Value) -> Vec<String> {
+    let mut dropped = Vec::new();
+    let messages = canonical
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let tools = canonical
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if matches!(format, WireFormat::Gemini | WireFormat::Ollama) {
+        // Neither shape has a strict-tool or cache-breakpoint
+        // spelling; Anthropic expresses both, OpenAI forwards.
+        if tools.iter().any(|tool| {
+            tool.get("function")
+                .and_then(|f| f.get("strict"))
+                .is_some_and(|v| v.as_bool() == Some(true))
+        }) {
+            dropped.push("strict".to_string());
+        }
+        if messages.iter().any(cache_control_present) || tools.iter().any(cache_control_present) {
+            dropped.push("cache_control".to_string());
+        }
+    }
+    // No native shape carries an image detail hint.
+    let detail_present = messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("image_url")
+                        .and_then(|image| image.get("detail"))
+                        .is_some_and(|v| !v.is_null())
+                        || (part.get("type").and_then(Value::as_str) == Some("input_image")
+                            && part.get("detail").is_some_and(|v| !v.is_null()))
+                })
+            })
+    });
+    if detail_present {
+        dropped.push("image_url.detail".to_string());
+    }
+    if format == WireFormat::Gemini {
+        // Gemini only accepts reasoning it signed; unsigned
+        // reasoning_content is omitted by the converter.
+        let unsigned = messages.iter().any(|message| {
+            let has_reasoning = message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty());
+            if !has_reasoning {
+                return false;
+            }
+            let signed = message
+                .get("extra_content")
+                .and_then(|e| e.get("google"))
+                .and_then(|g| g.get("thought_signature"))
+                .and_then(Value::as_str)
+                .is_some_and(|sig| !sig.is_empty())
+                || message
+                    .get("reasoning_signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|sig| !sig.is_empty());
+            !signed
+        });
+        if unsigned {
+            dropped.push("reasoning_content".to_string());
+        }
+    }
+    if format == WireFormat::Anthropic
+        && canonical
+            .get("temperature")
+            .and_then(Value::as_f64)
+            .is_some_and(|t| !(0.0..=1.0).contains(&t))
+    {
+        // Altered, not dropped: clamped into 0..=1.
+        dropped.push("temperature".to_string());
+    }
+    dropped
+}
+
+/// Canonical-body fields conversion toward `format`
+/// drops or alters silently (top-level, plus the known
+/// nested losses in [`nested_dropped`]), sorted,
+/// deduplicated, capped at
 /// [`MAX_DROPPED_FIELDS`] signalable names. `canonical` is the
 /// body as the converter sees it (before shaping).
 pub fn dropped_fields(
@@ -201,7 +314,7 @@ pub fn dropped_fields(
         dropped.sort();
         return dropped;
     }
-    let mut dropped: Vec<String> = Vec::new();
+    let mut dropped: Vec<String> = nested_dropped(format, canonical);
     if format == WireFormat::Anthropic && anthropic_effort_dropped(canonical) {
         dropped.push("reasoning_effort".to_string());
     }
@@ -387,6 +500,105 @@ mod tests {
         // A valid Ollama think level is consumed, not dropped.
         let think = json!({"model": "m", "messages": [], "think": "high"});
         assert!(dropped_fields(WireFormat::Ollama, &think, false).is_empty());
+    }
+
+    #[test]
+    fn nested_losses_signal_per_format() {
+        // Wave 81 batch C: nested drops/alterations were
+        // silent — tool `strict` and `cache_control`
+        // toward Gemini/Ollama, `image_url.detail` toward
+        // every native shape, unsigned reasoning toward
+        // Gemini, and a temperature clamped into
+        // Anthropic's range.
+        let body = json!({
+            "model": "m",
+            "temperature": 1.7,
+            "messages": [
+                {"role": "assistant", "content": "hi",
+                 "reasoning_content": "unsigned thought"},
+                {"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": "https://x.test/i.png", "detail": "high"},
+                     "cache_control": {"type": "ephemeral"}},
+                ]},
+            ],
+            "tools": [{"type": "function",
+                       "cache_control": {"type": "ephemeral"},
+                       "function": {"name": "t", "strict": true,
+                                    "parameters": {"type": "object",
+                                                   "properties": {
+                                                       "cache_control": {"type": "string"}}}}}],
+        });
+        assert_eq!(
+            dropped_fields(WireFormat::Gemini, &body, false),
+            [
+                "cache_control",
+                "image_url.detail",
+                "reasoning_content",
+                "strict"
+            ]
+        );
+        assert_eq!(
+            dropped_fields(WireFormat::Ollama, &body, false),
+            ["cache_control", "image_url.detail", "strict"]
+        );
+        // Anthropic expresses strict/cache_control/reasoning;
+        // only the detail and the clamped temperature signal.
+        assert_eq!(
+            dropped_fields(WireFormat::Anthropic, &body, false),
+            ["image_url.detail", "temperature"]
+        );
+        // OpenAI identity forwards all of it verbatim.
+        assert!(dropped_fields(WireFormat::OpenAi, &body, false).is_empty());
+
+        // No-op spellings signal nothing: strict:false,
+        // cache_control:null, detail:null, signed reasoning,
+        // in-range temperature, and a `cache_control` that
+        // is only a schema property name.
+        let clean = json!({
+            "model": "m",
+            "temperature": 0.7,
+            "messages": [
+                {"role": "assistant", "content": "hi",
+                 "reasoning_content": "signed thought",
+                 "reasoning_signature": "sig"},
+                {"role": "user", "content": [
+                    {"type": "image_url",
+                     "image_url": {"url": "https://x.test/i.png", "detail": null},
+                     "cache_control": null},
+                ]},
+            ],
+            "tools": [{"type": "function",
+                       "function": {"name": "t", "strict": false,
+                                    "parameters": {"type": "object",
+                                                   "properties": {
+                                                       "cache_control": {"type": "string"}}}}}],
+        });
+        for format in [
+            WireFormat::Anthropic,
+            WireFormat::Gemini,
+            WireFormat::Ollama,
+            WireFormat::OpenAi,
+        ] {
+            assert!(
+                dropped_fields(format, &clean, false).is_empty(),
+                "{format:?}"
+            );
+        }
+        // The extra_content signature spelling also counts
+        // as signed; an empty signature does not.
+        let mut signed = clean.clone();
+        signed["messages"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("reasoning_signature");
+        signed["messages"][0]["extra_content"] = json!({"google": {"thought_signature": "sig"}});
+        assert!(dropped_fields(WireFormat::Gemini, &signed, false).is_empty());
+        signed["messages"][0]["extra_content"] = json!({"google": {"thought_signature": ""}});
+        assert_eq!(
+            dropped_fields(WireFormat::Gemini, &signed, false),
+            ["reasoning_content"]
+        );
     }
 
     #[test]

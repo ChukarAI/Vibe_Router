@@ -2314,23 +2314,76 @@ async fn shutdown_signal() {
     }
 }
 
+/// Where a secret reference sits, which decides what a
+/// resolved value must look like (wave 81 batch C):
+/// auth/server keys are presented in a header and must be
+/// presentable (visible ASCII, no spaces/controls), header
+/// values must be valid header values (internal spaces
+/// stay legal), and the webhook secret is HMAC material
+/// where any non-empty bytes work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretPosition {
+    Auth,
+    Header,
+    Server,
+    Webhook,
+}
+
+impl SecretPosition {
+    /// The problem with a resolved non-empty `value` in
+    /// this position, naming `where_`/`named` (variable or
+    /// path), never the value. `None` when usable.
+    fn problem(self, where_: &str, named: &str, value: &str) -> Option<String> {
+        match self {
+            SecretPosition::Auth | SecretPosition::Server
+                if !vibe_router_config::presentable_server_key(value) =>
+            {
+                Some(format!(
+                    "{where_} names `{named}`, whose value cannot be \
+                     presented in an HTTP header (visible ASCII only, no \
+                     spaces or control characters)"
+                ))
+            }
+            SecretPosition::Header if !vibe_router_config::valid_header_value(value.trim()) => {
+                Some(format!(
+                    "{where_} names `{named}`, whose value is not a valid \
+                     HTTP header value (check for stray newlines or \
+                     control characters)"
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Every environment-secret reference in the config, as
-/// `(where, var_name)`: `server.api_key_env` / `admin_key_env`
-/// name lists, `alerts.webhook_secret` (wave 58 audit: it
-/// was missing from both scans, so `config validate` passed
-/// a webhook secret that could never resolve), and
-/// `env:NAME` values in provider secrets and header values.
-/// Values are never read into output — only presence is
-/// checked.
-fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
+/// `(where, var_name, position)`: `server.api_key_env` /
+/// `admin_key_env` name lists, `alerts.webhook_secret`
+/// (wave 58 audit: it was missing from both scans, so
+/// `config validate` passed a webhook secret that could
+/// never resolve), and `env:NAME` values in provider
+/// secrets and header values. Values are never read into
+/// output — only presence and position-usability are
+/// checked (wave 81 batch C: presence alone passed an
+/// auth value with a newline that then failed every
+/// request on an invalid header).
+fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
     let mut refs = Vec::new();
     for name in &cfg.server.api_key_env {
-        refs.push(("server.api_key_env".to_string(), name.clone()));
+        refs.push((
+            "server.api_key_env".to_string(),
+            name.clone(),
+            SecretPosition::Server,
+        ));
     }
     for name in &cfg.server.admin_key_env {
-        refs.push(("server.admin_key_env".to_string(), name.clone()));
+        refs.push((
+            "server.admin_key_env".to_string(),
+            name.clone(),
+            SecretPosition::Server,
+        ));
     }
-    let mut push_ref = |where_: String, value: &str| {
+    let mut push_ref = |where_: String, value: &str, position: SecretPosition| {
         // The shared parser: `ENV:KEY`/` env:KEY ` are references
         // everywhere else, so the scan must see them too (it used
         // to miss the uppercase spelling validation would accept
@@ -2338,25 +2391,49 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
         if let Some(vibe_router_core::SecretRef::Env(name)) =
             vibe_router_core::parse_secret_reference(value)
         {
-            refs.push((where_, name));
+            refs.push((where_, name, position));
         }
     };
     if let Some(secret) = &cfg.alerts.webhook_secret {
-        push_ref("alerts.webhook_secret".to_string(), secret);
+        push_ref(
+            "alerts.webhook_secret".to_string(),
+            secret,
+            SecretPosition::Webhook,
+        );
     }
     for p in &cfg.providers {
-        push_ref(format!("provider `{}` auth.secret", p.id), &p.auth.secret);
+        push_ref(
+            format!("provider `{}` auth.secret", p.id),
+            &p.auth.secret,
+            SecretPosition::Auth,
+        );
         for v in &p.auth.secrets {
-            push_ref(format!("provider `{}` auth.secrets", p.id), v);
+            push_ref(
+                format!("provider `{}` auth.secrets", p.id),
+                v,
+                SecretPosition::Auth,
+            );
         }
         for v in &p.auth.api_keys {
-            push_ref(format!("provider `{}` auth.api_keys", p.id), v);
+            push_ref(
+                format!("provider `{}` auth.api_keys", p.id),
+                v,
+                SecretPosition::Auth,
+            );
         }
         for v in &p.api_keys {
-            push_ref(format!("provider `{}` api_keys", p.id), v);
+            push_ref(
+                format!("provider `{}` api_keys", p.id),
+                v,
+                SecretPosition::Auth,
+            );
         }
         for (name, value) in &p.headers {
-            push_ref(format!("provider `{}` header `{name}`", p.id), value);
+            push_ref(
+                format!("provider `{}` header `{name}`", p.id),
+                value,
+                SecretPosition::Header,
+            );
         }
     }
     refs
@@ -2373,7 +2450,7 @@ fn env_secret_problems(
 ) -> Vec<String> {
     let refs = env_secret_refs(cfg);
     let mut problems = Vec::new();
-    for (where_, name) in &refs {
+    for (where_, name, position) in &refs {
         // where_/name embed config-supplied provider ids, header
         // names, and variable names: sanitize before they reach
         // the terminal in the error below.
@@ -2385,25 +2462,16 @@ fn env_secret_problems(
             ));
         } else {
             match env_lookup(name) {
-                // A server key resolved from the environment
-                // that can never be presented in a header
-                // fails validate like serve (wave 77 batch C),
-                // naming the field/variable, never the value.
-                Some(v)
-                    if !v.trim().is_empty()
-                        && matches!(
-                            where_.as_str(),
-                            "server.api_key_env" | "server.admin_key_env"
-                        )
-                        && !vibe_router_config::presentable_server_key(&v) =>
-                {
-                    problems.push(format!(
-                        "{where_} names `{name_shown}`, whose value cannot be \
-                         presented in an HTTP header (visible ASCII only, no \
-                         spaces or control characters)"
-                    ))
+                // A resolved value unusable in its position
+                // (unpresentable auth/server key, invalid
+                // header value) fails validate like serve
+                // warns, naming the field/variable, never
+                // the value.
+                Some(v) if !v.trim().is_empty() => {
+                    if let Some(problem) = position.problem(&where_, &name_shown, &v) {
+                        problems.push(problem);
+                    }
                 }
-                Some(v) if !v.trim().is_empty() => {}
                 Some(_) => problems.push(format!(
                     "{where_} names `{name_shown}`, which is set but empty"
                 )),
@@ -2432,54 +2500,86 @@ fn validate_env_secrets(
 }
 
 /// Every `file:` secret reference in the config, as
-/// `(where, path)`. Paths were resolved against the config
-/// directory at load, so they are checked as written here.
-fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
+/// `(where, path, position)`. Paths were resolved against
+/// the config directory at load, so they are checked as
+/// written here.
+fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
     let mut refs = Vec::new();
-    let mut push_ref = |where_: String, value: &str| {
+    let mut push_ref = |where_: String, value: &str, position: SecretPosition| {
         if let Some(vibe_router_core::SecretRef::File(path)) =
             vibe_router_core::parse_secret_reference(value)
         {
-            refs.push((where_, path));
+            refs.push((where_, path, position));
         }
     };
     if let Some(secret) = &cfg.alerts.webhook_secret {
-        push_ref("alerts.webhook_secret".to_string(), secret);
+        push_ref(
+            "alerts.webhook_secret".to_string(),
+            secret,
+            SecretPosition::Webhook,
+        );
     }
     for p in &cfg.providers {
-        push_ref(format!("provider `{}` auth.secret", p.id), &p.auth.secret);
+        push_ref(
+            format!("provider `{}` auth.secret", p.id),
+            &p.auth.secret,
+            SecretPosition::Auth,
+        );
         for v in &p.auth.secrets {
-            push_ref(format!("provider `{}` auth.secrets", p.id), v);
+            push_ref(
+                format!("provider `{}` auth.secrets", p.id),
+                v,
+                SecretPosition::Auth,
+            );
         }
         for v in &p.auth.api_keys {
-            push_ref(format!("provider `{}` auth.api_keys", p.id), v);
+            push_ref(
+                format!("provider `{}` auth.api_keys", p.id),
+                v,
+                SecretPosition::Auth,
+            );
         }
         for v in &p.api_keys {
-            push_ref(format!("provider `{}` api_keys", p.id), v);
+            push_ref(
+                format!("provider `{}` api_keys", p.id),
+                v,
+                SecretPosition::Auth,
+            );
         }
         for (name, value) in &p.headers {
-            push_ref(format!("provider `{}` header `{name}`", p.id), value);
+            push_ref(
+                format!("provider `{}` header `{name}`", p.id),
+                value,
+                SecretPosition::Header,
+            );
         }
     }
     refs
 }
 
 /// Check every `file:` secret reference is readable,
-/// non-empty after trim, and within the runtime read cap,
-/// without printing contents. `config validate` used to
-/// pass a missing key file and every request then failed
-/// locally at resolve time; wave 59 audit: it also passed
-/// an over-cap webhook secret file the runtime drops on
+/// non-empty after trim, usable in its position, and
+/// within the runtime read cap, without printing
+/// contents. `config validate` used to pass a missing
+/// key file and every request then failed locally at
+/// resolve time; wave 59 audit: it also passed an
+/// over-cap webhook secret file the runtime drops on
 /// every alert. Wave 80 batch C: the shared core reader
 /// refuses a FIFO/device before open, so validate fails
 /// loudly naming the path instead of hanging forever.
 fn file_secret_problems(cfg: &AppConfig) -> Vec<String> {
     let refs = file_secret_refs(cfg);
     let mut problems = Vec::new();
-    for (where_, path) in &refs {
+    for (where_, path, position) in &refs {
         let where_ = sanitize_terminal(where_);
         match vibe_router_core::read_secret_file(path) {
-            Ok(contents) if !contents.trim().is_empty() => {}
+            Ok(contents) if !contents.trim().is_empty() => {
+                if let Some(problem) =
+                    position.problem(&where_, &sanitize_terminal(path), &contents)
+                {
+                    problems.push(problem);
+                }
+            }
             Ok(_) => problems.push(format!(
                 "{where_} names `{}`, which is empty",
                 sanitize_terminal(path)
@@ -5081,13 +5181,21 @@ fn render_env_tool(
                 .iter()
                 .find_map(|p| p.models.first().map(|m| format!("{}/{}", p.id, m.id)))
         });
+    // A wildcard bind renders a loopback endpoint (wave 81
+    // batch C): warn in the snippet and on stderr, so a
+    // snippet copied to another machine does not silently
+    // point at itself.
+    if let Some(warning) = cfg.endpoint_warning() {
+        warnings.push(warning);
+    }
     let (mut out, render_warnings) =
         vibe_router_config::connect::render_connect_snippet(tool, endpoint, &key, model.as_deref())
             .map_err(|e| anyhow::anyhow!(e.0))?;
     // Key-resolution warnings (invalid/unset env names,
-    // misconfigured auth) belong in the snippet text too, not
-    // only on stderr: a copied snippet must carry them. Splice
-    // them into the header block, before its blank line.
+    // misconfigured auth) and the wildcard-bind warning
+    // belong in the snippet text too, not only on stderr:
+    // a copied snippet must carry them. Splice them into
+    // the header block, before its blank line.
     if !warnings.is_empty() {
         let comment = match tool {
             ConnectTool::Cursor | ConnectTool::Cline => "",
@@ -7438,6 +7546,114 @@ id = "m"
         let err = validate_env_secrets(&cfg3, |_| None).unwrap_err();
         assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
         assert!(err.to_string().contains("VR_TEST_WEBHOOK"), "{err}");
+    }
+
+    #[test]
+    fn provider_secret_presentability_is_checked_by_position() {
+        // Wave 81 batch C: validate/serve checked only
+        // presence for provider secrets, so an env value with
+        // a newline passed validate, served silently, and
+        // 503'd every request on an invalid header. Auth
+        // positions require a presentable key, header
+        // positions a valid header value (internal spaces
+        // stay legal), webhook is HMAC material (presence
+        // only). Values never print.
+        let cfg = AppConfig::parse_str(
+            "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
+             webhook_secret = \"env:VR_W81_WEBHOOK\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:VR_W81_KEY\"]\n\
+             headers = [[\"x-a\", \"env:VR_W81_HEADER\"]]\n",
+        )
+        .unwrap();
+        let lookup = |auth: &'static str, header: &'static str| {
+            move |name: &str| match name {
+                "VR_W81_KEY" => Some(auth.to_string()),
+                "VR_W81_HEADER" => Some(header.to_string()),
+                _ => Some("hook secret\nwith lines".to_string()),
+            }
+        };
+        // Padded auth trims at send; header internal spaces pass;
+        // webhook spaces/newlines are fine HMAC bytes.
+        assert_eq!(
+            validate_env_secrets(&cfg, lookup("  sk-padded  ", "tenant a b")).unwrap(),
+            3
+        );
+        for bad in ["sk\nbad", "sk two", "sk-é", "sk\ttwo"] {
+            let err = validate_env_secrets(&cfg, lookup(bad, "ok")).unwrap_err();
+            assert!(err.to_string().contains("api_keys"), "{err}");
+            assert!(err.to_string().contains("cannot be presented"), "{err}");
+            assert!(!err.to_string().contains("bad"), "value leaked: {err}");
+            // Serve warns with the same wording.
+            let warnings = unresolvable_provider_secret_warnings(&cfg, lookup(bad, "ok"));
+            assert!(
+                warnings.iter().any(|w| w.contains("cannot be presented")),
+                "{warnings:?}"
+            );
+        }
+        let err = validate_env_secrets(&cfg, lookup("sk-ok", "a\nb")).unwrap_err();
+        assert!(err.to_string().contains("header `x-a`"), "{err}");
+        assert!(err.to_string().contains("valid HTTP header value"), "{err}");
+        let warnings = unresolvable_provider_secret_warnings(&cfg, lookup("sk-ok", "a\nb"));
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("valid HTTP header value")),
+            "{warnings:?}"
+        );
+
+        // File references get the same position checks.
+        let dir = std::env::temp_dir().join(format!("vr-w81-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("k.key");
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\nheaders = [[\"x-a\", \"file:{}\"]]\n",
+            key.display(),
+            key.display()
+        ))
+        .unwrap();
+        std::fs::write(&key, "tenant a b\n").unwrap();
+        // Header position would pass, auth position must not.
+        let err = validate_file_secrets(&cfg).unwrap_err();
+        assert!(err.to_string().contains("api_keys"), "{err}");
+        assert!(err.to_string().contains("cannot be presented"), "{err}");
+        std::fs::write(&key, "sk-file-ok\n").unwrap();
+        assert_eq!(validate_file_secrets(&cfg).unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wildcard_bind_snippets_warn_loopback_is_not_reachable() {
+        // Wave 81 batch C: a wildcard bind rendered loopback
+        // snippets with no warning, so a snippet copied to
+        // another machine silently pointed at itself.
+        for (host, warns) in [
+            ("0.0.0.0", true),
+            ("::", true),
+            ("127.0.0.1", false),
+            ("192.168.1.20", false),
+            ("router.lan", false),
+        ] {
+            let mut cfg = AppConfig::minimal();
+            cfg.server.host = host.into();
+            cfg.combos = vec![vibe_router_config::ComboConfig {
+                name: "combo".into(),
+                models: vec!["p/m".into()],
+                ..Default::default()
+            }];
+            let endpoint = cfg.endpoint_url().strip_suffix("/v1").unwrap().to_string();
+            let (out, warnings) =
+                render_env_tool(ConnectTool::ClaudeCode, &cfg, &endpoint, |_| None).unwrap();
+            let warned = warnings
+                .iter()
+                .any(|w| w.contains("all interfaces") && w.contains("loopback"));
+            assert_eq!(warned, warns, "host {host}: {warnings:?}");
+            if warns {
+                assert!(out.contains("WARNING:"), "{out}");
+                assert!(out.contains("reachable"), "{out}");
+            }
+        }
     }
 
     #[test]

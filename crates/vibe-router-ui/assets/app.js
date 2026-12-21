@@ -1312,6 +1312,12 @@ function showPage(name) {
   document.querySelectorAll(".tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.page === name)
   );
+  // On a phone the tab strip overflows horizontally:
+  // keep the active tab in view (nearest edge, no
+  // vertical page movement) however the page was reached.
+  document
+    .querySelector(".tab.active")
+    ?.scrollIntoView({ block: "nearest", inline: "nearest" });
   document.querySelectorAll(".page").forEach((p) => {
     p.hidden = p.id !== "page-" + name;
   });

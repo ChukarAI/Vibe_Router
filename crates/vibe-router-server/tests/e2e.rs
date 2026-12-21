@@ -11930,6 +11930,93 @@ async fn api_connect_references_api_key_env_name_only() {
     assert!(!text.contains("admin-secret-value"), "admin key leaked");
 }
 
+#[tokio::test]
+async fn api_connect_and_status_warn_on_wildcard_bind_loopback_snippets() {
+    // Wave 81 batch C: a wildcard bind mapped snippets to
+    // loopback with no warning on either dashboard surface.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.host = "0.0.0.0".into();
+    cfg.router.server.host = cfg.server.host.clone();
+    cfg.server.api_keys = vec!["infer-secret-value".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    cfg.server.admin_keys = vec!["admin-secret-value".into()];
+    cfg.router.server.admin_keys = cfg.server.admin_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .get(format!("{base}/api/connect"))
+        .header("authorization", concat!("Bearer ", "admin-secret-value"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["endpoint"].as_str().unwrap().contains("127.0.0.1"), "{v}");
+    for tool in [
+        "claude-code",
+        "codex",
+        "cursor",
+        "cline",
+        "opencode",
+        "openai",
+    ] {
+        let warnings = v["tools"][tool]["warnings"].to_string();
+        assert!(
+            warnings.contains("all interfaces") && warnings.contains("loopback"),
+            "{tool}: {warnings}"
+        );
+    }
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("authorization", concat!("Bearer ", "admin-secret-value"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let warning = v["endpoint_warning"].as_str().unwrap_or_default();
+    assert!(
+        warning.contains("all interfaces") && warning.contains("loopback"),
+        "{v}"
+    );
+
+    // A loopback bind warns about nothing.
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["infer-secret-value".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    cfg.server.admin_keys = vec!["admin-secret-value".into()];
+    cfg.router.server.admin_keys = cfg.server.admin_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("authorization", concat!("Bearer ", "admin-secret-value"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["endpoint_warning"].is_null(), "{v}");
+    let resp = c
+        .get(format!("{base}/api/connect"))
+        .header("authorization", concat!("Bearer ", "admin-secret-value"))
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = resp.json().await.unwrap();
+    for tool in [
+        "claude-code",
+        "codex",
+        "cursor",
+        "cline",
+        "opencode",
+        "openai",
+    ] {
+        let warnings = v["tools"][tool]["warnings"].to_string();
+        assert!(!warnings.contains("all interfaces"), "{tool}: {warnings}");
+    }
+}
+
 // ---------------------------------------------------------------- responses
 
 const RESPONSES_TOOL_BODY: &str = r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"plan","tool_calls":[{"id":"call_1","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"*** Begin Patch\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":11,"completion_tokens":6,"prompt_tokens_details":{"cached_tokens":3}}}"#;

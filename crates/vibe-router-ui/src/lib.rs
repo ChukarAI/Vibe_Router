@@ -811,4 +811,23 @@ mod tests {
             "physical left properties break RTL mirroring"
         );
     }
+
+    #[test]
+    fn show_page_scrolls_active_tab_into_view() {
+        // Wave 81 batch C: on a phone the tab strip
+        // overflows horizontally, so switching pages (deep
+        // link, unlock reload, language rerender) could
+        // leave the active tab scrolled out of sight.
+        // `showPage` must scroll it into view inline,
+        // nearest edge, without moving the page vertically.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let start = js.find("function showPage(name)").expect("showPage exists");
+        let body = &js[start..start + 1200.min(js.len() - start)];
+        assert!(
+            body.contains("scrollIntoView"),
+            "showPage scrolls the active tab into view: {body}"
+        );
+        assert!(body.contains("inline: \"nearest\""), "{body}");
+        assert!(body.contains("block: \"nearest\""), "{body}");
+    }
 }
