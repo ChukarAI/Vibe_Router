@@ -6,6 +6,50 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 78 audit fixes + assignment proof** (batches A-F).
+  Proof-and-launch focus continues: no marginal features.
+  Canonical input/output usage spelling shared by the stream
+  accumulator and Anthropic/Responses translators (cache-subset
+  invariant kept), unreadable stream token fields book unpriced,
+  native converters preserve known usage and typed error fields
+  (code/status/retry_after) on error and truncation, one
+  shapeless-error predicate across stream and non-stream (bare
+  `type:"error"` no longer fake-succeeds or poisons the stream
+  cache, empty/false/blank `error` beside usable payload
+  succeeds), first-usable-choice conversion on Anthropic/Responses,
+  bounded Responses retained items and Anthropic start-input
+  retention. `x-vibe-retry` and carrier discipline honoured on
+  side endpoints and `count_tokens`, sampling ranges and chat
+  `n` validated at ingress, multipart duplicate headers/params
+  loud with RFC 5987 `filename*`/`name*` decoded, duplicate
+  top-level Content-Type loud, non-identity part
+  Content-Transfer-Encoding refused, null means unset across
+  surfaces, moderations bare-number entries refused. Key-hygiene
+  warnings at serve and reload (validate backslash fixed),
+  instance pid lockfile warns on split-brain DB sharing,
+  dashboard tester inference-key field, hostname binds all
+  resolved addresses, wildcard banner loopback mapping, DB and
+  config errors name the file, non-regular config refused,
+  proxy mutations purge cache. Assignment ranks proven models
+  (observed success, health or persisted aggregates) ahead of
+  never-observed catalog picks for every role, tier/quality in
+  the role view, readiness basis grounded in persisted measured
+  success, measured-latency tiebreak for boss/code/debug, and
+  auth before public exposure: open serve on a non-loopback
+  bind is refused unless `server.allow_open_non_loopback = true`
+  (Docker configs must set `server.api_keys` or the opt-in).
+  Numbers (wave 78): binary 14,262,392 bytes (14.26 MB /
+  13.60 MiB), 2227 tests (2226 pass / 1 sandbox UDP fail),
+  78 waves, sampler 3304 one-minute samples
+  (3275 assignment 200, 29 non-200 rows, VM reaps
+  recovered by watchdog; 2026-12-18T15:05Z to
+  2026-12-21T00:41Z), RSS mean 14.29 MiB, median
+  13.84 MiB, range 3.6-22.5 MiB, live catalog 61 entries
+  (23 stated tier strong 8/standard 11/weak 4, 49 latency),
+  owner-key full-path proof landed, assignment all roles
+  ready/observed_success on proven models, zero-key demo
+  12 beats exit 0.
+
 - **Wave 77 audit fixes + numbers sync** (batches A-D).
   Proof-and-launch focus continues: no new features.
   Anthropic media `source` shapes, chat role allowlist,
