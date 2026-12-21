@@ -731,12 +731,19 @@ impl Registry {
     /// generated chains are member-keyed in the cache and
     /// skip it as fallbacks) stay excluded. The
     /// credential *shape* is included (auth scheme, auth header
-    /// name, configured header names — never secret values or
-    /// header values, which can carry credentials): switching a
-    /// provider from bearer to a custom header, or adding a
-    /// routing header, can change which account/tier answers at
-    /// the same URL, so it must purge like an endpoint change.
-    /// Rotating a secret value alone does not move it.
+    /// name, configured headers): switching a provider from
+    /// bearer to a custom header, or adding a routing header,
+    /// can change which account/tier answers at the same URL,
+    /// so it must purge like an endpoint change. Each stated
+    /// header value enters only as its SHA-256 digest beside
+    /// the header name, in declaration order (wave 82: a
+    /// value-only change — a different tenant/account selector
+    /// under the same header name — used to keep serving the
+    /// cached identity; the digest moves the fingerprint
+    /// without ever carrying the value, which can itself be a
+    /// credential, in plaintext). Auth secret values stay
+    /// excluded entirely: rotating a key for the same account
+    /// is not an identity change and must not purge.
     pub fn identity_fingerprint(&self) -> String {
         // Lock order inner -> aliases -> runtime, matching
         // resolve/list (see resolve_alias).
@@ -762,8 +769,8 @@ impl Registry {
             field(&mut out, id);
             field(&mut out, &p.transport.base_url);
             field(&mut out, p.transport.format.as_str());
-            // Credential shape only (see fn docs): scheme and
-            // header names, never values.
+            // Credential shape (see fn docs): scheme, header
+            // names, and header-value digests, never a value.
             match &p.auth {
                 vibe_router_core::Auth::None => field(&mut out, "auth:none"),
                 vibe_router_core::Auth::Bearer { .. } => field(&mut out, "auth:bearer"),
@@ -779,16 +786,22 @@ impl Registry {
                     );
                 }
             }
-            let mut header_names: Vec<String> = p
-                .transport
-                .headers
-                .iter()
-                .map(|(name, _)| name.to_ascii_lowercase())
-                .collect();
-            header_names.sort();
-            field(&mut out, &header_names.len().to_string());
-            for name in &header_names {
-                field(&mut out, name);
+            // Declaration order, duplicates included: the
+            // transport sends headers in this order, so
+            // swapping two same-name values is a different
+            // stated identity. The value enters only as a
+            // SHA-256 digest (see fn docs).
+            field(&mut out, &p.transport.headers.len().to_string());
+            for (name, value) in &p.transport.headers {
+                use sha2::Digest as _;
+                field(&mut out, &name.to_ascii_lowercase());
+                let digest = sha2::Sha256::digest(value.as_bytes());
+                let mut hex = String::with_capacity(digest.len() * 2);
+                for byte in digest {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{byte:02x}");
+                }
+                field(&mut out, &hex);
             }
             // Routing-decision declarations (wave 51 audit,
             // see fn docs): every field a gate, demotion, or
@@ -4151,9 +4164,10 @@ mod tests {
         r2.set_runtime_provider(rotated);
         assert_eq!(header_fp, r2.identity_fingerprint());
 
-        // Adding a configured header (name only) moves it; its
-        // value never enters.
-        let mut with_header = header_auth;
+        // Adding a configured header moves it; its value never
+        // enters in plaintext (wave 82: a digest of the stated
+        // value does, so a value-only change purges too).
+        let mut with_header = header_auth.clone();
         with_header
             .transport
             .headers
@@ -4163,5 +4177,43 @@ mod tests {
         let fp3 = r3.identity_fingerprint();
         assert_ne!(header_fp, fp3, "header name change is identity");
         assert!(!fp3.contains("sekrit-three"), "header value in fingerprint");
+
+        // Same header name, different stated value: different
+        // fingerprint, neither value in plaintext.
+        let mut other_value = header_auth;
+        other_value
+            .transport
+            .headers
+            .push(("x-routing".into(), "sekrit-four".into()));
+        let r4 = Registry::from_config(&AppConfig::minimal());
+        r4.set_runtime_provider(other_value);
+        let fp4 = r4.identity_fingerprint();
+        assert_ne!(fp3, fp4, "header value change is identity");
+        assert!(!fp4.contains("sekrit-four"), "header value in fingerprint");
+        assert!(!fp4.contains("sekrit-three"), "header value in fingerprint");
+
+        // Duplicate header names: declaration order matters, so
+        // swapping the two stated values moves the fingerprint
+        // and neither value appears in plaintext.
+        let dup_fp = |values: [&str; 2]| {
+            let mut provider = build_provider(&provider("a", vec!["x"], false));
+            for value in values {
+                provider
+                    .transport
+                    .headers
+                    .push(("x-routing".into(), value.into()));
+            }
+            let registry = Registry::from_config(&AppConfig::minimal());
+            registry.set_runtime_provider(provider);
+            registry.identity_fingerprint()
+        };
+        let ab = dup_fp(["tenant-alpha", "tenant-beta"]);
+        let ba = dup_fp(["tenant-beta", "tenant-alpha"]);
+        assert_ne!(ab, ba, "swapped duplicate header values are identity");
+        assert_eq!(ab, dup_fp(["tenant-alpha", "tenant-beta"]), "stable");
+        for fp in [&ab, &ba] {
+            assert!(!fp.contains("tenant-alpha"), "header value in fingerprint");
+            assert!(!fp.contains("tenant-beta"), "header value in fingerprint");
+        }
     }
 }

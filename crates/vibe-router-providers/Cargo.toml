@@ -29,6 +29,9 @@ serde_json.workspace = true
 tracing = "0.1"
 futures-util = { version = "0.3", default-features = false }
 url = "2"
+# Already in the workspace lockfile (cache/server); direct dep
+# only for header-value digests in the identity fingerprint.
+sha2 = "0.11"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "net"] }

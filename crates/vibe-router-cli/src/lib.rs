@@ -253,10 +253,25 @@ pub enum RelayCommands {
     WorkerScript,
 }
 
+#[derive(Args, Clone, Default)]
+pub struct ValidateArgs {
+    #[command(flatten)]
+    pub args: CommonArgs,
+
+    /// Hard-fail on every unresolvable secret reference.
+    /// By default validate mirrors serve: server/admin
+    /// secret problems fail, provider and webhook secret
+    /// problems warn and validate still exits 0.
+    #[arg(long)]
+    pub strict: bool,
+}
+
 #[derive(Subcommand)]
 pub enum ConfigCommands {
-    /// Validate configuration file and resolve environment secrets
-    Validate(CommonArgs),
+    /// Validate configuration file and resolve secrets
+    /// (provider/webhook problems warn like serve;
+    /// --strict hard-fails them too)
+    Validate(ValidateArgs),
 }
 
 #[derive(Subcommand)]
@@ -2315,12 +2330,17 @@ async fn shutdown_signal() {
 }
 
 /// Where a secret reference sits, which decides what a
-/// resolved value must look like (wave 81 batch C):
+/// resolved value must look like (wave 81 batch C) and how
+/// `config validate` judges an unresolvable one (wave 82):
 /// auth/server keys are presented in a header and must be
 /// presentable (visible ASCII, no spaces/controls), header
 /// values must be valid header values (internal spaces
 /// stay legal), and the webhook secret is HMAC material
-/// where any non-empty bytes work.
+/// where any non-empty bytes work. Serve hard-fails only
+/// server/admin references; provider auth/header and
+/// webhook references warn and serving continues, so
+/// validate mirrors that by default and `--strict`
+/// restores the all-hard behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretPosition {
     Auth,
@@ -2356,62 +2376,113 @@ impl SecretPosition {
     }
 }
 
-/// Every environment-secret reference in the config, as
-/// `(where, var_name, position)`: `server.api_key_env` /
-/// `admin_key_env` name lists, `alerts.webhook_secret`
-/// (wave 58 audit: it was missing from both scans, so
-/// `config validate` passed a webhook secret that could
-/// never resolve), and `env:NAME` values in provider
-/// secrets and header values. Values are never read into
-/// output — only presence and position-usability are
-/// checked (wave 81 batch C: presence alone passed an
-/// auth value with a newline that then failed every
-/// request on an invalid header).
-fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
+/// Which reference spelling a secret uses; resolved counts
+/// are reported per spelling (`resolved/total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretSource {
+    Env,
+    File,
+}
+
+/// One secret reference found in the config. `provider` is
+/// the index into `cfg.providers` for provider auth/header
+/// references (pool state decides the warning wording),
+/// `None` for server/webhook references.
+struct SecretReference {
+    where_: String,
+    named: String,
+    position: SecretPosition,
+    provider: Option<usize>,
+}
+
+/// One unresolvable secret reference, named by field and
+/// variable/path, never by value.
+struct SecretProblem {
+    message: String,
+    position: SecretPosition,
+    provider: Option<usize>,
+    source: SecretSource,
+}
+
+/// Outcome of a `config validate` secret scan that did not
+/// hard-fail: honest resolved/total counts per spelling
+/// plus the serve-worded warnings for every reference
+/// that did not resolve.
+#[derive(Debug, PartialEq, Eq)]
+struct SecretValidation {
+    env_resolved: usize,
+    env_total: usize,
+    file_resolved: usize,
+    file_total: usize,
+    warnings: Vec<String>,
+}
+
+/// Every environment-secret reference in the config:
+/// `server.api_key_env` / `admin_key_env` name lists,
+/// `alerts.webhook_secret` (wave 58 audit: it was missing
+/// from both scans, so `config validate` passed a webhook
+/// secret that could never resolve), and `env:NAME`
+/// values in provider secrets and header values. Values
+/// are never read into output — only presence and
+/// position-usability are checked (wave 81 batch C:
+/// presence alone passed an auth value with a newline
+/// that then failed every request on an invalid header).
+fn env_secret_refs(cfg: &AppConfig) -> Vec<SecretReference> {
     let mut refs = Vec::new();
     for name in &cfg.server.api_key_env {
-        refs.push((
-            "server.api_key_env".to_string(),
-            name.clone(),
-            SecretPosition::Server,
-        ));
+        refs.push(SecretReference {
+            where_: "server.api_key_env".to_string(),
+            named: name.clone(),
+            position: SecretPosition::Server,
+            provider: None,
+        });
     }
     for name in &cfg.server.admin_key_env {
-        refs.push((
-            "server.admin_key_env".to_string(),
-            name.clone(),
-            SecretPosition::Server,
-        ));
+        refs.push(SecretReference {
+            where_: "server.admin_key_env".to_string(),
+            named: name.clone(),
+            position: SecretPosition::Server,
+            provider: None,
+        });
     }
-    let mut push_ref = |where_: String, value: &str, position: SecretPosition| {
-        // The shared parser: `ENV:KEY`/` env:KEY ` are references
-        // everywhere else, so the scan must see them too (it used
-        // to miss the uppercase spelling validation would accept
-        // and transport would resolve).
-        if let Some(vibe_router_core::SecretRef::Env(name)) =
-            vibe_router_core::parse_secret_reference(value)
-        {
-            refs.push((where_, name, position));
-        }
-    };
+    let mut push_ref =
+        |where_: String, value: &str, position: SecretPosition, provider: Option<usize>| {
+            // The shared parser: `ENV:KEY`/` env:KEY ` are references
+            // everywhere else, so the scan must see them too (it used
+            // to miss the uppercase spelling validation would accept
+            // and transport would resolve).
+            if let Some(vibe_router_core::SecretRef::Env(name)) =
+                vibe_router_core::parse_secret_reference(value)
+            {
+                refs.push(SecretReference {
+                    where_,
+                    named: name,
+                    position,
+                    provider,
+                });
+            }
+        };
     if let Some(secret) = &cfg.alerts.webhook_secret {
         push_ref(
             "alerts.webhook_secret".to_string(),
             secret,
             SecretPosition::Webhook,
+            None,
         );
     }
-    for p in &cfg.providers {
+    for (index, p) in cfg.providers.iter().enumerate() {
         push_ref(
             format!("provider `{}` auth.secret", p.id),
             &p.auth.secret,
             SecretPosition::Auth,
+            Some(index),
         );
         for v in &p.auth.secrets {
             push_ref(
                 format!("provider `{}` auth.secrets", p.id),
                 v,
                 SecretPosition::Auth,
+                Some(index),
             );
         }
         for v in &p.auth.api_keys {
@@ -2419,6 +2490,7 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
                 format!("provider `{}` auth.api_keys", p.id),
                 v,
                 SecretPosition::Auth,
+                Some(index),
             );
         }
         for v in &p.api_keys {
@@ -2426,6 +2498,7 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
                 format!("provider `{}` api_keys", p.id),
                 v,
                 SecretPosition::Auth,
+                Some(index),
             );
         }
         for (name, value) in &p.headers {
@@ -2433,103 +2506,98 @@ fn env_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
                 format!("provider `{}` header `{name}`", p.id),
                 value,
                 SecretPosition::Header,
+                Some(index),
             );
         }
     }
     refs
 }
 
-/// Resolve every env-secret reference against `env_lookup`:
-/// the help text always claimed `config validate` resolves
-/// environment secrets, but it never looked — a missing
-/// `api_key_env` variable passed validation and failed serve.
-/// Returns how many references resolved.
+/// Resolve every env-secret reference against `env_lookup`.
 fn env_secret_problems(
     cfg: &AppConfig,
-    env_lookup: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    let refs = env_secret_refs(cfg);
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Vec<SecretProblem> {
     let mut problems = Vec::new();
-    for (where_, name, position) in &refs {
-        // where_/name embed config-supplied provider ids, header
+    for reference in env_secret_refs(cfg) {
+        // where_/named embed config-supplied provider ids, header
         // names, and variable names: sanitize before they reach
-        // the terminal in the error below.
-        let where_ = sanitize_terminal(where_);
-        let name_shown = sanitize_terminal(name);
-        if !is_valid_env_name(name) {
-            problems.push(format!(
+        // the terminal in the error/warning below.
+        let where_ = sanitize_terminal(&reference.where_);
+        let name_shown = sanitize_terminal(&reference.named);
+        let message = if !is_valid_env_name(&reference.named) {
+            Some(format!(
                 "{where_} names invalid environment variable `{name_shown}`"
-            ));
+            ))
         } else {
-            match env_lookup(name) {
+            match env_lookup(&reference.named) {
                 // A resolved value unusable in its position
                 // (unpresentable auth/server key, invalid
-                // header value) fails validate like serve
-                // warns, naming the field/variable, never
-                // the value.
+                // header value) is a problem exactly like an
+                // unset one, naming the field/variable,
+                // never the value.
                 Some(v) if !v.trim().is_empty() => {
-                    if let Some(problem) = position.problem(&where_, &name_shown, &v) {
-                        problems.push(problem);
-                    }
+                    reference.position.problem(&where_, &name_shown, &v)
                 }
-                Some(_) => problems.push(format!(
+                Some(_) => Some(format!(
                     "{where_} names `{name_shown}`, which is set but empty"
                 )),
-                None => problems.push(format!(
+                None => Some(format!(
                     "{where_} names `{name_shown}`, which is not set in the environment"
                 )),
             }
+        };
+        if let Some(message) = message {
+            problems.push(SecretProblem {
+                message,
+                position: reference.position,
+                provider: reference.provider,
+                source: SecretSource::Env,
+            });
         }
     }
     problems
 }
 
-fn validate_env_secrets(
-    cfg: &AppConfig,
-    env_lookup: impl Fn(&str) -> Option<String>,
-) -> Result<usize> {
-    let problems = env_secret_problems(cfg, env_lookup);
-    if problems.is_empty() {
-        Ok(env_secret_refs(cfg).len())
-    } else {
-        anyhow::bail!(
-            "unresolved environment secrets:\n  - {}",
-            problems.join("\n  - ")
-        )
-    }
-}
-
-/// Every `file:` secret reference in the config, as
-/// `(where, path, position)`. Paths were resolved against
-/// the config directory at load, so they are checked as
-/// written here.
-fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
+/// Every `file:` secret reference in the config. Paths
+/// were resolved against the config directory at load, so
+/// they are checked as written here.
+fn file_secret_refs(cfg: &AppConfig) -> Vec<SecretReference> {
     let mut refs = Vec::new();
-    let mut push_ref = |where_: String, value: &str, position: SecretPosition| {
-        if let Some(vibe_router_core::SecretRef::File(path)) =
-            vibe_router_core::parse_secret_reference(value)
-        {
-            refs.push((where_, path, position));
-        }
-    };
+    let mut push_ref =
+        |where_: String, value: &str, position: SecretPosition, provider: Option<usize>| {
+            if let Some(vibe_router_core::SecretRef::File(path)) =
+                vibe_router_core::parse_secret_reference(value)
+            {
+                refs.push(SecretReference {
+                    where_,
+                    named: path,
+                    position,
+                    provider,
+                });
+            }
+        };
     if let Some(secret) = &cfg.alerts.webhook_secret {
         push_ref(
             "alerts.webhook_secret".to_string(),
             secret,
             SecretPosition::Webhook,
+            None,
         );
     }
-    for p in &cfg.providers {
+    for (index, p) in cfg.providers.iter().enumerate() {
         push_ref(
             format!("provider `{}` auth.secret", p.id),
             &p.auth.secret,
             SecretPosition::Auth,
+            Some(index),
         );
         for v in &p.auth.secrets {
             push_ref(
                 format!("provider `{}` auth.secrets", p.id),
                 v,
                 SecretPosition::Auth,
+                Some(index),
             );
         }
         for v in &p.auth.api_keys {
@@ -2537,6 +2605,7 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
                 format!("provider `{}` auth.api_keys", p.id),
                 v,
                 SecretPosition::Auth,
+                Some(index),
             );
         }
         for v in &p.api_keys {
@@ -2544,6 +2613,7 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
                 format!("provider `{}` api_keys", p.id),
                 v,
                 SecretPosition::Auth,
+                Some(index),
             );
         }
         for (name, value) in &p.headers {
@@ -2551,6 +2621,7 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
                 format!("provider `{}` header `{name}`", p.id),
                 value,
                 SecretPosition::Header,
+                Some(index),
             );
         }
     }
@@ -2565,63 +2636,201 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String, SecretPosition)> {
 /// resolve time; wave 59 audit: it also passed an
 /// over-cap webhook secret file the runtime drops on
 /// every alert. Wave 80 batch C: the shared core reader
-/// refuses a FIFO/device before open, so validate fails
-/// loudly naming the path instead of hanging forever.
-fn file_secret_problems(cfg: &AppConfig) -> Vec<String> {
-    let refs = file_secret_refs(cfg);
+/// refuses a FIFO/device before open, so the scan names
+/// the path instead of hanging forever.
+fn file_secret_problems(cfg: &AppConfig) -> Vec<SecretProblem> {
     let mut problems = Vec::new();
-    for (where_, path, position) in &refs {
-        let where_ = sanitize_terminal(where_);
-        match vibe_router_core::read_secret_file(path) {
+    for reference in file_secret_refs(cfg) {
+        let where_ = sanitize_terminal(&reference.where_);
+        let message = match vibe_router_core::read_secret_file(&reference.named) {
             Ok(contents) if !contents.trim().is_empty() => {
-                if let Some(problem) =
-                    position.problem(&where_, &sanitize_terminal(path), &contents)
-                {
-                    problems.push(problem);
-                }
+                reference
+                    .position
+                    .problem(&where_, &sanitize_terminal(&reference.named), &contents)
             }
-            Ok(_) => problems.push(format!(
+            Ok(_) => Some(format!(
                 "{where_} names `{}`, which is empty",
-                sanitize_terminal(path)
+                sanitize_terminal(&reference.named)
             )),
-            Err(e) => problems.push(format!("{where_}: {}", sanitize_terminal(&e.to_string()))),
+            Err(e) => Some(format!("{where_}: {}", sanitize_terminal(&e.to_string()))),
+        };
+        if let Some(message) = message {
+            problems.push(SecretProblem {
+                message,
+                position: reference.position,
+                provider: reference.provider,
+                source: SecretSource::File,
+            });
         }
     }
     problems
 }
 
-fn validate_file_secrets(cfg: &AppConfig) -> Result<usize> {
-    let problems = file_secret_problems(cfg);
-    if problems.is_empty() {
-        Ok(file_secret_refs(cfg).len())
-    } else {
-        anyhow::bail!("unresolved file secrets:\n  - {}", problems.join("\n  - "))
+/// A provider's configured auth credentials in pool order,
+/// deduplicated exactly as `AuthConfig::resolve_with_extras`
+/// deduplicates them (trimmed, empties dropped): the pool
+/// the transport actually rotates over.
+fn provider_credentials(p: &vibe_router_config::ProviderConfig) -> Vec<String> {
+    let mut credentials: Vec<String> = Vec::new();
+    let mut push = |value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !credentials.iter().any(|c| c == trimmed) {
+            credentials.push(trimmed.to_string());
+        }
+    };
+    push(&p.auth.secret);
+    for value in &p.auth.secrets {
+        push(value);
     }
+    for value in &p.auth.api_keys {
+        push(value);
+    }
+    for value in &p.api_keys {
+        push(value);
+    }
+    credentials
+}
+
+/// Whether one configured auth credential would resolve
+/// right now to a presentable key, mirroring the pool's
+/// health probe, without returning or logging the value.
+fn credential_resolvable(raw: &str, env_lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    match vibe_router_core::SecretRef::parse(raw) {
+        vibe_router_core::SecretRef::Env(name) => {
+            is_valid_env_name(&name)
+                && env_lookup(&name).is_some_and(|v| vibe_router_config::presentable_server_key(&v))
+        }
+        vibe_router_core::SecretRef::File(path) => vibe_router_core::read_secret_file(&path)
+            .is_ok_and(|contents| vibe_router_config::presentable_server_key(&contents)),
+        vibe_router_core::SecretRef::Literal(value) => {
+            vibe_router_config::presentable_server_key(&value)
+        }
+        vibe_router_core::SecretRef::Empty => false,
+    }
+}
+
+/// The serve-worded warning for one non-hard secret
+/// problem (wave 82): wording follows position and pool
+/// state. A pooled auth key with a resolvable sibling is
+/// skipped and the provider is degraded — claiming every
+/// request will fail was false. An auth problem with no
+/// resolvable credential, and any header problem (the
+/// header rides every request), does fail requests. A
+/// webhook problem drops alert deliveries (never sends
+/// them unsigned) until the secret resolves.
+fn secret_problem_warning(
+    cfg: &AppConfig,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    problem: &SecretProblem,
+) -> String {
+    match problem.position {
+        SecretPosition::Webhook => format!(
+            "warning: {}; webhook alerts will be dropped \
+             until the secret resolves",
+            problem.message
+        ),
+        SecretPosition::Auth
+            if problem.provider.is_some_and(|index| {
+                cfg.providers.get(index).is_some_and(|p| {
+                    provider_credentials(p)
+                        .iter()
+                        .any(|raw| credential_resolvable(raw, env_lookup))
+                })
+            }) =>
+        {
+            format!(
+                "warning: {}; this key will be skipped and the \
+                 provider is degraded (other keys still serve) \
+                 until the secret resolves",
+                problem.message
+            )
+        }
+        _ => format!(
+            "warning: {}; requests to this provider will fail \
+             until the secret resolves",
+            problem.message
+        ),
+    }
+}
+
+/// `config validate` secret scan (wave 82): mirrors serve
+/// by default — server/admin problems are errors (serve
+/// refuses to start), provider auth/header and webhook
+/// problems are warnings with serve wording and validate
+/// still exits 0. `strict` restores the pre-wave-82
+/// all-hard behaviour for CI gates that want every
+/// reference resolvable. Resolved counts are honest
+/// resolved/total per spelling either way.
+fn validate_secrets(
+    cfg: &AppConfig,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    strict: bool,
+) -> Result<SecretValidation> {
+    let env_total = env_secret_refs(cfg).len();
+    let file_total = file_secret_refs(cfg).len();
+    let problems: Vec<SecretProblem> = env_secret_problems(cfg, env_lookup)
+        .into_iter()
+        .chain(file_secret_problems(cfg))
+        .collect();
+    let unresolved = |source: SecretSource| problems.iter().filter(|p| p.source == source).count();
+    let is_hard = |p: &SecretProblem| strict || p.position == SecretPosition::Server;
+    let hard: Vec<&SecretProblem> = problems.iter().filter(|p| is_hard(p)).collect();
+    if !hard.is_empty() {
+        let mut sections: Vec<String> = Vec::new();
+        for (source, heading) in [
+            (SecretSource::Env, "unresolved environment secrets"),
+            (SecretSource::File, "unresolved file secrets"),
+        ] {
+            let messages: Vec<&str> = hard
+                .iter()
+                .filter(|p| p.source == source)
+                .map(|p| p.message.as_str())
+                .collect();
+            if !messages.is_empty() {
+                sections.push(format!("{heading}:\n  - {}", messages.join("\n  - ")));
+            }
+        }
+        anyhow::bail!("{}", sections.join("\n"));
+    }
+    let mut warnings: Vec<String> = Vec::new();
+    for problem in &problems {
+        let warning = secret_problem_warning(cfg, env_lookup, problem);
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    Ok(SecretValidation {
+        env_resolved: env_total - unresolved(SecretSource::Env),
+        env_total,
+        file_resolved: file_total - unresolved(SecretSource::File),
+        file_total,
+        warnings,
+    })
 }
 
 /// Startup warnings for provider secrets that cannot
 /// resolve (wave 75 batch A): one per unresolvable
 /// provider `env:`/`file:` reference, naming the provider
-/// and the variable/path, never a value. Server/alert
-/// references are `config validate`'s concern and stay out
-/// (a missing server key already changes the banner's auth
-/// line). Exact duplicates collapse.
+/// and the variable/path, never a value, worded by
+/// position/pool state (wave 82). Server/alert references
+/// stay out (a missing server key already changes the
+/// banner's auth line; webhook drops are validate's and
+/// the alert counters' concern). Exact duplicates
+/// collapse.
 fn unresolvable_provider_secret_warnings(
     cfg: &AppConfig,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
+    let lookup: &dyn Fn(&str) -> Option<String> = &env_lookup;
     let mut warnings: Vec<String> = Vec::new();
-    for problem in env_secret_problems(cfg, env_lookup)
+    for problem in env_secret_problems(cfg, lookup)
         .into_iter()
         .chain(file_secret_problems(cfg))
     {
-        if !problem.starts_with("provider ") {
+        if problem.provider.is_none() {
             continue;
         }
-        let warning = format!(
-            "warning: {problem}; requests to this provider will fail \
-             until the secret resolves"
-        );
+        let warning = secret_problem_warning(cfg, lookup, &problem);
         if !warnings.contains(&warning) {
             warnings.push(warning);
         }
@@ -2865,8 +3074,10 @@ fn config_validate_warnings(
     warnings
 }
 
-fn cmd_config_validate(args: CommonArgs) -> Result<()> {
-    reject_json(&args, "config validate")?;
+fn cmd_config_validate(args: ValidateArgs) -> Result<()> {
+    reject_json(&args.args, "config validate")?;
+    let strict = args.strict;
+    let args = args.args;
     let mut cfg = AppConfig::load(config_path_str(&args.config)?)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     // Same {{PORTABLE_ROOT}} expansion serve applies, so the
@@ -2877,9 +3088,7 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     validate_serve_startable(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
-    let env_resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
-    let file_resolved = validate_file_secrets(&cfg)
+    let secrets = validate_secrets(&cfg, &|name| std::env::var(name).ok(), strict)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
     // Names/paths are config-supplied: sanitize before they hit
@@ -2924,10 +3133,20 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
         "  Storage SQLite:       {}\n",
         sanitize_terminal(&cfg.storage.sqlite_path)
     ));
-    // Env and file secrets counted separately: the old sum
-    // labelled file secrets as env secrets.
-    out.push_str(&format!("  Env secrets resolved: {env_resolved}\n"));
-    out.push_str(&format!("  File secrets resolved: {file_resolved}\n"));
+    // Env and file secrets counted separately, resolved
+    // against total: a warning-only reference must not
+    // read as resolved (wave 82).
+    out.push_str(&format!(
+        "  Env secrets resolved: {}/{}\n",
+        secrets.env_resolved, secrets.env_total
+    ));
+    out.push_str(&format!(
+        "  File secrets resolved: {}/{}\n",
+        secrets.file_resolved, secrets.file_total
+    ));
+    for warning in &secrets.warnings {
+        out.push_str(&format!("{warning}\n"));
+    }
     for warning in config_validate_warnings(&cfg, |name| std::env::var(name).ok()) {
         out.push_str(&format!("warning: {warning}\n"));
     }
@@ -7510,6 +7729,12 @@ id = "m"
 
     #[test]
     fn env_secret_validation_resolves_references() {
+        // Wave 82 matrix: validate mirrors serve by default.
+        // Server/admin problems hard-fail; provider pooled,
+        // header, and webhook problems warn (serve wording)
+        // and validate still succeeds, with honest
+        // resolved/total counts. `--strict` (strict=true
+        // here) hard-fails every problem.
         let cfg = AppConfig::parse_str(
             "[server]\napi_key_env = [\"VR_TEST_KEY\"]\nadmin_key_env = [\"VR_TEST_ADMIN\"]\n\
              [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\napi_keys = [\"env:VR_TEST_PROVIDER\", \"sk-literal\"]\n\
@@ -7517,7 +7742,9 @@ id = "m"
         )
         .unwrap();
         let all = |_: &str| Some("secret".to_string());
-        assert_eq!(validate_env_secrets(&cfg, all).unwrap(), 4);
+        let report = validate_secrets(&cfg, &all, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (4, 4));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         // Uppercase/padded reference spellings resolve in transport,
         // so the scan must count them too.
         let cfg2 = AppConfig::parse_str(
@@ -7526,26 +7753,209 @@ id = "m"
              [providers.auth]\nsecret = \"Env:VR_TEST_SECRET\"\n",
         )
         .unwrap();
-        assert_eq!(validate_env_secrets(&cfg2, all).unwrap(), 2);
+        let report = validate_secrets(&cfg2, &all, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (2, 2));
+
+        // Provider pooled key missing, sibling literal
+        // resolvable: Ok + skipped/degraded warning, count
+        // excludes the missing reference; strict Errs.
         let missing = |name: &str| (name != "VR_TEST_PROVIDER").then(|| "x".to_string());
-        let err = validate_env_secrets(&cfg, missing).unwrap_err();
+        let report = validate_secrets(&cfg, &missing, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (3, 4));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("VR_TEST_PROVIDER"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("skipped"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("degraded"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings[0].contains("requests to this provider will fail"),
+            "{:?}",
+            report.warnings
+        );
+        let err = validate_secrets(&cfg, &missing, true).unwrap_err();
         assert!(err.to_string().contains("VR_TEST_PROVIDER"), "{err}");
         assert!(err.to_string().contains("not set"), "{err}");
+
+        // Header secret missing: Ok + will-fail warning
+        // (the header rides every request); strict Errs.
+        let missing_header = |name: &str| (name != "VR_TEST_HEADER").then(|| "x".to_string());
+        let report = validate_secrets(&cfg, &missing_header, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (3, 4));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("header `x-a`"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("requests to this provider will fail"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(validate_secrets(&cfg, &missing_header, true).is_err());
+
+        // Server/admin unset (or empty) hard-fails by
+        // default, exactly like serve.
+        let missing_server = |name: &str| (name != "VR_TEST_KEY").then(|| "x".to_string());
+        let err = validate_secrets(&cfg, &missing_server, false).unwrap_err();
+        assert!(err.to_string().contains("server.api_key_env"), "{err}");
+        assert!(err.to_string().contains("VR_TEST_KEY"), "{err}");
+        let missing_admin = |name: &str| (name != "VR_TEST_ADMIN").then(|| "x".to_string());
+        let err = validate_secrets(&cfg, &missing_admin, false).unwrap_err();
+        assert!(err.to_string().contains("server.admin_key_env"), "{err}");
         let empty = |_: &str| Some("  ".to_string());
-        assert!(validate_env_secrets(&cfg, empty).is_err());
-        // Wave 58 audit: `alerts.webhook_secret` was missing
-        // from the scan, so `config validate` passed a
-        // webhook secret whose env var was never set.
+        assert!(validate_secrets(&cfg, &empty, false).is_err());
+
+        // Wave 58 audit + wave 82: `alerts.webhook_secret`
+        // is scanned; unset warns (alerts dropped) instead
+        // of hard-failing, strict Errs.
         let cfg3 = AppConfig::parse_str(
             "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
              webhook_secret = \"env:VR_TEST_WEBHOOK\"\n\
              [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
         )
         .unwrap();
-        assert_eq!(validate_env_secrets(&cfg3, all).unwrap(), 1);
-        let err = validate_env_secrets(&cfg3, |_| None).unwrap_err();
+        let report = validate_secrets(&cfg3, &all, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (1, 1));
+        let none = |_: &str| None;
+        let report = validate_secrets(&cfg3, &none, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (0, 1));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("alerts.webhook_secret"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("VR_TEST_WEBHOOK"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("dropped"),
+            "{:?}",
+            report.warnings
+        );
+        let err = validate_secrets(&cfg3, &none, true).unwrap_err();
         assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
-        assert!(err.to_string().contains("VR_TEST_WEBHOOK"), "{err}");
+    }
+
+    #[test]
+    fn validate_secrets_pool_state_and_strict_flag_wave82() {
+        // Pool state is judged across spellings: an env key
+        // missing beside a resolvable file sibling is
+        // skipped/degraded, and vice versa. With every
+        // credential unresolvable the wording is will-fail.
+        let dir = temp_dir("validate-pool-state");
+        let key = dir.join("k.key");
+        std::fs::write(&key, "sk-file-ok\n").unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:VR_W82_MISSING\", \"file:{}\"]\n",
+            key.display()
+        ))
+        .unwrap();
+        let none = |_: &str| None;
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (0, 1));
+        assert_eq!((report.file_resolved, report.file_total), (1, 1));
+        assert!(
+            report.warnings[0].contains("skipped"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            !report.warnings[0].contains("will fail"),
+            "{:?}",
+            report.warnings
+        );
+        // Serve warning agrees.
+        let warnings = unresolvable_provider_secret_warnings(&cfg, none);
+        assert_eq!(warnings, report.warnings);
+
+        std::fs::remove_file(&key).unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\", \"env:VR_W82_PRESENT\"]\n",
+            key.display()
+        ))
+        .unwrap();
+        let present = |_: &str| Some("sk-env-ok".to_string());
+        let report = validate_secrets(&cfg, &present, false).unwrap();
+        assert!(
+            report.warnings[0].contains("skipped"),
+            "{:?}",
+            report.warnings
+        );
+
+        // Every credential unresolvable: will-fail, no
+        // skipped/degraded claim.
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:VR_W82_A\", \"env:VR_W82_B\"]\n",
+        )
+        .unwrap();
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+        for warning in &report.warnings {
+            assert!(
+                warning.contains("requests to this provider will fail"),
+                "{warning}"
+            );
+            assert!(!warning.contains("skipped"), "{warning}");
+        }
+
+        // Command level: default validate exits Ok with a
+        // missing provider secret, --strict Errs, and the
+        // flag parses in position.
+        use clap::Parser as _;
+        let cli = Cli::try_parse_from(["vibe-router", "config", "validate", "--strict"]).unwrap();
+        match &cli.command {
+            Some(Commands::Config {
+                command: ConfigCommands::Validate(args),
+            }) => assert!(args.strict),
+            _ => panic!("expected config validate"),
+        }
+        let cli = Cli::try_parse_from(["vibe-router", "config", "validate"]).unwrap();
+        match &cli.command {
+            Some(Commands::Config {
+                command: ConfigCommands::Validate(args),
+            }) => assert!(!args.strict),
+            _ => panic!("expected config validate"),
+        }
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:VR_W82_DEFINITELY_UNSET_9F3K\", \"sk-literal\"]\n",
+        )
+        .unwrap();
+        let args = |strict: bool| ValidateArgs {
+            args: CommonArgs {
+                config: config.clone(),
+                json: false,
+            },
+            strict,
+        };
+        cmd_config_validate(args(false)).expect("default validate warns, exits 0");
+        let err = cmd_config_validate(args(true)).expect_err("strict validate hard-fails");
+        assert!(
+            format!("{err:#}").contains("VR_W82_DEFINITELY_UNSET_9F3K"),
+            "{err:#}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7557,10 +7967,13 @@ id = "m"
         // positions require a presentable key, header
         // positions a valid header value (internal spaces
         // stay legal), webhook is HMAC material (presence
-        // only). Values never print.
+        // only). Values never print. Wave 82: an
+        // unpresentable provider value warns like serve
+        // (validate Ok), an unpresentable server value
+        // hard-fails, and strict hard-fails both.
         let cfg = AppConfig::parse_str(
             "[alerts]\nwebhook_url = \"https://hooks.example.com/x\"\n\
-             webhook_secret = \"env:VR_W81_WEBHOOK\"\n\
+             webhook_secret = \"env:VR_W81_HOOK\"\n\
              [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
              api_keys = [\"env:VR_W81_KEY\"]\n\
              headers = [[\"x-a\", \"env:VR_W81_HEADER\"]]\n",
@@ -7575,15 +7988,40 @@ id = "m"
         };
         // Padded auth trims at send; header internal spaces pass;
         // webhook spaces/newlines are fine HMAC bytes.
-        assert_eq!(
-            validate_env_secrets(&cfg, lookup("  sk-padded  ", "tenant a b")).unwrap(),
-            3
-        );
+        let lk = lookup("  sk-padded  ", "tenant a b");
+        let report = validate_secrets(&cfg, &lk, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (3, 3));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         for bad in ["sk\nbad", "sk two", "sk-é", "sk\ttwo"] {
-            let err = validate_env_secrets(&cfg, lookup(bad, "ok")).unwrap_err();
-            assert!(err.to_string().contains("api_keys"), "{err}");
+            let lk = lookup(bad, "ok");
+            // Sole credential unpresentable: Ok + will-fail
+            // warning, honest count, value never printed.
+            let report = validate_secrets(&cfg, &lk, false).unwrap();
+            assert_eq!((report.env_resolved, report.env_total), (2, 3));
+            assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+            assert!(
+                report.warnings[0].contains("api_keys"),
+                "{:?}",
+                report.warnings
+            );
+            assert!(
+                report.warnings[0].contains("cannot be presented"),
+                "{:?}",
+                report.warnings
+            );
+            assert!(
+                report.warnings[0].contains("requests to this provider will fail"),
+                "{:?}",
+                report.warnings
+            );
+            assert!(
+                !report.warnings[0].contains("bad"),
+                "value leaked: {:?}",
+                report.warnings
+            );
+            // Strict restores the hard failure.
+            let err = validate_secrets(&cfg, &lk, true).unwrap_err();
             assert!(err.to_string().contains("cannot be presented"), "{err}");
-            assert!(!err.to_string().contains("bad"), "value leaked: {err}");
             // Serve warns with the same wording.
             let warnings = unresolvable_provider_secret_warnings(&cfg, lookup(bad, "ok"));
             assert!(
@@ -7591,9 +8029,20 @@ id = "m"
                 "{warnings:?}"
             );
         }
-        let err = validate_env_secrets(&cfg, lookup("sk-ok", "a\nb")).unwrap_err();
-        assert!(err.to_string().contains("header `x-a`"), "{err}");
-        assert!(err.to_string().contains("valid HTTP header value"), "{err}");
+        let lk = lookup("sk-ok", "a\nb");
+        let report = validate_secrets(&cfg, &lk, false).unwrap();
+        assert_eq!((report.env_resolved, report.env_total), (2, 3));
+        assert!(
+            report.warnings[0].contains("header `x-a`"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("valid HTTP header value"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(validate_secrets(&cfg, &lk, true).is_err());
         let warnings = unresolvable_provider_secret_warnings(&cfg, lookup("sk-ok", "a\nb"));
         assert!(
             warnings
@@ -7602,7 +8051,16 @@ id = "m"
             "{warnings:?}"
         );
 
-        // File references get the same position checks.
+        // Unpresentable server value: hard Err by default.
+        let cfg_server =
+            AppConfig::parse_str("[server]\napi_key_env = [\"VR_W81_SERVER\"]\n").unwrap();
+        let lk = |_: &str| Some("sk two".to_string());
+        let err = validate_secrets(&cfg_server, &lk, false).unwrap_err();
+        assert!(err.to_string().contains("server.api_key_env"), "{err}");
+        assert!(!err.to_string().contains("sk two"), "{err}");
+
+        // File references get the same position checks and
+        // the same warn-by-default contract.
         let dir = std::env::temp_dir().join(format!("vr-w81-secret-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = dir.join("k.key");
@@ -7614,12 +8072,27 @@ id = "m"
         ))
         .unwrap();
         std::fs::write(&key, "tenant a b\n").unwrap();
-        // Header position would pass, auth position must not.
-        let err = validate_file_secrets(&cfg).unwrap_err();
-        assert!(err.to_string().contains("api_keys"), "{err}");
+        // Header position passes, auth position warns.
+        let none = |_: &str| None;
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (1, 2));
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("api_keys"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("cannot be presented"),
+            "{:?}",
+            report.warnings
+        );
+        let err = validate_secrets(&cfg, &none, true).unwrap_err();
         assert!(err.to_string().contains("cannot be presented"), "{err}");
         std::fs::write(&key, "sk-file-ok\n").unwrap();
-        assert_eq!(validate_file_secrets(&cfg).unwrap(), 2);
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (2, 2));
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7746,7 +8219,8 @@ id = "m"
         assert!(config_validate_warnings(&cfg, none).is_empty());
         // Env-resolved unpresentable server key fails validate.
         let cfg = AppConfig::parse_str("[server]\napi_key_env = [\"VR_TEST_KEY\"]\n").unwrap();
-        let err = validate_env_secrets(&cfg, |_| Some("sk two".to_string())).unwrap_err();
+        let lk = |_: &str| Some("sk two".to_string());
+        let err = validate_secrets(&cfg, &lk, false).unwrap_err();
         assert!(err.to_string().contains("server.api_key_env"), "{err}");
         assert!(!err.to_string().contains("sk two"), "{err}");
     }
@@ -7754,7 +8228,10 @@ id = "m"
     #[test]
     fn file_secret_validation_checks_readable_nonempty() {
         // Wave 36 audit L2: config validate used to pass a
-        // missing file: key; every request then failed locally.
+        // missing file: key silently. Wave 82: file:
+        // provider/webhook problems warn like serve by
+        // default (honest counts), strict hard-fails.
+        let none = |_: &str| None;
         let dir = std::env::temp_dir().join(format!("vr-file-secret-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let key = dir.join("k.key");
@@ -7765,7 +8242,8 @@ id = "m"
             key.display()
         ))
         .unwrap();
-        assert_eq!(validate_file_secrets(&cfg).unwrap(), 1);
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (1, 1));
         // Wave 58 audit: `alerts.webhook_secret` file:
         // references are scanned too (same file here, so
         // two references resolve).
@@ -7778,24 +8256,93 @@ id = "m"
             key.display()
         ))
         .unwrap();
-        assert_eq!(validate_file_secrets(&cfg_alerts).unwrap(), 2);
+        let report = validate_secrets(&cfg_alerts, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (2, 2));
         std::fs::write(&key, "   \n").unwrap();
-        let err = validate_file_secrets(&cfg_alerts).unwrap_err();
+        // Empty file: webhook + provider warnings, 0/2,
+        // strict Err naming both spellings' section.
+        let report = validate_secrets(&cfg_alerts, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (0, 2));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("alerts.webhook_secret") && w.contains("dropped")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("api_keys") && w.contains("will fail")),
+            "{:?}",
+            report.warnings
+        );
+        let err = validate_secrets(&cfg_alerts, &none, true).unwrap_err();
         assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
-        assert!(validate_file_secrets(&cfg).is_err(), "empty file fails");
-        // Wave 59 audit: an over-cap secret file fails
-        // validate naming the reference, instead of passing
-        // and dropping every alert at runtime.
+        assert!(err.to_string().contains("unresolved file secrets"), "{err}");
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (0, 1));
+        // Wave 59 audit: an over-cap secret file is named
+        // instead of passing and dropping every alert.
         std::fs::write(&key, "x".repeat(64 * 1024 + 1)).unwrap();
-        let err = validate_file_secrets(&cfg_alerts).unwrap_err();
-        assert!(err.to_string().contains("alerts.webhook_secret"), "{err}");
-        assert!(err.to_string().contains("cap"), "{err}");
+        let report = validate_secrets(&cfg_alerts, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (0, 2));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("alerts.webhook_secret") && w.contains("cap")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(validate_secrets(&cfg_alerts, &none, true).is_err());
         // Exactly at the cap still resolves.
         std::fs::write(&key, "x".repeat(64 * 1024)).unwrap();
-        assert_eq!(validate_file_secrets(&cfg_alerts).unwrap(), 2);
+        let report = validate_secrets(&cfg_alerts, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (2, 2));
         std::fs::remove_file(&key).unwrap();
-        let err = validate_file_secrets(&cfg).unwrap_err();
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (0, 1));
+        assert!(
+            report.warnings[0].contains("cannot read secret file"),
+            "{:?}",
+            report.warnings
+        );
+        let err = validate_secrets(&cfg, &none, true).unwrap_err();
         assert!(err.to_string().contains("cannot read secret file"), "{err}");
+
+        // Pooled file key missing with a resolvable literal
+        // sibling: skipped/degraded; header file missing:
+        // will-fail. Both Ok by default, Err strict.
+        let cfg_pooled = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\", \"sk-literal\"]\n\
+             headers = [[\"x-a\", \"file:{}\"]]\n",
+            key.display(),
+            key.display()
+        ))
+        .unwrap();
+        let report = validate_secrets(&cfg_pooled, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (0, 2));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("api_keys") && w.contains("skipped") && w.contains("degraded")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("header `x-a`") && w.contains("will fail")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(validate_secrets(&cfg_pooled, &none, true).is_err());
         let _ = std::fs::remove_dir(&dir);
     }
 
@@ -7862,9 +8409,12 @@ id = "m"
         let write = |name: &str, body: &str| {
             let path = dir.join(name);
             std::fs::write(&path, body).unwrap();
-            CommonArgs {
-                config: path,
-                json: false,
+            ValidateArgs {
+                args: CommonArgs {
+                    config: path,
+                    json: false,
+                },
+                strict: false,
             }
         };
         let err = cmd_config_validate(write(
@@ -7936,7 +8486,22 @@ id = "m"
             fifo.display()
         ))
         .unwrap();
-        let err = validate_file_secrets(&cfg).expect_err("FIFO secret refused");
+        // Wave 82: provider FIFO secret warns by default
+        // (never hangs), strict hard-fails.
+        let none = |_: &str| None;
+        let report = validate_secrets(&cfg, &none, false).unwrap();
+        assert_eq!((report.file_resolved, report.file_total), (0, 1));
+        assert!(
+            report.warnings[0].contains("regular file"),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("key.fifo"),
+            "{:?}",
+            report.warnings
+        );
+        let err = validate_secrets(&cfg, &none, true).expect_err("FIFO secret refused strict");
         assert!(err.to_string().contains("regular file"), "{err}");
         assert!(err.to_string().contains("key.fifo"), "{err}");
     }
@@ -9573,9 +10138,12 @@ models = ["deepseek/deepseek-chat"]
                 ),
             )
             .unwrap();
-            let err = cmd_config_validate(CommonArgs {
-                config: config.clone(),
-                json: false,
+            let err = cmd_config_validate(ValidateArgs {
+                args: CommonArgs {
+                    config: config.clone(),
+                    json: false,
+                },
+                strict: false,
             })
             .unwrap_err();
             let text = format!("{err:#}");
@@ -9627,6 +10195,18 @@ models = ["deepseek/deepseek-chat"]
         assert!(joined.contains("/nonexistent/vr-test-key"), "{joined}");
         assert!(!joined.contains("VR_TEST_MISSING_SERVER"), "{joined}");
         assert!(!joined.contains("VR_TEST_PRESENT"), "{joined}");
+        // Wave 82: pooled auth keys with a resolvable sibling are
+        // skipped/degraded, not "requests will fail"; the header
+        // secret still fails requests.
+        for w in &warnings {
+            if w.contains("VR_TEST_MISSING_PROVIDER") || w.contains("/nonexistent/vr-test-key") {
+                assert!(w.contains("skipped"), "{w}");
+                assert!(!w.contains("requests to this provider will fail"), "{w}");
+            }
+            if w.contains("VR_TEST_EMPTY_HEADER") {
+                assert!(w.contains("requests to this provider will fail"), "{w}");
+            }
+        }
         // Everything resolvable: no warnings. (The file
         // reference still cannot read, so use an env-only
         // config for the silent case.)

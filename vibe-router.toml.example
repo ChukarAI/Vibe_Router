@@ -7,13 +7,15 @@
 # explicitly: `vibe-router serve -c vibe-router.local.toml` — it is
 # not picked up automatically.
 #
-# WARNING: `vibe-router config validate` resolves every env: secret
-# below and HARD-FAILS (exit 1) while any referenced variable is
-# unset, listing each missing one. Validating this file as-is
-# therefore fails until OPENAI_API_KEY, ANTHROPIC_API_KEY,
-# GEMINI_API_KEY and OPENROUTER_API_KEY are all exported. Delete the
-# providers you do not use (and their keys stop being required), or
-# start from the zero-key demo in examples/demo/ instead.
+# NOTE: `vibe-router config validate` resolves every env:/file:
+# secret below and mirrors serve: server/admin secret problems
+# HARD-FAIL (exit 1), provider/webhook secret problems warn and
+# validate still exits 0 (resolved/total counts show what is
+# missing). Validating this file as-is therefore succeeds with
+# warnings until OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY
+# and OPENROUTER_API_KEY are exported; `config validate --strict`
+# hard-fails while any of them is unset. Delete the providers you
+# do not use, or start from the zero-key demo in examples/demo/.
 
 # Top-level only (it must stay above every [table] header, or TOML
 # reads it as a key of that table): when true, the [[error_rules]]
