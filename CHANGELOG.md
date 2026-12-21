@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 79 audit fixes** (batches A-C). Codex namespace tools and
+  `client_metadata`, native usage honesty, post-terminal stream
+  gate, cache-hit dropped-fields, named Anthropic-only refusal,
+  side cardinality/index gate, HTML side answers unusable,
+  upstream 408 failover. Batch C: `prompt_cache_key` /
+  `safety_identifier` stripped before every upstream (live Codex
+  blocker: Groq 400ed the forwarded key) and signalled via
+  `x-vibe-dropped-fields`, Codex snippet disables the built-in
+  `web_search` server tool; admin repointing and stored relay
+  proxies can no longer deliver resolved `env:`/`file:` host
+  secrets to admin-chosen destinations (literal keys unchanged,
+  boundary in SECURITY.md); measured-throughput ordering
+  (`sort: "throughput"` / `:nitro` / `preferred_min_throughput`)
+  skips the prompt cache like combo latency ordering; duplicate
+  `Authorization` / `x-api-key` headers are a loud `400`
+  (Bearer-first precedence documented), `OpenAI-Organization` /
+  `OpenAI-Project` documented ignored with `openai-project`
+  CORS-allowlisted; zero-provider banner/validate wording is
+  honest about local discovery and names its opt-outs; hot
+  reload warns on unresolvable provider secrets like startup;
+  `config validate` rejects a `sqlite_path` that is a directory
+  or whose parent is a file; dashboard unlock reloads the
+  current view, not only status.
+
 - **Wave 78 audit fixes + assignment proof** (batches A-F).
   Proof-and-launch focus continues: no marginal features.
   Canonical input/output usage spelling shared by the stream

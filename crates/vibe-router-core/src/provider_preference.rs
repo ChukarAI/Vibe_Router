@@ -308,6 +308,23 @@ impl ProviderPreference {
             && self.preferred_min_throughput_p50_tps_milli.is_none()
     }
 
+    /// Whether this preference's ordering is judged on the
+    /// router's own measured stats (wave 79 batch C):
+    /// `sort: "throughput"` (which `:nitro` merges into) and
+    /// `preferred_min_throughput`. Price/latency sort and
+    /// `preferred_max_latency` judge stated data, so they
+    /// are not measured ordering. The server skips the
+    /// prompt cache for measured ordering, exactly like
+    /// combo latency ordering: the cache key carries the
+    /// declared order, not the measured one, so a cached
+    /// answer could replay a member the current stats no
+    /// longer rank first for the whole TTL.
+    pub fn measured_ordering(&self) -> bool {
+        self.sort
+            .is_some_and(|sort| sort.by == ProviderSortBy::Throughput)
+            || self.preferred_min_throughput_p50_tps_milli.is_some()
+    }
+
     /// The data-policy tightening this preference states
     /// (wave 49 batch B): `data_collection: "deny"` requires
     /// declared no-training, `zdr: true` requires declared

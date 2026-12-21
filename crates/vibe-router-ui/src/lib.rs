@@ -111,6 +111,29 @@ mod tests {
     }
 
     #[test]
+    fn unlock_reloads_current_view_wave79() {
+        // Wave 79 batch C: unlocking reloaded only the
+        // status data, so a locked Providers/Combos page
+        // stayed errored until re-clicked. The save handler
+        // must reload the current view (status + the current
+        // page's loader), like a language switch does.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        assert!(
+            js.contains("function reloadCurrentView()"),
+            "shared reload helper"
+        );
+        let save = js
+            .split("api-key-save")
+            .nth(1)
+            .expect("save handler present");
+        let handler = &save[..save.len().min(600)];
+        assert!(
+            handler.contains("reloadCurrentView()"),
+            "unlock reloads the current view, not only status: {handler}"
+        );
+    }
+
+    #[test]
     fn unknown_paths_miss() {
         assert!(get("nope.html").is_none());
     }

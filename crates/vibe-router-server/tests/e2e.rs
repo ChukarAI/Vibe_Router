@@ -9729,6 +9729,90 @@ async fn combo_latency_ordering_bypasses_cache() {
     }
 }
 
+#[tokio::test]
+async fn measured_throughput_ordering_bypasses_cache() {
+    // Wave 79 batch C: sort:"throughput" / :nitro /
+    // preferred_min_throughput judge measured stats, but the
+    // cache key only carries the declared order, so a stale
+    // member replayed for the TTL. Like combo latency
+    // ordering, measured-judged ordering skips get AND put.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let cfg = cached_cfg(&mock.url(), &mock.url());
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    for (label, payload) in [
+        (
+            "sort throughput",
+            serde_json::json!({
+                "model": "resilient",
+                "messages": [{"role": "user", "content": "measured sort"}],
+                "temperature": 0.0,
+                "provider": {"sort": "throughput"}
+            }),
+        ),
+        (
+            "nitro suffix",
+            serde_json::json!({
+                "model": "resilient:nitro",
+                "messages": [{"role": "user", "content": "measured sort"}],
+                "temperature": 0.0
+            }),
+        ),
+        (
+            "preferred_min_throughput",
+            serde_json::json!({
+                "model": "resilient",
+                "messages": [{"role": "user", "content": "measured sort"}],
+                "temperature": 0.0,
+                "provider": {"preferred_min_throughput": 10}
+            }),
+        ),
+    ] {
+        let before = mock.request_count();
+        for _ in 0..2 {
+            let r = c
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200, "{label}");
+            assert_eq!(
+                r.headers().get("x-vr-cache").unwrap(),
+                "MISS",
+                "{label} must not replay from cache"
+            );
+            let _ = r.text().await.unwrap();
+        }
+        assert_eq!(
+            mock.request_count(),
+            before + 2,
+            "{label} reached upstream twice"
+        );
+    }
+    // A stated-data sort (price) still caches as usual.
+    let payload = serde_json::json!({
+        "model": "resilient",
+        "messages": [{"role": "user", "content": "measured sort"}],
+        "temperature": 0.0,
+        "provider": {"sort": "price"}
+    });
+    for expected in ["MISS", "HIT"] {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            r.headers().get("x-vr-cache").unwrap(),
+            expected,
+            "price sort caches"
+        );
+        let _ = r.text().await.unwrap();
+    }
+}
+
 /// Second-pass audit: a live stream's cost is unknown at header
 /// time, so the cost headers must be omitted — never a fabricated
 /// `0` (the committed-stream path already omits them). And a

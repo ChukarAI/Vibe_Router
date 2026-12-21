@@ -1152,10 +1152,13 @@ function applyStaticI18n() {
   if (toggle) toggle.textContent = lang === "fa" ? "English" : "فارسی";
 }
 
-// Re-render every dynamic surface in the new language: the
-// status poll owns the status page, the current page's loader
-// owns the rest; other pages reload when navigated to.
-function rerenderForLang() {
+// Reload the status data plus the current page's data:
+// the status poll owns the status page, the current page's
+// loader owns the rest; other pages reload when navigated
+// to. Shared by language switches and unlocking (wave 79
+// batch C: unlock reloaded only status, leaving a locked
+// Providers/Combos page errored until re-clicked).
+function reloadCurrentView() {
   loadStatus();
   const loaders = {
     connect: loadConnect,
@@ -1169,6 +1172,10 @@ function rerenderForLang() {
     usage: loadUsage,
   };
   if (loaders[currentPage]) loaders[currentPage]();
+}
+
+function rerenderForLang() {
+  reloadCurrentView();
   // The key badge is state, not static text: re-apply its label.
   const keyStatus = $("api-key-status");
   if (keyStatus && !keyStatus.hidden) {
@@ -1246,7 +1253,7 @@ function initKeyUI() {
     else safeStorageRemove("session", KEY_STORAGE);
     $("api-key-input").value = "";
     showKeyBar(false);
-    loadStatus();
+    reloadCurrentView();
   });
   $("api-key-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("api-key-save").click();

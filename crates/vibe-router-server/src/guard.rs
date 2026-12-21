@@ -72,6 +72,28 @@ fn is_json_content_type(value: &str) -> bool {
         .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
 }
 
+/// The duplicate-auth-header verdict (wave 79 batch C):
+/// `Authorization` / `x-api-key` appearing more than once
+/// is a loud 400 on every surface, like the `x-vibe-*`
+/// headers — first-wins silently discarded a stated
+/// credential. A single Bearer plus a single `x-api-key`
+/// is not a duplicate: Bearer takes precedence (documented
+/// in README/SECURITY), unchanged.
+pub(crate) fn duplicate_auth_header(headers: &axum::http::HeaderMap) -> Option<&'static str> {
+    ["authorization", "x-api-key"]
+        .into_iter()
+        .find(|name| headers.get_all(*name).iter().count() > 1)
+}
+
+/// The 400 message for [`duplicate_auth_header`], shared by
+/// every surface envelope.
+pub(crate) fn duplicate_auth_message(name: &str) -> String {
+    format!(
+        "`{name}` header must appear exactly once; \
+         duplicate or multiple values are not merged"
+    )
+}
+
 /// Authentication + CSRF middleware for `/api/*`.
 pub async fn admin_auth(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     if let Some(err) = admin_auth_failure(&state, req.method(), req.headers()) {
@@ -90,6 +112,22 @@ pub(crate) fn admin_auth_failure(
     method: &Method,
     headers: &axum::http::HeaderMap,
 ) -> Option<Response> {
+    if let Some(name) = duplicate_auth_header(headers) {
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "message": duplicate_auth_message(name),
+                        "type": "invalid_request_error",
+                        "code": "invalid_request",
+                    }
+                })),
+            )
+                .into_response(),
+        );
+    }
+    // Bearer-first precedence over x-api-key (documented).
     let presented = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -169,7 +207,7 @@ pub(crate) fn admin_auth_failure(
 /// headers) for any allowlisted origin.
 const CORS_ALLOW_HEADERS: &str = "authorization, content-type, cache-control, \
     x-api-key, anthropic-version, anthropic-beta, openai-beta, \
-    openai-organization, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
+    openai-organization, openai-project, x-vibe-session, x-vibe-affinity, x-vibe-rtk, \
     x-vibe-caveman, x-vibe-guardrails, x-vibe-role, x-vibe-retry, \
     x-vibe-data-policy, x-vibe-max-price, x-vibe-response-healing, \
     x-vibe-deadline-ms, x-vibe-tags, x-litellm-tags, traceparent, tracestate";
@@ -711,6 +749,12 @@ mod tests {
             // at the browser boundary.
             "traceparent",
             "tracestate",
+            // OpenAI organization/project headers are
+            // accepted and ignored (wave 79 batch C); both
+            // must survive preflight so SDK clients that
+            // always send them work cross-origin.
+            "openai-organization",
+            "openai-project",
         ];
         let allowed: Vec<&str> = CORS_ALLOW_HEADERS.split(',').map(|h| h.trim()).collect();
         for header in supported {

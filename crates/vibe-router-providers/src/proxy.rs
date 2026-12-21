@@ -457,11 +457,30 @@ impl ProxyPool {
         key_identifier: &str,
         tag_whitelist: Option<&[ProxyTag]>,
     ) -> Option<ProxyEntry> {
+        self.select_sticky_filtered(key_identifier, tag_whitelist, true)
+    }
+
+    /// [`Self::select_sticky`] with stored (runtime/admin-
+    /// added) entries optionally excluded (wave 79 batch C):
+    /// a provider whose secrets are host `env:`/`file:`
+    /// references must never send its resolved secret
+    /// through an admin-chosen relay, so the transport
+    /// selects with `allow_stored = false` for it and only
+    /// discovered (host-environment) proxies remain
+    /// eligible; with none, traffic goes direct. Literal-key
+    /// providers keep the full pool.
+    pub fn select_sticky_filtered(
+        &self,
+        key_identifier: &str,
+        tag_whitelist: Option<&[ProxyTag]>,
+        allow_stored: bool,
+    ) -> Option<ProxyEntry> {
         let inner = self.inner.read();
         let matching: Vec<&ProxyEntry> = inner
             .proxies
             .iter()
             .filter(|p| p.enabled)
+            .filter(|p| allow_stored || p.origin != ProxyOrigin::Stored)
             .filter(|p| {
                 if let Some(tags) = tag_whitelist {
                     tags.contains(&p.tag)

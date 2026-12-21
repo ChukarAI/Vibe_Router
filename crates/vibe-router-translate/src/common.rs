@@ -623,7 +623,10 @@ fn normalize_allowed_entry(entry: &Value) -> Value {
 /// express: multiple choices, logit bias, logprobs, legacy
 /// `functions`, non-text output `modalities`, output `audio`
 /// config, `prediction`, non-default `verbosity`,
-/// `safety_identifier`, `prompt_cache_key`, and a non-`auto`
+/// `safety_identifier`, `prompt_cache_key` (both normally
+/// stripped + signalled by the transport before shaping,
+/// wave 79 batch C; this Err is the converter-level
+/// defense if one ever arrives), and a non-`auto`
 /// `service_tier` (Anthropic additionally expresses its own
 /// `standard_only`). Loud `Err` (the transport treats it as
 /// not-contacted and the combo fails over) instead of silently

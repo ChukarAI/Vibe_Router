@@ -431,6 +431,79 @@ async fn stored_local_proxy_blocked_at_use_discovered_exempt() {
 }
 
 #[tokio::test]
+async fn stored_proxy_never_carries_env_file_ref_provider_traffic() {
+    // Wave 79 batch C (HIGH): an admin-added (stored) relay
+    // proxy carried traffic for providers whose secrets are
+    // host env:/file: references, so the resolved secret
+    // transited an admin-chosen relay. Stored proxies are
+    // excluded for such providers (direct egress instead);
+    // discovered (host-env) proxies and literal-key
+    // providers are unchanged.
+    let mock = MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    // A stored proxy at a closed loopback port: if selected
+    // (and unblocked), the loopback upstream bypass would
+    // still go direct, so use the blocked-proxy refusal as
+    // the selection signal: allow_local off + stored local
+    // proxy = NotContacted when selected, success when the
+    // provider is excluded from the stored pool.
+    std::env::set_var("VIBE_ROUTER_TEST_REF_KEY", "sk-from-env");
+    let registry = registry_for(provider(
+        "mock",
+        &mock.url(),
+        "env:VIBE_ROUTER_TEST_REF_KEY",
+    ));
+    registry.proxies().add(ProxyEntry::new(
+        "admin-relay",
+        "http://127.0.0.1:9",
+        ProxyTag::CfWorker,
+    ));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "env-ref provider must bypass the stored proxy pool, got {resp:?}"
+    );
+
+    // Header env: reference with no key pool: same exclusion.
+    let mut p = provider("mock", &mock.url(), "");
+    p.headers = vec![("x-tenant".into(), "env:VIBE_ROUTER_TEST_REF_KEY".into())];
+    let registry = registry_for(p);
+    registry.proxies().add(ProxyEntry::new(
+        "admin-relay",
+        "http://127.0.0.1:9",
+        ProxyTag::CfWorker,
+    ));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "header env-ref provider must bypass stored proxies, got {resp:?}"
+    );
+
+    // Literal-key provider: stored proxy still selected
+    // (blocked-local refusal proves selection), unchanged.
+    let registry = registry_for(provider("mock", &mock.url(), "sk-literal"));
+    registry.proxies().add(ProxyEntry::new(
+        "admin-relay",
+        "http://127.0.0.1:9",
+        ProxyTag::CfWorker,
+    ));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::NotContacted, "{}", e.message);
+            assert!(e.message.contains("admin-relay"), "{}", e.message);
+        }
+        other => panic!("literal provider must still select stored proxy, got {other:?}"),
+    }
+    std::env::remove_var("VIBE_ROUTER_TEST_REF_KEY");
+}
+
+#[tokio::test]
 async fn file_secret_is_resolved() {
     let dir = std::env::temp_dir().join(format!("vibe-router-secret-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -812,6 +885,61 @@ async fn anthropic_conversion_reports_dropped_fields() {
     let sent = mock.request_text(0).await;
     assert!(!sent.contains("custom_ext"), "{sent}");
     assert!(!sent.contains("never-signalled"), "{sent}");
+}
+
+#[tokio::test]
+async fn prompt_cache_key_and_safety_identifier_never_reach_upstream() {
+    // Wave 79 batch C (live Codex blocker): Codex sends
+    // `prompt_cache_key`; forwarding it made Groq answer 400
+    // "property 'prompt_cache_key' is unsupported". The Router
+    // owns caching/affinity, so both fields strip before every
+    // upstream format and signal via dropped_fields. The
+    // Responses response echo is unaffected (server-side).
+    for anthropic in [false, true] {
+        let mut mock = MockUpstream::json(
+            200,
+            "OK",
+            if anthropic {
+                r#"{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"hi"}}]}"#
+            },
+        )
+        .await;
+        let mut r = req("mock", false, Duration::from_secs(5));
+        r.body = serde_json::json!({
+            "model": "m1",
+            "messages": [{"role": "user", "content": "x"}],
+            "prompt_cache_key": "pck-secret-value",
+            "safety_identifier": "sid-secret-value",
+        });
+        let registry = if anthropic {
+            registry_for(anthropic_provider(&mock.url()))
+        } else {
+            registry_for(provider("mock", &mock.url(), ""))
+        };
+        let resp = HttpUpstream::new(registry).execute(r).await;
+        match resp {
+            UpstreamResponse::Json {
+                status,
+                dropped_fields,
+                ..
+            } => {
+                assert_eq!(status, 200, "anthropic={anthropic}");
+                assert_eq!(
+                    dropped_fields,
+                    ["prompt_cache_key", "safety_identifier"],
+                    "anthropic={anthropic}"
+                );
+            }
+            other => panic!("expected Json (anthropic={anthropic}), got {other:?}"),
+        }
+        let sent = mock.request_text(0).await;
+        assert!(!sent.contains("prompt_cache_key"), "{sent}");
+        assert!(!sent.contains("safety_identifier"), "{sent}");
+        assert!(!sent.contains("pck-secret-value"), "{sent}");
+        assert!(!sent.contains("sid-secret-value"), "{sent}");
+    }
 }
 
 #[tokio::test]

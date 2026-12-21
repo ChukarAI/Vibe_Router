@@ -29,7 +29,8 @@ use vibe_router_core::{
 
 use crate::assignment::get_assignment;
 use crate::guard::{
-    self, admin_auth_failure, bearer_token, is_forbidden_runtime_secret, validate_upstream_url, CSP,
+    self, admin_auth_failure, bearer_token, duplicate_auth_header, duplicate_auth_message,
+    is_forbidden_runtime_secret, validate_upstream_url, CSP,
 };
 use crate::sse;
 use crate::sse::inject_usage_cost;
@@ -3896,6 +3897,13 @@ pub async fn chat_completions(
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
             && affinity_marker.is_some())
+        // Measured-judged ordering (sort throughput / :nitro
+        // / preferred_min_throughput) reorders from stats
+        // beyond the cache key's reach, like combo latency
+        // ordering: skip get AND put (wave 79 batch C).
+        || provider_pref
+            .as_ref()
+            .is_some_and(|pref| pref.measured_ordering())
         || model_list_skips_cache(
             &state,
             &model_list,
@@ -4833,6 +4841,13 @@ pub async fn anthropic_messages(
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
             && affinity_marker.is_some())
+        // Measured-judged ordering (sort throughput / :nitro
+        // / preferred_min_throughput) reorders from stats
+        // beyond the cache key's reach, like combo latency
+        // ordering: skip get AND put (wave 79 batch C).
+        || provider_pref
+            .as_ref()
+            .is_some_and(|pref| pref.measured_ordering())
         || model_list_skips_cache(
             &state,
             &model_list,
@@ -5919,6 +5934,13 @@ pub async fn responses(
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
             && affinity_marker.is_some())
+        // Measured-judged ordering (sort throughput / :nitro
+        // / preferred_min_throughput) reorders from stats
+        // beyond the cache key's reach, like combo latency
+        // ordering: skip get AND put (wave 79 batch C).
+        || provider_pref
+            .as_ref()
+            .is_some_and(|pref| pref.measured_ordering())
         || model_list_skips_cache(
             &state,
             &model_list,
@@ -9939,6 +9961,9 @@ fn responses_committed_stream(
 }
 
 /// The presented API key, from `Authorization: Bearer …` or `X-API-Key`.
+/// Bearer takes precedence when both are sent (documented);
+/// duplicates of either are refused before this is read
+/// (see `duplicate_auth_header`).
 fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
         .get(header::AUTHORIZATION)
@@ -9956,6 +9981,11 @@ pub(crate) fn check_auth(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
 ) -> Result<(InferenceIdentity, Arc<PerKeyGate>), Box<Response>> {
+    if let Some(name) = duplicate_auth_header(headers) {
+        return Err(Box::new(error_response(&RouterError::BadRequest(
+            duplicate_auth_message(name),
+        ))));
+    }
     let presented = presented_key(headers);
     match state.identify_inference(presented) {
         Some(identity) => Ok(identity),
@@ -9991,6 +10021,19 @@ pub(crate) fn check_auth_readonly_surface(
     headers: &axum::http::HeaderMap,
     admin_surface: bool,
 ) -> Option<Response> {
+    if let Some(name) = duplicate_auth_header(headers) {
+        let message = duplicate_auth_message(name);
+        return Some(if admin_surface {
+            admin_error(
+                StatusCode::BAD_REQUEST,
+                &message,
+                "invalid_request_error",
+                "invalid_request",
+            )
+        } else {
+            error_response(&RouterError::BadRequest(message))
+        });
+    }
     let presented = presented_key(headers);
     // Either key set, from one auth-pair snapshot.
     if state.verify_readonly_auth(presented) {
@@ -10020,6 +10063,13 @@ pub(crate) fn check_auth_anthropic(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
 ) -> Result<(InferenceIdentity, Arc<PerKeyGate>), Box<Response>> {
+    if let Some(name) = duplicate_auth_header(headers) {
+        return Err(Box::new(anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &duplicate_auth_message(name),
+        )));
+    }
     let presented = presented_key(headers);
     match state.identify_inference(presented) {
         Some(identity) => Ok(identity),
@@ -13840,6 +13890,57 @@ pub async fn api_provider_create(
         return bad_request(
             "base_url is required for a new provider (omitting it only preserves an existing provider's URL)",
         );
+    }
+    // Env/file secret boundary (wave 79 batch C, HIGH): a
+    // stored provider seeded locally may carry `env:`/`file:`
+    // references the admin API itself may never supply.
+    // Repointing where the resolved host secret is delivered
+    // (base_url, auth_scheme, or headers) while a reference
+    // is preserved would deliver that secret to an
+    // admin-chosen destination/header. Refuse unless every
+    // reference-bearing field is re-supplied (literals only,
+    // checked above) or cleared in the same request. A
+    // same-value resave and disable-only updates repoint
+    // nothing and stay allowed. Literal stored keys are the
+    // owner's documented scope decision (SECURITY.md) and
+    // are unchanged here.
+    if let Some(existing) = existing {
+        let preserved_ref = (input.auth_secret.is_none()
+            && existing
+                .auth_secret
+                .as_deref()
+                .is_some_and(is_forbidden_runtime_secret))
+            || (input.api_keys.is_none()
+                && existing
+                    .api_keys
+                    .iter()
+                    .any(|k| is_forbidden_runtime_secret(k)))
+            || (input.headers.is_none()
+                && existing
+                    .headers
+                    .iter()
+                    .any(|(_, v)| is_forbidden_runtime_secret(v)));
+        let repoints = input
+            .base_url
+            .as_deref()
+            .is_some_and(|url| url.trim() != existing.base_url)
+            || input.auth_scheme.as_ref().is_some_and(|supplied| {
+                supplied.as_deref().map(normalize_auth_scheme)
+                    != existing.auth_scheme.as_deref().map(normalize_auth_scheme)
+            })
+            || input
+                .headers
+                .as_ref()
+                .is_some_and(|headers| *headers != existing.headers);
+        if preserved_ref && repoints {
+            return bad_request(
+                "provider carries preserved `env:`/`file:` secret references: \
+                 changing base_url, auth_scheme, or headers would deliver the \
+                 resolved host secret to the new destination; re-supply or clear \
+                 auth_secret, api_keys, and headers in the same request, or edit \
+                 the provider where the references were seeded",
+            );
+        }
     }
     // Merge: omitted preserves, explicit replaces/clears.
     let pick = |supplied: Option<Option<String>>, stored: Option<&String>| match supplied {
@@ -23348,5 +23449,250 @@ mod wave77_batch_b_tests {
                 "moderations {good}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod wave79_batch_c_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn open_state() -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1");
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        };
+        let mut req = req.body(body).unwrap();
+        for (name, value) in headers {
+            req.headers_mut().append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        router(state).oneshot(req).await.unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    fn stored_ref_provider() -> vibe_router_storage::RuntimeProvider {
+        // A provider the operator seeded locally (CLI/store)
+        // whose secrets are host references: the admin API
+        // must never be able to repoint where the resolved
+        // secret is delivered while preserving the reference.
+        vibe_router_storage::RuntimeProvider {
+            id: "seeded".into(),
+            display_name: None,
+            base_url: "https://93.184.216.34/v1".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: Some("env:VR_WAVE79_HOST_SECRET".into()),
+            api_keys: vec![],
+            key_strategy: None,
+            headers: vec![("x-tenant".into(), "file:/tmp/vr-wave79-tenant".into())],
+            models: vec![vibe_router_storage::RuntimeModel {
+                id: "m1".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: None,
+                price_micros: None,
+                tier: None,
+                quality_score: None,
+                quality_source: None,
+                capabilities: Vec::new(),
+            }],
+            passthrough: false,
+            billing: None,
+            data_policy: None,
+            enabled: Some(true),
+            last_health_check: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_repoint_with_preserved_env_file_refs_is_refused() {
+        // Wave 79 batch C (HIGH): repointing base_url (or
+        // changing auth_scheme/headers) while preserved
+        // env:/file: references exist delivered the resolved
+        // host secret to the new destination. Refuse unless
+        // every reference-bearing field is re-supplied or
+        // cleared in the same request.
+        let state = open_state().await;
+        state.store.upsert_provider(&stored_ref_provider()).unwrap();
+
+        for update in [
+            json!({"id": "seeded", "base_url": "https://93.184.216.35/v1"}),
+            json!({"id": "seeded", "auth_scheme": "x-api-key"}),
+            json!({"id": "seeded", "headers": [["x-other", "literal"]]}),
+            // Re-supplying only the auth secret still leaves
+            // the preserved header file: reference.
+            json!({"id": "seeded", "base_url": "https://93.184.216.35/v1",
+                   "auth_secret": "sk-literal-new"}),
+        ] {
+            let input: ProviderInput = serde_json::from_value(update.clone()).unwrap();
+            let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "repoint must refuse: {update}"
+            );
+            let body = body_json(resp).await;
+            assert!(
+                body.to_string().contains("env:"),
+                "error names the boundary: {body}"
+            );
+        }
+        // Nothing moved.
+        let stored = state.store.list_providers().unwrap();
+        let rp = stored.iter().find(|p| p.id == "seeded").unwrap();
+        assert_eq!(rp.base_url, "https://93.184.216.34/v1");
+
+        // A no-op resave (same base_url) and a disable-only
+        // update stay allowed: nothing is repointed.
+        for update in [
+            json!({"id": "seeded", "base_url": "https://93.184.216.34/v1"}),
+            json!({"id": "seeded", "enabled": false}),
+            json!({"id": "seeded", "enabled": true}),
+        ] {
+            let input: ProviderInput = serde_json::from_value(update.clone()).unwrap();
+            let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+            assert_eq!(resp.status(), StatusCode::CREATED, "allowed: {update}");
+        }
+
+        // Re-supplying every reference-bearing field in the
+        // same request makes the repoint the admin's own
+        // literal secret: allowed.
+        let input: ProviderInput = serde_json::from_value(json!({
+            "id": "seeded",
+            "base_url": "https://93.184.216.35/v1",
+            "auth_secret": "sk-literal-new",
+            "headers": [["x-tenant", "literal-tenant"]],
+        }))
+        .unwrap();
+        let resp = api_provider_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let stored = state.store.list_providers().unwrap();
+        let rp = stored.iter().find(|p| p.id == "seeded").unwrap();
+        assert_eq!(rp.base_url, "https://93.184.216.35/v1");
+    }
+
+    #[tokio::test]
+    async fn duplicate_authorization_and_x_api_key_are_loud_400() {
+        // Wave 79 batch C: duplicate Authorization / x-api-key
+        // headers were first-wins silently, unlike x-vibe-*.
+        // A conflicting Bearer + x-api-key pair keeps the
+        // documented Bearer-first precedence.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        cfg.server.api_keys = vec!["sk-inference".into()];
+        cfg.server.admin_keys = vec!["sk-admin".into()];
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let chat = json!({"model": "a/m",
+                          "messages": [{"role": "user", "content": "hi"}]});
+
+        for (path, headers, body) in [
+            (
+                "/v1/chat/completions",
+                vec![
+                    ("authorization", "Bearer sk-inference"),
+                    ("authorization", "Bearer sk-inference"),
+                ],
+                chat.clone(),
+            ),
+            (
+                "/v1/chat/completions",
+                vec![("x-api-key", "sk-inference"), ("x-api-key", "sk-inference")],
+                chat.clone(),
+            ),
+            (
+                "/v1/models",
+                vec![
+                    ("authorization", "Bearer sk-inference"),
+                    ("authorization", "Bearer other"),
+                ],
+                Value::Null,
+            ),
+            (
+                "/api/status",
+                vec![
+                    ("authorization", "Bearer sk-admin"),
+                    ("authorization", "Bearer sk-admin"),
+                ],
+                Value::Null,
+            ),
+            (
+                "/v1/messages",
+                vec![("x-api-key", "sk-inference"), ("x-api-key", "sk-inference")],
+                json!({"model": "a/m", "max_tokens": 16,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+        ] {
+            let method = if body.is_null() { "GET" } else { "POST" };
+            let resp = request(state.clone(), method, path, &headers, body).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "duplicate auth header on {path} must be a loud 400"
+            );
+            let body = body_json(resp).await;
+            assert!(body.to_string().contains("exactly once"), "{path}: {body}");
+        }
+
+        // Conflicting pair: Bearer wins (documented), so a
+        // valid Bearer + wrong x-api-key authenticates (the
+        // request then fails routing, not auth), and a wrong
+        // Bearer + valid x-api-key is a 401.
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models",
+            &[
+                ("authorization", "Bearer sk-inference"),
+                ("x-api-key", "wrong"),
+            ],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "Bearer-first precedence");
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models",
+            &[
+                ("authorization", "Bearer wrong"),
+                ("x-api-key", "sk-inference"),
+            ],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

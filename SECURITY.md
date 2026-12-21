@@ -36,3 +36,30 @@ Deployment notes:
   never deploy it unauthenticated. The router side must present the
   same value: export it as `VIBE_ROUTER_RELAY_SECRET` in the router's
   environment — the two must match or relayed requests are rejected.
+
+- Client auth headers: `Authorization: Bearer <key>` takes precedence
+  over `x-api-key` when both are sent. Duplicate `Authorization` or
+  duplicate `x-api-key` headers are a loud `400` on every surface,
+  never first-wins. `OpenAI-Organization` / `OpenAI-Project` are
+  accepted and ignored (no organization/project scoping exists);
+  both are CORS-allowlisted for SDK compatibility.
+- Env/file secret boundary: `env:`/`file:` references are trusted
+  only where the operator seeded them (config file, or a stored
+  provider seeded locally). The admin API cannot supply new
+  references, and it cannot repoint a stored provider that carries
+  preserved references: changing `base_url`, `auth_scheme`, or
+  `headers` while a reference is preserved is refused unless every
+  reference-bearing field (`auth_secret`, `api_keys`, `headers`) is
+  re-supplied with literals or cleared in the same request, so the
+  resolved host secret is never delivered to an admin-chosen
+  destination or header. Stored (runtime/admin-added) proxies,
+  including relay proxies, likewise never carry traffic for a
+  provider whose secrets are `env:`/`file:` references; such
+  providers use discovered host proxies or direct egress.
+  Discovered proxies (host environment / local VPN probes) are
+  operator-environment configuration and are unchanged. Literal
+  stored keys are deliberately outside this boundary (owner
+  decision): an admin who can edit a provider can already replace
+  a literal key, so repointing a literal-key provider through the
+  admin API remains allowed — protect the admin key accordingly
+  (distinct `admin_keys`, above).

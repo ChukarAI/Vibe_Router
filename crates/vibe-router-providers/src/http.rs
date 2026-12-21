@@ -1762,6 +1762,28 @@ fn is_no_credential(resp: &UpstreamResponse) -> bool {
 }
 
 /// A stable identifier for sticky proxy affinity, derived from the credential.
+/// Whether any secret this provider sends is a host
+/// `env:`/`file:` reference (auth pool or a static header
+/// value) rather than a literal (wave 79 batch C). Such a
+/// provider is excluded from the stored (runtime/admin-
+/// added) proxy pool: its resolved host secret must never
+/// transit an admin-chosen relay. Discovered host proxies
+/// stay eligible; literal-key providers are unchanged.
+fn provider_has_host_secret_refs(provider: &ConfigProvider) -> bool {
+    let auth_ref = provider.auth.key_pool().is_some_and(|pool| {
+        pool.keys
+            .iter()
+            .any(|k| matches!(k, SecretRef::Env(_) | SecretRef::File(_)))
+    });
+    auth_ref
+        || provider.transport.headers.iter().any(|(_, value)| {
+            matches!(
+                vibe_router_core::parse_secret_reference(value),
+                Some(SecretRef::Env(_) | SecretRef::File(_))
+            )
+        })
+}
+
 fn secret_identifier(secret: &SecretRef) -> String {
     match secret {
         SecretRef::Env(name) => format!("env:{name}"),
@@ -2033,8 +2055,29 @@ impl UpstreamClient for HttpUpstream {
         // health verdicts) is the shared attempt machinery.
         // Fields translation toward this candidate's format
         // drops silently (names only), signalled to the client
-        // on success. Side operations forward verbatim: none.
+        // on success. Side operations forward verbatim apart
+        // from the router-owned strip below.
+        //
+        // Router-owned fields strip before EVERY upstream
+        // (wave 79 batch C, live Codex blocker): Codex sends
+        // `prompt_cache_key` and Groq 400s the whole request
+        // ("property 'prompt_cache_key' is unsupported");
+        // caching/affinity are the Router's, and
+        // `safety_identifier` is the same class. Affinity and
+        // cache identity were derived from the canonical body
+        // before transport, and the Responses response echo
+        // is server-side, so neither is affected. Signalled
+        // via dropped_fields like any other drop. Stripping
+        // here (before shaping) also means native converters
+        // no longer fail over on these fields.
         let mut dropped_fields: Vec<String> = Vec::new();
+        if let Some(obj) = request_body.as_object_mut() {
+            for field in ["prompt_cache_key", "safety_identifier"] {
+                if obj.remove(field).is_some_and(|v| !v.is_null()) {
+                    dropped_fields.push(field.to_string());
+                }
+            }
+        }
         let (body, base_url) = if req.operation != UpstreamOperation::Chat {
             let derived = if req.operation == UpstreamOperation::CountTokens {
                 count_tokens_url(&provider.transport.base_url)
@@ -2059,11 +2102,17 @@ impl UpstreamClient for HttpUpstream {
             };
             (request_body, url)
         } else {
-            dropped_fields = vibe_router_translate::dropped_fields(
+            // Merge with the router-owned strip above (the
+            // body no longer carries those fields, so the
+            // converter-side list cannot name them).
+            dropped_fields.extend(vibe_router_translate::dropped_fields(
                 format,
                 &request_body,
                 provider.allow_ollama_client_options,
-            );
+            ));
+            dropped_fields.sort();
+            dropped_fields.dedup();
+            dropped_fields.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
             if let Some(levels) = provider
                 .models
                 .iter()
@@ -2168,7 +2217,11 @@ impl UpstreamClient for HttpUpstream {
         // No pool (no credential, or an empty one): single attempt, still
         // routed through a sticky proxy when one is registered.
         if provider.key_pool.is_empty() {
-            let proxy = self.registry.proxies().select_sticky(&provider.id, None);
+            let proxy = self.registry.proxies().select_sticky_filtered(
+                &provider.id,
+                None,
+                !provider_has_host_secret_refs(&provider),
+            );
             if let Some(proxy) = &proxy {
                 if self.stored_proxy_is_blocked(proxy) {
                     return self.blocked_proxy_error(proxy);
@@ -2368,10 +2421,11 @@ impl UpstreamClient for HttpUpstream {
             // hand-released version leaked on exactly those paths.
             let guard = InFlightGuard::new(Arc::clone(&provider.key_pool), idx);
 
-            let proxy = self
-                .registry
-                .proxies()
-                .select_sticky(&secret_identifier(&secret_ref), None);
+            let proxy = self.registry.proxies().select_sticky_filtered(
+                &secret_identifier(&secret_ref),
+                None,
+                !provider_has_host_secret_refs(&provider),
+            );
             if let Some(proxy) = &proxy {
                 if self.stored_proxy_is_blocked(proxy) {
                     // A previous key already contacted the

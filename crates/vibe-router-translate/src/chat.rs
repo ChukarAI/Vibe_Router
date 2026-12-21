@@ -34,6 +34,15 @@ pub fn translate_request(
     }
     surface_tool_errors(&mut body);
     strip_canonical_extensions(&mut body);
+    // Router-owned fields never reach an upstream (wave 79
+    // batch C): `prompt_cache_key` made Groq 400 the whole
+    // Codex request, and caching/affinity are the Router's.
+    // The transport strips + signals them before shaping;
+    // this is the identity path's own guarantee.
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("prompt_cache_key");
+        obj.remove("safety_identifier");
+    }
     // Accepted non-OpenAI `tool_choice` spellings (`any`,
     // `{type: auto}`, flat named/allowed) normalize to the
     // chat shape instead of forwarding verbatim (wave 33 M4).

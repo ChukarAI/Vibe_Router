@@ -1521,7 +1521,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     state.hardware_profile.total_ram_mb,
                     state.hardware_profile.cpu_cores
                 ),
-                format!("Providers: {}", state.registry.provider_ids().len()),
+                format!(
+                    "Providers: {}",
+                    providers_banner_value(state.registry.provider_ids().len(), &cfg)
+                ),
                 format!(
                     "Storage:   {}",
                     storage_banner_value(
@@ -1555,15 +1558,18 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             emit(&format!("{}\n", render_banner(&lines)))?;
         }
         if state.registry.provider_ids().is_empty() {
-            // Zero providers can only 404/503 every model: say so
-            // up front and point at the zero-key demo and the
-            // commented reference config instead of letting the
-            // first request discover it.
-            warn_line(
-                "warning: no providers configured — every model request will fail.\n\
+            // Zero configured providers: say so up front and
+            // point at the zero-key demo and the commented
+            // reference config. With discovery on the notice
+            // names it and its opt-outs instead of claiming
+            // every request will fail (wave 79 batch C:
+            // discovered nodes register as providers).
+            warn_line(&format!(
+                "warning: {}.\n\
                  Try the zero-key demo: examples/demo/demo.sh (mock upstreams, no API keys),\n\
                  or copy vibe-router.toml.example to vibe-router.toml and add a provider.",
-            );
+                no_providers_message(&cfg)
+            ));
         }
         // Wave 75 batch A: a provider secret that cannot
         // resolve (unset/empty `env:` variable, unreadable
@@ -1706,6 +1712,19 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                     "config hot-reloaded from {}",
                                                     sanitize_terminal(&path)
                                                 );
+                                                // Wave 79 batch C: a reload
+                                                // introducing an unresolvable
+                                                // provider secret served
+                                                // silently, unlike startup.
+                                                // Same warnings, same wording.
+                                                for warning in
+                                                    unresolvable_provider_secret_warnings(
+                                                        &fresh,
+                                                        |name| std::env::var(name).ok(),
+                                                    )
+                                                {
+                                                    warn_line(&warning);
+                                                }
                                             }
                                             Err(e) => {
                                                 if watcher.record_failure(stamp.clone()) {
@@ -2521,6 +2540,87 @@ fn bind_host_is_loopback(host: &str) -> bool {
     }
 }
 
+/// The zero-configured-providers message shared by the
+/// serve banner and `config validate` (wave 79 batch C):
+/// with local discovery on (the default) discovered Vibe
+/// Local nodes register as providers, so claiming every
+/// request will fail is false; the notice names discovery
+/// and both opt-out config names instead. A remote catalog
+/// can likewise register providers. With neither, the old
+/// loud warning stands. The discovery defaults themselves
+/// are unchanged (owner decision).
+fn no_providers_message(cfg: &AppConfig) -> String {
+    if cfg.server.auto_discover_local {
+        let mut message = "no providers configured yet — local discovery is on \
+            (server.auto_discover_local = true, the default): Vibe Local nodes \
+            found on this machine or LAN will register as providers; set \
+            server.auto_discover_local = false to disable discovery, or add a \
+            provider to the config"
+            .to_string();
+        if cfg.server.auto_discover_proxies {
+            message.push_str(
+                "; host proxy auto-discovery is also on \
+                 (server.auto_discover_proxies = true, the default; set it to \
+                 false to disable)",
+            );
+        }
+        message
+    } else if cfg.server.remote_catalog_url.is_some() {
+        "no providers configured yet — a remote catalog is configured \
+         (server.remote_catalog_url): catalog providers will register on sync; \
+         add a provider to the config to serve before then"
+            .to_string()
+    } else {
+        "no providers configured — every model request will fail".to_string()
+    }
+}
+
+/// Banner `Providers:` value: a bare `0` beside discovery
+/// read as "nothing can serve" (wave 79 batch C).
+fn providers_banner_value(count: usize, cfg: &AppConfig) -> String {
+    if count == 0 && cfg.server.auto_discover_local {
+        "0 configured (local discovery on)".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
+/// `config validate`'s sqlite_path shape check (wave 79
+/// batch C): an existing directory, or a parent that is a
+/// file, can never open as SQLite — validate used to pass
+/// it and serve failed later. Metadata only; creates
+/// nothing. Empty / `:memory:` are the ephemeral forms.
+fn validate_sqlite_path(sqlite_path: &str) -> Result<()> {
+    let path = sqlite_path.trim();
+    if path.is_empty() || path == ":memory:" {
+        return Ok(());
+    }
+    let shown = sanitize_terminal(path);
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.is_dir() {
+            anyhow::bail!(
+                "storage.sqlite_path `{shown}` is an existing directory, not a \
+                 SQLite file; point it at a file path"
+            );
+        }
+        return Ok(());
+    }
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = std::fs::metadata(parent) {
+                if !meta.is_dir() {
+                    anyhow::bail!(
+                        "storage.sqlite_path `{shown}` cannot be created: its \
+                         parent `{}` is a file, not a directory",
+                        sanitize_terminal(&parent.display().to_string())
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `config validate` warnings mirroring serve (wave 77
 /// batch C): states serve refuses or warns about at startup
 /// — open auth on a non-loopback bind (refused without the
@@ -2572,7 +2672,7 @@ fn config_validate_warnings(
         );
     }
     if cfg.providers.is_empty() {
-        warnings.push("no providers configured — every model request will fail".to_string());
+        warnings.push(no_providers_message(cfg));
     }
     // Shared with serve startup and hot reload (wave 78
     // batch C): one wording, every surface.
@@ -2588,6 +2688,8 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     // reported storage path is the one that will be opened.
     let hardware = vibe_router_core::HardwareProfile::detect(None);
     cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
+    validate_sqlite_path(&cfg.storage.sqlite_path)
+        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     let env_resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     let file_resolved = validate_file_secrets(&cfg)
@@ -8958,6 +9060,88 @@ models = ["deepseek/deepseek-chat"]
         assert!(!tui_should_exit(0));
         assert!(!tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES - 1));
         assert!(tui_should_exit(TUI_MAX_CONSECUTIVE_FAILURES));
+    }
+
+    #[test]
+    fn no_providers_wording_is_honest_about_discovery_wave79() {
+        // Wave 79 batch C: with local discovery on (the
+        // default) the banner/validate claimed 0 providers /
+        // every request will fail, while discovered Vibe
+        // Local nodes register as providers. The notice must
+        // name discovery and its opt-out config names; with
+        // discovery off the old warning stands.
+        let none = |_: &str| None;
+        let cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        assert!(cfg.server.auto_discover_local && cfg.server.auto_discover_proxies);
+        let warnings = config_validate_warnings(&cfg, none);
+        let joined = warnings.join("\n");
+        assert!(
+            !joined.contains("every model request will fail"),
+            "discovery on must not claim total failure: {joined}"
+        );
+        assert!(joined.contains("auto_discover_local"), "{joined}");
+        assert!(joined.contains("auto_discover_proxies"), "{joined}");
+        assert!(joined.contains("discovery"), "{joined}");
+
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"127.0.0.1\"\nauto_discover_local = false\n\
+             auto_discover_proxies = false\n",
+        )
+        .unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("no providers configured")
+                    && w.contains("every model request will fail")),
+            "discovery off keeps the loud warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn config_validate_rejects_sqlite_path_directory_wave79() {
+        // Wave 79 batch C: `config validate` passed a
+        // sqlite_path that is an existing directory (or
+        // whose parent is a file); serve then failed to
+        // open it. Validate must fail naming the path and
+        // create nothing.
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-validate-sqlite-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_dir = dir.join("db-as-dir");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let parent_file = dir.join("parent-file");
+        std::fs::write(&parent_file, "x").unwrap();
+
+        for sqlite_path in [
+            db_dir.display().to_string(),
+            parent_file.join("db.sqlite").display().to_string(),
+        ] {
+            let config = dir.join("vibe-router.toml");
+            std::fs::write(
+                &config,
+                format!(
+                    "[storage]\nsqlite_path = \"{}\"\n\
+                     [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+                    sqlite_path.replace('\\', "\\\\")
+                ),
+            )
+            .unwrap();
+            let err = cmd_config_validate(CommonArgs {
+                config: config.clone(),
+                json: false,
+            })
+            .unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains(&sqlite_path), "names the path: {text}");
+            assert!(text.contains("sqlite_path"), "{text}");
+        }
+        // Nothing was created inside the directory path.
+        assert_eq!(std::fs::read_dir(&db_dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

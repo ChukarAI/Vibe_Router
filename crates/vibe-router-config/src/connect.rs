@@ -482,7 +482,13 @@ fn render_codex(v1: &str, key: &KeyRef, model: Option<&str>) -> String {
     if let Some(model) = model {
         out.push_str(&format!("model = \"{}\"\n", quoted_escape(model)));
     }
-    out.push_str("model_provider = \"vibe-router\"\n\n");
+    out.push_str("model_provider = \"vibe-router\"\n");
+    // Codex's default built-in web_search is a server tool
+    // the Router cannot execute (it answers a loud 400);
+    // disable it in the snippet instead of letting the first
+    // Codex request discover that.
+    out.push_str("# The Router cannot execute Codex's built-in web_search server tool:\n");
+    out.push_str("web_search = \"disabled\"\n\n");
     out.push_str("[model_providers.vibe-router]\n");
     out.push_str("name = \"Vibe Router\"\n");
     out.push_str(&format!("base_url = \"{}\"\n", quoted_escape(v1)));
@@ -786,6 +792,10 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("wire_api = \"responses\""), "{out}");
+        // Wave 79 batch C: Codex's default built-in web_search
+        // tool is a server tool the Router cannot execute (loud
+        // 400); the snippet must disable it up front.
+        assert!(out.contains("web_search = \"disabled\""), "{out}");
         // Env key form names the variable, never a value.
         let (out, _) = render(
             ConnectTool::Codex,

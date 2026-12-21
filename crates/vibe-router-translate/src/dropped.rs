@@ -19,8 +19,13 @@
 //! `service_tier: "auto"`, …), null values (absent in effect),
 //! router-internal `_vibe_*` markers, or the router-consumed
 //! `provider` routing object. The OpenAI identity forwards
-//! unknown fields verbatim, so it drops nothing here (the
-//! transport separately signals a stripped `reasoning_effort`).
+//! unknown fields verbatim, so it drops nothing here except
+//! the router-owned `prompt_cache_key` / `safety_identifier`
+//! (wave 79 batch C: the transport strips both before every
+//! upstream — Groq 400s on `prompt_cache_key`, and caching /
+//! affinity are the Router's, not the upstream's — so they
+//! signal on every format; the transport separately signals
+//! a stripped `reasoning_effort`).
 
 use serde_json::Value;
 use vibe_router_core::WireFormat;
@@ -63,8 +68,6 @@ const LOUD_OR_NOOP: &[&str] = &[
     "audio",
     "prediction",
     "verbosity",
-    "safety_identifier",
-    "prompt_cache_key",
     "service_tier",
     "seed",
     "presence_penalty",
@@ -184,12 +187,20 @@ pub fn dropped_fields(
     canonical: &Value,
     allow_ollama_client_options: bool,
 ) -> Vec<String> {
-    if format == WireFormat::OpenAi {
-        return Vec::new();
-    }
     let Some(obj) = canonical.as_object() else {
         return Vec::new();
     };
+    if format == WireFormat::OpenAi {
+        // Identity forwards everything else verbatim; only
+        // the router-owned fields strip (see module doc).
+        let mut dropped: Vec<String> = ["prompt_cache_key", "safety_identifier"]
+            .iter()
+            .filter(|name| obj.get(**name).is_some_and(|v| !v.is_null()))
+            .map(|name| (*name).to_string())
+            .collect();
+        dropped.sort();
+        return dropped;
+    }
     let mut dropped: Vec<String> = Vec::new();
     if format == WireFormat::Anthropic && anthropic_effort_dropped(canonical) {
         dropped.push("reasoning_effort".to_string());
@@ -260,8 +271,40 @@ mod tests {
             dropped_fields(WireFormat::Ollama, &body, false),
             ["custom_ext", "store", "stream_options", "user"]
         );
-        // OpenAI identity forwards unknown fields verbatim.
+        // OpenAI identity forwards unknown fields verbatim
+        // (and this body carries no router-owned fields).
         assert!(dropped_fields(WireFormat::OpenAi, &body, false).is_empty());
+    }
+
+    #[test]
+    fn router_owned_cache_and_safety_fields_signal_on_every_format() {
+        // Wave 79 batch C (Codex blocker): the transport strips
+        // `prompt_cache_key` / `safety_identifier` before every
+        // upstream (Groq 400s on the former; the Router owns
+        // caching/affinity), so they signal as dropped on the
+        // OpenAI identity too, not only native formats.
+        let body = json!({
+            "model": "m", "messages": [],
+            "prompt_cache_key": "pck-1", "safety_identifier": "sid-1",
+        });
+        for format in [
+            WireFormat::OpenAi,
+            WireFormat::Anthropic,
+            WireFormat::Gemini,
+            WireFormat::Ollama,
+        ] {
+            assert_eq!(
+                dropped_fields(format, &body, false),
+                ["prompt_cache_key", "safety_identifier"],
+                "{format:?}"
+            );
+        }
+        // Null is absent in effect: nothing to strip or signal.
+        let nulls = json!({
+            "model": "m", "messages": [],
+            "prompt_cache_key": null, "safety_identifier": null,
+        });
+        assert!(dropped_fields(WireFormat::OpenAi, &nulls, false).is_empty());
     }
 
     #[test]
