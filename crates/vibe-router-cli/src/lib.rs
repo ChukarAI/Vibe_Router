@@ -5503,6 +5503,47 @@ fn validate_alias_input(
     Ok((alias, target))
 }
 
+/// A validated alias write: `(alias, target, previous)`.
+type ValidatedAlias = (String, String, Option<String>);
+
+/// Validate an alias write before opening the writable
+/// database (wave 84 batch C CLI, batch D MCP): the
+/// async open creates and migrates the file, so an
+/// invalid alias used to leave a created/migrated
+/// database behind its error. Stored aliases — needed
+/// for the cycle/shadow checks and for chaining
+/// through a stored alias — are read through the truly
+/// read-only store when the file exists, and are empty
+/// by definition when it does not. `None` means that
+/// read itself failed (an old schema that needs the
+/// migration the open performs): the caller falls back
+/// to validating after the open, as before.
+fn prevalidate_alias(
+    cfg: &AppConfig,
+    alias: &str,
+    target: &str,
+) -> Option<std::result::Result<ValidatedAlias, String>> {
+    let db_path = cfg.storage.sqlite_path.trim();
+    let stored_readonly: std::result::Result<std::collections::HashMap<String, String>, String> =
+        if Path::new(db_path).exists() {
+            vibe_router_storage::open_readonly(db_path)
+                .and_then(|store| store.aliases())
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(std::collections::HashMap::new())
+        };
+    match stored_readonly {
+        Ok(stored) => {
+            let previous = stored.get(alias.trim()).cloned();
+            Some(
+                validate_alias_input(cfg, Ok(stored), alias, target)
+                    .map(|(alias, target)| (alias, target, previous)),
+            )
+        }
+        Err(_) => None,
+    }
+}
+
 /// Honest outcome wording for an alias write against the
 /// previously stored target, if any.
 fn alias_write_outcome(previous: Option<&str>, target: &str) -> &'static str {
@@ -5673,35 +5714,12 @@ fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> 
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Write, "save an alias")?;
     let cfg = cli.cfg;
-    // Validate before opening the database (wave 84 batch
-    // C): the async open creates and migrates the file, so
-    // an invalid alias (bad name, unresolvable target,
-    // cycle) used to leave a created/migrated database
-    // behind its error. Stored aliases — needed for the
-    // cycle/shadow checks — are read through the truly
-    // read-only store when the file exists, and are empty
-    // by definition when it does not. Only when that read
-    // itself fails (an old schema that needs the migration
-    // the open performs) does validation fall back to
-    // after the open, as before.
-    let db_path = cfg.storage.sqlite_path.trim();
-    let stored_readonly: std::result::Result<std::collections::HashMap<String, String>, String> =
-        if Path::new(db_path).exists() {
-            vibe_router_storage::open_readonly(db_path)
-                .and_then(|store| store.aliases())
-                .map_err(|e| e.to_string())
-        } else {
-            Ok(std::collections::HashMap::new())
-        };
-    let prevalidated = match stored_readonly {
-        Ok(stored) => {
-            let previous = stored.get(alias.trim()).cloned();
-            // Same validation as POST /api/aliases and the MCP tool.
-            let (alias, target) = validate_alias_input(&cfg, Ok(stored), &alias, &target)
-                .map_err(|e| anyhow::anyhow!(e))?;
-            Some((alias, target, previous))
-        }
-        Err(_) => None,
+    // Validate before opening the database (see
+    // `prevalidate_alias`); same validation as
+    // POST /api/aliases and the MCP tool.
+    let prevalidated = match prevalidate_alias(&cfg, &alias, &target) {
+        Some(validated) => Some(validated.map_err(|e| anyhow::anyhow!(e))?),
+        None => None,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -7243,6 +7261,31 @@ async fn execute_mcp_tool(
         let is_error = text.starts_with("Error");
         return (append_mcp_warnings(text, warnings), is_error);
     }
+    // MCP set_alias validates before opening the shared
+    // write backend (wave 84 batch D, mirroring the CLI
+    // in batch C): an invalid alias must not create or
+    // migrate the database behind its error. Stored
+    // aliases are read read-only, so chaining through
+    // one still validates; only a failed read-only read
+    // falls back to validating after the open.
+    let mut prevalidated_alias = None;
+    if matches!(tool_name, "vibe_router_set_alias" | "vr_set_alias") {
+        let alias = arguments
+            .get("alias")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let target = arguments
+            .get("target")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        match prevalidate_alias(cfg, alias, target) {
+            Some(Ok(validated)) => prevalidated_alias = Some(validated),
+            Some(Err(e)) => {
+                return (append_mcp_warnings(format!("Error: {e}"), warnings), true);
+            }
+            None => {}
+        }
+    }
     let backend =
         match vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await {
             Ok(b) => b,
@@ -7265,14 +7308,23 @@ async fn execute_mcp_tool(
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
             // Same validation as POST /api/aliases and the CLI
-            // (config-only target scope; storage errors fail).
-            let stored = backend.get_aliases().await.map_err(|e| e.to_string());
-            let previous = stored
-                .as_ref()
-                .ok()
-                .and_then(|m| m.get(alias.trim()).cloned());
-            match validate_alias_input(cfg, stored, alias, target) {
-                Ok((alias, target)) => match backend.save_alias(&alias, &target).await {
+            // (config-only target scope; storage errors fail),
+            // already done before the backend open when the
+            // read-only stored read succeeded.
+            let validated = match prevalidated_alias {
+                Some((alias, target, previous)) => Ok((alias, target, previous)),
+                None => {
+                    let stored = backend.get_aliases().await.map_err(|e| e.to_string());
+                    let previous = stored
+                        .as_ref()
+                        .ok()
+                        .and_then(|m| m.get(alias.trim()).cloned());
+                    validate_alias_input(cfg, stored, alias, target)
+                        .map(|(alias, target)| (alias, target, previous))
+                }
+            };
+            match validated {
+                Ok((alias, target, previous)) => match backend.save_alias(&alias, &target).await {
                     Ok(_) => format!(
                         "Success: {} alias `{}` -> `{}` (restart the server to apply)",
                         alias_write_outcome(previous.as_deref(), &target).to_lowercase(),
@@ -9260,6 +9312,60 @@ id = "m"
         let message = alias_set_message(None, "fast", "p/m", "/tmp/vr.db");
         assert!(message.contains("Restart the server to apply"), "{message}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn mcp_set_alias_validates_before_creating_db_wave84() {
+        // Wave 84 batch D (batch C leftover): the MCP
+        // set_alias tool opened the shared write backend
+        // (creating/migrating the database) before
+        // validating, so an invalid alias left a created
+        // database behind its error. Validate first,
+        // reading stored aliases read-only so chaining
+        // through a stored alias still resolves.
+        let cli = mcp_cli();
+        let db = PathBuf::from(&cli.cfg.storage.sqlite_path);
+        assert!(!db.exists(), "fixture db must start absent");
+        let (out, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": "bad/name", "target": "good/m"}),
+            &[],
+        )
+        .await;
+        assert!(is_error && out.contains("cannot contain"), "{out}");
+        assert!(!db.exists(), "invalid alias must not create the database");
+        let (out, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": "ok", "target": "nope/nothing"}),
+            &[],
+        )
+        .await;
+        assert!(is_error && out.contains("does not resolve"), "{out}");
+        assert!(
+            !db.exists(),
+            "unresolvable target must not create the database"
+        );
+        let (out, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": "fast", "target": "good/m"}),
+            &[],
+        )
+        .await;
+        assert!(!is_error && out.starts_with("Success"), "{out}");
+        assert!(db.exists(), "valid alias persists");
+        // Chaining through the stored alias still works.
+        let (out, is_error) = execute_mcp_tool(
+            &cli,
+            "vibe_router_set_alias",
+            &serde_json::json!({"alias": "faster", "target": "fast"}),
+            &[],
+        )
+        .await;
+        assert!(!is_error && out.starts_with("Success"), "{out}");
+        std::fs::remove_file(&db).ok();
     }
 
     #[test]

@@ -18,6 +18,7 @@ use crate::common::{
     is_server_tool_block, merge_identity_fragment, merge_name_fragment, parse_tool_arguments,
     select_stream_choice, server_tool_placeholder, ChoiceIdentity, ToolArguments,
 };
+use crate::dropped::stated;
 
 /// Bounds on upstream-controlled tool-call state in one stream.
 /// A broken or hostile upstream could otherwise mint distinct
@@ -359,6 +360,13 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             if let Some(reason) = blocks_require_anthropic_format(blocks, false) {
                 push_anthropic_only_reason(&mut anthropic_only_reasons, reason);
             }
+            // System block/source extra fields (wave 84
+            // batch D): verbatim system blocks carry them
+            // to an Anthropic upstream, but toward any
+            // other shape they vanished at ingress.
+            for reason in block_extra_reasons(blocks, true) {
+                push_anthropic_only_reason(&mut anthropic_only_reasons, reason);
+            }
         }
         if let Some(msg) = translate_system(system, &mut system_verbatim) {
             openai_messages.push(msg);
@@ -394,8 +402,30 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             if let Some(reason) = blocks_require_anthropic_format(blocks, role == "assistant") {
                 push_anthropic_only_reason(&mut anthropic_only_reasons, reason);
             }
+            // Block/source extra fields (wave 84 batch
+            // D): preserved verbatim for Anthropic
+            // upstreams, but toward any other shape they
+            // vanished at ingress, before the canonical
+            // body (and any dropped-fields signal)
+            // existed. Require Anthropic format, exactly
+            // like a tool extra field.
+            for reason in block_extra_reasons(blocks, false) {
+                push_anthropic_only_reason(&mut anthropic_only_reasons, reason);
+            }
         }
-        translate_message(role, content, turn, &mut openai_messages);
+        // Message-level extra fields likewise: they ride
+        // `_vibe_anthropic_message_fields` beside the
+        // verbatim blocks (the blocks alone do not carry
+        // the message object) and restore onto the
+        // upstream message.
+        let message_fields = message_extra_fields(msg);
+        for field in message_fields.keys() {
+            push_anthropic_only_reason(
+                &mut anthropic_only_reasons,
+                format!("message field `{}`", vibe_router_core::capped_echo(field)),
+            );
+        }
+        translate_message(role, content, turn, &message_fields, &mut openai_messages);
     }
 
     let mut openai_req = json!({"model": model, "messages": openai_messages});
@@ -1090,6 +1120,146 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Op
     })
 }
 
+/// Stated extra fields on one Anthropic message object
+/// (wave 84 batch D): every key outside `role`/`content`
+/// that states something. Null/empty spellings and
+/// router-internal `_vibe_*` keys state nothing.
+fn message_extra_fields(msg: &Value) -> serde_json::Map<String, Value> {
+    let mut fields = serde_json::Map::new();
+    if let Some(obj) = msg.as_object() {
+        for (key, value) in obj {
+            if !matches!(key.as_str(), "role" | "content")
+                && !key.starts_with("_vibe_")
+                && stated(value)
+            {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    fields
+}
+
+/// Keys this translator reads (or already gates) per
+/// Anthropic block type. `None` for an unknown type:
+/// the unknown type itself already forces preservation
+/// and requires Anthropic format, so its keys need no
+/// separate reason.
+fn block_allowed_keys(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
+        "text" => &["type", "text", "cache_control", "citations"],
+        "image" => &["type", "source", "cache_control"],
+        "document" => &[
+            "type",
+            "source",
+            "cache_control",
+            "title",
+            "context",
+            "citations",
+        ],
+        "tool_use" | "server_tool_use" => {
+            &["type", "id", "name", "input", "cache_control", "caller"]
+        }
+        "tool_result" => &[
+            "type",
+            "tool_use_id",
+            "content",
+            "is_error",
+            "cache_control",
+        ],
+        "thinking" => &["type", "thinking", "signature"],
+        "redacted_thinking" => &["type", "data"],
+        "search_result" => &[
+            "type",
+            "title",
+            "source",
+            "content",
+            "cache_control",
+            "citations",
+        ],
+        kind if is_server_tool_block(kind) => &["type", "tool_use_id", "content", "cache_control"],
+        _ => return None,
+    })
+}
+
+/// Keys this translator reads per image/document source
+/// type. An unknown source type reads only `type` (the
+/// block degrades to a placeholder canonically and is
+/// preserved verbatim), so every other stated key is
+/// an extra.
+fn source_allowed_keys(kind: &str, source_type: &str) -> &'static [&'static str] {
+    match (kind, source_type) {
+        ("image", "base64") | ("document", "base64" | "text") => &["type", "media_type", "data"],
+        ("image", "url") | ("document", "url") => &["type", "url"],
+        ("image", "file") | ("document", "file") => &["type", "file_id"],
+        ("document", "content") => &["type", "content"],
+        _ => &["type"],
+    }
+}
+
+/// Require-Anthropic reasons for stated extra fields on
+/// Anthropic content blocks and their sources (wave 84
+/// batch D), recursing into `tool_result` /
+/// `search_result` content and a content-source
+/// document's nested blocks. `system` names the
+/// top-level system blocks in the reason. Empty means
+/// every stated key is one the translator reads or
+/// already gates (`caller`, `cache_control`,
+/// `citations`, …).
+fn block_extra_reasons(blocks: &[Value], system: bool) -> Vec<String> {
+    fn collect(blocks: &[Value], system: bool, reasons: &mut Vec<String>) {
+        for block in blocks {
+            let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+            let Some(allowed) = block_allowed_keys(kind) else {
+                continue;
+            };
+            if let Some(obj) = block.as_object() {
+                for (key, value) in obj {
+                    if stated(value)
+                        && !key.starts_with("_vibe_")
+                        && !allowed.contains(&key.as_str())
+                    {
+                        let scope = if system { "system block" } else { "block" };
+                        reasons.push(format!(
+                            "{scope} field `{}`",
+                            vibe_router_core::capped_echo(key)
+                        ));
+                    }
+                }
+            }
+            if matches!(kind, "image" | "document") {
+                if let Some(source) = block.get("source").and_then(Value::as_object) {
+                    let source_type = source.get("type").and_then(Value::as_str).unwrap_or("");
+                    let allowed = source_allowed_keys(kind, source_type);
+                    for (key, value) in source {
+                        if stated(value)
+                            && !key.starts_with("_vibe_")
+                            && !allowed.contains(&key.as_str())
+                        {
+                            reasons.push(format!(
+                                "source field `{}`",
+                                vibe_router_core::capped_echo(key)
+                            ));
+                        }
+                    }
+                    if kind == "document" && source_type == "content" {
+                        if let Some(nested) = source.get("content").and_then(Value::as_array) {
+                            collect(nested, false, reasons);
+                        }
+                    }
+                }
+            }
+            if matches!(kind, "tool_result" | "search_result") {
+                if let Some(nested) = block.get("content").and_then(Value::as_array) {
+                    collect(nested, false, reasons);
+                }
+            }
+        }
+    }
+    let mut reasons = Vec::new();
+    collect(blocks, system, &mut reasons);
+    reasons
+}
+
 /// Record one Anthropic-only reason, deduplicated and
 /// capped: the refusal message names the actual
 /// offending fields, and a hostile request minting
@@ -1116,7 +1286,9 @@ fn translate_system(system: &Value, verbatim: &mut Option<Value>) -> Option<Valu
     let blocks = system.as_array()?;
     let mut parts: Vec<Value> = Vec::new();
     let mut has_cache_control = false;
-    let mut has_non_text = false;
+    // A block/source extra field rides only the verbatim
+    // system blocks (wave 84 batch D).
+    let mut has_non_text = !block_extra_reasons(blocks, true).is_empty();
     for block in blocks {
         match block.get("type").and_then(Value::as_str).unwrap_or("") {
             "text" => {
@@ -1182,6 +1354,11 @@ fn translate_system(system: &Value, verbatim: &mut Option<Value>) -> Option<Valu
 /// Anthropic upstream. Plain text/image/tool turns do not pay the
 /// duplication.
 fn message_needs_preservation(role: &str, blocks: &[Value]) -> bool {
+    // A block/source extra field has no canonical
+    // spelling (wave 84 batch D): preserve verbatim.
+    if !block_extra_reasons(blocks, false).is_empty() {
+        return true;
+    }
     let mut saw_text = false;
     let mut saw_tool_result = false;
     for block in blocks {
@@ -1252,17 +1429,66 @@ fn message_needs_preservation(role: &str, blocks: &[Value]) -> bool {
     role != "assistant" && saw_text && saw_tool_result
 }
 
+/// Mark the canonical messages of one turn as carrying
+/// the verbatim Anthropic blocks (and any message-level
+/// extra fields) for an Anthropic upstream.
+fn mark_preserved(
+    out: &mut [Value],
+    turn: usize,
+    role: &str,
+    blocks: Vec<Value>,
+    message_fields: &serde_json::Map<String, Value>,
+) {
+    for (i, msg) in out.iter_mut().enumerate() {
+        msg["_vibe_turn"] = json!(turn);
+        if i == 0 {
+            msg["_vibe_anthropic_blocks"] = Value::Array(blocks.clone());
+            msg["_vibe_anthropic_role"] = json!(role);
+            if !message_fields.is_empty() {
+                msg["_vibe_anthropic_message_fields"] = Value::Object(message_fields.clone());
+            }
+        }
+    }
+}
+
 /// Translate one Anthropic message (string or block array) into OpenAI messages.
-fn translate_message(role: &str, content: &Value, turn: usize, out: &mut Vec<Value>) {
+/// `message_fields` are the message object's stated
+/// extra fields (wave 84 batch D): they force verbatim
+/// preservation so an Anthropic upstream receives the
+/// message object whole.
+fn translate_message(
+    role: &str,
+    content: &Value,
+    turn: usize,
+    message_fields: &serde_json::Map<String, Value>,
+    out: &mut Vec<Value>,
+) {
     let start = out.len();
     // Plain string content.
     if let Some(s) = content.as_str() {
         out.push(json!({"role": role, "content": s}));
+        if !message_fields.is_empty() {
+            let blocks = if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "text", "text": s})]
+            };
+            mark_preserved(&mut out[start..], turn, role, blocks, message_fields);
+        }
         return;
     }
 
     let Some(blocks) = content.as_array() else {
-        out.push(json!({"role": role, "content": extract_text_content(content)}));
+        let text = extract_text_content(content);
+        out.push(json!({"role": role, "content": text}));
+        if !message_fields.is_empty() {
+            let blocks = if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "text", "text": text})]
+            };
+            mark_preserved(&mut out[start..], turn, role, blocks, message_fields);
+        }
         return;
     };
 
@@ -1272,23 +1498,29 @@ fn translate_message(role: &str, content: &Value, turn: usize, out: &mut Vec<Val
         translate_user_message(role, blocks, out);
     }
 
-    if out.len() == start && !blocks.is_empty() {
+    if out.len() == start && (!blocks.is_empty() || !message_fields.is_empty()) {
         // A turn whose blocks produced nothing canonical (e.g. only
-        // an unknown block type) must not vanish from the history.
+        // an unknown block type) must not vanish from the history;
+        // an empty turn carrying message extra fields needs a
+        // canonical carrier for the preservation markers.
         out.push(json!({
             "role": role,
-            "content": "[unsupported Anthropic content block]"
+            "content": if blocks.is_empty() {
+                ""
+            } else {
+                "[unsupported Anthropic content block]"
+            }
         }));
     }
 
-    if message_needs_preservation(role, blocks) {
-        for (i, msg) in out[start..].iter_mut().enumerate() {
-            msg["_vibe_turn"] = json!(turn);
-            if i == 0 {
-                msg["_vibe_anthropic_blocks"] = Value::Array(blocks.to_vec());
-                msg["_vibe_anthropic_role"] = json!(role);
-            }
-        }
+    if message_needs_preservation(role, blocks) || !message_fields.is_empty() {
+        mark_preserved(
+            &mut out[start..],
+            turn,
+            role,
+            blocks.to_vec(),
+            message_fields,
+        );
     }
 }
 
@@ -6272,5 +6504,172 @@ mod tests {
         }))
         .unwrap();
         assert!(out.get("_vibe_require_anthropic_format").is_none(), "{out}");
+    }
+    #[test]
+    fn message_block_source_extras_preserve_and_require_anthropic_wave84() {
+        // Wave 84 batch D: an unknown extra key on an
+        // Anthropic message, content block, block source,
+        // or system block was lost at ingress, before the
+        // canonical body existed, so no dropped-fields
+        // signal could ever name it. Each now forces
+        // verbatim preservation and requires Anthropic
+        // format, exactly like a tool extra field
+        // (wave 83 batch D), and the extra reaches an
+        // Anthropic upstream whole.
+        let marked = |req: Value, reason_part: &str| {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{req} must mark: {out}"
+            );
+            let reason = out["_vibe_require_anthropic_reason"].as_str().unwrap();
+            assert!(
+                reason.contains(reason_part),
+                "reason {reason:?} must name {reason_part:?}: {out}"
+            );
+            out
+        };
+        // Message-level extra, string content: preserved
+        // and restored onto the upstream message object.
+        let out = marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": "hi",
+                                 "vendor_msg": {"x": 1}}]}),
+            "message field `vendor_msg`",
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        assert_eq!(back["messages"][0]["vendor_msg"], json!({"x": 1}), "{back}");
+        assert_eq!(back["messages"][0]["content"][0]["text"], "hi", "{back}");
+
+        // Message extra on an empty block array still
+        // gets a carrier and restores upstream.
+        let out = marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [],
+                                 "vendor_msg": 1},
+                                {"role": "user", "content": "hi"}]}),
+            "message field `vendor_msg`",
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        assert_eq!(back["messages"][0]["vendor_msg"], json!(1), "{back}");
+
+        // Block extra on a plain text block.
+        let out = marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "text", "text": "hi",
+                        "vendor_block": 1}]}]}),
+            "block field `vendor_block`",
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        assert_eq!(
+            back["messages"][0]["content"][0]["vendor_block"],
+            json!(1),
+            "{back}"
+        );
+
+        // Image/document source extras.
+        let out = marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "image",
+                        "source": {"type": "base64",
+                                   "media_type": "image/png",
+                                   "data": "AA==",
+                                   "vendor_source": 1}}]}]}),
+            "source field `vendor_source`",
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        assert_eq!(
+            back["messages"][0]["content"][0]["source"]["vendor_source"],
+            json!(1),
+            "{back}"
+        );
+        marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "document", "title": "d",
+                        "source": {"type": "text",
+                                   "media_type": "text/plain",
+                                   "data": "doc",
+                                   "vendor_source": 1}}]}]}),
+            "source field `vendor_source`",
+        );
+
+        // tool_use / tool_result extras other than the
+        // already-gated caller / cache_control.
+        marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [
+                       {"role": "user", "content": "hi"},
+                       {"role": "assistant", "content": [
+                           {"type": "tool_use", "id": "t1",
+                            "name": "f", "input": {},
+                            "vendor_block": 1}]}]}),
+            "block field `vendor_block`",
+        );
+        marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "tool_result", "tool_use_id": "t1",
+                        "content": "ok", "vendor_block": 1}]}]}),
+            "block field `vendor_block`",
+        );
+        // Nested inside a tool_result's content too.
+        marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "tool_result", "tool_use_id": "t1",
+                        "content": [{"type": "text", "text": "ok",
+                                     "vendor_block": 1}]}]}]}),
+            "block field `vendor_block`",
+        );
+
+        // System text-block extra: verbatim system blocks
+        // carry it to an Anthropic upstream.
+        let out = marked(
+            json!({"model": "m", "max_tokens": 512,
+                   "system": [{"type": "text", "text": "sys",
+                               "vendor_sys": 1}],
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            "system block field `vendor_sys`",
+        );
+        let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+        assert_eq!(back["system"][0]["vendor_sys"], json!(1), "{back}");
+
+        // Known keys and null/empty extras mark nothing
+        // and force no preservation.
+        for req in [
+            json!({"model": "m", "max_tokens": 512,
+                   "system": [{"type": "text", "text": "sys",
+                               "cache_control": {"type": "ephemeral"}}],
+                   "messages": [{"role": "user", "content": [
+                       {"type": "text", "text": "hi",
+                        "cache_control": {"type": "ephemeral"}}]}]}),
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": "hi",
+                                 "vendor_msg": null,
+                                 "vendor_empty": []}]}),
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "image",
+                        "source": {"type": "url",
+                                   "url": "https://x.test/i.png"}}]}]}),
+        ] {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert!(
+                out.get("_vibe_require_anthropic_format").is_none(),
+                "{req} must not mark: {out}"
+            );
+            assert!(
+                out["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|m| m.get("_vibe_anthropic_blocks").is_none()),
+                "{req} must not preserve: {out}"
+            );
+        }
     }
 }

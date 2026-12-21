@@ -706,8 +706,9 @@ fn canonical_function_tool(
     Ok(json!({"type": "function", "function": function}))
 }
 
-/// Unknown keys on a tool / `tool_choice` object are a
-/// loud 400 naming `param.<key>` (wave 80 batch B):
+/// Unknown keys on a tool / `tool_choice` object (and,
+/// wave 84 batch D, on an input item / content part)
+/// are a loud 400 naming `param.<key>` (wave 80 batch B):
 /// `defer_loading` and friends vanished toward the
 /// upstream with no signal, then the response echo
 /// (`ctx.tools` / `ctx.tool_choice` verbatim) showed
@@ -1598,6 +1599,14 @@ fn translate_input(
         );
         match kind {
             "message" => {
+                // Echo fields (`id`/`status`/`phase`) drop
+                // by design on replay; any other extra key
+                // is loud (wave 84 batch D), never silent.
+                check_tool_keys(
+                    item,
+                    &param,
+                    &["type", "role", "content", "id", "status", "phase"],
+                )?;
                 let role = item_obj.get("role").and_then(Value::as_str).unwrap_or("");
                 if !matches!(role, "system" | "developer" | "user" | "assistant") {
                     return Err(ResponsesError::new(
@@ -1618,6 +1627,18 @@ fn translate_input(
                 }
             }
             "reasoning" => {
+                check_tool_keys(
+                    item,
+                    &param,
+                    &[
+                        "type",
+                        "id",
+                        "status",
+                        "summary",
+                        "content",
+                        "encrypted_content",
+                    ],
+                )?;
                 // Summary (and any plain reasoning text) becomes
                 // canonical reasoning_content on the assistant turn
                 // it precedes. `encrypted_content` is dropped: it
@@ -1646,6 +1667,11 @@ fn translate_input(
                                 format!("input[{i}].{field}[{j}]"),
                             ));
                         }
+                        check_tool_keys(
+                            part,
+                            &format!("input[{i}].{field}[{j}]"),
+                            &["type", "text"],
+                        )?;
                         if let Some(text) = part.get("text").filter(|v| !v.is_null()) {
                             let text = text.as_str().ok_or_else(|| {
                                 ResponsesError::new(
@@ -1684,6 +1710,33 @@ fn translate_input(
                 }
             }
             "function_call" | "custom_tool_call" => {
+                check_tool_keys(
+                    item,
+                    &param,
+                    if kind == "function_call" {
+                        &[
+                            "type",
+                            "id",
+                            "status",
+                            "call_id",
+                            "name",
+                            "arguments",
+                            "namespace",
+                        ][..]
+                    } else {
+                        &[
+                            "type",
+                            "id",
+                            "status",
+                            "call_id",
+                            "name",
+                            "input",
+                            // Kept allowed so the specific
+                            // namespace refusal below fires.
+                            "namespace",
+                        ][..]
+                    },
+                )?;
                 // A wrong-typed `call_id` beside a valid
                 // `id` (or the reverse) is loud, never a
                 // silent fallback to the other spelling
@@ -1818,6 +1871,7 @@ fn translate_input(
                 }));
             }
             "function_call_output" | "custom_tool_call_output" => {
+                check_tool_keys(item, &param, &["type", "id", "status", "call_id", "output"])?;
                 let call_id = item_obj
                     .get("call_id")
                     .and_then(Value::as_str)
@@ -1918,6 +1972,34 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
     let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "input_text" | "output_text" | "text" => {
+            // `annotations` / `logprobs` are the echo
+            // fields an emitted output_text part carries;
+            // empty spellings drop by design, stated
+            // content is loud (wave 84 batch D) rather
+            // than silently lost at ingress.
+            check_tool_keys(
+                part,
+                param,
+                if kind == "output_text" {
+                    &["type", "text", "annotations", "logprobs"][..]
+                } else {
+                    &["type", "text"][..]
+                },
+            )?;
+            for field in ["annotations", "logprobs"] {
+                if let Some(value) = part.get(field).filter(|v| !v.is_null()) {
+                    if !value.as_array().is_some_and(|items| items.is_empty()) {
+                        return Err(ResponsesError::new(
+                            format!(
+                                "`{param}.{field}` is not supported: \
+                                 content-bearing part fields cannot be \
+                                 replayed through Vibe Router"
+                            ),
+                            format!("{param}.{field}"),
+                        ));
+                    }
+                }
+            }
             let text = part.get("text").and_then(Value::as_str).ok_or_else(|| {
                 ResponsesError::new(
                     format!("`{param}.text` is required"),
@@ -1927,6 +2009,7 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "text", "text": text}))
         }
         "refusal" => {
+            check_tool_keys(part, param, &["type", "refusal"])?;
             // Wave 76 batch B: a wrong-typed refusal became
             // an empty refusal silently.
             let refusal = part.get("refusal").and_then(Value::as_str).ok_or_else(|| {
@@ -1938,6 +2021,7 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "refusal", "refusal": refusal}))
         }
         "input_image" => {
+            check_tool_keys(part, param, &["type", "image_url", "file_id", "detail"])?;
             // Dual spellings (wave 84 batch A): both stated
             // and different silently picked the URL and
             // dropped the file id. Equal or empty sides
@@ -1997,6 +2081,11 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "image_url", "image_url": image_url}))
         }
         "input_file" => {
+            check_tool_keys(
+                part,
+                param,
+                &["type", "file_data", "file_url", "file_id", "filename"],
+            )?;
             // Dual spellings (wave 84 batch A), as
             // input_image above: both stated and different
             // is loud, never a silent pick.
@@ -2060,6 +2149,7 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "file", "file": file}))
         }
         "input_audio" => {
+            check_tool_keys(part, param, &["type", "data", "format"])?;
             let data = part.get("data").and_then(Value::as_str).unwrap_or("");
             let format = part.get("format").and_then(Value::as_str).unwrap_or("");
             if data.is_empty() || format.is_empty() {
@@ -5887,5 +5977,133 @@ mod tests {
                 {"role": "user", "content": [part]}]}));
             assert!(out["messages"].is_array(), "{out}");
         }
+    }
+    #[test]
+    fn input_item_and_part_extras_are_loud_wave84() {
+        // Wave 84 batch D: unknown extra keys on input
+        // items and content parts were silently dropped
+        // at ingress (tools/reasoning/text already
+        // reject loudly). Echo fields a replayed item
+        // carries (id, status, phase) drop by design and
+        // pass; content-bearing extras (annotations,
+        // logprobs) are loud when they state anything.
+        for (body, param) in [
+            // Message item extra.
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "user",
+                     "content": "hi", "vendor_item": 1}]}),
+                "input[0].vendor_item",
+            ),
+            // Easy-input message extra.
+            (
+                json!({"model": "m", "input": [
+                    {"role": "user", "content": "hi",
+                     "name": "alice"}]}),
+                "input[0].name",
+            ),
+            // Part extra.
+            (
+                json!({"model": "m", "input": [
+                    {"role": "user", "content": [
+                        {"type": "input_text", "text": "hi",
+                         "vendor_part": 1}]}]}),
+                "input[0].content[0].vendor_part",
+            ),
+            // Non-empty annotations are content, not echo.
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "assistant",
+                     "content": [
+                         {"type": "output_text", "text": "hi",
+                          "annotations": [{"type": "url_citation",
+                                           "url": "https://x.test"}]}]},
+                    {"role": "user", "content": "next"}]}),
+                "input[0].content[0].annotations",
+            ),
+            // Reasoning item + summary part extras.
+            (
+                json!({"model": "m", "input": [
+                    {"type": "reasoning", "vendor_item": 1,
+                     "summary": [{"type": "summary_text",
+                                  "text": "thought"}]},
+                    {"role": "user", "content": "hi"}]}),
+                "input[0].vendor_item",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "reasoning",
+                     "summary": [{"type": "summary_text",
+                                  "text": "thought",
+                                  "vendor_part": 1}]},
+                    {"role": "user", "content": "hi"}]}),
+                "input[0].summary[0].vendor_part",
+            ),
+            // Call / output item extras.
+            (
+                json!({"model": "m", "input": [
+                    {"type": "function_call", "call_id": "c1",
+                     "name": "f", "arguments": "{}",
+                     "vendor_item": 1},
+                    {"type": "function_call_output",
+                     "call_id": "c1", "output": "ok"},
+                    {"role": "user", "content": "hi"}]}),
+                "input[0].vendor_item",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "function_call", "call_id": "c1",
+                     "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output",
+                     "call_id": "c1", "output": "ok",
+                     "name": "f"},
+                    {"role": "user", "content": "hi"}]}),
+                "input[1].name",
+            ),
+            // Tool-output part extra.
+            (
+                json!({"model": "m", "input": [
+                    {"type": "function_call", "call_id": "c1",
+                     "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output",
+                     "call_id": "c1",
+                     "output": [{"type": "input_text",
+                                 "text": "ok",
+                                 "vendor_part": 1}]},
+                    {"role": "user", "content": "hi"}]}),
+                "input[1].output[0].vendor_part",
+            ),
+        ] {
+            let err = reject(body);
+            assert_eq!(err.param.as_deref(), Some(param), "{}", err.message);
+        }
+
+        // Echo fields and empty content-bearing spellings
+        // pass: a replayed history item as the API
+        // emitted it.
+        let (out, _) = translate(json!({"model": "m", "input": [
+            {"type": "reasoning", "id": "rs_1",
+             "status": "completed",
+             "summary": [{"type": "summary_text",
+                          "text": "thought"}]},
+            {"type": "message", "id": "msg_1",
+             "status": "completed", "phase": "commentary",
+             "role": "assistant",
+             "content": [{"type": "output_text", "text": "hi",
+                          "annotations": [], "logprobs": []}]},
+            {"type": "function_call", "id": "fc_1",
+             "status": "completed", "call_id": "c1",
+             "name": "f", "arguments": "{}"},
+            {"type": "function_call_output", "id": "fco_1",
+             "status": "completed", "call_id": "c1",
+             "output": "ok"},
+            {"role": "user", "content": "next"}
+        ]}));
+        assert!(out["messages"].is_array(), "{out}");
+        // A null extra spells unset, like tool keys.
+        let (out, _) = translate(json!({"model": "m", "input": [
+            {"role": "user", "content": "hi", "vendor_item": null}
+        ]}));
+        assert!(out["messages"].is_array(), "{out}");
     }
 }

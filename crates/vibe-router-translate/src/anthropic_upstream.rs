@@ -140,7 +140,22 @@ pub fn openai_to_anthropic_request(openai: &Value) -> Result<Value, String> {
                         // a preserved system/tool turn replays as user.
                         _ => "user",
                     };
-                    messages.push(json!({"role": role, "content": blocks}));
+                    let mut message = json!({"role": role, "content": blocks});
+                    // Message-level extra fields preserved
+                    // at Anthropic ingress (wave 84 batch
+                    // D) restore onto the message object;
+                    // they never overwrite role/content.
+                    if let Some(fields) = msg
+                        .get("_vibe_anthropic_message_fields")
+                        .and_then(Value::as_object)
+                    {
+                        for (field, value) in fields {
+                            if !field.starts_with("_vibe_") && message.get(field).is_none() {
+                                message[field] = value.clone();
+                            }
+                        }
+                    }
+                    messages.push(message);
                     emitted_turns.insert(turn);
                     continue;
                 }

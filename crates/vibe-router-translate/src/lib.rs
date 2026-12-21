@@ -32,6 +32,9 @@
 //!   on the first canonical message of a turn whose blocks cannot be
 //!   represented faithfully (the turn's other canonical messages
 //!   carry only `_vibe_turn` and are skipped on reconstruction);
+//!   `_vibe_anthropic_message_fields` beside them carries the
+//!   Anthropic message object's stated extra fields, restored onto
+//!   the upstream message object;
 //! * `_vibe_thinking_blocks` on an assistant message (response side);
 //! * `_vibe_thinking`, `_vibe_output_config`, `_vibe_system_blocks`
 //!   at the top level; `_vibe_anthropic_tool` on a tool definition;
