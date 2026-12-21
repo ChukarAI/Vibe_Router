@@ -12594,7 +12594,7 @@ async fn side_combo_skips_incapable_and_fails_over() {
     let mut good = MockUpstream::json(
         200,
         "OK",
-        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[1.0]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#,
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[1.0]},{"object":"embedding","index":1,"embedding":[2.0]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#,
     )
     .await;
     let chat_only = MockUpstream::json(200, "OK", OK_BODY).await;
@@ -12923,11 +12923,16 @@ async fn audio_translations_json_and_text_shapes() {
     assert_eq!(rows[0].record.prompt_tokens, 9);
     assert_eq!(rows[0].record.completion_tokens, 3);
 
-    // Plain-text answer: allowlisted type rides along; a
-    // non-allowlisted declared type is served as octet-stream.
+    // Plain-text answer: allowlisted type rides along.
+    // Explicit text/html is unusable since wave 79 batch B
+    // (an error page, not a translation): single candidate,
+    // so the terminal answer is 503, never the page.
     for (declared, served) in [
-        ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
-        ("text/html", "application/octet-stream"),
+        (
+            "text/plain; charset=utf-8",
+            Some("text/plain; charset=utf-8"),
+        ),
+        ("text/html", None),
     ] {
         let mock = MockUpstream::bytes(200, declared, b"translated text".to_vec()).await;
         let cfg = side_cfg(
@@ -12947,9 +12952,14 @@ async fn audio_translations_json_and_text_shapes() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200);
-        assert_eq!(resp.headers()["content-type"], served);
-        assert_eq!(resp.text().await.unwrap(), "translated text");
+        match served {
+            Some(served) => {
+                assert_eq!(resp.status(), 200, "{declared}");
+                assert_eq!(resp.headers()["content-type"], served);
+                assert_eq!(resp.text().await.unwrap(), "translated text");
+            }
+            None => assert_eq!(resp.status(), 503, "{declared} unusable"),
+        }
     }
 }
 
@@ -13225,7 +13235,7 @@ async fn side_validation_and_auth_gate_before_upstream() {
     let mock = MockUpstream::json(
         200,
         "OK",
-        r#"{"object":"list","data":[{"embedding":[0.0]}]}"#,
+        r#"{"object":"list","data":[{"index":0,"embedding":[0.0]},{"index":1,"embedding":[1.0]}]}"#,
     )
     .await;
     let mut cfg = side_cfg(
@@ -13281,7 +13291,7 @@ async fn side_validation_nested_arrays_stream_type_and_rerank_cap() {
     let mock = MockUpstream::json(
         200,
         "OK",
-        r#"{"object":"list","data":[{"embedding":[0.0]}]}"#,
+        r#"{"object":"list","data":[{"index":0,"embedding":[0.0]},{"index":1,"embedding":[1.0]}]}"#,
     )
     .await;
     let cfg = side_cfg(
@@ -14609,12 +14619,14 @@ async fn guardrails_anthropic_beta_header_scans_and_allowlist_drops() {
 
 #[tokio::test]
 async fn side_binary_content_type_allowlist_and_nosniff() {
-    // Speech: audio/* passes, anything else becomes octet-stream.
+    // Speech: audio/* passes, anything else becomes
+    // octet-stream, except explicit text/html, which is
+    // unusable since wave 79 batch B (503, one candidate).
     for (upstream_type, want) in [
-        ("audio/mpeg", "audio/mpeg"),
-        ("audio/wav; codecs=1", "audio/wav; codecs=1"),
-        ("text/html", "application/octet-stream"),
-        ("image/svg+xml", "application/octet-stream"),
+        ("audio/mpeg", Some("audio/mpeg")),
+        ("audio/wav; codecs=1", Some("audio/wav; codecs=1")),
+        ("text/html", None),
+        ("image/svg+xml", Some("application/octet-stream")),
     ] {
         let mock = MockUpstream::bytes(200, upstream_type, vec![9, 9]).await;
         let cfg = side_cfg(
@@ -14628,17 +14640,26 @@ async fn side_binary_content_type_allowlist_and_nosniff() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200, "{upstream_type}");
-        assert_eq!(resp.headers()["content-type"], want, "{upstream_type}");
-        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        match want {
+            Some(want) => {
+                assert_eq!(resp.status(), 200, "{upstream_type}");
+                assert_eq!(resp.headers()["content-type"], want, "{upstream_type}");
+                assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+            }
+            None => assert_eq!(resp.status(), 503, "{upstream_type} unusable"),
+        }
     }
 
-    // Transcription: text/plain, vtt, srt pass; html does not.
+    // Transcription: text/plain, vtt, srt pass; explicit
+    // html is unusable (wave 79 batch B), not octet-stream.
     for (upstream_type, want) in [
-        ("text/plain; charset=utf-8", "text/plain; charset=utf-8"),
-        ("text/vtt", "text/vtt"),
-        ("application/x-subrip", "application/x-subrip"),
-        ("text/html", "application/octet-stream"),
+        (
+            "text/plain; charset=utf-8",
+            Some("text/plain; charset=utf-8"),
+        ),
+        ("text/vtt", Some("text/vtt")),
+        ("application/x-subrip", Some("application/x-subrip")),
+        ("text/html", None),
     ] {
         let mock = MockUpstream::bytes(200, upstream_type, b"hello".to_vec()).await;
         let cfg = side_cfg(
@@ -14666,9 +14687,14 @@ async fn side_binary_content_type_allowlist_and_nosniff() {
             .send()
             .await
             .unwrap();
-        assert_eq!(resp.status(), 200, "{upstream_type}");
-        assert_eq!(resp.headers()["content-type"], want, "{upstream_type}");
-        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        match want {
+            Some(want) => {
+                assert_eq!(resp.status(), 200, "{upstream_type}");
+                assert_eq!(resp.headers()["content-type"], want, "{upstream_type}");
+                assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+            }
+            None => assert_eq!(resp.status(), 503, "{upstream_type} unusable"),
+        }
     }
 }
 
@@ -16981,13 +17007,13 @@ async fn model_sort_suffix_nitro_floor_e2e() {
     let side_bad = MockUpstream::json(
         200,
         "OK",
-        r#"{"model":"m","text":"from-bad","data":[{"embedding":[0.2]}]}"#,
+        r#"{"model":"m","text":"from-bad","data":[{"index":0,"embedding":[0.2]}]}"#,
     )
     .await;
     let side_good = MockUpstream::json(
         200,
         "OK",
-        r#"{"model":"m","text":"from-good","data":[{"embedding":[0.1]}]}"#,
+        r#"{"model":"m","text":"from-good","data":[{"index":0,"embedding":[0.1]}]}"#,
     )
     .await;
     let mut side = combo_cfg(&side_good.url(), &side_bad.url());
@@ -23279,7 +23305,7 @@ async fn moderations_multimodal_input_routes_and_embeddings_token_ids_validate()
     let emb_mock = MockUpstream::json(
         200,
         "OK",
-        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]},{"object":"embedding","index":1,"embedding":[0.2]}],"usage":{"prompt_tokens":3,"total_tokens":3}}"#,
     )
     .await;
     let cfg = side_cfg(
@@ -23376,5 +23402,315 @@ async fn duplicate_cache_control_and_anthropic_beta_headers_merge() {
     assert!(
         beta_line.contains("flag-alpha-2025-01-01") && beta_line.contains("flag-beta-2025-02-02"),
         "both beta lines merge upstream: {beta_line:?} in {sent}"
+    );
+}
+
+#[tokio::test]
+async fn upstream_408_fails_over_and_terminal_408_when_exhausted() {
+    // Wave 79 batch B: a bare upstream 408 classified as a
+    // client error and stopped the chain, while text rules
+    // already treated 408 as provider-fault evidence. It
+    // must fail over like 429/5xx; only an exhausted chain
+    // answers the client 408.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let slow = MockUpstream::json(
+        408,
+        "Request Timeout",
+        r#"{"error":{"message":"upstream timed out waiting"}}"#,
+    )
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&good.url(), &slow.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "resilient",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "408 fails over to the good candidate");
+    assert_eq!(good.request_count(), 1);
+
+    // Exhausted: the only candidate 408s, so the client
+    // gets the terminal 408 (not a masked 503).
+    let only = MockUpstream::json(
+        408,
+        "Request Timeout",
+        r#"{"error":{"message":"upstream timed out waiting"}}"#,
+    )
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&only.url(), &only.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "bad/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 408, "exhausted chain surfaces 408");
+}
+
+fn side_combo_cfg(bad_url: &str, good_url: &str, capability: &str) -> AppConfig {
+    side_cfg(
+        vec![
+            capable_provider("bad", bad_url, &[capability]),
+            capable_provider("good", good_url, &[capability]),
+        ],
+        vec![ComboConfig {
+            name: "side-resilient".into(),
+            description: None,
+            models: vec!["bad/m".into(), "good/m".into()],
+            ..Default::default()
+        }],
+    )
+}
+
+#[tokio::test]
+async fn side_cardinality_mismatch_fails_over_wave79() {
+    // Wave 79 batch B: usable_side_json had no request
+    // context, so a short/duplicated/out-of-range side
+    // answer booked as success. Embeddings/moderations
+    // counts must match the input count (embedding
+    // indexes a permutation), rerank indexes must be in
+    // document range without duplicates; mismatch fails
+    // over to the next candidate.
+    // Embeddings: 2 inputs, bad returns 1 (then a
+    // duplicate-index answer would also fail; the good
+    // candidate answers both, indexes permuted).
+    let bad = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#,
+    )
+    .await;
+    let good = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"object":"list","model":"m","data":[{"object":"embedding","index":1,"embedding":[0.2]},{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#,
+    )
+    .await;
+    let (base, _state) = spawn_server(&side_combo_cfg(&bad.url(), &good.url(), "embeddings")).await;
+    let resp = client()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&serde_json::json!({"model": "side-resilient", "input": ["a", "b"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["data"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(
+        good.request_count(),
+        1,
+        "short embeddings answer failed over"
+    );
+
+    // Moderations: 2 inputs, bad returns 1 result.
+    let bad = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"mod1","model":"m","results":[{"flagged":false}]}"#,
+    )
+    .await;
+    let good = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"mod1","model":"m","results":[{"flagged":false},{"flagged":true}]}"#,
+    )
+    .await;
+    let (base, _state) =
+        spawn_server(&side_combo_cfg(&bad.url(), &good.url(), "moderations")).await;
+    let resp = client()
+        .post(format!("{base}/v1/moderations"))
+        .json(&serde_json::json!({"model": "side-resilient", "input": ["a", "b"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["results"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(
+        good.request_count(),
+        1,
+        "short moderations answer failed over"
+    );
+
+    // Rerank: duplicate + out-of-range indexes are
+    // unusable even with a numeric score.
+    for bad_body in [
+        r#"{"results":[{"index":0,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}"#,
+        r#"{"results":[{"index":7,"relevance_score":0.9}]}"#,
+    ] {
+        let bad = MockUpstream::json(200, "OK", bad_body).await;
+        let good = MockUpstream::json(
+            200,
+            "OK",
+            r#"{"results":[{"index":1,"relevance_score":0.9}]}"#,
+        )
+        .await;
+        let (base, _state) = spawn_server(&side_combo_cfg(&bad.url(), &good.url(), "rerank")).await;
+        let resp = client()
+            .post(format!("{base}/v1/rerank"))
+            .json(&serde_json::json!({
+                "model": "side-resilient", "query": "q",
+                "documents": ["d0", "d1"], "top_n": 1
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{bad_body}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["results"][0]["index"], 1, "{v}");
+        assert_eq!(good.request_count(), 1, "bad rerank indexes failed over");
+    }
+}
+
+#[tokio::test]
+async fn side_html_200_fails_over_wave79() {
+    // Wave 79 batch B: an explicit text/html 200 (a
+    // gateway/login/error page) booked as synthesized
+    // audio / a plain-text transcription. It is unusable
+    // and fails over; real audio/text still succeeds.
+    let bad = MockUpstream::bytes(
+        200,
+        "text/html; charset=utf-8",
+        b"<html><body>login</body></html>".to_vec(),
+    )
+    .await;
+    let audio = vec![0xff, 0xfb, 0x90, 0x00, 1, 2, 3, 4];
+    let good = MockUpstream::bytes(200, "audio/mpeg", audio.clone()).await;
+    let (base, _state) =
+        spawn_server(&side_combo_cfg(&bad.url(), &good.url(), "audio_speech")).await;
+    let resp = client()
+        .post(format!("{base}/v1/audio/speech"))
+        .json(&serde_json::json!({
+            "model": "side-resilient", "input": "hello", "voice": "alloy"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), audio.as_slice());
+    assert_eq!(good.request_count(), 1, "html speech answer failed over");
+
+    // Transcription: html fails over, plain text succeeds.
+    let bad = MockUpstream::bytes(
+        200,
+        "text/html",
+        b"<html><body>error</body></html>".to_vec(),
+    )
+    .await;
+    let good = MockUpstream::bytes(200, "text/plain", b"hello world".to_vec()).await;
+    let (base, _state) = spawn_server(&side_combo_cfg(
+        &bad.url(),
+        &good.url(),
+        "audio_transcriptions",
+    ))
+    .await;
+    let (content_type, body) = multipart_form(&[
+        ("model", None, "side-resilient"),
+        ("file", Some("a.wav"), "FAKEWAVBYTES"),
+        ("response_format", None, "text"),
+    ]);
+    let resp = client()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), "hello world");
+    assert_eq!(good.request_count(), 1, "html transcription failed over");
+}
+
+#[tokio::test]
+async fn responses_namespace_tools_codex_e2e_wave79() {
+    // Wave 79 batch B: Codex declares namespace tools on
+    // /v1/responses; the type used to be a loud 400, making
+    // Codex unusable. Inner functions flatten to encoded
+    // canonical names upstream, and the call returns with
+    // the original name + namespace, JSON and streaming.
+    let encoded = "ns__multi_uagent_uv1__spawn_uagent";
+    let request = |stream: bool| {
+        serde_json::json!({
+            "model": "good/m",
+            "input": [{"role": "user", "content": "spawn one"}],
+            "tools": [{
+                "type": "namespace", "name": "multi_agent_v1",
+                "description": "Agent tools",
+                "tools": [{
+                    "type": "function", "name": "spawn_agent",
+                    "description": "Spawn",
+                    "parameters": {"type": "object",
+                        "properties": {"task": {"type": "string"}},
+                        "required": ["task"]}
+                }]
+            }],
+            "tool_choice": "auto",
+            "stream": stream
+        })
+    };
+    let body = format!(
+        r#"{{"id":"c1","object":"chat.completion","model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"","tool_calls":[{{"id":"call_1","type":"function","function":{{"name":"{encoded}","arguments":"{{\"task\":\"x\"}}"}}}}]}},"finish_reason":"tool_calls"}}],"usage":{{"prompt_tokens":5,"completion_tokens":3}}}}"#
+    );
+    let mut mock = MockUpstream::json(200, "OK", &body).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&request(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["output"][0]["type"], "function_call", "{v}");
+    assert_eq!(v["output"][0]["name"], "spawn_agent", "{v}");
+    assert_eq!(v["output"][0]["namespace"], "multi_agent_v1", "{v}");
+    assert_eq!(v["output"][0]["arguments"], "{\"task\":\"x\"}", "{v}");
+    assert!(!v.to_string().contains(encoded), "encoded leaked: {v}");
+    let sent = mock.request_text(0).await;
+    assert!(sent.contains(encoded), "flattened upstream: {sent}");
+    assert!(
+        !sent.contains("\"namespace\""),
+        "no namespace upstream: {sent}"
+    );
+
+    let chunks = vec![
+        format!(
+            "data: {{\"id\":\"s1\",\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_2\",\"type\":\"function\",\"function\":{{\"name\":\"{encoded}\",\"arguments\":\"{{\\\"task\\\":\\\"y\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n"
+        ),
+        "data: [DONE]\n\n".to_string(),
+    ];
+    let mock = MockUpstream::sse(chunks).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&request(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(!text.contains(encoded), "encoded leaked in stream: {text}");
+    let events: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).expect("event json"))
+        .collect();
+    let added = events
+        .iter()
+        .find(|e| e["type"] == "response.output_item.added")
+        .unwrap();
+    assert_eq!(added["item"]["name"], "spawn_agent", "{added}");
+    assert_eq!(added["item"]["namespace"], "multi_agent_v1", "{added}");
+    let completed = events.last().unwrap();
+    assert_eq!(completed["response"]["output"][0]["name"], "spawn_agent");
+    assert_eq!(
+        completed["response"]["output"][0]["namespace"],
+        "multi_agent_v1"
     );
 }

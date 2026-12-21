@@ -39,6 +39,16 @@
 //! `input` parameter; their names ride the context so a canonical
 //! tool call can be unwrapped back into a `custom_tool_call` item
 //! on the way out, in both the JSON and streaming shapes.
+//!
+//! Namespace tools (Codex's agent/MCP grouping, wave 79) flatten
+//! the same way: each inner function tool becomes a canonical
+//! function tool under a collision-safe encoded name (escaped
+//! namespace + inner name, capped at 64 chars), the mapping
+//! rides the context, and a canonical call returns as a
+//! `function_call` item with the original name plus its
+//! `namespace` field, in JSON and streaming shapes alike.
+//! History `function_call` items carrying `namespace` map back
+//! to the encoded canonical name.
 
 use std::collections::{HashMap, HashSet};
 
@@ -142,6 +152,11 @@ pub struct ResponsesContext {
     /// Names declared as `custom` tools: their canonical calls
     /// unwrap back into `custom_tool_call` items.
     pub custom_tool_names: HashSet<String>,
+    /// Namespace tools (wave 79): encoded canonical function
+    /// name → `(namespace, original inner name)`. A canonical
+    /// call under an encoded name returns as a
+    /// `function_call` with the original name + `namespace`.
+    pub namespace_tools: HashMap<String, (String, String)>,
     /// `include: ["reasoning.encrypted_content"]` was sent:
     /// reasoning items carry `encrypted_content: null`.
     pub include_encrypted_reasoning: bool,
@@ -151,6 +166,61 @@ impl ResponsesContext {
     fn is_custom(&self, name: &str) -> bool {
         self.custom_tool_names.contains(name)
     }
+
+    /// `(namespace, original name)` for an encoded canonical
+    /// namespace-tool name, when this request declared it.
+    fn namespace_identity(&self, encoded: &str) -> Option<(&str, &str)> {
+        self.namespace_tools
+            .get(encoded)
+            .map(|(namespace, name)| (namespace.as_str(), name.as_str()))
+    }
+
+    /// The encoded canonical name declared for one
+    /// `(namespace, inner name)` pair, when declared.
+    fn encoded_for(&self, namespace: &str, name: &str) -> Option<&str> {
+        self.namespace_tools
+            .iter()
+            .find(|(_, (ns, inner))| ns == namespace && inner == name)
+            .map(|(encoded, _)| encoded.as_str())
+    }
+}
+
+/// Collision-safe canonical name for one namespace tool
+/// (wave 79): `ns__<escaped namespace>__<escaped name>`,
+/// where escaping keeps `[A-Za-z0-9-]`, maps `_` to `_u`,
+/// and every other byte to `_xHH` — so an escaped
+/// component never contains `__` and the separator cannot
+/// be forged by either side (`a__b`/`c` and `a`/`b__c`
+/// encode differently). The result is a valid function
+/// name on OpenAI- and Anthropic-shaped upstreams; over
+/// 64 chars it truncates with a hash of the full pair
+/// appended, and the caller still rejects any duplicate
+/// encoded name loudly rather than merging two tools.
+fn encode_namespace_tool_name(namespace: &str, name: &str) -> String {
+    fn escape(component: &str) -> String {
+        let mut out = String::new();
+        for byte in component.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' => out.push(byte as char),
+                b'_' => out.push_str("_u"),
+                other => out.push_str(&format!("_x{other:02x}")),
+            }
+        }
+        out
+    }
+    let encoded = format!("ns__{}__{}", escape(namespace), escape(name));
+    if encoded.len() <= 64 {
+        return encoded;
+    }
+    // FNV-1a over the unescaped pair: deterministic across
+    // requests, so history for an undeclared namespace
+    // tool still encodes to the same canonical name.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in namespace.bytes().chain([0xff]).chain(name.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}_{hash:016x}", &encoded[..47])
 }
 
 fn now_unix_seconds() -> u64 {
@@ -401,6 +471,7 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         prompt_cache_key: None,
         safety_identifier: None,
         custom_tool_names: HashSet::new(),
+        namespace_tools: HashMap::new(),
         include_encrypted_reasoning,
     };
 
@@ -430,7 +501,7 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         });
     }
 
-    translate_input(obj, &mut messages)?;
+    translate_input(obj, &mut messages, &ctx)?;
     // Wave 77 batch B: a canonical body with no
     // user/assistant/tool message routed anyway
     // (instructions-only, an encrypted-reasoning-only
@@ -576,17 +647,89 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
     Ok((canonical, ctx))
 }
 
+/// Declared tool names for `tool_choice` resolution:
+/// plain function/custom names as sent, and every
+/// canonical name (plain plus encoded namespace tools).
+struct DeclaredTools {
+    plain: HashSet<String>,
+    canonical: HashSet<String>,
+}
+
+/// One tool's stated description, validated: a
+/// wrong-typed description is loud, never dropped.
+fn tool_description(tool: &Value, param: &str) -> Result<Option<String>> {
+    match tool.get("description").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(Value::String(desc)) => Ok(Some(desc.clone())),
+        Some(_) => Err(ResponsesError::new(
+            format!("`{param}.description` must be a string"),
+            format!("{param}.description"),
+        )),
+    }
+}
+
+/// One flat function tool (top-level, or a namespace's
+/// inner tool under its encoded canonical name) → the
+/// nested canonical function tool. `param` names the
+/// tool in errors (`tools[1]` / `tools[1].tools[0]`).
+fn canonical_function_tool(
+    tool: &Value,
+    canonical_name: &str,
+    description: Option<String>,
+    param: &str,
+) -> Result<Value> {
+    let mut function = json!({"name": canonical_name});
+    if let Some(desc) = description {
+        function["description"] = json!(desc);
+    }
+    let mut schema = tool
+        .get("parameters")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    ensure_object_schema(&mut schema).map_err(|e| {
+        ResponsesError::new(
+            format!("tool `{canonical_name}`: {e}"),
+            format!("{param}.parameters"),
+        )
+    })?;
+    function["parameters"] = schema;
+    if let Some(strict) = tool.get("strict").filter(|v| !v.is_null()) {
+        let strict = strict.as_bool().ok_or_else(|| {
+            ResponsesError::new(
+                format!("`{param}.strict` must be a boolean"),
+                format!("{param}.strict"),
+            )
+        })?;
+        function["strict"] = json!(strict);
+    }
+    Ok(json!({"type": "function", "function": function}))
+}
+
 /// Flat Responses tools → nested canonical function tools.
-/// Returns the canonical list and every declared name. Built-in /
-/// server tools are a 400 listing the type: the Router cannot
-/// execute them, and forwarding one as a client function tool
-/// would ask the client to run a search locally.
+/// Returns the canonical list and the declared names.
+/// Namespace tools (wave 79, Codex) flatten: each inner
+/// function tool becomes a canonical function tool under
+/// its encoded name (see [`encode_namespace_tool_name`]),
+/// the mapping rides `ctx`, and the namespace description
+/// folds into each inner tool's description so it
+/// survives translation. Built-in / server tools are a
+/// 400 listing the type: the Router cannot execute them,
+/// and forwarding one as a client function tool would
+/// ask the client to run a search locally. A duplicate
+/// canonical name (a repeated namespace tool, or a plain
+/// tool colliding with an encoded name) is a loud 400:
+/// two tools must never merge into one canonical name.
 fn translate_tools(
     obj: &serde_json::Map<String, Value>,
     ctx: &mut ResponsesContext,
-) -> Result<(Vec<Value>, HashSet<String>)> {
+) -> Result<(Vec<Value>, DeclaredTools)> {
+    let mut declared = DeclaredTools {
+        plain: HashSet::new(),
+        canonical: HashSet::new(),
+    };
     let Some(tools) = obj.get("tools").filter(|v| !v.is_null()) else {
-        return Ok((Vec::new(), HashSet::new()));
+        return Ok((Vec::new(), declared));
     };
     let tools = tools
         .as_array()
@@ -594,7 +737,6 @@ fn translate_tools(
     ctx.tools = tools.clone();
 
     let mut canonical = Vec::new();
-    let mut names: HashSet<String> = HashSet::new();
     for (i, tool) in tools.iter().enumerate() {
         let kind = tool.get("type").and_then(Value::as_str).unwrap_or("");
         let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
@@ -606,12 +748,93 @@ fn translate_tools(
                         format!("tools[{i}].name"),
                     ));
                 }
-                if !names.insert(name.to_string()) {
+                if !declared.plain.insert(name.to_string()) {
                     return Err(ResponsesError::new(
                         format!("duplicate tool name `{name}`"),
                         format!("tools[{i}].name"),
                     ));
                 }
+                if !declared.canonical.insert(name.to_string()) {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "tool name `{name}` collides with the encoded canonical name of a namespace tool"
+                        ),
+                        format!("tools[{i}].name"),
+                    ));
+                }
+            }
+            "namespace" => {
+                if name.is_empty() {
+                    return Err(ResponsesError::new(
+                        format!("`tools[{i}].name` is required"),
+                        format!("tools[{i}].name"),
+                    ));
+                }
+                let namespace_description = tool_description(tool, &format!("tools[{i}]"))?;
+                let inner_tools = tool
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .filter(|inner| !inner.is_empty())
+                    .ok_or_else(|| {
+                        ResponsesError::new(
+                            format!(
+                                "`tools[{i}].tools` is required and must be a non-empty array of function tools"
+                            ),
+                            format!("tools[{i}].tools"),
+                        )
+                    })?;
+                for (j, inner) in inner_tools.iter().enumerate() {
+                    let param = format!("tools[{i}].tools[{j}]");
+                    let inner_kind = inner.get("type").and_then(Value::as_str).unwrap_or("");
+                    if inner_kind != "function" {
+                        return Err(ResponsesError::new(
+                            if inner_kind.is_empty() {
+                                format!("`{param}.type` is required")
+                            } else {
+                                format!(
+                                    "namespace tool type `{inner_kind}` is not supported: only function tools may be declared inside a namespace"
+                                )
+                            },
+                            format!("{param}.type"),
+                        ));
+                    }
+                    let inner_name = inner.get("name").and_then(Value::as_str).unwrap_or("");
+                    if inner_name.is_empty() {
+                        return Err(ResponsesError::new(
+                            format!("`{param}.name` is required"),
+                            format!("{param}.name"),
+                        ));
+                    }
+                    let encoded = encode_namespace_tool_name(name, inner_name);
+                    if !declared.canonical.insert(encoded.clone()) {
+                        return Err(ResponsesError::new(
+                            format!(
+                                "duplicate namespace tool `{inner_name}` in namespace `{name}` (encoded canonical name `{encoded}` is already declared)"
+                            ),
+                            format!("{param}.name"),
+                        ));
+                    }
+                    ctx.namespace_tools
+                        .insert(encoded.clone(), (name.to_string(), inner_name.to_string()));
+                    let mut parts = vec![format!("[namespace: {name}]")];
+                    if let Some(desc) = &namespace_description {
+                        if !desc.is_empty() {
+                            parts.push(desc.clone());
+                        }
+                    }
+                    if let Some(desc) = tool_description(inner, &param)? {
+                        if !desc.is_empty() {
+                            parts.push(desc);
+                        }
+                    }
+                    canonical.push(canonical_function_tool(
+                        inner,
+                        &encoded,
+                        Some(parts.join("\n\n")),
+                        &param,
+                    )?);
+                }
+                continue;
             }
             "" => {
                 return Err(ResponsesError::new(
@@ -622,133 +845,104 @@ fn translate_tools(
             other => {
                 return Err(ResponsesError::new(
                     format!(
-                        "tool type `{other}` is not supported: Vibe Router cannot \
-                         execute built-in/server tools; declare a function or \
-                         custom tool instead"
+                        "tool type `{other}` is not supported: Vibe Router cannot execute built-in/server tools; declare a function, custom, or namespace tool instead"
                     ),
                     format!("tools[{i}].type"),
                 ));
             }
         }
-        let description = match tool.get("description").filter(|v| !v.is_null()) {
-            None => None,
-            Some(Value::String(desc)) => Some(desc.clone()),
-            Some(_) => {
+        let description = tool_description(tool, &format!("tools[{i}]"))?;
+        if kind == "function" {
+            canonical.push(canonical_function_tool(
+                tool,
+                name,
+                description,
+                &format!("tools[{i}]"),
+            )?);
+            continue;
+        }
+        let mut function = json!({"name": name});
+        ctx.custom_tool_names.insert(name.to_string());
+        // A grammar format is the model's only spec for the
+        // free-form input (Codex's apply_patch): fold it into
+        // the description so it survives translation.
+        let mut desc = description.unwrap_or_default();
+        if let Some(format) = tool.get("format").filter(|v| !v.is_null()) {
+            // Wave 76 batch B: a wrong-typed format (or
+            // grammar syntax/definition) used to default
+            // silently — the grammar, the model's only
+            // spec for the input, simply vanished.
+            if !format.is_object() {
                 return Err(ResponsesError::new(
-                    format!("`tools[{i}].description` must be a string"),
-                    format!("tools[{i}].description"),
+                    format!("`tools[{i}].format` must be an object"),
+                    format!("tools[{i}].format"),
                 ));
             }
-        };
-        let mut function = json!({"name": name});
-        if kind == "function" {
-            if let Some(desc) = description {
-                function["description"] = json!(desc);
-            }
-            let mut schema = tool
-                .get("parameters")
-                .filter(|v| !v.is_null())
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            ensure_object_schema(&mut schema).map_err(|e| {
-                ResponsesError::new(
-                    format!("tool `{name}`: {e}"),
-                    format!("tools[{i}].parameters"),
-                )
-            })?;
-            function["parameters"] = schema;
-            if let Some(strict) = tool.get("strict").filter(|v| !v.is_null()) {
-                let strict = strict.as_bool().ok_or_else(|| {
-                    ResponsesError::new(
-                        format!("`tools[{i}].strict` must be a boolean"),
-                        format!("tools[{i}].strict"),
-                    )
-                })?;
-                function["strict"] = json!(strict);
-            }
-        } else {
-            ctx.custom_tool_names.insert(name.to_string());
-            // A grammar format is the model's only spec for the
-            // free-form input (Codex's apply_patch): fold it into
-            // the description so it survives translation.
-            let mut desc = description.unwrap_or_default();
-            if let Some(format) = tool.get("format").filter(|v| !v.is_null()) {
-                // Wave 76 batch B: a wrong-typed format (or
-                // grammar syntax/definition) used to default
-                // silently — the grammar, the model's only
-                // spec for the input, simply vanished.
-                if !format.is_object() {
-                    return Err(ResponsesError::new(
-                        format!("`tools[{i}].format` must be an object"),
-                        format!("tools[{i}].format"),
+            match format.get("type").and_then(Value::as_str) {
+                Some("text") => {}
+                Some("grammar") => {
+                    let syntax = match format.get("syntax").filter(|v| !v.is_null()) {
+                        None => "lark",
+                        Some(Value::String(syntax)) => syntax.as_str(),
+                        Some(_) => {
+                            return Err(ResponsesError::new(
+                                format!("`tools[{i}].format.syntax` must be a string"),
+                                format!("tools[{i}].format.syntax"),
+                            ));
+                        }
+                    };
+                    let definition = match format.get("definition") {
+                        Some(Value::String(definition)) if !definition.is_empty() => {
+                            definition.as_str()
+                        }
+                        _ => {
+                            return Err(ResponsesError::new(
+                                format!(
+                                    "`tools[{i}].format.definition` is required \
+                                     for grammar format"
+                                ),
+                                format!("tools[{i}].format.definition"),
+                            ));
+                        }
+                    };
+                    if !desc.is_empty() {
+                        desc.push_str("\n\n");
+                    }
+                    desc.push_str(&format!(
+                        "Input format (grammar, syntax: {syntax}):\n{definition}"
                     ));
                 }
-                match format.get("type").and_then(Value::as_str) {
-                    Some("text") => {}
-                    Some("grammar") => {
-                        let syntax = match format.get("syntax").filter(|v| !v.is_null()) {
-                            None => "lark",
-                            Some(Value::String(syntax)) => syntax.as_str(),
-                            Some(_) => {
-                                return Err(ResponsesError::new(
-                                    format!("`tools[{i}].format.syntax` must be a string"),
-                                    format!("tools[{i}].format.syntax"),
-                                ));
-                            }
-                        };
-                        let definition = match format.get("definition") {
-                            Some(Value::String(definition)) if !definition.is_empty() => {
-                                definition.as_str()
-                            }
-                            _ => {
-                                return Err(ResponsesError::new(
-                                    format!(
-                                        "`tools[{i}].format.definition` is required \
-                                         for grammar format"
-                                    ),
-                                    format!("tools[{i}].format.definition"),
-                                ));
-                            }
-                        };
-                        if !desc.is_empty() {
-                            desc.push_str("\n\n");
-                        }
-                        desc.push_str(&format!(
-                            "Input format (grammar, syntax: {syntax}):\n{definition}"
-                        ));
-                    }
-                    Some(other) => {
-                        return Err(ResponsesError::new(
-                            format!("custom tool format type `{other}` is not supported"),
-                            format!("tools[{i}].format.type"),
-                        ));
-                    }
-                    None => {
-                        return Err(ResponsesError::new(
-                            format!("`tools[{i}].format.type` is required"),
-                            format!("tools[{i}].format.type"),
-                        ));
-                    }
+                Some(other) => {
+                    return Err(ResponsesError::new(
+                        format!("custom tool format type `{other}` is not supported"),
+                        format!("tools[{i}].format.type"),
+                    ));
+                }
+                None => {
+                    return Err(ResponsesError::new(
+                        format!("`tools[{i}].format.type` is required"),
+                        format!("tools[{i}].format.type"),
+                    ));
                 }
             }
-            if !desc.is_empty() {
-                function["description"] = json!(desc);
-            }
-            function["parameters"] = json!({
-                "type": "object",
-                "properties": {
-                    "input": {
-                        "type": "string",
-                        "description": "The complete free-form input for this tool."
-                    }
-                },
-                "required": ["input"],
-                "additionalProperties": false
-            });
         }
+        if !desc.is_empty() {
+            function["description"] = json!(desc);
+        }
+        function["parameters"] = json!({
+            "type": "object",
+            "properties": {
+                "input": {
+                    "type": "string",
+                    "description": "The complete free-form input for this tool."
+                }
+            },
+            "required": ["input"],
+            "additionalProperties": false
+        });
         canonical.push(json!({"type": "function", "function": function}));
     }
-    Ok((canonical, names))
+    Ok((canonical, declared))
 }
 
 struct CanonicalToolChoice {
@@ -760,10 +954,107 @@ struct CanonicalToolChoice {
     allowed_names: Option<HashSet<String>>,
 }
 
+/// Resolve one `tool_choice` tool reference to its
+/// canonical name (wave 79): a plain function/custom
+/// name, an inner tool named with its `namespace`, or a
+/// uniquely-named inner tool without one. Ambiguous or
+/// undeclared references are loud, naming `param`.name`
+/// (or `.namespace` for a wrong-typed namespace).
+fn resolve_tool_choice_name(
+    ctx: &ResponsesContext,
+    declared: &DeclaredTools,
+    reference: &Value,
+    param: &str,
+) -> Result<String> {
+    let name = reference.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.is_empty() {
+        return Err(ResponsesError::new(
+            format!("`{param}.name` is required"),
+            format!("{param}.name"),
+        ));
+    }
+    if let Some(namespace) = reference.get("namespace").filter(|v| !v.is_null()) {
+        let namespace = namespace
+            .as_str()
+            .filter(|ns| !ns.is_empty())
+            .ok_or_else(|| {
+                ResponsesError::new(
+                    format!("`{param}.namespace` must be a non-empty string"),
+                    format!("{param}.namespace"),
+                )
+            })?;
+        return ctx
+            .encoded_for(namespace, name)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                ResponsesError::new(
+                    format!(
+                        "`{param}` names undeclared tool `{name}` in \
+                         namespace `{namespace}`"
+                    ),
+                    format!("{param}.name"),
+                )
+            });
+    }
+    if declared.plain.contains(name) {
+        return Ok(name.to_string());
+    }
+    let mut inner: Vec<&str> = ctx
+        .namespace_tools
+        .iter()
+        .filter(|(_, (_, inner_name))| inner_name == name)
+        .map(|(encoded, _)| encoded.as_str())
+        .collect();
+    inner.sort_unstable();
+    match inner.len() {
+        1 => Ok(inner[0].to_string()),
+        0 => Err(ResponsesError::new(
+            format!("`{param}` names undeclared tool `{name}`"),
+            format!("{param}.name"),
+        )),
+        _ => Err(ResponsesError::new(
+            format!(
+                "`{param}` names tool `{name}`, which is declared in \
+                 more than one namespace; state its `namespace`"
+            ),
+            format!("{param}.name"),
+        )),
+    }
+}
+
+/// Every encoded canonical name declared in one
+/// namespace, for a whole-namespace `tool_choice`.
+fn namespace_choice_names(
+    ctx: &ResponsesContext,
+    reference: &Value,
+    param: &str,
+) -> Result<HashSet<String>> {
+    let name = reference.get("name").and_then(Value::as_str).unwrap_or("");
+    if name.is_empty() {
+        return Err(ResponsesError::new(
+            format!("`{param}.name` is required"),
+            format!("{param}.name"),
+        ));
+    }
+    let allowed: HashSet<String> = ctx
+        .namespace_tools
+        .iter()
+        .filter(|(_, (namespace, _))| namespace == name)
+        .map(|(encoded, _)| encoded.clone())
+        .collect();
+    if allowed.is_empty() {
+        return Err(ResponsesError::new(
+            format!("`{param}` names undeclared namespace `{name}`"),
+            format!("{param}.name"),
+        ));
+    }
+    Ok(allowed)
+}
+
 fn translate_tool_choice(
     obj: &serde_json::Map<String, Value>,
     ctx: &mut ResponsesContext,
-    tool_names: &HashSet<String>,
+    declared: &DeclaredTools,
 ) -> Result<CanonicalToolChoice> {
     let Some(choice) = obj.get("tool_choice").filter(|v| !v.is_null()) else {
         return Ok(CanonicalToolChoice {
@@ -778,7 +1069,7 @@ fn translate_tool_choice(
             // be honoured; loud 400, never a silent `auto` (the
             // canonical body only carries `tool_choice` beside
             // tools, so this used to vanish entirely).
-            "required" if tool_names.is_empty() => Err(ResponsesError::new(
+            "required" if declared.canonical.is_empty() => Err(ResponsesError::new(
                 "`tool_choice: required` without declared tools cannot be honoured",
                 "tool_choice",
             )),
@@ -795,24 +1086,25 @@ fn translate_tool_choice(
     let kind = choice.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "function" | "custom" => {
-            let name = choice.get("name").and_then(Value::as_str).unwrap_or("");
-            if name.is_empty() {
-                return Err(ResponsesError::new(
-                    "`tool_choice.name` is required",
-                    "tool_choice.name",
-                ));
-            }
-            if !tool_names.contains(name) {
-                return Err(ResponsesError::new(
-                    format!("`tool_choice` names undeclared tool `{name}`"),
-                    "tool_choice.name",
-                ));
-            }
-            // A custom tool is a canonical function tool, so both
-            // spellings land on the same canonical choice.
+            // A custom tool is a canonical function tool, and
+            // a namespace inner tool resolves to its encoded
+            // name, so every spelling lands on the same
+            // canonical choice.
+            let name = resolve_tool_choice_name(ctx, declared, choice, "tool_choice")?;
             Ok(CanonicalToolChoice {
                 choice: Some(json!({"type": "function", "function": {"name": name}})),
                 allowed_names: None,
+            })
+        }
+        "namespace" => {
+            // Choosing a namespace means calling one of its
+            // tools: filter the canonical list to the
+            // namespace and require a call, enforced by
+            // construction like `allowed_tools`.
+            let allowed = namespace_choice_names(ctx, choice, "tool_choice")?;
+            Ok(CanonicalToolChoice {
+                choice: Some(json!("required")),
+                allowed_names: Some(allowed),
             })
         }
         "allowed_tools" => {
@@ -837,21 +1129,25 @@ fn translate_tool_choice(
             }
             let mut allowed = HashSet::new();
             for (i, entry) in entries.iter().enumerate() {
+                let param = format!("tool_choice.tools[{i}]");
                 let entry_kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
-                if !matches!(entry_kind, "function" | "custom") {
-                    return Err(ResponsesError::new(
-                        format!("tool type `{entry_kind}` in `tool_choice.tools` is not supported"),
-                        format!("tool_choice.tools[{i}].type"),
-                    ));
+                match entry_kind {
+                    "function" | "custom" => {
+                        allowed.insert(resolve_tool_choice_name(ctx, declared, entry, &param)?);
+                    }
+                    "namespace" => {
+                        allowed.extend(namespace_choice_names(ctx, entry, &param)?);
+                    }
+                    _ => {
+                        return Err(ResponsesError::new(
+                            format!(
+                                "tool type `{entry_kind}` in `tool_choice.tools` \
+                                 is not supported"
+                            ),
+                            format!("{param}.type"),
+                        ));
+                    }
                 }
-                let name = entry.get("name").and_then(Value::as_str).unwrap_or("");
-                if !tool_names.contains(name) {
-                    return Err(ResponsesError::new(
-                        format!("`tool_choice.tools` names undeclared tool `{name}`"),
-                        format!("tool_choice.tools[{i}].name"),
-                    ));
-                }
-                allowed.insert(name.to_string());
             }
             Ok(CanonicalToolChoice {
                 choice: Some(json!(mode)),
@@ -1195,7 +1491,11 @@ impl PendingAssistant {
     }
 }
 
-fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Value>) -> Result<()> {
+fn translate_input(
+    obj: &serde_json::Map<String, Value>,
+    messages: &mut Vec<Value>,
+    ctx: &ResponsesContext,
+) -> Result<()> {
     let Some(input) = obj.get("input").filter(|v| !v.is_null()) else {
         // Absent input: the caller's zero-message check
         // decides (instructions alone do not count).
@@ -1385,6 +1685,48 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                             format!("input[{i}].name"),
                         )
                     })?;
+                // A history call carrying `namespace`
+                // (wave 79) maps back to the encoded
+                // canonical name its declaration flattened
+                // to, so the upstream sees the same tool
+                // identity it was offered. An undeclared
+                // namespace tool encodes deterministically
+                // the same way. A wrong-typed namespace is
+                // loud, never a silent plain-name fallback.
+                let canonical_name = match item_obj.get("namespace").filter(|v| !v.is_null()) {
+                    None => name.to_string(),
+                    Some(_) if kind != "function_call" => {
+                        // Only function tools live in a
+                        // namespace; a custom call carrying
+                        // one is a wrong shape, not an
+                        // encoded identity.
+                        return Err(ResponsesError::new(
+                            format!(
+                                "`input[{i}].namespace` is only valid on a \
+                                 `function_call` item"
+                            ),
+                            format!("input[{i}].namespace"),
+                        ));
+                    }
+                    Some(namespace) => {
+                        let namespace =
+                            namespace
+                                .as_str()
+                                .filter(|ns| !ns.is_empty())
+                                .ok_or_else(|| {
+                                    ResponsesError::new(
+                                        format!(
+                                            "`input[{i}].namespace` must be a \
+                                         non-empty string"
+                                        ),
+                                        format!("input[{i}].namespace"),
+                                    )
+                                })?;
+                        ctx.encoded_for(namespace, name)
+                            .map(str::to_string)
+                            .unwrap_or_else(|| encode_namespace_tool_name(namespace, name))
+                    }
+                };
                 let arguments = if kind == "function_call" {
                     match item_obj.get("arguments") {
                         None | Some(Value::Null) => "{}".to_string(),
@@ -1414,7 +1756,7 @@ fn translate_input(obj: &serde_json::Map<String, Value>, messages: &mut Vec<Valu
                 pending.tool_calls.push(json!({
                     "id": call_id,
                     "type": "function",
-                    "function": {"name": name, "arguments": arguments}
+                    "function": {"name": canonical_name, "arguments": arguments}
                 }));
             }
             "function_call_output" | "custom_tool_call_output" => {
@@ -1739,7 +2081,21 @@ fn tool_call_item(
     arguments: &str,
     status: &str,
 ) -> Value {
-    if ctx.is_custom(name) {
+    if let Some((namespace, original)) = ctx.namespace_identity(name) {
+        // Namespace tool (wave 79): the encoded canonical
+        // name never reaches the client; the original
+        // inner name + namespace field is the identity
+        // Codex dispatches on.
+        json!({
+            "id": item_id("fc", call_id, index),
+            "type": "function_call",
+            "call_id": call_id,
+            "name": original,
+            "namespace": namespace,
+            "arguments": arguments,
+            "status": status
+        })
+    } else if ctx.is_custom(name) {
         json!({
             "id": item_id("ctc", call_id, index),
             "type": "custom_tool_call",
@@ -2274,7 +2630,14 @@ impl ResponsesStreamState {
                 "role": "assistant", "content": []
             }),
             ItemKind::Tool => {
-                if self.ctx.is_custom(&item.name) {
+                if let Some((namespace, original)) = self.ctx.namespace_identity(&item.name) {
+                    json!({
+                        "id": item.id, "type": "function_call",
+                        "call_id": item.call_id, "name": original,
+                        "namespace": namespace,
+                        "arguments": "", "status": "in_progress"
+                    })
+                } else if self.ctx.is_custom(&item.name) {
                     json!({
                         "id": item.id, "type": "custom_tool_call",
                         "call_id": item.call_id, "name": item.name,
@@ -2366,14 +2729,15 @@ impl ResponsesStreamState {
                         }),
                     );
                 } else {
-                    self.emit(
-                        out,
-                        "response.function_call_arguments.done",
-                        json!({
-                            "item_id": id, "output_index": output_index,
-                            "arguments": arguments
-                        }),
-                    );
+                    let mut data = json!({
+                        "item_id": id, "output_index": output_index,
+                        "arguments": arguments
+                    });
+                    if let Some((namespace, original)) = self.ctx.namespace_identity(&name) {
+                        data["name"] = json!(original);
+                        data["namespace"] = json!(namespace);
+                    }
+                    self.emit(out, "response.function_call_arguments.done", data);
                 }
             }
         }
@@ -2663,14 +3027,19 @@ impl ResponsesStreamState {
         }
         let delta = item.arguments[item.emitted_args..].to_string();
         let (id, output_index) = (item.id.clone(), item.output_index);
+        let identity = self
+            .ctx
+            .namespace_identity(&item.name)
+            .map(|(namespace, original)| (namespace.to_string(), original.to_string()));
         self.items[pos].emitted_args = self.items[pos].arguments.len();
-        self.emit(
-            out,
-            "response.function_call_arguments.delta",
-            json!({
-                "item_id": id, "output_index": output_index, "delta": delta
-            }),
-        );
+        let mut data = json!({
+            "item_id": id, "output_index": output_index, "delta": delta
+        });
+        if let Some((namespace, original)) = identity {
+            data["name"] = json!(original);
+            data["namespace"] = json!(namespace);
+        }
+        self.emit(out, "response.function_call_arguments.delta", data);
     }
 
     fn tool_key(&mut self, tc: &Value) -> u64 {
@@ -3421,24 +3790,41 @@ pub fn responses_response_to_stream_events(response: &Value) -> Vec<String> {
             }
             "function_call" => {
                 let arguments = item.get("arguments").and_then(Value::as_str).unwrap_or("");
+                // A namespace item replays its original
+                // name + namespace on the argument events,
+                // matching the live stream (wave 79).
+                let identity = item
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .map(|namespace| {
+                        (
+                            namespace.to_string(),
+                            item.get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string(),
+                        )
+                    });
                 if !arguments.is_empty() {
-                    emit(
-                        &mut out,
-                        "response.function_call_arguments.delta",
-                        json!({
-                            "item_id": id, "output_index": output_index,
-                            "delta": arguments
-                        }),
-                    );
-                }
-                emit(
-                    &mut out,
-                    "response.function_call_arguments.done",
-                    json!({
+                    let mut data = json!({
                         "item_id": id, "output_index": output_index,
-                        "arguments": arguments
-                    }),
-                );
+                        "delta": arguments
+                    });
+                    if let Some((namespace, original)) = &identity {
+                        data["name"] = json!(original);
+                        data["namespace"] = json!(namespace);
+                    }
+                    emit(&mut out, "response.function_call_arguments.delta", data);
+                }
+                let mut data = json!({
+                    "item_id": id, "output_index": output_index,
+                    "arguments": arguments
+                });
+                if let Some((namespace, original)) = &identity {
+                    data["name"] = json!(original);
+                    data["namespace"] = json!(namespace);
+                }
+                emit(&mut out, "response.function_call_arguments.done", data);
             }
             "custom_tool_call" => {
                 let input = item.get("input").and_then(Value::as_str).unwrap_or("");
@@ -4888,5 +5274,268 @@ mod tests {
         let param = err.param.expect("param names the field");
         assert!(param.contains('…'), "{param}");
         assert!(param.chars().count() <= 65, "bounded param: {param}");
+    }
+
+    fn namespace_body() -> Value {
+        json!({
+            "model": "m",
+            "input": [
+                {"role": "user", "content": "spawn one"},
+                {"type": "function_call", "call_id": "call_0",
+                 "name": "spawn_agent", "namespace": "multi_agent_v1",
+                 "arguments": "{\"task\":\"old\"}"},
+                {"type": "function_call_output", "call_id": "call_0",
+                 "output": "done"},
+                {"role": "user", "content": "again"}
+            ],
+            "tools": [
+                {"type": "function", "name": "shell",
+                 "parameters": {"type": "object", "properties": {}}},
+                {"type": "namespace", "name": "multi_agent_v1",
+                 "description": "Agent tools",
+                 "tools": [
+                    {"type": "function", "name": "spawn_agent",
+                     "description": "Spawn",
+                     "parameters": {"type": "object",
+                        "properties": {"task": {"type": "string"}},
+                        "required": ["task"]},
+                     "strict": true},
+                    {"type": "function", "name": "shell",
+                     "description": "Namespaced shell",
+                     "parameters": {"type": "object", "properties": {}}}
+                 ]},
+                {"type": "namespace", "name": "multi_agent",
+                 "description": "Other",
+                 "tools": [
+                    {"type": "function", "name": "v1__spawn_agent",
+                     "parameters": {"type": "object", "properties": {}}}
+                 ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn namespace_tools_flatten_round_trip_and_stream() {
+        // Wave 79 batch B (Codex blocker): Codex declares
+        // namespace tools; rejecting the type made Codex
+        // unusable. Inner functions flatten to distinct
+        // canonical names, history maps back to the same
+        // encoded name, and JSON + streaming answers
+        // restore the original name + namespace.
+        let (canonical, ctx) = translate(namespace_body());
+        let tools = canonical["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4, "{canonical}");
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names[0], "shell");
+        let encoded = names[1];
+        assert_ne!(encoded, "spawn_agent");
+        assert_eq!(
+            names.iter().collect::<HashSet<_>>().len(),
+            4,
+            "collision-safe names: {names:?}"
+        );
+        for name in &names {
+            assert!(name.len() <= 64, "{name}");
+            assert!(
+                name.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
+                "{name}"
+            );
+        }
+        assert_eq!(tools[1]["function"]["strict"], true);
+        assert!(tools[1]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Agent tools"));
+        assert!(tools[1]["function"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("Spawn"));
+        // History function_call carrying namespace maps to
+        // the declared encoded canonical name.
+        let history = canonical["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|m| m.get("tool_calls"))
+            .unwrap();
+        assert_eq!(history[0]["function"]["name"], encoded);
+        // Original tools echo verbatim, namespace included.
+        assert_eq!(ctx.tools[1]["type"], "namespace");
+
+        // JSON answer restores name + namespace.
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{
+                "message": {"role": "assistant", "content": "",
+                    "tool_calls": [{"id": "call_1", "type": "function",
+                        "function": {"name": encoded,
+                                     "arguments": "{\"task\":\"x\"}"}}]},
+                "finish_reason": "tool_calls"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}),
+            &ctx,
+        );
+        let item = &resp["output"][0];
+        assert_eq!(item["type"], "function_call", "{resp}");
+        assert_eq!(item["name"], "spawn_agent");
+        assert_eq!(item["namespace"], "multi_agent_v1");
+        assert_eq!(item["arguments"], "{\"task\":\"x\"}");
+        // Replay as stream keeps name + namespace.
+        let replay = parse_events(&responses_response_to_stream_events(&resp));
+        let added = replay
+            .iter()
+            .find(|e| e["type"] == "response.output_item.added")
+            .unwrap();
+        assert_eq!(added["item"]["name"], "spawn_agent");
+        assert_eq!(added["item"]["namespace"], "multi_agent_v1");
+
+        // Live stream: added/done items and argument
+        // delta/done carry the original identity, never
+        // the encoded canonical name.
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            format!(
+                "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_2\",\"function\":{{\"name\":\"{encoded}\",\"arguments\":\"{{\\\"task\\\":\"}}}}]}},\"finish_reason\":null}}]}}"
+            ),
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"y\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+                .to_string(),
+            "[DONE]".to_string(),
+        ] {
+            frames.extend(openai_chunk_to_responses_events(&chunk, &mut state));
+        }
+        let events = parse_events(&frames);
+        for event in &events {
+            assert!(
+                !event.to_string().contains(encoded),
+                "encoded name leaked: {event}"
+            );
+        }
+        let added = events
+            .iter()
+            .find(|e| e["type"] == "response.output_item.added")
+            .unwrap();
+        assert_eq!(added["item"]["name"], "spawn_agent");
+        assert_eq!(added["item"]["namespace"], "multi_agent_v1");
+        for kind in [
+            "response.function_call_arguments.delta",
+            "response.function_call_arguments.done",
+        ] {
+            let event = events.iter().find(|e| e["type"] == kind).unwrap();
+            assert_eq!(event["name"], "spawn_agent", "{event}");
+            assert_eq!(event["namespace"], "multi_agent_v1", "{event}");
+        }
+        let done = events
+            .iter()
+            .find(|e| e["type"] == "response.output_item.done")
+            .unwrap();
+        assert_eq!(done["item"]["name"], "spawn_agent");
+        assert_eq!(done["item"]["namespace"], "multi_agent_v1");
+        let completed = events.last().unwrap();
+        assert_eq!(completed["response"]["output"][0]["name"], "spawn_agent");
+        assert_eq!(
+            completed["response"]["output"][0]["namespace"],
+            "multi_agent_v1"
+        );
+    }
+
+    #[test]
+    fn namespace_tool_choice_and_wrong_shapes_are_loud() {
+        // tool_choice naming an inner tool (with its
+        // namespace), a whole namespace, and allowed_tools
+        // entries all land on the encoded canonical names.
+        let mut body = namespace_body();
+        body["tool_choice"] = json!({"type": "function",
+            "name": "spawn_agent", "namespace": "multi_agent_v1"});
+        let (canonical, _) = translate(body.clone());
+        let encoded = canonical["tools"][1]["function"]["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            canonical["tool_choice"]["function"]["name"], encoded,
+            "{canonical}"
+        );
+
+        body["tool_choice"] = json!({"type": "namespace", "name": "multi_agent_v1"});
+        let (canonical, _) = translate(body.clone());
+        let names: Vec<&str> = canonical["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names.len(), 2, "namespace choice filters: {canonical}");
+        assert!(names.contains(&encoded.as_str()));
+        assert_eq!(canonical["tool_choice"], "required");
+
+        body["tool_choice"] = json!({"type": "allowed_tools", "mode": "auto",
+            "tools": [{"type": "function", "name": "spawn_agent",
+                       "namespace": "multi_agent_v1"},
+                      {"type": "function", "name": "shell"}]});
+        let (canonical, _) = translate(body.clone());
+        assert_eq!(canonical["tools"].as_array().unwrap().len(), 2);
+
+        body["tool_choice"] = json!({"type": "function",
+            "name": "nope", "namespace": "multi_agent_v1"});
+        let err = reject(body.clone());
+        assert_eq!(err.param.as_deref(), Some("tool_choice.name"));
+        body["tool_choice"] = json!({"type": "namespace", "name": "nope"});
+        let err = reject(body);
+        assert_eq!(err.param.as_deref(), Some("tool_choice.name"));
+
+        for (tools, param) in [
+            (
+                json!([{"type": "namespace", "name": "ns"}]),
+                "tools[0].tools",
+            ),
+            (
+                json!([{"type": "namespace", "name": "ns", "tools": []}]),
+                "tools[0].tools",
+            ),
+            (
+                json!([{"type": "namespace", "name": "ns",
+                        "tools": [{"type": "custom", "name": "x"}]}]),
+                "tools[0].tools[0].type",
+            ),
+            (
+                json!([{"type": "namespace", "tools": [
+                    {"type": "function", "name": "x"}]}]),
+                "tools[0].name",
+            ),
+            (
+                json!([{"type": "namespace", "name": "ns",
+                        "tools": [{"type": "function"}]}]),
+                "tools[0].tools[0].name",
+            ),
+            // Duplicate inner tool in one namespace.
+            (
+                json!([{"type": "namespace", "name": "ns", "tools": [
+                    {"type": "function", "name": "x"},
+                    {"type": "function", "name": "x"}]}]),
+                "tools[0].tools[1].name",
+            ),
+        ] {
+            let err = reject(json!({"model": "m", "input": "hi", "tools": tools}));
+            assert_eq!(err.param.as_deref(), Some(param), "{}", err.message);
+        }
+        // Wrong-typed namespace in history is loud.
+        let err = reject(json!({"model": "m", "input": [
+            {"type": "function_call", "call_id": "c1", "name": "x",
+             "namespace": 42, "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": "ok"},
+            {"role": "user", "content": "hi"}
+        ]}));
+        assert_eq!(err.param.as_deref(), Some("input[0].namespace"));
+        // A namespace on a custom call is a wrong shape.
+        let err = reject(json!({"model": "m", "input": [
+            {"type": "custom_tool_call", "call_id": "c1", "name": "x",
+             "namespace": "ns", "input": "hi"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": "ok"},
+            {"role": "user", "content": "hi"}
+        ]}));
+        assert_eq!(err.param.as_deref(), Some("input[0].namespace"));
     }
 }

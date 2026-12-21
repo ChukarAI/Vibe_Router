@@ -943,7 +943,13 @@ impl HttpUpstream {
             let is_json =
                 content_type.contains("application/json") || content_type.contains("+json");
             if req.operation.expects_binary() {
-                if bytes.is_empty() || is_json {
+                if bytes.is_empty()
+                    || is_json
+                    || !side_binary_content_type_usable(
+                        req.operation,
+                        response_content_type.as_deref(),
+                    )
+                {
                     return (unusable_side_response(req.operation), observed);
                 }
                 return (
@@ -965,7 +971,12 @@ impl HttpUpstream {
                 UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations
             ) && !is_json
             {
-                if bytes.is_empty() {
+                if bytes.is_empty()
+                    || !side_binary_content_type_usable(
+                        req.operation,
+                        response_content_type.as_deref(),
+                    )
+                {
                     return (unusable_side_response(req.operation), observed);
                 }
                 return (
@@ -1009,7 +1020,7 @@ impl HttpUpstream {
                 {
                     return (unusable_json_response(format, &body), observed);
                 }
-            } else if !usable_side_json(req.operation, &body) {
+            } else if !usable_side_json(req.operation, &req.body, &body) {
                 return (unusable_side_response(req.operation), observed);
             }
         }
@@ -1180,7 +1191,7 @@ impl HttpUpstream {
                 {
                     return (unusable_json_response(format, &body), observed);
                 }
-            } else if !usable_side_json(req.operation, &body) {
+            } else if !usable_side_json(req.operation, &req.body, &body) {
                 return (unusable_side_response(req.operation), observed);
             }
             let converted = if req.operation == UpstreamOperation::Chat {
@@ -4448,6 +4459,112 @@ pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// An explicit `Content-Type` on a binary side answer
+/// (wave 79 batch B): a `text/html` 200 is a gateway /
+/// login / error page, not synthesized audio or a
+/// transcription, and booking it as success handed the
+/// client an HTML page where audio/text was promised.
+/// Only explicit HTML is rejected: every other stated
+/// type keeps the old tolerance (served under the
+/// content-type allowlist + nosniff downstream), as do
+/// a missing/empty type and `application/octet-stream`
+/// (plenty of real upstreams label PCM/Opus bytes that
+/// way, and an unlabelled body cannot be judged here).
+fn side_binary_content_type_usable(
+    operation: UpstreamOperation,
+    content_type: Option<&str>,
+) -> bool {
+    let Some(content_type) = content_type else {
+        return true;
+    };
+    let essence = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if essence.is_empty() || essence == "application/octet-stream" {
+        return true;
+    }
+    let is_html = essence == "text/html" || essence == "application/xhtml+xml";
+    match operation {
+        UpstreamOperation::AudioSpeech
+        | UpstreamOperation::AudioTranscriptions
+        | UpstreamOperation::AudioTranslations => !is_html,
+        _ => true,
+    }
+}
+
+/// How many inputs one side request stated, when the
+/// shape determines it (wave 79 batch B): embeddings a
+/// string / string array / one token-id sequence / an
+/// array of token-id sequences, moderations a string /
+/// string array / one multimodal part array, rerank its
+/// `documents`. `None` for shapes the server validation
+/// already rejects (or operations without cardinality):
+/// no count is invented, the shape gate alone decides.
+fn side_input_count(operation: UpstreamOperation, request: &serde_json::Value) -> Option<usize> {
+    match operation {
+        UpstreamOperation::Embeddings => match request.get("input")? {
+            serde_json::Value::String(_) => Some(1),
+            serde_json::Value::Array(items) if !items.is_empty() => {
+                if items.iter().all(serde_json::Value::is_number) {
+                    // One token-id sequence is one input.
+                    Some(1)
+                } else {
+                    Some(items.len())
+                }
+            }
+            _ => None,
+        },
+        UpstreamOperation::Moderations => match request.get("input")? {
+            serde_json::Value::String(_) => Some(1),
+            serde_json::Value::Array(items) if !items.is_empty() => {
+                if items.iter().all(serde_json::Value::is_object) {
+                    // A multimodal part array is one input.
+                    Some(1)
+                } else {
+                    Some(items.len())
+                }
+            }
+            _ => None,
+        },
+        UpstreamOperation::Rerank => request
+            .get("documents")
+            .and_then(serde_json::Value::as_array)
+            .filter(|documents| !documents.is_empty())
+            .map(|documents| documents.len()),
+        _ => None,
+    }
+}
+
+/// Entry `index` fields form a permutation of `0..n-1`.
+/// Embeddings always state `index`, so it is required
+/// there; moderations results state none in the OpenAI
+/// shape, so an absent index everywhere is fine, but a
+/// stated one must be complete and exact (a partial or
+/// duplicated labelling cannot be correlated to inputs).
+fn side_indexes_permutation(items: &[serde_json::Value], n: usize, required: bool) -> bool {
+    if !required && items.iter().all(|item| item.get("index").is_none()) {
+        return true;
+    }
+    let mut seen = vec![false; n];
+    for item in items {
+        let Some(index) = item
+            .get("index")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|index| usize::try_from(index).ok())
+        else {
+            return false;
+        };
+        match seen.get_mut(index) {
+            Some(slot) if !*slot => *slot = true,
+            _ => return false,
+        }
+    }
+    seen.iter().all(|slot| *slot)
+}
+
 /// A 2xx side-endpoint answer carries usable payload for its
 /// operation: embeddings `data` entries each with a
 /// non-empty numeric `embedding` array or base64 string,
@@ -4465,9 +4582,21 @@ pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
 /// a `text` (possibly empty for silence) or a non-empty
 /// `segments` array with a text-bearing segment (wave 58
 /// audit: `segments: []` / `[{}]` passed with no text at
-/// all). Anything else is a broken upstream (502, fail
-/// over), never a fabricated empty success.
-fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> bool {
+/// all). Cardinality (wave 79 batch B): embeddings and
+/// moderations result counts must match the request's
+/// input count with indexes a permutation of `0..n-1`
+/// (a short answer silently misaligns every result after
+/// the gap), and rerank indexes must lie inside the
+/// document range without duplicates (`top_n` may return
+/// fewer, never a document that was not sent, never one
+/// twice). Images short-`n` stays owner policy, unchecked.
+/// Anything else is a broken upstream (502, fail over),
+/// never a fabricated empty success.
+fn usable_side_json(
+    operation: UpstreamOperation,
+    request: &serde_json::Value,
+    body: &serde_json::Value,
+) -> bool {
     let non_blank_str = |value: &serde_json::Value, key: &str| {
         value
             .get(key)
@@ -4482,17 +4611,34 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
             .and_then(serde_json::Value::as_array)
             .is_some_and(|items| !items.is_empty() && items.iter().all(usable))
     };
+    // Exact count + index permutation against the stated
+    // input count; an undetermined count (shape the
+    // server already rejects) leaves the shape gate alone.
+    let cardinality = |key: &str, index_required: bool| {
+        let Some(n) = side_input_count(operation, request) else {
+            return true;
+        };
+        body.get(key)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items.len() == n && side_indexes_permutation(items, n, index_required)
+            })
+    };
     match operation {
         UpstreamOperation::Chat => false,
-        UpstreamOperation::Embeddings => every_entry("data", &|item| {
-            non_blank_str(item, "embedding")
-                || item
-                    .get("embedding")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|values| {
-                        !values.is_empty() && values.iter().all(serde_json::Value::is_number)
-                    })
-        }),
+        UpstreamOperation::Embeddings => {
+            cardinality("data", true)
+                && every_entry("data", &|item| {
+                    non_blank_str(item, "embedding")
+                        || item
+                            .get("embedding")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|values| {
+                                !values.is_empty()
+                                    && values.iter().all(serde_json::Value::is_number)
+                            })
+                })
+        }
         UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => {
             every_entry("data", &|item| {
                 non_blank_str(item, "b64_json") || non_blank_str(item, "url")
@@ -4506,6 +4652,26 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
                         .iter()
                         .any(|key| item.get(key).is_some_and(serde_json::Value::is_number))
             };
+            // Indexes inside the document range, no
+            // duplicates (wave 79 batch B). Fewer results
+            // than documents is `top_n`, not a mismatch.
+            let indexes_ok = |key: &str| {
+                let Some(items) = body.get(key).and_then(serde_json::Value::as_array) else {
+                    return true;
+                };
+                let documents = side_input_count(operation, request);
+                let mut seen: Vec<u64> = Vec::new();
+                items.iter().all(|item| {
+                    let Some(index) = item.get("index").and_then(serde_json::Value::as_u64) else {
+                        return false;
+                    };
+                    if documents.is_some_and(|n| index >= n as u64) || seen.contains(&index) {
+                        return false;
+                    }
+                    seen.push(index);
+                    true
+                })
+            };
             // Either spelling may carry the results; a
             // stated non-empty array in either must be
             // wholly usable (junk in one spelling beside a
@@ -4518,13 +4684,17 @@ fn usable_side_json(operation: UpstreamOperation, body: &serde_json::Value) -> b
                     .is_some_and(|items| !items.is_empty())
             };
             (stated("results") || stated("data"))
-                && (!stated("results") || every_entry("results", &usable))
-                && (!stated("data") || every_entry("data", &usable))
+                && (!stated("results")
+                    || (every_entry("results", &usable) && indexes_ok("results")))
+                && (!stated("data") || (every_entry("data", &usable) && indexes_ok("data")))
         }
-        UpstreamOperation::Moderations => every_entry("results", &|item| {
-            item.get("flagged")
-                .is_some_and(serde_json::Value::is_boolean)
-        }),
+        UpstreamOperation::Moderations => {
+            cardinality("results", false)
+                && every_entry("results", &|item| {
+                    item.get("flagged")
+                        .is_some_and(serde_json::Value::is_boolean)
+                })
+        }
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
             // A stated non-empty `segments` array must be
             // wholly segment-shaped (every entry carries a
@@ -5503,7 +5673,10 @@ mod tests {
                 serde_json::json!({"data": [{"url": null}, {"revised_prompt": "x"}]}),
                 serde_json::json!({"data": [{"b64_json": 42}]}),
             ] {
-                assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
+                assert!(
+                    !usable_side_json(operation, &serde_json::json!({}), &body),
+                    "{operation:?} {body}"
+                );
             }
             for body in [
                 serde_json::json!({"data": [{"b64_json": "QUJD"}]}),
@@ -5513,7 +5686,10 @@ mod tests {
                     {"b64_json": "QUJD"}
                 ]}),
             ] {
-                assert!(usable_side_json(operation, &body), "{operation:?} {body}");
+                assert!(
+                    usable_side_json(operation, &serde_json::json!({}), &body),
+                    "{operation:?} {body}"
+                );
             }
             // Wave 60 audit: every entry must be usable, not
             // just one — image pricing counts every `data[]`
@@ -5523,7 +5699,10 @@ mod tests {
                 serde_json::json!({"data": [{}, {"url": "https://example.test/i.png"}]}),
                 serde_json::json!({"data": [{"url": "https://example.test/i.png"}, null]}),
             ] {
-                assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
+                assert!(
+                    !usable_side_json(operation, &serde_json::json!({}), &body),
+                    "{operation:?} {body}"
+                );
             }
         }
         for operation in [
@@ -5541,7 +5720,10 @@ mod tests {
                 serde_json::json!({"text": "hello", "segments": [{}]}),
                 serde_json::json!({"segments": [{"text": "hello"}, null]}),
             ] {
-                assert!(!usable_side_json(operation, &body), "{operation:?} {body}");
+                assert!(
+                    !usable_side_json(operation, &serde_json::json!({}), &body),
+                    "{operation:?} {body}"
+                );
             }
             for body in [
                 serde_json::json!({"text": "hello"}),
@@ -5551,7 +5733,10 @@ mod tests {
                 serde_json::json!({"segments": [{"text": "hello"}, {"text": ""}]}),
                 serde_json::json!({"text": "", "segments": []}),
             ] {
-                assert!(usable_side_json(operation, &body), "{operation:?} {body}");
+                assert!(
+                    usable_side_json(operation, &serde_json::json!({}), &body),
+                    "{operation:?} {body}"
+                );
             }
         }
         // Wave 59 audit: embeddings/rerank/moderations junk
@@ -5565,16 +5750,24 @@ mod tests {
             serde_json::json!({"data": [null]}),
         ] {
             assert!(
-                !usable_side_json(UpstreamOperation::Embeddings, &body),
+                !usable_side_json(
+                    UpstreamOperation::Embeddings,
+                    &serde_json::json!({"input": "x"}),
+                    &body
+                ),
                 "{body}"
             );
         }
         for body in [
-            serde_json::json!({"data": [{"embedding": [0.0]}]}),
-            serde_json::json!({"data": [{"embedding": "QUJD"}]}),
+            serde_json::json!({"data": [{"index": 0, "embedding": [0.0]}]}),
+            serde_json::json!({"data": [{"index": 0, "embedding": "QUJD"}]}),
         ] {
             assert!(
-                usable_side_json(UpstreamOperation::Embeddings, &body),
+                usable_side_json(
+                    UpstreamOperation::Embeddings,
+                    &serde_json::json!({"input": "x"}),
+                    &body
+                ),
                 "{body}"
             );
         }
@@ -5582,7 +5775,10 @@ mod tests {
         // fails the whole answer (every entry usable).
         assert!(!usable_side_json(
             UpstreamOperation::Embeddings,
-            &serde_json::json!({"data": [{"embedding": [0.0]}, {}]})
+            &serde_json::json!({"input": ["x", "y"]}),
+            &serde_json::json!({"data": [
+                {"index": 0, "embedding": [0.0]}, {}
+            ]})
         ));
         for body in [
             serde_json::json!({"results": []}),
@@ -5602,7 +5798,11 @@ mod tests {
             serde_json::json!({"results": [{"index": "0", "relevance_score": 0.5}]}),
         ] {
             assert!(
-                !usable_side_json(UpstreamOperation::Rerank, &body),
+                !usable_side_json(
+                    UpstreamOperation::Rerank,
+                    &serde_json::json!({"documents": ["a", "b"]}),
+                    &body
+                ),
                 "{body}"
             );
         }
@@ -5610,7 +5810,14 @@ mod tests {
             serde_json::json!({"results": [{"index": 0, "relevance_score": 0.5}]}),
             serde_json::json!({"data": [{"index": 1, "score": 0.25}]}),
         ] {
-            assert!(usable_side_json(UpstreamOperation::Rerank, &body), "{body}");
+            assert!(
+                usable_side_json(
+                    UpstreamOperation::Rerank,
+                    &serde_json::json!({"documents": ["a", "b"]}),
+                    &body
+                ),
+                "{body}"
+            );
         }
         for body in [
             serde_json::json!({"results": []}),
@@ -5619,20 +5826,172 @@ mod tests {
             serde_json::json!({"results": [{"flagged": "yes"}]}),
         ] {
             assert!(
-                !usable_side_json(UpstreamOperation::Moderations, &body),
+                !usable_side_json(
+                    UpstreamOperation::Moderations,
+                    &serde_json::json!({"input": "x"}),
+                    &body
+                ),
                 "{body}"
             );
         }
         assert!(usable_side_json(
             UpstreamOperation::Moderations,
+            &serde_json::json!({"input": "x"}),
             &serde_json::json!({"results": [{"flagged": false}]})
         ));
         // Wave 60 audit: junk beside a real moderation
         // result fails the whole answer.
         assert!(!usable_side_json(
             UpstreamOperation::Moderations,
+            &serde_json::json!({"input": ["x", "y"]}),
             &serde_json::json!({"results": [{"flagged": false}, null]})
         ));
+    }
+
+    #[test]
+    fn side_cardinality_and_binary_content_type_wave79() {
+        // Wave 79 batch B: counts/indexes against the
+        // request, and explicit HTML/non-audio binary
+        // answers, were booked as success.
+        let emb = |request: serde_json::Value, body: serde_json::Value| {
+            usable_side_json(UpstreamOperation::Embeddings, &request, &body)
+        };
+        let two = serde_json::json!({"input": ["a", "b"]});
+        assert!(emb(
+            two.clone(),
+            serde_json::json!({"data": [
+                {"index": 1, "embedding": [0.2]},
+                {"index": 0, "embedding": [0.1]}
+            ]})
+        ));
+        for body in [
+            // Short, long, duplicate index, out-of-range
+            // index, missing index.
+            serde_json::json!({"data": [{"index": 0, "embedding": [0.1]}]}),
+            serde_json::json!({"data": [
+                {"index": 0, "embedding": [0.1]},
+                {"index": 1, "embedding": [0.2]},
+                {"index": 2, "embedding": [0.3]}
+            ]}),
+            serde_json::json!({"data": [
+                {"index": 0, "embedding": [0.1]},
+                {"index": 0, "embedding": [0.2]}
+            ]}),
+            serde_json::json!({"data": [
+                {"index": 0, "embedding": [0.1]},
+                {"index": 2, "embedding": [0.2]}
+            ]}),
+            serde_json::json!({"data": [
+                {"embedding": [0.1]},
+                {"index": 1, "embedding": [0.2]}
+            ]}),
+        ] {
+            assert!(!emb(two.clone(), body.clone()), "{body}");
+        }
+        // Token-id shapes: one sequence is one input, an
+        // array of sequences is one per sequence.
+        assert!(emb(
+            serde_json::json!({"input": [1, 2, 3]}),
+            serde_json::json!({"data": [{"index": 0, "embedding": [0.1]}]})
+        ));
+        assert!(!emb(
+            serde_json::json!({"input": [[1, 2], [3]]}),
+            serde_json::json!({"data": [{"index": 0, "embedding": [0.1]}]})
+        ));
+
+        let moderation = |request: serde_json::Value, body: serde_json::Value| {
+            usable_side_json(UpstreamOperation::Moderations, &request, &body)
+        };
+        assert!(moderation(
+            serde_json::json!({"input": ["a", "b"]}),
+            serde_json::json!({"results": [{"flagged": false}, {"flagged": true}]})
+        ));
+        assert!(!moderation(
+            serde_json::json!({"input": ["a", "b"]}),
+            serde_json::json!({"results": [{"flagged": false}]})
+        ));
+        // A multimodal part array is one input.
+        assert!(moderation(
+            serde_json::json!({"input": [
+                {"type": "text", "text": "hi"},
+                {"type": "image_url", "image_url": {"url": "https://x.test/i.png"}}
+            ]}),
+            serde_json::json!({"results": [{"flagged": false}]})
+        ));
+        // Stated moderation indexes must permute exactly.
+        assert!(!moderation(
+            serde_json::json!({"input": ["a", "b"]}),
+            serde_json::json!({"results": [
+                {"index": 0, "flagged": false},
+                {"index": 0, "flagged": true}
+            ]})
+        ));
+
+        let rerank = |body: serde_json::Value| {
+            usable_side_json(
+                UpstreamOperation::Rerank,
+                &serde_json::json!({"documents": ["a", "b", "c"]}),
+                &body,
+            )
+        };
+        // top_n fewer than documents is fine.
+        assert!(rerank(
+            serde_json::json!({"results": [{"index": 2, "relevance_score": 0.9}]})
+        ));
+        for body in [
+            serde_json::json!({"results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 0, "relevance_score": 0.1}
+            ]}),
+            serde_json::json!({"results": [{"index": 3, "relevance_score": 0.9}]}),
+            serde_json::json!({"data": [{"index": 9, "score": 0.9}]}),
+        ] {
+            assert!(!rerank(body.clone()), "{body}");
+        }
+
+        // Binary content types: explicit HTML is
+        // unusable; missing, octet-stream, and every
+        // other stated type keep the old tolerance.
+        for content_type in [
+            Some("text/html"),
+            Some("text/html; charset=utf-8"),
+            Some("TEXT/HTML"),
+            Some("application/xhtml+xml"),
+        ] {
+            assert!(
+                !side_binary_content_type_usable(UpstreamOperation::AudioSpeech, content_type),
+                "{content_type:?}"
+            );
+        }
+        for content_type in [
+            None,
+            Some(""),
+            Some("application/octet-stream"),
+            Some("audio/mpeg"),
+            Some("audio/wav"),
+            Some("audio/L16"),
+            Some("video/webm"),
+            Some("text/plain"),
+            Some("image/svg+xml"),
+        ] {
+            assert!(
+                side_binary_content_type_usable(UpstreamOperation::AudioSpeech, content_type),
+                "{content_type:?}"
+            );
+        }
+        assert!(!side_binary_content_type_usable(
+            UpstreamOperation::AudioTranscriptions,
+            Some("text/html; charset=utf-8")
+        ));
+        for content_type in [None, Some("text/plain"), Some("text/vtt")] {
+            assert!(
+                side_binary_content_type_usable(
+                    UpstreamOperation::AudioTranscriptions,
+                    content_type
+                ),
+                "{content_type:?}"
+            );
+        }
     }
 
     #[test]

@@ -14,7 +14,8 @@
 //!   2. Status rules, in declaration order.
 //!   3. Built-in fallbacks: non-account 4xx are request-scoped (do NOT fall
 //!      over, do NOT cool down — that would remove a healthy connection from
-//!      rotation and hide the real cause), except 404: the candidate was
+//!      rotation and hide the real cause), except 404 and 408 (the
+//!      candidate never answered in time): the candidate was
 //!      chosen by the router from config/catalog, so an upstream 404 (JSON
 //!      model-not-found or a non-JSON error page alike) means that
 //!      candidate's model/endpoint is gone — fall over and cool it, or a
@@ -113,6 +114,20 @@ impl ConfigClassifier {
         // as `invalid_request_error`. The client's own bad
         // request is 400/422 and still stops the chain below.
         if status == 404 {
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
+            );
+        }
+        // Upstream 408 is the candidate not answering in
+        // time (wave 79 batch B): text rules already treat
+        // it as provider-fault evidence, but a bare 408
+        // fell into the client-4xx arm below and stopped
+        // the chain. Fail over with a transient cooldown
+        // like 429/5xx; the driver surfaces a terminal 408
+        // only when the chain is exhausted. An explicit
+        // operator 408 rule still wins (checked earlier).
+        if status == 408 {
             return Outcome::Fallback(
                 Fallback::new(status)
                     .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
@@ -547,6 +562,42 @@ mod tests {
         let c = classifier(rules());
         let o = c.classify(400, "invalid parameter", 0);
         assert_eq!(o, Outcome::ClientError { status: 400 });
+    }
+
+    #[test]
+    fn bare_upstream_408_falls_back_but_explicit_rule_wins() {
+        // Wave 79 batch B: bare 408 was a client error
+        // stopping the chain, contradicting the text-rule
+        // gate that treats 408 as provider fault.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in ["", "Request Timeout", "upstream timed out waiting"] {
+            let o = c.classify(408, body, 0);
+            assert_eq!(o.status(), 408, "{body}");
+            assert!(fb(&o).cooldown.is_some(), "408 cools: {body}");
+        }
+        // Defaults replaced: the builtin agrees.
+        let c = classifier(vec![]);
+        assert!(fb(&c.classify(408, "", 0)).cooldown.is_some());
+        // An explicit operator 408 rule still wins.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(408),
+            fallback: false,
+            backoff: false,
+            cooldown_ms: None,
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(c.classify(408, "", 0), Outcome::ClientError { status: 408 });
+        // Neighbouring client 4xx still stop the chain.
+        let c = classifier(vec![]);
+        assert_eq!(
+            c.classify(400, "bad params", 0),
+            Outcome::ClientError { status: 400 }
+        );
+        assert_eq!(
+            c.classify(422, "bad params", 0),
+            Outcome::ClientError { status: 422 }
+        );
     }
 
     #[test]
