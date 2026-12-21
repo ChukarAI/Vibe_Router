@@ -3900,6 +3900,11 @@ struct UnitQuantities {
     images_returned: Option<u32>,
     transcription_millis: Option<u64>,
     search_units_micro: Option<u64>,
+    /// A stated unit quantity above its sanity cap (wave 82
+    /// batch C): the capped value is kept for display, but
+    /// the bill is unreadable and books unpriced, never
+    /// priced at the clamp.
+    absurd: bool,
 }
 
 impl UnitQuantities {
@@ -3913,6 +3918,10 @@ impl UnitQuantities {
         usage.images_returned = self.images_returned;
         usage.transcription_millis = self.transcription_millis;
         usage.search_units_micro = self.search_units_micro;
+        if self.absurd {
+            usage.estimated = true;
+            usage.unreadable = true;
+        }
     }
 }
 
@@ -3924,16 +3933,20 @@ impl UnitQuantities {
 /// (`Ok(None)`); a stated spelling that cannot be read as a
 /// finite non-negative quantity (negative, boolean, object,
 /// non-numeric string) is a stated bill the router cannot
-/// price (`Err`), never a zero. Absurd magnitudes clamp to
-/// `cap` so they price astronomically and trip the budget
-/// instead of wrapping.
+/// price (`Err`), never a zero. A magnitude above `cap`
+/// (the sanity bound: ~10 years of audio / 1e9 search
+/// units, far above any real bill) is absurd (wave 82
+/// batch C): the capped value is kept for display with
+/// the absurd flag set, and the row books unpriced like
+/// any unreadable bill — never priced at the clamp,
+/// which fabricated an astronomical-but-exact charge.
 fn parse_unit_quantity(
     field: Option<&serde_json::Value>,
     scale: f64,
     cap: u64,
-) -> Result<Option<u64>, ()> {
+) -> Result<(Option<u64>, bool), ()> {
     let value = match field {
-        None | Some(serde_json::Value::Null) => return Ok(None),
+        None | Some(serde_json::Value::Null) => return Ok((None, false)),
         Some(serde_json::Value::Number(n)) => n.as_f64().ok_or(())?,
         Some(serde_json::Value::String(text)) => text.trim().parse::<f64>().map_err(|_| ())?,
         Some(_) => return Err(()),
@@ -3942,10 +3955,10 @@ fn parse_unit_quantity(
         return Err(());
     }
     let scaled = (value * scale).round();
-    if scaled >= cap as f64 {
-        return Ok(Some(cap));
+    if scaled > cap as f64 {
+        return Ok((Some(cap), true));
     }
-    Ok(Some(scaled as u64))
+    Ok((Some(scaled as u64), false))
 }
 
 /// The unit quantity one side answer states, by operation.
@@ -3973,7 +3986,7 @@ fn extract_unit_quantities(
                 .map(|data| u32::try_from(data.len()).unwrap_or(u32::MAX));
         }
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
-            unit.transcription_millis = parse_unit_quantity(
+            (unit.transcription_millis, unit.absurd) = parse_unit_quantity(
                 body.get("usage").and_then(|usage| usage.get("seconds")),
                 1_000.0,
                 MAX_TRANSCRIPTION_MILLIS,
@@ -3994,7 +4007,7 @@ fn extract_unit_quantities(
                     .get("usage")
                     .and_then(|usage| usage.get("search_units")),
             };
-            unit.search_units_micro =
+            (unit.search_units_micro, unit.absurd) =
                 parse_unit_quantity(field, 1_000_000.0, MAX_SEARCH_UNITS_MICRO)?;
         }
         _ => {}
@@ -4007,6 +4020,25 @@ fn extract_unit_quantities(
 // `read_canonical_usage` since wave 78, shared with the
 // stream accumulator so both paths give the same bill the
 // same verdict.
+
+/// A stated token count above core's sanity bound
+/// (`MAX_SANE_TOKEN_COUNT` = `u32::MAX`, wave 82 batch
+/// C) cannot be booked as stated — saturating to
+/// `u32::MAX` with `estimated: false` priced a
+/// fabrication — so the bill is unreadable: capped
+/// display kept, estimated + unreadable flagged, storage
+/// books it unpriced like a partial bill.
+fn token_count_absurd(value: u64) -> bool {
+    value > vibe_router_core::MAX_SANE_TOKEN_COUNT
+}
+
+/// Flag a usage row whose stated magnitude was absurd:
+/// capped counts stay for display, the row books
+/// unpriced.
+fn mark_absurd(usage: &mut Usage) {
+    usage.estimated = true;
+    usage.unreadable = true;
+}
 
 /// Whether a `meta.billed_units` value states a bill at
 /// all: at least one of `input_tokens` / `output_tokens` /
@@ -4059,10 +4091,11 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Result<Option<Usage>, 
         if p.is_none() && c.is_none() {
             return Ok(None);
         }
-        return Ok(Some(Usage::reported(
-            sat(p.unwrap_or(0)),
-            sat(c.unwrap_or(0)),
-        )));
+        let mut usage = Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0)));
+        if p.is_some_and(token_count_absurd) || c.is_some_and(token_count_absurd) {
+            mark_absurd(&mut usage);
+        }
+        return Ok(Some(usage));
     }
     let Some(units) = meta.get("tokens") else {
         return Ok(None);
@@ -4081,10 +4114,11 @@ fn extract_rerank_meta_usage(body: &serde_json::Value) -> Result<Option<Usage>, 
     if p.is_none() && c.is_none() {
         return Ok(None);
     }
-    Ok(Some(Usage::reported(
-        sat(p.unwrap_or(0)),
-        sat(c.unwrap_or(0)),
-    )))
+    let mut usage = Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0)));
+    if p.is_some_and(token_count_absurd) || c.is_some_and(token_count_absurd) {
+        mark_absurd(&mut usage);
+    }
+    Ok(Some(usage))
 }
 
 fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
@@ -4244,6 +4278,22 @@ fn extract_token_usage_for(
     if operation == UpstreamOperation::Chat && p.is_none() != c.is_none() {
         usage.estimated = true;
         usage.unreadable = true;
+    }
+    // Absurd magnitude (wave 82 batch C): any stated token
+    // field above the sanity bound — either side, the
+    // total, or a cache side in any spelling — or a
+    // canonical side the cache add-back pushed above it,
+    // is a bill that cannot be stated exactly in the u32
+    // record. The capped counts above stay for display;
+    // estimated + unreadable books the row unpriced
+    // instead of pricing the saturation.
+    if canonical.absurd
+        || p.is_some_and(token_count_absurd)
+        || c.is_some_and(token_count_absurd)
+        || token_count_absurd(creation)
+        || token_count_absurd(read)
+    {
+        mark_absurd(&mut usage);
     }
     Ok(Some(usage))
 }
@@ -5850,6 +5900,95 @@ mod tests {
         )
         .unwrap();
         assert!(!side.estimated && !side.unreadable, "{side:?}");
+    }
+
+    #[test]
+    fn absurd_usage_magnitude_books_unreadable_unpriced_wave82() {
+        // Wave 82 batch C: a token field above the sanity
+        // bound (u32::MAX: the largest count the u32 usage
+        // record can state exactly) saturated to u32::MAX
+        // with estimated=false and booked priced at that
+        // fabrication. Keep the capped display, flag
+        // estimated + unreadable like a partial bill, so
+        // storage books the row unpriced. Cache sides and
+        // unit quantities follow the same rule at their
+        // caps; a large-but-sane bill still prices.
+        let absurd = extract_usage_for(
+            UpstreamOperation::Chat,
+            &serde_json::json!({"usage": {
+                "prompt_tokens": 1_000_000_000_000_000_000u64,
+                "completion_tokens": 1_000_000_000_000_000_000u64
+            }}),
+        )
+        .expect("capped display kept");
+        assert_eq!(absurd.prompt_tokens, u32::MAX);
+        assert_eq!(absurd.completion_tokens, u32::MAX);
+        assert!(absurd.estimated && absurd.unreadable, "{absurd:?}");
+
+        // Cache sides: either cache count above the bound
+        // poisons the bill the same way.
+        for usage in [
+            serde_json::json!({
+                "prompt_tokens": 40, "completion_tokens": 2,
+                "cache_read_input_tokens": 1_000_000_000_000_000_000u64
+            }),
+            serde_json::json!({
+                "input_tokens": 40, "output_tokens": 2,
+                "cache_creation_input_tokens": 1_000_000_000_000_000_000u64
+            }),
+        ] {
+            let booked = extract_usage_for(
+                UpstreamOperation::Chat,
+                &serde_json::json!({"usage": usage}),
+            )
+            .expect("capped display kept");
+            assert!(booked.estimated && booked.unreadable, "{usage}: {booked:?}");
+        }
+
+        // Rerank meta tokens are a token bill too.
+        let rerank = extract_usage_for(
+            UpstreamOperation::Rerank,
+            &serde_json::json!({"meta": {"billed_units": {
+                "input_tokens": 1_000_000_000_000_000_000u64,
+                "output_tokens": 2
+            }}}),
+        )
+        .expect("capped display kept");
+        assert_eq!(rerank.prompt_tokens, u32::MAX);
+        assert!(rerank.estimated && rerank.unreadable, "{rerank:?}");
+
+        // Unit quantities above their caps: capped display,
+        // unreadable whole (never priced at the clamp).
+        let seconds = extract_usage_for(
+            UpstreamOperation::AudioTranscriptions,
+            &serde_json::json!({"usage": {"seconds": 1e18}}),
+        )
+        .expect("capped display kept");
+        assert!(seconds.transcription_millis.is_some(), "{seconds:?}");
+        assert!(seconds.estimated && seconds.unreadable, "{seconds:?}");
+        let search = extract_usage_for(
+            UpstreamOperation::Rerank,
+            &serde_json::json!({"meta": {"billed_units": {
+                "search_units": 1e18
+            }}}),
+        )
+        .expect("capped display kept");
+        assert!(search.search_units_micro.is_some(), "{search:?}");
+        assert!(search.estimated && search.unreadable, "{search:?}");
+
+        // Large but sane: 2M tokens a side prices as reported.
+        let sane = extract_usage_for(
+            UpstreamOperation::Chat,
+            &serde_json::json!({"usage": {
+                "prompt_tokens": 2_000_000, "completion_tokens": 2_000_000
+            }}),
+        )
+        .unwrap();
+        assert_eq!(
+            (sane.prompt_tokens, sane.completion_tokens),
+            (2_000_000, 2_000_000)
+        );
+        assert!(!sane.estimated && !sane.unreadable, "{sane:?}");
     }
 
     #[test]

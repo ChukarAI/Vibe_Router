@@ -414,6 +414,12 @@ pub struct UsageAccumulator {
     /// A stated token field arrived in an unreadable
     /// spelling (wave 78 audit): the row books unpriced.
     unreadable: bool,
+    /// A stated token field exceeded the sanity bound
+    /// (wave 82 batch C): capped counts kept for display,
+    /// estimated + unreadable at finish, books unpriced —
+    /// the same verdict the non-stream extractor gives
+    /// the same bill.
+    absurd: bool,
     /// Characters of assistant text seen, for the fallback estimate.
     content_chars: usize,
     reasoning_chars: usize,
@@ -504,6 +510,7 @@ impl UsageAccumulator {
                 self.cache_creation = sat(read.cache_creation_input_tokens);
             }
             self.unreadable |= read.unreadable;
+            self.absurd |= read.absurd;
         }
     }
 
@@ -522,14 +529,16 @@ impl UsageAccumulator {
         } else {
             est
         };
-        let estimated = self.completion == 0 && est > 0 || self.prompt == 0 && self.completion == 0;
+        let estimated = self.absurd
+            || self.completion == 0 && est > 0
+            || self.prompt == 0 && self.completion == 0;
         vibe_router_core::Usage {
             prompt_tokens: self.prompt,
             completion_tokens: completion,
             estimated,
             cache_read_input_tokens: self.cache_read,
             cache_creation_input_tokens: self.cache_creation,
-            unreadable: self.unreadable,
+            unreadable: self.unreadable || self.absurd,
             ..Default::default()
         }
     }
@@ -891,6 +900,20 @@ mod tests {
             acc.observe(&json!({"choices": [], "usage": usage}).to_string());
             assert!(!acc.finish().unreadable, "{usage}");
         }
+        // Absurd magnitude (wave 82 batch C): capped display,
+        // estimated + unreadable, books unpriced like the
+        // non-stream extractor.
+        let mut acc = UsageAccumulator::new();
+        acc.observe(
+            &json!({"choices": [], "usage": {
+                "prompt_tokens": 1_000_000_000_000_000_000u64,
+                "completion_tokens": 5
+            }})
+            .to_string(),
+        );
+        let usage = acc.finish();
+        assert_eq!(usage.prompt_tokens, u32::MAX);
+        assert!(usage.estimated && usage.unreadable, "{usage:?}");
     }
 
     #[test]

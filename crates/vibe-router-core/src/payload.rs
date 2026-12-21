@@ -402,7 +402,25 @@ pub struct CanonicalUsage {
     /// cannot be priced from what was read — book unpriced,
     /// never the readable side alone.
     pub unreadable: bool,
+    /// Some stated token field (either side, the total, or
+    /// a cache side in any spelling) exceeded
+    /// [`MAX_SANE_TOKEN_COUNT`] (wave 82 batch C), or the
+    /// canonical prompt add-back pushed it over: the bill
+    /// cannot be stated exactly in the u32 usage record,
+    /// so it books unpriced with capped display counts,
+    /// never priced at the saturation. Distinct from
+    /// `unreadable` spelling: the counts are readable and
+    /// kept, only their magnitude is not bookable.
+    pub absurd: bool,
 }
+
+/// Sanity bound for a stated token count (wave 82 batch
+/// C): `u32::MAX`, the largest count the u32 usage record
+/// can state exactly. Deliberately not lower: a
+/// multi-million-token bill is large but sane and prices
+/// as reported; above the bound the stated bill cannot
+/// be booked as stated.
+pub const MAX_SANE_TOKEN_COUNT: u64 = u32::MAX as u64;
 
 /// Read one `usage` object canonically. The prompt/completion
 /// spelling wins when readable; input/output is the fallback;
@@ -473,6 +491,29 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
                         || token_field_unreadable(d.get("cache_write_tokens"))
                 })
             });
+    let absurd = [
+        "prompt_tokens",
+        "input_tokens",
+        "completion_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "cache_write_tokens",
+    ]
+    .iter()
+    .any(|field| get(field).is_some_and(|v| v > MAX_SANE_TOKEN_COUNT))
+        || ["prompt_tokens_details", "input_tokens_details"]
+            .iter()
+            .any(|details| {
+                ["cached_tokens", "cache_write_tokens"]
+                    .iter()
+                    .any(|field| detail(details, field) > MAX_SANE_TOKEN_COUNT)
+            })
+        || prompt_tokens.is_some_and(|v| v > MAX_SANE_TOKEN_COUNT)
+        || completion_tokens.is_some_and(|v| v > MAX_SANE_TOKEN_COUNT)
+        || cache_read > MAX_SANE_TOKEN_COUNT
+        || cache_creation > MAX_SANE_TOKEN_COUNT;
     CanonicalUsage {
         prompt_tokens,
         completion_tokens,
@@ -480,6 +521,7 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
         cache_creation_input_tokens: cache_creation,
         stated,
         unreadable,
+        absurd,
     }
 }
 

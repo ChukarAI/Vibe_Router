@@ -1747,6 +1747,10 @@ async fn partial_usage_is_kept_and_cache_tokens_pass_through() {
 
 #[tokio::test]
 async fn huge_usage_values_saturate_instead_of_wrapping() {
+    // Display counts saturate instead of wrapping; since
+    // wave 82 batch C a count above the u32::MAX sanity
+    // bound is also estimated + unreadable, so the row
+    // books unpriced rather than pricing the saturation.
     let body = r#"{"id":"c1","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":5000000000,"completion_tokens":3}}"#;
     let mock = MockUpstream::json(200, "OK", body).await;
     let resp = upstream_for(&mock)
@@ -1754,7 +1758,12 @@ async fn huge_usage_values_saturate_instead_of_wrapping() {
         .await;
     match resp {
         UpstreamResponse::Json { usage, .. } => {
-            assert_eq!(usage, Some(Usage::reported(u32::MAX, 3)));
+            let usage = usage.expect("usage kept for display");
+            assert_eq!(
+                (usage.prompt_tokens, usage.completion_tokens),
+                (u32::MAX, 3)
+            );
+            assert!(usage.estimated && usage.unreadable, "{usage:?}");
         }
         other => panic!("expected Json, got {other:?}"),
     }

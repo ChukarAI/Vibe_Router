@@ -462,6 +462,8 @@ const I18N_EN = {
   status_title_word: "status: {word}",
   status_title_reason: "status: {word} — last upstream error HTTP {status}",
   passthrough_all: "(passthrough all)",
+  passthrough_badge: "+ passthrough",
+  passthrough_title: "Passthrough: undeclared models are also forwarded to this provider",
   no_models_declared: "(no models declared)",
   origin_file: "file",
   origin_runtime: "runtime",
@@ -965,6 +967,8 @@ const I18N_FA = {
   status_title_word: "وضعیت: {word}",
   status_title_reason: "وضعیت: {word} — آخرین خطای بالادستی HTTP {status}",
   passthrough_all: "(عبور همه)",
+  passthrough_badge: "+ عبور",
+  passthrough_title: "عبور: مدل‌های اعلام‌نشده هم به این ارائه‌دهنده فرستاده می‌شوند",
   no_models_declared: "(مدلی اعلام نشده)",
   origin_file: "فایل",
   origin_runtime: "زمان اجرا",
@@ -2503,6 +2507,16 @@ async function loadProviders() {
             )
           );
           modelsCell.appendChild(document.createTextNode(" "));
+        }
+        // Passthrough beside declared models too (wave 82
+        // batch C): the marker used to show only when no
+        // models were declared, hiding that undeclared
+        // models also forward. It wraps with the declared
+        // badges in the cell, portrait included.
+        if (p.passthrough) {
+          modelsCell.appendChild(
+            badge(t("passthrough_badge"), "", t("passthrough_title"))
+          );
         }
       } else {
         modelsCell.appendChild(

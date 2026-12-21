@@ -1775,6 +1775,40 @@ fn declared_spec<'a>(data: &'a RegistryData, qualified: &str) -> Option<&'a Mode
         .find(|m| m.id == model_id)
 }
 
+/// Unknown-metadata entry for an operator-authored concrete
+/// member `resolve` accepts as Single but no provider
+/// declares (wave 82 batch C): a combo member or alias
+/// target on a passthrough / model-list-less provider. The
+/// provider's declared data policy and subscription ride
+/// (they are the provider's, not the model's); every
+/// model-level field stays unknown. `None` when the id
+/// would not resolve Single: malformed, naming a combo or
+/// alias, provider absent, or undeclared on a closed
+/// provider — advertising it would promise a route chat
+/// 404s.
+fn synthesized_member_info(
+    data: &RegistryData,
+    aliases: &HashMap<String, String>,
+    id: &str,
+) -> Option<ModelInfo> {
+    let (provider_id, model_id) = id.split_once('/')?;
+    if provider_id.is_empty()
+        || model_id.is_empty()
+        || data.combos.contains_key(id)
+        || aliases.contains_key(id)
+    {
+        return None;
+    }
+    let provider = data.providers.get(provider_id)?;
+    if !(provider.passthrough || provider.models.is_empty() || data.known.contains(id)) {
+        return None;
+    }
+    let mut info = ModelInfo::unknown(id.to_string(), provider_id.to_string());
+    info.data_policy = provider.data_policy.clone();
+    info.subscription = provider.billing == Some(ProviderBilling::Subscription);
+    Some(info)
+}
+
 impl ModelRegistry for Registry {
     fn resolve(&self, model: &str) -> Result<Resolution, RouterError> {
         let data = self.inner.read();
@@ -2004,13 +2038,68 @@ impl ModelRegistry for Registry {
                 out.push(info);
             }
         }
+        // Operator-authored concrete members resolve() accepts
+        // but no provider declares (wave 82 batch C): combo
+        // members and alias targets resolving Single on a
+        // passthrough / model-list-less provider. Without an
+        // entry they were invisible to /v1/models and to
+        // assignment ranking while chat served them. Bounded
+        // by construction: only names the operator authored
+        // in a combo or alias, never client-minted names
+        // (the server augments observed/role names under its
+        // own cap and screen). Declared entries win; repeats
+        // collapse through `concrete`.
+        let aliases = self.aliases.read();
+        let mut authored: Vec<String> = Vec::new();
+        for combo in data.combos.values() {
+            authored.extend(combo.models.iter().cloned());
+        }
+        for alias in aliases.keys() {
+            // Walk the chain exactly as resolve() does (combo
+            // name stops the walk; a cycle or over-long chain
+            // resolves nowhere and synthesizes nothing).
+            let mut current = alias.as_str();
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut hops = 0usize;
+            let target = loop {
+                if data.combos.contains_key(current) {
+                    break Some(current);
+                }
+                let Some(next) = aliases.get(current) else {
+                    break Some(current);
+                };
+                if !visited.insert(current) {
+                    break None;
+                }
+                hops += 1;
+                if hops > MAX_ALIAS_HOPS {
+                    break None;
+                }
+                current = next;
+            };
+            if let Some(target) = target {
+                authored.push(target.to_string());
+            }
+        }
+        for id in authored {
+            if concrete.contains_key(&id) {
+                continue;
+            }
+            if let Some(info) = synthesized_member_info(&data, &aliases, &id) {
+                concrete.insert(info.id.clone(), info.clone());
+                out.push(info);
+            }
+        }
         // Combos appear as virtual models — that is how clients address
         // them. Aggregated fields use guarantee semantics (see
         // `ModelInfo`): a combo advertises only what every member it
-        // might land on can honour. A member missing from the declared
-        // set (passthrough) makes the aggregate unknown, not guessed.
-        // Effort levels stay unadvertised for combos: members advertise
-        // their own ladders and clients intersect them.
+        // might land on can honour. A passthrough member's
+        // model-level metadata is unknown, so those aggregates
+        // stay unknown, not guessed; its provider policy /
+        // subscription are stated and aggregate like a declared
+        // member's. Effort levels stay unadvertised for combos:
+        // members advertise their own ladders and clients
+        // intersect them.
         for c in data.combos.values() {
             let members: Vec<Option<&ModelInfo>> =
                 c.models.iter().map(|m| concrete.get(m)).collect();
@@ -2099,7 +2188,7 @@ impl ModelRegistry for Registry {
         // Virtual model aliases. Metadata is copied from the resolved
         // target at the HTTP layer, where rates/aggregates are also
         // known; the registry entry itself stays identity-only.
-        for alias in self.aliases.read().keys() {
+        for alias in aliases.keys() {
             out.push(ModelInfo::unknown(alias.clone(), "alias"));
         }
         // Never emit duplicate ids: stored data can contain an
@@ -2622,6 +2711,80 @@ mod tests {
                 "c1"
             ],
             "concrete models, the five generated auto models, and the authored combo"
+        );
+    }
+
+    #[test]
+    fn list_synthesizes_operator_authored_passthrough_members_wave82() {
+        // Wave 82 batch C: resolve() accepts provider/anything
+        // on a passthrough (or model-list-less) provider, but
+        // list() emitted only declared + combos + aliases, so
+        // an operator-authored combo member / alias target on
+        // such a provider was invisible to /v1/models and to
+        // assignment ranking while chat served it. Synthesize
+        // unknown-metadata entries for exactly those concrete
+        // members: provider policy/subscription ride, every
+        // model-level field stays unknown, duplicates collapse.
+        let mut gw = provider("gw", vec!["declared"], true);
+        gw.data_policy = Some(vibe_router_core::DataPolicy {
+            training: Some(false),
+            ..Default::default()
+        });
+        gw.billing = Some(ProviderBilling::Subscription);
+        let r = Registry::from_config(&cfg(
+            vec![gw],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec![
+                    "gw/member-only".into(),
+                    "gw/declared".into(),
+                    "gw/member-only".into(),
+                ],
+                ..Default::default()
+            }],
+        ));
+        r.set_alias("shortcut", "gw/alias-only");
+        r.set_alias("member-alias", "gw/member-only");
+        let list = r.list();
+        for id in ["gw/member-only", "gw/alias-only"] {
+            let entries: Vec<_> = list.iter().filter(|m| m.id == id).collect();
+            assert_eq!(entries.len(), 1, "{id} exactly once: {list:?}");
+            let entry = entries[0];
+            assert_eq!(entry.owned_by, "gw");
+            assert!(entry.subscription, "{id} carries subscription");
+            assert_eq!(
+                entry.data_policy.as_ref().and_then(|p| p.training),
+                Some(false),
+                "{id} carries provider data policy"
+            );
+            assert_eq!(entry.name, None);
+            assert_eq!(entry.context_length, None);
+            assert_eq!(entry.max_output, None);
+            assert_eq!(entry.supports_tools, None);
+            assert_eq!(entry.supports_vision, None);
+            assert_eq!(entry.free, None);
+            assert_eq!(entry.price_micros, None);
+            assert_eq!(entry.tier, None);
+            assert_eq!(entry.quality_score_milli, None);
+            assert!(entry.capabilities.is_empty());
+        }
+        // A member/alias target that does not resolve Single
+        // (undeclared on a non-passthrough provider with a
+        // declared list) is not advertised.
+        let closed = Registry::from_config(&cfg(
+            vec![provider("closed", vec!["declared"], false)],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["closed/ghost".into()],
+                ..Default::default()
+            }],
+        ));
+        closed.set_alias("ghost-alias", "closed/ghost");
+        assert!(
+            closed.list().iter().all(|m| m.id != "closed/ghost"),
+            "unresolvable member stays unlisted"
         );
     }
 

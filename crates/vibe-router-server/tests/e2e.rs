@@ -24089,3 +24089,238 @@ async fn responses_namespace_tools_codex_e2e_wave79() {
         "multi_agent_v1"
     );
 }
+
+#[tokio::test]
+async fn passthrough_undeclared_proven_visible_and_ranked_wave82_e2e() {
+    // Wave 82 batch C: chat served an undeclared passthrough
+    // model, but /v1/models, models-retrieve, and assignment
+    // ranking could not see it, so a never-observed declared
+    // strong model outranked the proven route. Observed
+    // aggregates now augment the advertised list (bounded,
+    // screened), and proven beats never-observed.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut good = provider("good", &mock.url());
+    good.models[0].id = "declared".into();
+    good.models[0].tier = Some("strong".into());
+    good.models[0].quality_score = Some(0.99);
+    good.passthrough = true;
+    cfg.providers = vec![good];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![];
+    cfg.router.combos = vec![];
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    for _ in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({
+                "model": "good/undeclared-proven",
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+    }
+    let _ = wait_rows(&state, 2).await;
+    state.invalidate_aggregates_cache().await;
+
+    let assignment: serde_json::Value = c
+        .get(format!("{base}/v1/assignment"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        assignment["roles"]["boss"]["model"], "good/undeclared-proven",
+        "proven passthrough beats never-observed declared strong: {assignment}"
+    );
+
+    let models: serde_json::Value = c
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let entry = model_entry(&models, "good/undeclared-proven");
+    assert_eq!(entry["samples"], 2, "{entry}");
+    assert_eq!(entry["success_samples"], 2, "{entry}");
+    assert!(
+        entry["context_length"].is_null(),
+        "unknown stays null: {entry}"
+    );
+    assert!(entry["tier"].is_null(), "unknown stays null: {entry}");
+
+    let resp = c
+        .get(format!("{base}/v1/models/good/undeclared-proven"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "retrieve sees the observed model");
+    let retrieved: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(retrieved["id"], "good/undeclared-proven");
+    assert_eq!(retrieved["samples"], 2, "{retrieved}");
+}
+
+#[tokio::test]
+async fn observed_model_augmentation_capped_and_screened_wave82_e2e() {
+    // Wave 82 batch C: client-minted observed names are not
+    // republished wholesale. Augmentation is hard-capped at
+    // 64 observed/role entries, secret-shaped names are
+    // screened out before the cap (they never consume a
+    // slot), and a configured role name resolving Single is
+    // advertised even with no traffic yet.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = AppConfig::minimal();
+    cfg.cache.enabled = false;
+    cfg.router.cache.enabled = false;
+    let mut good = provider("good", &mock.url());
+    good.passthrough = true;
+    cfg.providers = vec![good];
+    cfg.router.providers = cfg.providers.clone();
+    cfg.combos = vec![];
+    cfg.router.combos = vec![];
+    cfg.roles = Some(vibe_router_config::RolesConfig {
+        boss: None,
+        code: None,
+        debug: None,
+        chat: Some(vibe_router_config::RoleConfig {
+            model: "good/role-only".into(),
+            class: None,
+            context_window: None,
+            recommended_ticket_size: None,
+        }),
+    });
+    cfg.router.roles = cfg.roles.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let secret_name = format!("good/sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+    let mut names: Vec<String> = (0..70).map(|i| format!("good/zz{i:02}")).collect();
+    names.push(secret_name.clone());
+    for name in &names {
+        state
+            .backend
+            .record_usage(&vibe_router_storage::UsageRecord {
+                requested_model: name.clone(),
+                served_model: name.clone(),
+                provider: "good".into(),
+                status: 200,
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    state.invalidate_aggregates_cache().await;
+    let models: serde_json::Value = client()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = models["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert!(
+        !ids.contains(&secret_name.as_str()),
+        "secret-shaped name absent"
+    );
+    let observed: Vec<&&str> = ids.iter().filter(|id| id.starts_with("good/zz")).collect();
+    assert_eq!(observed.len(), 63, "64 cap minus the role entry: {ids:?}");
+    assert!(ids.contains(&"good/zz62"), "{ids:?}");
+    assert!(!ids.contains(&"good/zz63"), "cap binds: {ids:?}");
+    assert!(
+        ids.contains(&"good/role-only"),
+        "role name advertised: {ids:?}"
+    );
+    let role_entry = model_entry(&models, "good/role-only");
+    assert!(
+        role_entry["samples"].is_null(),
+        "no traffic, no samples: {role_entry}"
+    );
+}
+
+#[tokio::test]
+async fn costs_latency_null_until_first_request_wave82_e2e() {
+    // Wave 82 batch C: a fresh store reported avg/p50/p95/
+    // p99 latency 0 on /api/costs, a fabricated measurement.
+    // Zero requests means unknown (null, like the CLI/TUI/
+    // dashboard already said); after a request the figures
+    // are numbers.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let costs: serde_json::Value = client()
+        .get(format!("{base}/api/costs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(costs["metrics"]["requests"], 0, "{costs}");
+    for field in [
+        "avg_latency_ms",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "p99_latency_ms",
+    ] {
+        assert!(
+            costs["metrics"][field].is_null(),
+            "{field} null fresh: {costs}"
+        );
+    }
+
+    // A second fresh server for the after-request half: the
+    // costs TTL cache would otherwise serve the fresh
+    // snapshot for its window by design.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let _ = wait_rows(&state, 1).await;
+    let costs: serde_json::Value = client()
+        .get(format!("{base}/api/costs"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        costs["metrics"]["requests"].as_u64().unwrap() >= 1,
+        "{costs}"
+    );
+    for field in [
+        "avg_latency_ms",
+        "p50_latency_ms",
+        "p95_latency_ms",
+        "p99_latency_ms",
+    ] {
+        assert!(
+            costs["metrics"][field].is_number(),
+            "{field} numeric: {costs}"
+        );
+    }
+}

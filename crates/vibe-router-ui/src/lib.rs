@@ -82,6 +82,36 @@ mod tests {
     }
 
     #[test]
+    fn passthrough_badge_beside_declared_models_wave82() {
+        // Wave 82 batch C: loadProviders only mentioned
+        // passthrough when no models were declared, hiding
+        // that undeclared models also forward. The marker
+        // now appends beside the declared badges too (it
+        // wraps with them in the cell, portrait included),
+        // in both languages.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        assert_eq!(
+            js.matches("passthrough_badge:").count(),
+            2,
+            "both languages"
+        );
+        assert_eq!(
+            js.matches("passthrough_title:").count(),
+            2,
+            "both languages"
+        );
+        let load = js
+            .split("async function loadProviders()")
+            .nth(1)
+            .expect("loadProviders present");
+        let load = &load[..load.len().min(3000)];
+        assert!(
+            load.contains("p.models.length > 0") && load.contains("passthrough_badge"),
+            "declared branch appends the passthrough marker: {load}"
+        );
+    }
+
+    #[test]
     fn tester_has_session_inference_key_and_real_placeholder() {
         // Wave 78 batch C: with distinct admin_keys the tester
         // sent the admin key to /v1/chat/completions and always

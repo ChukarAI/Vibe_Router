@@ -40,6 +40,13 @@
 //! health evidence or usage aggregates) ahead of every
 //! never-observed candidate, whatever their stated tier;
 //! configured roles are untouched. See `ranked_pick`.
+//! The ranked list also carries bounded observed/role
+//! augmentation (wave 82 batch C): undeclared passthrough
+//! models with recorded aggregates, or named by a
+//! configured role, join with unknown metadata under a
+//! hard cap and the guardrail secret-shape screen, so a
+//! proven passthrough route is rankable at all. See
+//! `augment_advertised_models`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -164,8 +171,10 @@ fn resolvable_members(model_str: &str, state: &AppState) -> Vec<String> {
 /// even when the combo's guarantee aggregation states
 /// nothing. Policy is judged from the resolved candidate
 /// (wave 81 batch B), like the price ceiling below: the
-/// registry list has no entry for a passthrough model, so
-/// a list-derived policy map read its provider's declared
+/// the registry list had no entry for a passthrough model
+/// (operator-authored members are synthesized since wave
+/// 82 batch C, observed ones augmented at the handler),
+/// so a list-derived policy map read its provider's declared
 /// policy as unknown and reported an eligible passthrough
 /// role unavailable. A member resolving to a chain (or no
 /// longer resolving) states no single policy or price:
@@ -465,6 +474,130 @@ fn resolve_model_context(model_str: &str, state: &AppState) -> Option<u32> {
     spec.context
 }
 
+/// Hard cap on handler-augmented model entries (wave 82
+/// batch C): configured role names plus observed aggregate
+/// keys that resolve Single but are not already listed
+/// (undeclared passthrough models chat serves). Client-
+/// minted names are never republished wholesale: at most
+/// this many augmented entries join the advertised list,
+/// role names first (operator-authored), then observed
+/// names by success samples, samples, id — so the proven
+/// routes a ranked pick needs survive the cap.
+pub(crate) const AUGMENTED_MODEL_CAP: usize = 64;
+
+/// Configured role model names in role order, for
+/// augmentation (see [`augment_advertised_models`]).
+pub(crate) fn configured_role_model_names(
+    roles: &Option<vibe_router_config::RolesConfig>,
+) -> Vec<String> {
+    let Some(roles) = roles else {
+        return Vec::new();
+    };
+    [
+        roles.boss.as_ref(),
+        roles.code.as_ref(),
+        roles.debug.as_ref(),
+        roles.chat.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|role| role.model.clone())
+    .collect()
+}
+
+/// Augment an advertised model list with bounded
+/// observed/role names (wave 82 batch C), shared by
+/// assignment ranking and `/v1/models` (+ retrieve, which
+/// reads the same build) so the surfaces cannot drift:
+/// a passthrough model chat demonstrably served was
+/// invisible to all three while a never-observed declared
+/// model outranked it.
+///
+/// Sources are configured role names and usage-aggregate
+/// keys only — never health alone (a health entry is
+/// client-mintable with no recorded outcome behind it).
+/// A name joins only when it resolves Single as itself
+/// (an alias/combo key is already listed under its own
+/// name; a sort-suffixed spelling is a request modifier,
+/// not a catalog entry), passes the guardrail secret-shape
+/// screen (the same PII scan the model id gets at
+/// ingress; a secret-shaped minted name is never
+/// republished, and screening runs before the cap so it
+/// never consumes a slot), and the hard cap
+/// ([`AUGMENTED_MODEL_CAP`]) has room. Metadata is
+/// unknown except the serving provider's declared data
+/// policy and subscription, copied from the resolved
+/// candidate exactly as resolution carries them.
+pub(crate) fn augment_advertised_models(
+    list: &mut Vec<ModelInfo>,
+    state: &AppState,
+    aggregates: &HashMap<String, ModelUsageAggregate>,
+    role_names: &[String],
+) {
+    let mut seen: HashSet<String> = list.iter().map(|m| m.id.clone()).collect();
+    let mut observed: Vec<&ModelUsageAggregate> = aggregates.values().collect();
+    observed.sort_by(|a, b| {
+        b.success_samples
+            .cmp(&a.success_samples)
+            .then_with(|| b.samples.cmp(&a.samples))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+    let candidates = role_names
+        .iter()
+        .map(String::as_str)
+        .chain(observed.iter().map(|a| a.model.as_str()));
+    let mut added = 0usize;
+    for name in candidates {
+        if added >= AUGMENTED_MODEL_CAP {
+            break;
+        }
+        if seen.contains(name) {
+            continue;
+        }
+        // A sort-suffixed spelling is a request modifier,
+        // not a catalog entry (its base is listed / observed
+        // under its own name); never republish the variant.
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(":nitro") || lower.ends_with(":floor") {
+            continue;
+        }
+        // Guardrail secret-shape screen, PII-only like the
+        // model-id ingress scan, warn action (count only;
+        // the name is dropped, never rewritten or logged).
+        let mut screened = name.to_string();
+        let stats = vibe_router_translate::apply_guardrails_text(
+            &mut screened,
+            &vibe_router_translate::GuardrailsConfig {
+                scan_pii: true,
+                pii_action: vibe_router_translate::PiiAction::Warn,
+                scan_injection: false,
+                injection_action: vibe_router_translate::InjectionAction::Warn,
+            },
+        );
+        if stats.pii_total() > 0 {
+            continue;
+        }
+        let Ok(Resolution::Single(candidate)) = state.registry.resolve(name) else {
+            continue;
+        };
+        if candidate.model != name {
+            continue;
+        }
+        let Some((provider_id, _)) = name.split_once('/') else {
+            continue;
+        };
+        let mut info = ModelInfo::unknown(name.to_string(), provider_id.to_string());
+        info.data_policy = candidate.data_policy;
+        info.subscription = candidate.subscription;
+        seen.insert(name.to_string());
+        list.push(info);
+        added += 1;
+    }
+    if added > 0 {
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+}
+
 /// `GET /v1/assignment` handler
 pub async fn get_assignment(
     State(state): State<Arc<AppState>>,
@@ -485,7 +618,7 @@ pub async fn get_assignment(
     }
 
     let roles_cfg = state.roles.read().clone();
-    let models_list = state.registry.list();
+    let mut models_list = state.registry.list();
     // Operator data-policy floor snapshot (wave 40 audit A2):
     // statuses, readiness, and unconfigured picks all judge
     // against the same floor the driver partitions candidates
@@ -493,44 +626,6 @@ pub async fn get_assignment(
     let floor = state.router().policy().data_policy_requirement.clone();
     // Operator price-ceiling floor snapshot, same discipline.
     let ceiling = state.router().policy().price_ceiling;
-    // Ranked picks rank only floor-eligible entries (a combo
-    // entry's advertised policy is its guarantee aggregation,
-    // so a combo whose guarantee states nothing is not
-    // ranked — its eligible members rank as themselves).
-    // No floor: rank the list as-is, no clone.
-    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() && ceiling.is_empty() {
-        Vec::new()
-    } else {
-        models_list
-            .iter()
-            .filter(|m| {
-                floor.check(m.data_policy.as_deref()).is_ok()
-                    && ceiling
-                        .check_judged(
-                            m.price_micros,
-                            // Ranked picks judge the persisted
-                            // rate too (combo entries match no
-                            // persisted key and judge declared
-                            // aggregation, as before; their
-                            // members rank as themselves).
-                            state
-                                .registry
-                                .persisted_rate(m.id.split_once('/').map_or("", |(p, _)| p), &m.id),
-                            m.free,
-                            m.subscription,
-                        )
-                        .is_ok()
-            })
-            .cloned()
-            .collect()
-    };
-    let ranked_infos: &[ModelInfo] = if floor.is_empty() && ceiling.is_empty() {
-        &models_list
-    } else {
-        &eligible_infos
-    };
-    let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
-
     // Measured aggregates feed the ranked picks below AND the
     // readiness basis (wave 78 batch E): a configured role
     // whose route succeeded before a restart must not read
@@ -573,6 +668,58 @@ pub async fn get_assignment(
         // Off the request path: the remerge is O(models) CPU.
         state.feed_measured_stats_deferred(aggregates);
     }
+    // Bounded observed/role augmentation (wave 82 batch
+    // C): an undeclared passthrough model with recorded
+    // successes (or named by a configured role) joins the
+    // ranked list with unknown metadata, so proven beats
+    // never-observed instead of being invisible. On an
+    // aggregates storage error the map is empty and only
+    // role names augment — ranking still never invents a
+    // route from health alone.
+    augment_advertised_models(
+        &mut models_list,
+        &state,
+        &aggregates,
+        &configured_role_model_names(&roles_cfg),
+    );
+    // Ranked picks rank only floor-eligible entries (a combo
+    // entry's advertised policy is its guarantee aggregation,
+    // so a combo whose guarantee states nothing is not
+    // ranked — its eligible members rank as themselves).
+    // No floor: rank the list as-is, no clone.
+    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() && ceiling.is_empty() {
+        Vec::new()
+    } else {
+        models_list
+            .iter()
+            .filter(|m| {
+                floor.check(m.data_policy.as_deref()).is_ok()
+                    && ceiling
+                        .check_judged(
+                            m.price_micros,
+                            // Ranked picks judge the persisted
+                            // rate too (combo entries match no
+                            // persisted key and judge declared
+                            // aggregation, as before; their
+                            // members rank as themselves).
+                            state
+                                .registry
+                                .persisted_rate(m.id.split_once('/').map_or("", |(p, _)| p), &m.id),
+                            m.free,
+                            m.subscription,
+                        )
+                        .is_ok()
+            })
+            .cloned()
+            .collect()
+    };
+    let ranked_infos: &[ModelInfo] = if floor.is_empty() && ceiling.is_empty() {
+        &models_list
+    } else {
+        &eligible_infos
+    };
+    let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
+
     // Snapshot health once per assignment call: the ranked-pick
     // comparator used to re-read live health on every comparison,
     // so a model cooling mid-scan compared as ready against one

@@ -27,7 +27,7 @@ use vibe_router_core::{
     capped_echo, Candidate, ModelInfo, ModelRegistry, PriceMicros, RouterError, UpstreamResponse,
 };
 
-use crate::assignment::get_assignment;
+use crate::assignment::{augment_advertised_models, configured_role_model_names, get_assignment};
 use crate::guard::{
     self, admin_auth_failure, bearer_token, duplicate_auth_header, duplicate_auth_message,
     is_forbidden_runtime_secret, validate_upstream_url, CSP,
@@ -12855,6 +12855,12 @@ mod model_filter_tests {
 
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
 /// plus combo names, exactly what resolution accepts.
+/// Operator-authored passthrough members (combo members,
+/// alias targets) list with unknown metadata from the
+/// registry; observed/role passthrough names join under a
+/// hard cap and the guardrail secret-shape screen (wave 82
+/// batch C, see `augment_advertised_models`) — client-minted
+/// names are never republished wholesale.
 ///
 /// Beyond the OpenAI shape, each entry carries additive model-intelligence
 /// fields. Every one is present and `null` when unknown — never a guessed
@@ -12910,6 +12916,26 @@ async fn models_data(
 ) -> Result<Vec<Value>, Box<Response>> {
     let registry = router_registry(state);
     let mut list = registry.list();
+
+    // TTL-cached + single-flight (45s): the 24h aggregate scan
+    // is O(rows in window) and /v1/models is polled by clients.
+    // Fetched before rates/filters so bounded observed/role
+    // augmentation (wave 82 batch C) joins the list first and
+    // every later stage (persisted rates, combo aggregation,
+    // alias copy, filters, measured block) judges augmented
+    // entries exactly like declared ones.
+    let aggregates = match state.model_aggregates_cached().await {
+        Ok(aggregates) => aggregates,
+        // Never feed an error-shaped empty map into the registry:
+        // it would wipe the measured stats ordering relies on.
+        Err(e) => return Err(Box::new(openai_persistence_error(&e))),
+    };
+    augment_advertised_models(
+        &mut list,
+        state,
+        &aggregates,
+        &configured_role_model_names(&state.roles.read().clone()),
+    );
 
     // Explicitly persisted rates are the operator's current stated price
     // and win over a catalog/config declaration. Embedded default rates
@@ -13003,14 +13029,6 @@ async fn models_data(
     // above); the default empty filter keeps every entry.
     list.retain(|info| filters.matches(info));
 
-    // TTL-cached + single-flight (45s): the 24h aggregate scan
-    // is O(rows in window) and /v1/models is polled by clients.
-    let aggregates = match state.model_aggregates_cached().await {
-        Ok(aggregates) => aggregates,
-        // Never feed an error-shaped empty map into the registry:
-        // it would wipe the measured stats ordering relies on.
-        Err(e) => return Err(Box::new(openai_persistence_error(&e))),
-    };
     // Offer the measured aggregates to the registry for auto-combo
     // member ordering and combo latency ordering (throttled
     // inside; ordering only, never a routing gate). Deferred:
@@ -15886,7 +15904,8 @@ pub async fn api_usage_daily(
     .into_response()
 }
 
-/// `GET /api/costs` — cost breakdown and usage metrics (including p50/p95/p99 latency).
+/// `GET /api/costs` — cost breakdown and usage metrics (including p50/p95/p99 latency;
+/// avg/percentile latency is `null` until the first recorded request).
 /// The breakdown's `by_tag` (wave 74 batch B) attributes
 /// retained raw rows to client-stated request tags: not
 /// a partition (a multi-tag row counts its full cost
@@ -15909,6 +15928,23 @@ pub async fn api_costs(
         Ok(pair) => pair,
         Err(e) => return persistence_error(&e),
     };
+    // Zero recorded requests: the stored avg/percentiles
+    // are 0 by construction, not measured 0ms latencies
+    // (wave 82 batch C). Serialize null, like avg_ttft_ms
+    // without a sample and like the CLI/TUI/dashboard
+    // already render this state; the storage summary type
+    // stays numeric for its internal consumers.
+    let mut metrics = serde_json::to_value(metrics).unwrap_or(Value::Null);
+    if metrics["requests"] == 0 {
+        for field in [
+            "avg_latency_ms",
+            "p50_latency_ms",
+            "p95_latency_ms",
+            "p99_latency_ms",
+        ] {
+            metrics[field] = Value::Null;
+        }
+    }
     Json(json!({
         "breakdown": breakdown,
         "metrics": metrics,

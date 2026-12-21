@@ -3189,6 +3189,33 @@ fn providers_empty_message(config_path: &Path, config_existed: bool) -> String {
     }
 }
 
+/// The `providers list` MODELS cell for one provider.
+/// Passthrough is marked beside declared models too
+/// (wave 82 batch C): it used to show only when no models
+/// were declared, hiding that undeclared models also
+/// forward to this provider.
+fn providers_list_models_str(p: &vibe_router_config::ProviderConfig) -> String {
+    if p.models.is_empty() {
+        if p.passthrough {
+            "(all / passthrough)".to_string()
+        } else {
+            "(none declared)".to_string()
+        }
+    } else {
+        let declared = p
+            .models
+            .iter()
+            .map(|m| sanitize_terminal(&m.id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if p.passthrough {
+            format!("{declared}, (+ passthrough)")
+        } else {
+            declared
+        }
+    }
+}
+
 fn cmd_providers_list(args: CommonArgs) -> Result<()> {
     let loaded = load_cli_config(&args.config)?;
     let config_existed = loaded.config_existed;
@@ -3216,19 +3243,7 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
                 sanitize_terminal(header_name)
             }
         };
-        let models_str = if p.models.is_empty() {
-            if p.passthrough {
-                "(all / passthrough)".to_string()
-            } else {
-                "(none declared)".to_string()
-            }
-        } else {
-            p.models
-                .iter()
-                .map(|m| sanitize_terminal(&m.id))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let models_str = providers_list_models_str(p);
         let redacted = redact_url_display(&p.base_url);
         let base = truncate_chars(&redacted, 34);
         out.push_str(&format!(
@@ -9757,6 +9772,31 @@ models = ["deepseek/deepseek-chat"]
         assert!(!text.contains("PASS"), "{text}");
         assert_eq!(body["endpoint"], "http://***@h.test:1/");
         assert_eq!(body["data"][0]["base_url"], "https://h.test/v1");
+    }
+
+    #[test]
+    fn providers_list_marks_passthrough_beside_declared_wave82() {
+        // Wave 82 batch C: the MODELS cell mentioned
+        // passthrough only when no models were declared,
+        // hiding that undeclared models also forward.
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"gw\"\nbase_url = \"https://h.test/v1\"\n\
+             passthrough = true\nmodels = [{ id = \"declared\" }]\n\
+             [[providers]]\nid = \"closed\"\nbase_url = \"https://h.test/v1\"\n\
+             models = [{ id = \"declared\" }]\n\
+             [[providers]]\nid = \"open\"\nbase_url = \"https://h.test/v1\"\n\
+             passthrough = true\nmodels = []\n",
+        )
+        .unwrap();
+        assert_eq!(
+            providers_list_models_str(&cfg.providers[0]),
+            "declared, (+ passthrough)"
+        );
+        assert_eq!(providers_list_models_str(&cfg.providers[1]), "declared");
+        assert_eq!(
+            providers_list_models_str(&cfg.providers[2]),
+            "(all / passthrough)"
+        );
     }
 
     #[test]
