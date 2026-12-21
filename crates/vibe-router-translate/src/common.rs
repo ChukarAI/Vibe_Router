@@ -848,7 +848,7 @@ pub(crate) fn content_text(content: Option<&Value>) -> Option<String> {
             let mut texts = Vec::new();
             for part in parts {
                 match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text" | "input_text" => {
+                    "text" | "input_text" | "output_text" => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
                                 texts.push(t.to_string());

@@ -10314,3 +10314,84 @@ async fn converter_refusal_chain_terminals() {
         .unwrap_err();
     assert_eq!(err.status(), 503, "{}", err.message());
 }
+
+#[tokio::test]
+async fn count_tokens_native_forward_strips_generation_fields_wave84() {
+    // Wave 84 batch A: the native count forward cloned
+    // the generating body whole, leaking generation-only
+    // fields and router metadata tags to an endpoint
+    // whose schema has neither. The forwarded clone
+    // strips them; metadata reduces to {user_id}.
+    use super::CountTokensOutcome;
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 7}))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "chain",
+                "messages": [{"role": "user", "content": "hello"}],
+                "system": "sys",
+                "max_tokens": 512,
+                "max_completion_tokens": 512,
+                "stream": true,
+                "temperature": 0.5,
+                "top_p": 0.9,
+                "top_k": 40,
+                "stop_sequences": ["END"],
+                "metadata": {"user_id": "u-1", "tags": ["t1"]},
+                "tools": [{"name": "f",
+                           "input_schema": {"type": "object"}}]
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted { native, .. } => assert!(native),
+        other => panic!("expected counted, got {other:?}"),
+    }
+    let bodies = upstream.seen_bodies.lock();
+    assert_eq!(bodies.len(), 1);
+    let forward = &bodies[0];
+    for field in [
+        "max_tokens",
+        "max_completion_tokens",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+    ] {
+        assert!(forward.get(field).is_none(), "{field} leaked: {forward}");
+    }
+    assert_eq!(
+        forward["metadata"],
+        serde_json::json!({"user_id": "u-1"}),
+        "{forward}"
+    );
+    // Count-relevant fields ride unchanged.
+    assert_eq!(forward["model"], "x");
+    assert_eq!(forward["system"], "sys");
+    assert!(forward["tools"].is_array(), "{forward}");
+    assert!(forward["messages"].is_array(), "{forward}");
+}

@@ -2913,6 +2913,29 @@ fn sampling_range_error(body: &Value, field: &str, lo: f64, hi: f64) -> Option<S
     None
 }
 
+/// Wave 84 batch A: `cache_control` rides at the top
+/// level, on messages, content parts, tools, and tool
+/// calls (and Anthropic blocks); every spelling is an
+/// object or null. A wrong type vanished toward native
+/// upstreams (converters copy only objects) or
+/// forwarded for an OpenAI upstream to reject.
+fn cache_control_error(holder: &Value, label: &str) -> Option<String> {
+    holder
+        .get("cache_control")
+        .filter(|v| !v.is_null() && !v.is_object())
+        .map(|_| format!("`{label}cache_control` must be an object"))
+}
+
+/// Wave 84 batch A: `citations` is an array (text
+/// citations) or an object (document config), or null,
+/// at every level it rides.
+fn citations_error(holder: &Value, label: &str) -> Option<String> {
+    holder
+        .get("citations")
+        .filter(|v| !v.is_null() && !v.is_array() && !v.is_object())
+        .map(|_| format!("`{label}citations` must be an array or an object"))
+}
+
 /// Local shape check for an OpenAI chat body, before routing: the
 /// fields the router itself interprets (`messages`, `stream`) must
 /// have the types every dialect agrees on. Anything else used to be
@@ -3240,6 +3263,9 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if present("tools").is_some_and(|v| !v.is_array()) {
         return Some("`tools` must be an array".into());
     }
+    if let Some(message) = cache_control_error(body, "") {
+        return Some(message);
+    }
     // Wave 77 batch A: `stop: 42` and a non-string member
     // dropped toward Anthropic (the converter filtered
     // members), and a malformed `response_format`
@@ -3331,6 +3357,23 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                 for (j, part) in parts.iter().enumerate() {
                     if !part.is_object() {
                         return Some(format!("`messages[{i}].content[{j}]` must be an object"));
+                    }
+                    if let Some(message) =
+                        cache_control_error(part, &format!("messages[{i}].content[{j}]."))
+                    {
+                        return Some(message);
+                    }
+                    if let Some(message) =
+                        citations_error(part, &format!("messages[{i}].content[{j}]."))
+                    {
+                        return Some(message);
+                    }
+                    if let Some(file) = part.get("file").filter(|v| v.is_object()) {
+                        if let Some(message) =
+                            citations_error(file, &format!("messages[{i}].content[{j}].file."))
+                        {
+                            return Some(message);
+                        }
                     }
                     // Wave 77 batch A: the same silent drop
                     // for `input_text`/`output_text` text and
@@ -3503,6 +3546,12 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                 return Some(format!("`messages[{i}].{field}` must be a string"));
             }
         }
+        if let Some(message) = cache_control_error(message, &format!("messages[{i}].")) {
+            return Some(message);
+        }
+        if let Some(message) = citations_error(message, &format!("messages[{i}].")) {
+            return Some(message);
+        }
         if message
             .get("reasoning_content")
             .filter(|v| !v.is_null())
@@ -3575,6 +3624,34 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                         "`messages[{i}].tool_calls[{j}].type` must be a string"
                     ));
                 }
+                if let Some(message) =
+                    cache_control_error(call, &format!("messages[{i}].tool_calls[{j}]."))
+                {
+                    return Some(message);
+                }
+                // Wave 84 batch A: a custom tool call's
+                // name/input were type-unchecked; `input:
+                // 42` rewrapped as `{"input": 42}` toward
+                // Anthropic instead of the loud 400.
+                if let Some(custom) = call.get("custom").filter(|v| !v.is_null()) {
+                    if !custom.is_object() {
+                        return Some(format!(
+                            "`messages[{i}].tool_calls[{j}].custom` must be an object"
+                        ));
+                    }
+                    for field in ["name", "input"] {
+                        if custom
+                            .get(field)
+                            .filter(|v| !v.is_null())
+                            .is_some_and(|v| !v.is_string())
+                        {
+                            return Some(format!(
+                                "`messages[{i}].tool_calls[{j}].custom.{field}` \
+                                 must be a string"
+                            ));
+                        }
+                    }
+                }
                 if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
                     if !function.is_object() {
                         return Some(format!(
@@ -3625,6 +3702,72 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                 .is_some_and(|v| !v.is_boolean())
             {
                 return Some(format!("`tools[{i}].strict` must be a boolean"));
+            }
+            if let Some(message) = cache_control_error(tool, &format!("tools[{i}].")) {
+                return Some(message);
+            }
+            // Wave 84 batch A: a custom tool definition
+            // was type-unchecked and a nameless one
+            // forwarded; the Responses translator rejects
+            // the same shapes loudly. The nested `custom`
+            // object is the chat spelling; a flat `name`
+            // is also read by the declared-tools scan, so
+            // either holder's known fields are checked
+            // and one must state the name.
+            if tool.get("type").and_then(Value::as_str) == Some("custom")
+                || tool.get("custom").is_some_and(|v| !v.is_null())
+            {
+                let custom = tool.get("custom").filter(|v| !v.is_null());
+                if custom.is_some_and(|c| !c.is_object()) {
+                    return Some(format!("`tools[{i}].custom` must be an object"));
+                }
+                let holder = custom.unwrap_or(tool);
+                let label = if custom.is_some() {
+                    format!("tools[{i}].custom")
+                } else {
+                    format!("tools[{i}]")
+                };
+                if !holder
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty())
+                    && !tool
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                {
+                    return Some(format!(
+                        "`tools[{i}].custom.name` must be a non-empty string"
+                    ));
+                }
+                if holder
+                    .get("name")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_string())
+                {
+                    return Some(format!("`{label}.name` must be a string"));
+                }
+                if holder
+                    .get("description")
+                    .filter(|v| !v.is_null())
+                    .is_some_and(|v| !v.is_string())
+                {
+                    return Some(format!("`{label}.description` must be a string"));
+                }
+                if let Some(format) = holder.get("format").filter(|v| !v.is_null()) {
+                    if !format.is_object() {
+                        return Some(format!("`{label}.format` must be an object"));
+                    }
+                    for field in ["type", "syntax", "definition"] {
+                        if format
+                            .get(field)
+                            .filter(|v| !v.is_null())
+                            .is_some_and(|v| !v.is_string())
+                        {
+                            return Some(format!("`{label}.format.{field}` must be a string"));
+                        }
+                    }
+                }
             }
             // Wave 81 batch C: a function tool (stated
             // `type: "function"`, no type, or a `function`
@@ -3681,6 +3824,48 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                 {
                     return Some(format!("`tools[{i}].function.strict` must be a boolean"));
                 }
+            }
+        }
+    }
+    // Wave 84 batch A: legacy `functions` was
+    // type-unchecked whole; a wrong type or a nameless /
+    // wrong-typed entry vanished toward native upstreams
+    // (the declared-tools scan reads only string names).
+    if let Some(functions) = present("functions") {
+        let Some(functions) = functions.as_array() else {
+            return Some("`functions` must be an array".into());
+        };
+        for (i, function) in functions.iter().enumerate() {
+            if !function.is_object() {
+                return Some(format!("`functions[{i}]` must be an object"));
+            }
+            if !function
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty())
+            {
+                return Some(format!("`functions[{i}].name` must be a non-empty string"));
+            }
+            if function
+                .get("description")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_string())
+            {
+                return Some(format!("`functions[{i}].description` must be a string"));
+            }
+            if function
+                .get("parameters")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_object())
+            {
+                return Some(format!("`functions[{i}].parameters` must be an object"));
+            }
+            if function
+                .get("strict")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Some(format!("`functions[{i}].strict` must be a boolean"));
             }
         }
     }
@@ -3915,6 +4100,16 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
     fn validate_blocks(blocks: &[Value], label: &str) -> Option<String> {
         for (i, block) in blocks.iter().enumerate() {
             let label = format!("{label}[{i}]");
+            // Wave 84 batch A: block-level
+            // cache_control/citations types were
+            // unchecked on every block type, known or
+            // verbatim-preserved future ones alike.
+            if let Some(message) = cache_control_error(block, &format!("{label}.")) {
+                return Some(message);
+            }
+            if let Some(message) = citations_error(block, &format!("{label}.")) {
+                return Some(message);
+            }
             let bad = match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
                     if !block.get("text").is_some_and(Value::is_string) {
@@ -7441,8 +7636,23 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             // voice); a stated voice must name one, a
             // stated speed must be a number.
             if let Some(voice) = body.get("voice").filter(|v| !v.is_null()) {
-                if !voice.as_str().is_some_and(|v| !v.trim().is_empty()) {
-                    return Some("`voice` must be a non-empty string".into());
+                // Wave 84 batch A: the voice object
+                // (`{"id": …}`) chat `audio.voice` allows
+                // was rejected here; accept it with a
+                // stated string id, loud otherwise.
+                let valid = voice.as_str().is_some_and(|v| !v.trim().is_empty())
+                    || voice
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| !id.trim().is_empty());
+                if !valid {
+                    return Some(if voice.is_object() {
+                        "`voice.id` must be a non-empty string".into()
+                    } else {
+                        "`voice` must be a non-empty string or an object \
+                         with an `id` string"
+                            .into()
+                    });
                 }
             }
             if let Some(message) = string_field("response_format") {
@@ -7514,13 +7724,30 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                     );
                 }
             }
+            // Wave 84 batch A: `partial_images` forwarded
+            // unchecked; the documented range is 0..=3.
+            if let Some(partial) = body.get("partial_images").filter(|v| !v.is_null()) {
+                if partial.as_u64().is_none_or(|n| n > 3) {
+                    return Some("`partial_images` must be an integer between 0 and 3".into());
+                }
+            }
+            None
+        }
+        // Wave 84 batch A: transcription string fields
+        // are type-checked wherever a JSON body states
+        // them; the multipart spelling is checked in
+        // `validate_multipart_shape`.
+        UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
+            for field in ["language", "response_format"] {
+                if let Some(message) = string_field(field) {
+                    return Some(message);
+                }
+            }
             None
         }
         // Multipart surfaces validate their parts in the
         // multipart handler, not here.
         UpstreamOperation::Chat
-        | UpstreamOperation::AudioTranscriptions
-        | UpstreamOperation::AudioTranslations
         | UpstreamOperation::ImagesEdits
         | UpstreamOperation::CountTokens => None,
     }
@@ -8656,6 +8883,16 @@ fn validate_multipart_shape(
                 match value.trim().parse::<u64>() {
                     Ok(n) if (1..=10).contains(&n) => {}
                     _ => return Some("`n` must be an integer between 1 and 10".into()),
+                }
+            }
+            // Wave 84 batch A: `partial_images` forwarded
+            // unchecked; integer 0..=3, the generations
+            // rule in multipart spelling.
+            if let Some(part) = any("partial_images").first() {
+                let value = String::from_utf8_lossy(&part.data);
+                match value.trim().parse::<u64>() {
+                    Ok(n) if n <= 3 => {}
+                    _ => return Some("`partial_images` must be an integer between 0 and 3".into()),
                 }
             }
             None
@@ -11580,10 +11817,10 @@ fn cache_hit_dropped_fields(
         current_body,
         served_allow_ollama_client_options,
     ));
-    dropped.sort();
-    dropped.dedup();
-    dropped.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
-    dropped
+    // Wave 84 batch A: the merge caps through the same
+    // sentinel discipline as the translator list; a
+    // sentinel in either source survives as omission.
+    vibe_router_translate::cap_dropped_fields(dropped, false)
 }
 
 fn attach_dropped_fields_header(resp: &mut Response, dropped_fields: &[String]) {
@@ -26086,5 +26323,449 @@ mod wave81_batch_a_tests {
         ] {
             assert_eq!(validate_side_shape(operation, &body), None, "{body}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wave84_batch_a_tests {
+    use super::*;
+
+    fn chat(extra: Value) -> Value {
+        let mut body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "hi"}
+        ]});
+        body.as_object_mut().unwrap().extend(
+            extra
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+        body
+    }
+
+    #[test]
+    fn chat_custom_and_legacy_wrong_types_are_loud_wave84() {
+        // Wave 84 batch A: custom tool definitions/calls
+        // and legacy `functions` were type-unchecked; a
+        // nameless custom tool and `input: 42` rewrapped
+        // silently toward Anthropic.
+        for (extra, needle) in [
+            (
+                json!({"tools": [{"type": "custom", "custom": {}}]}),
+                "tools[0].custom.name",
+            ),
+            (
+                json!({"tools": [{"type": "custom"}]}),
+                "tools[0].custom.name",
+            ),
+            (
+                json!({"tools": [{"type": "custom",
+                               "custom": {"name": 42}}]}),
+                "tools[0].custom.name",
+            ),
+            (
+                json!({"tools": [{"type": "custom",
+                               "custom": {"name": "c",
+                                          "description": 42}}]}),
+                "tools[0].custom.description",
+            ),
+            (
+                json!({"tools": [{"type": "custom",
+                               "custom": {"name": "c",
+                                          "format": "grammar"}}]}),
+                "tools[0].custom.format",
+            ),
+            (
+                json!({"tools": [{"type": "custom",
+                               "custom": {"name": "c", "format": {
+                                   "type": "grammar", "syntax": 42,
+                                   "definition": "start: x"}}}]}),
+                "tools[0].custom.format.syntax",
+            ),
+            (
+                json!({"tools": [{"type": "custom",
+                               "custom": {"name": "c", "format": {
+                                   "type": "grammar", "syntax": "lark",
+                                   "definition": 42}}}]}),
+                "tools[0].custom.format.definition",
+            ),
+            (
+                json!({"tools": [{"type": "custom", "custom": "c"}]}),
+                "tools[0].custom",
+            ),
+            (json!({"functions": "f"}), "functions"),
+            (json!({"functions": [42]}), "functions[0]"),
+            (json!({"functions": [{}]}), "functions[0].name"),
+            (json!({"functions": [{"name": 42}]}), "functions[0].name"),
+            (
+                json!({"functions": [{"name": "f",
+                                   "description": 42}]}),
+                "functions[0].description",
+            ),
+            (
+                json!({"functions": [{"name": "f",
+                                   "parameters": "object"}]}),
+                "functions[0].parameters",
+            ),
+            (
+                json!({"functions": [{"name": "f", "strict": "yes"}]}),
+                "functions[0].strict",
+            ),
+        ] {
+            let message = validate_chat_shape(&chat(extra.clone()))
+                .unwrap_or_else(|| panic!("{extra} accepted"));
+            assert!(message.contains(needle), "{extra}: {message}");
+        }
+        for extra in [
+            json!({"tools": [{"type": "custom", "custom": {
+                "name": "c", "description": "d",
+                "format": {"type": "grammar", "syntax": "lark",
+                           "definition": "start: x"}}}]}),
+            json!({"tools": [{"type": "custom", "custom": {
+                "name": "c", "description": null, "format": null}}]}),
+            json!({"functions": [{"name": "f", "description": "d",
+                                  "parameters": {"type": "object"}}]}),
+            json!({"functions": null}),
+            json!({"functions": []}),
+        ] {
+            assert_eq!(validate_chat_shape(&chat(extra.clone())), None, "{extra}");
+        }
+
+        // Custom tool calls in history.
+        let call = |custom: Value| {
+            json!({"model": "m", "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "custom", "custom": custom}]}]})
+        };
+        for (custom, needle) in [
+            (
+                json!({"name": 42, "input": "x"}),
+                "messages[0].tool_calls[0].custom.name",
+            ),
+            (
+                json!({"name": "c", "input": 42}),
+                "messages[0].tool_calls[0].custom.input",
+            ),
+            (json!("c"), "messages[0].tool_calls[0].custom"),
+        ] {
+            let message = validate_chat_shape(&call(custom.clone()))
+                .unwrap_or_else(|| panic!("{custom} accepted"));
+            assert!(message.contains(needle), "{custom}: {message}");
+        }
+        assert_eq!(
+            validate_chat_shape(&call(json!({"name": "c", "input": "x"}))),
+            None
+        );
+    }
+
+    #[test]
+    fn chat_cache_control_and_citations_wrong_types_are_loud_wave84() {
+        // Wave 84 batch A: cache_control/citations of the
+        // wrong type at every level they ride vanished or
+        // forwarded unchecked.
+        for (body, needle) in [
+            (chat(json!({"cache_control": "ephemeral"})), "cache_control"),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "user", "content": "hi",
+                 "cache_control": "ephemeral"}]}),
+                "messages[0].cache_control",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi",
+                     "cache_control": 42}]}]}),
+                "messages[0].content[0].cache_control",
+            ),
+            (
+                chat(json!({"tools": [{"type": "function",
+                                    "cache_control": "ephemeral",
+                                    "function": {"name": "f"}}]})),
+                "tools[0].cache_control",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function",
+                     "cache_control": true,
+                     "function": {"name": "f",
+                                  "arguments": "{}"}}]}]}),
+                "messages[0].tool_calls[0].cache_control",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "assistant", "content": "hi",
+                 "citations": "yes"}]}),
+                "messages[0].citations",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "hi",
+                     "citations": 42}]}]}),
+                "messages[0].content[0].citations",
+            ),
+        ] {
+            let message = validate_chat_shape(&body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for body in [
+            chat(json!({"cache_control": {"type": "ephemeral"}})),
+            chat(json!({"cache_control": null})),
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi",
+                     "cache_control": {"type": "ephemeral"},
+                     "citations": [{"type": "char_location"}]}],
+                 "cache_control": null, "citations": null}]}),
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "file",
+                     "file": {"filename": "d.pdf",
+                              "file_data": "data:application/pdf;base64,AA=="},
+                     "citations": {"enabled": true}}]}]}),
+        ] {
+            assert_eq!(validate_chat_shape(&body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn anthropic_block_cache_control_and_citations_wrong_types_wave84() {
+        // Wave 84 batch A: Anthropic block-level
+        // cache_control/citations types were unchecked on
+        // both /v1/messages and count_tokens (shared
+        // nested validator), including nested blocks.
+        for (body, needle) in [
+            (
+                json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi",
+                     "cache_control": "ephemeral"}]}]}),
+                "messages[0].content[0].cache_control",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "hi",
+                     "citations": "yes"}]}]}),
+                "messages[0].content[0].citations",
+            ),
+            (
+                json!({"model": "m",
+                    "system": [{"type": "text", "text": "sys",
+                                "cache_control": 42}],
+                    "messages": [{"role": "user", "content": "hi"}]}),
+                "system[0].cache_control",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1",
+                     "content": [{"type": "text", "text": "ok",
+                                  "citations": 42}]}]}]}),
+                "messages[0].content[0].content[0].citations",
+            ),
+            (
+                json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "future_block",
+                     "cache_control": "ephemeral"}]}]}),
+                "messages[0].content[0].cache_control",
+            ),
+        ] {
+            let message =
+                validate_anthropic_shape(&body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for body in [
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi",
+                     "cache_control": {"type": "ephemeral"},
+                     "citations": null}]}]}),
+            json!({"model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "hi",
+                     "citations": [{"type": "char_location"}]}]}]}),
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "document",
+                     "source": {"type": "text",
+                                "media_type": "text/plain",
+                                "data": "doc"},
+                     "citations": {"enabled": true}}]}]}),
+        ] {
+            assert_eq!(validate_anthropic_shape(&body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn side_voice_object_and_wrong_types_wave84() {
+        // Wave 84 batch A: speech rejected the voice
+        // object chat audio.voice allows; partial_images
+        // and transcription string fields forwarded
+        // unchecked.
+        for body in [
+            json!({"input": "hi", "voice": {"id": "voice_1"}}),
+            json!({"input": "hi", "voice": "alloy"}),
+            json!({"input": "hi", "voice": null}),
+        ] {
+            assert_eq!(
+                validate_side_shape(UpstreamOperation::AudioSpeech, &body),
+                None,
+                "{body}"
+            );
+        }
+        for (body, needle) in [
+            (json!({"input": "hi", "voice": {}}), "voice.id"),
+            (json!({"input": "hi", "voice": {"id": 42}}), "voice.id"),
+            (json!({"input": "hi", "voice": {"id": ""}}), "voice.id"),
+            (json!({"input": "hi", "voice": 42}), "voice"),
+        ] {
+            let message = validate_side_shape(UpstreamOperation::AudioSpeech, &body)
+                .unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for (body, needle) in [
+            (
+                json!({"prompt": "x", "partial_images": "2"}),
+                "partial_images",
+            ),
+            (
+                json!({"prompt": "x", "partial_images": 4}),
+                "partial_images",
+            ),
+            (
+                json!({"prompt": "x", "partial_images": -1}),
+                "partial_images",
+            ),
+            (
+                json!({"prompt": "x", "partial_images": 1.5}),
+                "partial_images",
+            ),
+        ] {
+            let message = validate_side_shape(UpstreamOperation::ImagesGenerations, &body)
+                .unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for body in [
+            json!({"prompt": "x", "partial_images": 0}),
+            json!({"prompt": "x", "partial_images": 3}),
+            json!({"prompt": "x", "partial_images": null}),
+        ] {
+            assert_eq!(
+                validate_side_shape(UpstreamOperation::ImagesGenerations, &body),
+                None,
+                "{body}"
+            );
+        }
+        for (operation, body, needle) in [
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"language": 42}),
+                "language",
+            ),
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"response_format": ["json"]}),
+                "response_format",
+            ),
+            (
+                UpstreamOperation::AudioTranslations,
+                json!({"response_format": 42}),
+                "response_format",
+            ),
+        ] {
+            let message =
+                validate_side_shape(operation, &body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        assert_eq!(
+            validate_side_shape(
+                UpstreamOperation::AudioTranscriptions,
+                &json!({"language": "en", "response_format": "json"}),
+            ),
+            None
+        );
+
+        // Multipart spelling: partial_images on edits is
+        // an integer part.
+        let part = |name: &str, filename: Option<&str>, data: &[u8]| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.to_vec(),
+        };
+        let edits = |partial: &[u8]| {
+            vec![
+                part("model", None, b"img/m"),
+                part("image", Some("a.png"), b"PNG"),
+                part("prompt", None, b"edit it"),
+                part("partial_images", None, partial),
+            ]
+        };
+        assert_eq!(
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(b"2")),
+            None
+        );
+        for bad in [&b"two"[..], b"4", b"-1", b"1.5"] {
+            let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(bad))
+                .unwrap_or_else(|| panic!("partial_images {bad:?} accepted"));
+            assert!(message.contains("partial_images"), "{message}");
+        }
+        let audio = |field: &str, data: &[u8]| {
+            vec![
+                part("model", None, b"stt/m"),
+                part("file", Some("a.wav"), b"WAV"),
+                part(field, None, data),
+            ]
+        };
+        assert_eq!(
+            validate_multipart_shape(
+                UpstreamOperation::AudioTranscriptions,
+                &audio("language", b"en")
+            ),
+            None
+        );
+        // A non-UTF-8 language part is an established
+        // guardrails carrier (wave 34): accepted here,
+        // redacted before forwarding, never a 400.
+        assert_eq!(
+            validate_multipart_shape(
+                UpstreamOperation::AudioTranscriptions,
+                &audio("language", &[0xff, 0xfe])
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn cache_hit_dropped_merge_keeps_overflow_sentinel_wave84() {
+        // Wave 84 batch A: the cache-hit merge truncated
+        // to the cap with no sentinel, faking completeness
+        // exactly like the translator list did.
+        let stored: Vec<String> = (0..16).map(|i| format!("ext_{i:02}")).collect();
+        let body = json!({"model": "m", "messages": [],
+                          "another_ext": 1});
+        let merged = cache_hit_dropped_fields(
+            &stored,
+            Some(vibe_router_core::WireFormat::Gemini),
+            false,
+            &body,
+        );
+        assert_eq!(merged.len(), vibe_router_translate::MAX_DROPPED_FIELDS);
+        assert_eq!(merged.last().map(String::as_str), Some("+more"));
+        // A stored sentinel survives a merge that fits.
+        let stored = vec!["custom_ext".to_string(), "+more".to_string()];
+        let body = json!({"model": "m", "messages": []});
+        let merged = cache_hit_dropped_fields(
+            &stored,
+            Some(vibe_router_core::WireFormat::Gemini),
+            false,
+            &body,
+        );
+        assert_eq!(merged, ["custom_ext", "+more"]);
     }
 }

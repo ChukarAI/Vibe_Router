@@ -1938,6 +1938,28 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "refusal", "refusal": refusal}))
         }
         "input_image" => {
+            // Dual spellings (wave 84 batch A): both stated
+            // and different silently picked the URL and
+            // dropped the file id. Equal or empty sides
+            // state one value and pass.
+            if let (Some(url), Some(file_id)) = (
+                part.get("image_url")
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty()),
+                part.get("file_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty()),
+            ) {
+                if url != file_id {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "`{param}.image_url` and `{param}.file_id` \
+                             disagree; state one image source"
+                        ),
+                        format!("{param}.file_id"),
+                    ));
+                }
+            }
             let url = part
                 .get("image_url")
                 .and_then(Value::as_str)
@@ -1975,6 +1997,27 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
             Ok(json!({"type": "image_url", "image_url": image_url}))
         }
         "input_file" => {
+            // Dual spellings (wave 84 batch A), as
+            // input_image above: both stated and different
+            // is loud, never a silent pick.
+            if let (Some(file_data), Some(file_url)) = (
+                part.get("file_data")
+                    .and_then(Value::as_str)
+                    .filter(|d| !d.is_empty()),
+                part.get("file_url")
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty()),
+            ) {
+                if file_data != file_url {
+                    return Err(ResponsesError::new(
+                        format!(
+                            "`{param}.file_data` and `{param}.file_url` \
+                             disagree; state one file source"
+                        ),
+                        format!("{param}.file_url"),
+                    ));
+                }
+            }
             let file_data = part
                 .get("file_data")
                 .and_then(Value::as_str)
@@ -5796,6 +5839,53 @@ mod tests {
                 err.message
             );
             assert!(err.message.contains("must be a string"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn dual_spelling_conflicts_are_loud_wave84() {
+        // Wave 84 batch A: input_file file_data+file_url
+        // and input_image image_url+file_id silently picked
+        // one spelling. Both stated and different is a loud
+        // error naming the param; equal or empty sides pass.
+        let err = reject(json!({"model": "m", "input": [
+            {"role": "user", "content": [
+                {"type": "input_file",
+                 "file_data": "data:text/plain;base64,AA",
+                 "file_url": "https://x.test/f.txt"}]}]}));
+        assert_eq!(
+            err.param.as_deref(),
+            Some("input[0].content[0].file_url"),
+            "{}",
+            err.message
+        );
+        let err = reject(json!({"model": "m", "input": [
+            {"role": "user", "content": [
+                {"type": "input_image",
+                 "image_url": "https://x.test/i.png",
+                 "file_id": "file_1"}]}]}));
+        assert_eq!(
+            err.param.as_deref(),
+            Some("input[0].content[0].file_id"),
+            "{}",
+            err.message
+        );
+        // Equal spellings and an empty side state one value.
+        for part in [
+            json!({"type": "input_file",
+                   "file_data": "https://x.test/f.txt",
+                   "file_url": "https://x.test/f.txt"}),
+            json!({"type": "input_file",
+                   "file_data": "data:text/plain;base64,AA",
+                   "file_url": ""}),
+            json!({"type": "input_image",
+                   "image_url": "file_1", "file_id": "file_1"}),
+            json!({"type": "input_image",
+                   "image_url": "https://x.test/i.png", "file_id": ""}),
+        ] {
+            let (out, _) = translate(json!({"model": "m", "input": [
+                {"role": "user", "content": [part]}]}));
+            assert!(out["messages"].is_array(), "{out}");
         }
     }
 }

@@ -614,7 +614,7 @@ fn system_content_blocks(content: Option<&Value>) -> Result<Vec<Value>, String> 
         Some(Value::Array(parts)) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text" | "input_text" => {
+                    "text" | "input_text" | "output_text" => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
                                 let mut block = json!({"type": "text", "text": t});
@@ -672,7 +672,7 @@ fn assistant_blocks(
         Some(Value::Array(parts)) => {
             for part in parts {
                 match part.get("type").and_then(Value::as_str).unwrap_or("") {
-                    "text" | "input_text" => {
+                    "text" | "input_text" | "output_text" => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
                                 let mut block = json!({"type": "text", "text": t});
@@ -850,7 +850,7 @@ fn openai_user_content_to_anthropic(content: &Value) -> Result<Vec<Value>, Strin
         for part in parts {
             let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
             let mut block = match kind {
-                "text" | "input_text" => {
+                "text" | "input_text" | "output_text" => {
                     let Some(t) = part.get("text").and_then(Value::as_str) else {
                         continue;
                     };
@@ -3482,6 +3482,41 @@ mod tests {
                 openai_to_anthropic_request(&body(url)).is_err(),
                 "{url} must err toward Anthropic"
             );
+        }
+    }
+
+    #[test]
+    fn output_text_parts_convert_as_text_everywhere_wave84() {
+        // Wave 84 batch A: chat ingress validates
+        // output_text parts, but every native converter
+        // errored on them. They are text in system, user,
+        // and assistant turns toward all three shapes.
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "output_text", "text": "sys"}]},
+                {"role": "user", "content": [
+                    {"type": "output_text", "text": "question"}]},
+                {"role": "assistant", "content": [
+                    {"type": "output_text", "text": "answer"}]},
+                {"role": "user", "content": "again"}
+            ]
+        });
+        let anthropic = openai_to_anthropic_request(&body).unwrap();
+        let anthropic_text = anthropic.to_string();
+        for text in ["sys", "question", "answer"] {
+            assert!(anthropic_text.contains(text), "{anthropic}");
+        }
+        let gemini = crate::gemini_upstream::openai_to_gemini_request(&body).unwrap();
+        let gemini_text = gemini.to_string();
+        for text in ["sys", "question", "answer"] {
+            assert!(gemini_text.contains(text), "{gemini}");
+        }
+        let ollama = crate::ollama_upstream::openai_to_ollama_request(&body).unwrap();
+        let ollama_text = ollama.to_string();
+        for text in ["sys", "question", "answer"] {
+            assert!(ollama_text.contains(text), "{ollama}");
         }
     }
 }

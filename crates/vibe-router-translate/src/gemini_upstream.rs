@@ -167,7 +167,7 @@ fn user_parts(content: Option<&Value>) -> Result<Vec<Value>, String> {
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
-                    "text" | "input_text" => {
+                    "text" | "input_text" | "output_text" => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
                                 out.push(json!({"text": t}));
@@ -319,7 +319,8 @@ fn assistant_parts(
             .and_then(|parts| {
                 parts.iter().find_map(|part| {
                     let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
-                    (!matches!(kind, "text" | "input_text" | "refusal")).then_some(kind)
+                    (!matches!(kind, "text" | "input_text" | "output_text" | "refusal"))
+                        .then_some(kind)
                 })
             })
             .unwrap_or("");

@@ -255,7 +255,7 @@ fn user_message(content: Option<&Value>) -> Result<Value, String> {
             for part in parts {
                 let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
-                    "text" | "input_text" => {
+                    "text" | "input_text" | "output_text" => {
                         if let Some(t) = part.get("text").and_then(Value::as_str) {
                             if !t.is_empty() {
                                 texts.push(t.to_string());

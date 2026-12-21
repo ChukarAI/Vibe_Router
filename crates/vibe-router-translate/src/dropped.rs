@@ -39,6 +39,30 @@ use vibe_router_core::WireFormat;
 
 /// Most names signalled on one response.
 pub const MAX_DROPPED_FIELDS: usize = 16;
+/// Overflow sentinel (wave 84 batch A): when truncation
+/// or an unsignalable name omits entries, the last slot
+/// carries this instead of a list that looks complete.
+/// `+` is outside the signalable name alphabet, so it
+/// can never collide with a client field name.
+pub const DROPPED_OVERFLOW_SENTINEL: &str = "+more";
+
+/// Sort, deduplicate, and cap a dropped-fields list,
+/// reserving the last slot for
+/// [`DROPPED_OVERFLOW_SENTINEL`] when entries were
+/// omitted (`omitted`, an unsignalable name) or the
+/// list exceeds the cap. A sentinel already in the
+/// list counts as omission and is re-placed last.
+pub fn cap_dropped_fields(mut dropped: Vec<String>, omitted: bool) -> Vec<String> {
+    let omitted = omitted || dropped.iter().any(|name| name == DROPPED_OVERFLOW_SENTINEL);
+    dropped.retain(|name| name != DROPPED_OVERFLOW_SENTINEL);
+    dropped.sort();
+    dropped.dedup();
+    if omitted || dropped.len() > MAX_DROPPED_FIELDS {
+        dropped.truncate(MAX_DROPPED_FIELDS - 1);
+        dropped.push(DROPPED_OVERFLOW_SENTINEL.to_string());
+    }
+    dropped
+}
 /// Longest field name signalled; longer names are omitted
 /// rather than truncated into a name the client did not send.
 const MAX_FIELD_NAME_BYTES: usize = 64;
@@ -208,8 +232,9 @@ fn cache_control_present(value: &Value) -> bool {
 /// as signal names. No-op spellings (`strict: false`,
 /// `cache_control: null`, `detail: null`, signed
 /// reasoning, in-range temperature) signal nothing.
-fn nested_dropped(format: WireFormat, canonical: &Value) -> Vec<String> {
+fn nested_dropped(format: WireFormat, canonical: &Value) -> (Vec<String>, bool) {
     let mut dropped = Vec::new();
+    let mut omitted = false;
     let messages = canonical
         .get("messages")
         .and_then(Value::as_array)
@@ -363,6 +388,8 @@ fn nested_dropped(format: WireFormat, canonical: &Value) -> Vec<String> {
                 let name = format!("tools.{key}");
                 if signalable(&name) {
                     dropped.push(name);
+                } else {
+                    omitted = true;
                 }
             }
         }
@@ -380,6 +407,8 @@ fn nested_dropped(format: WireFormat, canonical: &Value) -> Vec<String> {
                 let name = format!("tools.function.{key}");
                 if signalable(&name) {
                     dropped.push(name);
+                } else {
+                    omitted = true;
                 }
             }
         }
@@ -393,14 +422,17 @@ fn nested_dropped(format: WireFormat, canonical: &Value) -> Vec<String> {
         // Altered, not dropped: clamped into 0..=1.
         dropped.push("temperature".to_string());
     }
-    dropped
+    (dropped, omitted)
 }
 
 /// Canonical-body fields conversion toward `format`
 /// drops or alters silently (top-level, plus the known
 /// nested losses in [`nested_dropped`]), sorted,
 /// deduplicated, capped at
-/// [`MAX_DROPPED_FIELDS`] signalable names. `canonical` is the
+/// [`MAX_DROPPED_FIELDS`] entries with the last slot
+/// reserved for [`DROPPED_OVERFLOW_SENTINEL`] when
+/// truncation or an unsignalable name omits entries.
+/// `canonical` is the
 /// body as the converter sees it (before shaping).
 pub fn dropped_fields(
     format: WireFormat,
@@ -421,7 +453,7 @@ pub fn dropped_fields(
         dropped.sort();
         return dropped;
     }
-    let mut dropped: Vec<String> = nested_dropped(format, canonical);
+    let (mut dropped, mut omitted) = nested_dropped(format, canonical);
     if format == WireFormat::Anthropic && anthropic_effort_dropped(canonical) {
         dropped.push("reasoning_effort".to_string());
     }
@@ -454,14 +486,15 @@ pub fn dropped_fields(
             (WireFormat::Ollama, "keep_alive") => !allow_ollama_client_options,
             _ => true,
         };
-        if is_dropped && signalable(name) {
-            dropped.push(name.clone());
+        if is_dropped {
+            if signalable(name) {
+                dropped.push(name.clone());
+            } else {
+                omitted = true;
+            }
         }
     }
-    dropped.sort();
-    dropped.dedup();
-    dropped.truncate(MAX_DROPPED_FIELDS);
-    dropped
+    cap_dropped_fields(dropped, omitted)
 }
 
 #[cfg(test)]
@@ -718,8 +751,45 @@ mod tests {
         body["x".repeat(100)] = json!(1);
         let dropped = dropped_fields(WireFormat::Gemini, &body, false);
         assert_eq!(dropped.len(), MAX_DROPPED_FIELDS);
-        assert!(dropped.iter().all(|n| signalable(n)));
+        // Wave 84 batch A: the last slot is an overflow
+        // sentinel, never a list that looks complete.
+        assert_eq!(dropped[MAX_DROPPED_FIELDS - 1], "+more");
+        assert!(dropped[..MAX_DROPPED_FIELDS - 1]
+            .iter()
+            .all(|n| signalable(n)));
         assert_eq!(dropped[0], "ext_00");
+    }
+
+    #[test]
+    fn overflow_sentinel_marks_truncation_and_omission_wave84() {
+        // Wave 84 batch A: truncation at the cap and
+        // unsignalable names both faked completeness.
+        // Exactly at the cap is complete: no sentinel.
+        let mut body = json!({"model": "m", "messages": []});
+        for i in 0..MAX_DROPPED_FIELDS {
+            body[format!("ext_{i:02}")] = json!(i);
+        }
+        let dropped = dropped_fields(WireFormat::Gemini, &body, false);
+        assert_eq!(dropped.len(), MAX_DROPPED_FIELDS);
+        assert!(!dropped.iter().any(|n| n == "+more"), "{dropped:?}");
+        // One over: 15 names plus the sentinel.
+        body["ext_zz"] = json!(1);
+        let dropped = dropped_fields(WireFormat::Gemini, &body, false);
+        assert_eq!(dropped.len(), MAX_DROPPED_FIELDS);
+        assert_eq!(dropped[MAX_DROPPED_FIELDS - 1], "+more");
+        // A lone unsignalable name still signals omission.
+        let body = json!({"model": "m", "messages": [],
+                          "bad name": 1, "store": true});
+        assert_eq!(
+            dropped_fields(WireFormat::Gemini, &body, false),
+            ["store", "+more"]
+        );
+        // An unsignalable nested tool extra likewise.
+        let body = json!({"model": "m", "messages": [],
+                          "tools": [{"type": "function",
+                                     "bad extra": 1,
+                                     "function": {"name": "f"}}]});
+        assert_eq!(dropped_fields(WireFormat::Gemini, &body, false), ["+more"]);
     }
 
     #[test]

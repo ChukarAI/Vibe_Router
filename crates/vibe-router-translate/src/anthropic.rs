@@ -357,7 +357,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     if let Some(system) = anthropic.get("system") {
         if let Some(blocks) = system.as_array() {
             if let Some(reason) = blocks_require_anthropic_format(blocks, false) {
-                push_anthropic_only_reason(&mut anthropic_only_reasons, reason.to_string());
+                push_anthropic_only_reason(&mut anthropic_only_reasons, reason);
             }
         }
         if let Some(msg) = translate_system(system, &mut system_verbatim) {
@@ -392,7 +392,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         let content = msg.get("content").unwrap_or(&Value::Null);
         if let Some(blocks) = content.as_array() {
             if let Some(reason) = blocks_require_anthropic_format(blocks, role == "assistant") {
-                push_anthropic_only_reason(&mut anthropic_only_reasons, reason.to_string());
+                push_anthropic_only_reason(&mut anthropic_only_reasons, reason);
             }
         }
         translate_message(role, content, turn, &mut openai_messages);
@@ -415,7 +415,21 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     if let Some(top_k) = anthropic.get("top_k").and_then(Value::as_u64) {
         openai_req["top_k"] = json!(top_k);
     }
-    if let Some(max_tokens) = anthropic.get("max_tokens").and_then(Value::as_u64) {
+    // The OpenAI cap spelling (wave 84 batch A): the
+    // ingress validator guarantees agreement when both
+    // are stated, so a lone `max_completion_tokens` is
+    // the canonical cap, not an unknown Anthropic field
+    // to bag (which marked require-anthropic and left
+    // the Anthropic converter fabricating 4096).
+    if let Some(max_tokens) = anthropic
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            anthropic
+                .get("max_completion_tokens")
+                .and_then(Value::as_u64)
+        })
+    {
         openai_req["max_tokens"] = json!(max_tokens);
     }
     if let Some(stop) = anthropic.get("stop_sequences").and_then(Value::as_array) {
@@ -468,6 +482,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         "top_p",
         "top_k",
         "max_tokens",
+        "max_completion_tokens",
         "stop_sequences",
         "metadata",
         "service_tier",
@@ -993,8 +1008,12 @@ pub(crate) fn ensure_object_schema(schema: &mut Value) -> Result<(), String> {
 /// `tool_result.content` and into a content-source document's
 /// nested blocks. Self-contained sources (base64/text/content
 /// documents, base64/url images) translate faithfully and do not
-/// mark.
-fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Option<&'static str> {
+/// mark. An unknown block type (wave 84 batch A) marks in
+/// either role: it vanished from an assistant turn and
+/// became placeholder text in a user turn, so only the
+/// verbatim preservation toward an Anthropic upstream
+/// carries it faithfully. The reason names the type.
+fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Option<String> {
     blocks.iter().find_map(|block| {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
         // Citations (wave 83 batch D): an assistant text
@@ -1008,12 +1027,12 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Op
         // citations array state nothing to lose.
         match block.get("citations") {
             Some(Value::Array(items)) if !items.is_empty() => {
-                return Some("`citations`");
+                return Some("`citations`".to_string());
             }
             Some(Value::Object(config))
                 if config.get("enabled").and_then(Value::as_bool) == Some(true) =>
             {
-                return Some("document `citations`");
+                return Some("document `citations`".to_string());
             }
             _ => {}
         }
@@ -1022,22 +1041,22 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Op
         // non-Anthropic upstream the caller restriction
         // vanished unmarked, widening who may call.
         if kind == "tool_use" && block.get("caller").is_some_and(|v| !v.is_null()) {
-            return Some("tool_use `caller`");
+            return Some("tool_use `caller`".to_string());
         }
         match kind {
             "image" | "document" => {
                 if assistant_turn {
-                    return Some("assistant-turn image/document block");
+                    return Some("assistant-turn image/document block".to_string());
                 }
                 let source = block.get("source");
                 let source_type = source
                     .and_then(|src| src.get("type"))
                     .and_then(Value::as_str);
                 if source_type == Some("file") {
-                    return Some("Files-API `file_id` block");
+                    return Some("Files-API `file_id` block".to_string());
                 }
                 if kind == "document" && source_type == Some("url") {
-                    return Some("url-sourced document block");
+                    return Some("url-sourced document block".to_string());
                 }
                 // Media nested in a content-source document is
                 // extracted canonically, but a nested Files-API
@@ -1056,9 +1075,17 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Op
                 .and_then(Value::as_array)
                 .and_then(|parts| blocks_require_anthropic_format(parts, false)),
             _ if assistant_turn && is_server_tool_block(kind) => {
-                Some("assistant server-tool history")
+                Some("assistant server-tool history".to_string())
             }
-            _ => None,
+            // Known block types translate faithfully (or
+            // are gated above); anything else is unknown
+            // to this translator and degrades either role.
+            "text" | "tool_use" | "thinking" | "redacted_thinking" => None,
+            _ if is_server_tool_block(kind) => None,
+            _ => Some(format!(
+                "unknown content block type `{}`",
+                vibe_router_core::capped_echo(if kind.is_empty() { "<missing>" } else { kind })
+            )),
         }
     })
 }
@@ -6165,5 +6192,85 @@ mod tests {
                 "{req} must not mark: {out}"
             );
         }
+    }
+
+    #[test]
+    fn max_completion_tokens_maps_to_canonical_max_tokens_wave84() {
+        // Wave 84 batch A: the validator accepts the OpenAI
+        // cap spelling on /v1/messages, but the translator
+        // bagged it as an unknown Anthropic field, marked
+        // require-anthropic, and the Anthropic converter
+        // fabricated a 4096 cap. Lone and equal-pair
+        // spellings are the canonical cap, nothing else.
+        for req in [
+            json!({"model": "m", "max_completion_tokens": 512,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "max_tokens": 512,
+                   "max_completion_tokens": 512,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(out["max_tokens"], json!(512), "{req}: {out}");
+            assert!(out.get("_vibe_anthropic_fields").is_none(), "{out}");
+            assert!(out.get("_vibe_require_anthropic_format").is_none(), "{out}");
+            let back = crate::anthropic_upstream::openai_to_anthropic_request(&out).unwrap();
+            assert_eq!(back["max_tokens"], json!(512), "{back}");
+        }
+    }
+
+    #[test]
+    fn unknown_block_types_require_anthropic_format_wave84() {
+        // Wave 84 batch A: an unknown block type vanished
+        // from an assistant turn and became placeholder
+        // text in a user turn toward non-Anthropic
+        // upstreams, unmarked. Either role (and nested in
+        // a tool_result / content-source document) it now
+        // requires Anthropic format, naming the type.
+        for req in [
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "future_block", "data": "x"}]}]}),
+            json!({"model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "future_block", "data": "x"}]},
+                {"role": "user", "content": "hi"}]}),
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1",
+                     "content": [{"type": "future_block"}]}]}]}),
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": [
+                    {"type": "document", "source": {
+                        "type": "content",
+                        "content": [{"type": "future_block"}]}}]}]}),
+            json!({"model": "m",
+                   "system": [{"type": "future_block"}],
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{req} must mark: {out}"
+            );
+            let reason = out["_vibe_require_anthropic_reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(reason.contains("future_block"), "{req}: {reason}");
+        }
+        // Known blocks keep translating unmarked.
+        let out = anthropic_to_openai_request(&json!({
+            "model": "m", "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "t", "signature": "s"},
+                    {"type": "text", "text": "hi"}]},
+                {"role": "user", "content": [
+                    {"type": "search_result", "source": "https://x.test",
+                     "title": "T",
+                     "content": [{"type": "text", "text": "found"}]}]}]
+        }))
+        .unwrap();
+        assert!(out.get("_vibe_require_anthropic_format").is_none(), "{out}");
     }
 }

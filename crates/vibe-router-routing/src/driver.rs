@@ -1558,6 +1558,39 @@ where
             split_model(&selected.model).expect("selected candidate is concrete");
         let mut forward = body.clone();
         forward["model"] = serde_json::Value::String(upstream_model.to_string());
+        // Wave 84 batch A: the count endpoint's schema has
+        // no generation fields, and router metadata tags
+        // are not Anthropic metadata. Strip both on the
+        // forwarded clone only; the local estimate still
+        // reads the client's body whole.
+        if let Some(obj) = forward.as_object_mut() {
+            for field in [
+                "max_tokens",
+                "max_completion_tokens",
+                "stream",
+                "temperature",
+                "top_p",
+                "top_k",
+                "stop_sequences",
+            ] {
+                obj.remove(field);
+            }
+            let user_id = obj
+                .get("metadata")
+                .and_then(|metadata| metadata.get("user_id"))
+                .cloned();
+            match user_id {
+                Some(user_id) => {
+                    obj.insert(
+                        "metadata".to_string(),
+                        serde_json::json!({"user_id": user_id}),
+                    );
+                }
+                None => {
+                    obj.remove("metadata");
+                }
+            }
+        }
         // Client deadline (wave 72 batch B): the native
         // count forward is bounded by the same effective
         // bound a generating request would route under —
