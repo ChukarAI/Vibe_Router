@@ -142,6 +142,15 @@ pub struct Reservation {
     /// whose generation is still current may decrement the
     /// window (see [`RateLimiter::refund`]).
     pub rpm_generation: Option<u64>,
+    /// True when this reservation incremented the entry's
+    /// `in_flight` count and therefore owns exactly one
+    /// decrement (record / neutral release / refund). An
+    /// ephemeral reservation (hard cap / over-long key)
+    /// incremented nothing: carrying `false` into the
+    /// record/release is what stops it decrementing an
+    /// entry minted later by a sibling attempt (wave 83
+    /// batch B). Blocked reservations own nothing.
+    pub in_flight_owned: bool,
 }
 
 /// State of a provider's circuit breaker.
@@ -1046,6 +1055,7 @@ impl HealthState {
                 Reservation {
                     claim,
                     rpm_generation: None,
+                    in_flight_owned: false,
                 },
             );
         };
@@ -1090,6 +1100,7 @@ impl HealthState {
             Reservation {
                 claim,
                 rpm_generation,
+                in_flight_owned: matches!(usability, Usability::Ready),
             },
         )
     }
@@ -1153,10 +1164,20 @@ impl HealthState {
     /// `charge_additional` refund via
     /// [`Self::refund_additional`], NOT here.
     pub fn refund_reservation(&self, model: &str, generation: u64) {
+        self.refund_reservation_owned(model, generation, true);
+    }
+
+    /// [`Self::refund_reservation`] carrying the
+    /// reservation's in-flight ownership: an ephemeral
+    /// reservation refunds its (unbooked) slot without
+    /// decrementing an entry it never incremented.
+    pub fn refund_reservation_owned(&self, model: &str, generation: u64, in_flight_owned: bool) {
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.rpm.refund(generation);
-            e.in_flight = e.in_flight.saturating_sub(1);
+            if in_flight_owned {
+                e.in_flight = e.in_flight.saturating_sub(1);
+            }
         }
     }
 
@@ -1217,11 +1238,18 @@ impl HealthState {
     /// probe racing the real canary — and key rotation did not
     /// re-check the gate at all.
     ///
-    /// * `claim` is the attempt's existing canary token, when
-    ///   it already is the probe: the gate is not re-checked
-    ///   (the probe must be allowed to finish judging the
-    ///   provider), only the RPM slot is booked.
-    /// * Without a claim, an Open breaker, a HalfOpen breaker
+    /// * `claim` is the attempt's existing canary token:
+    ///   only the *live owner* (the token still holds the
+    ///   probe) is exempt from the gate (the probe must be
+    ///   allowed to finish judging the provider); only the
+    ///   RPM slot is booked for it. A stolen same-episode
+    ///   token is refused while a fresher probe is live or
+    ///   after a re-open, and a stale-episode token counts
+    ///   as no claim at all (wave 83 batch B: any token used
+    ///   to skip every gate, so a superseded canary retried
+    ///   straight past the fresher probe / re-opened
+    ///   breaker). A refused send books no RPM slot.
+    /// * Without a live claim, an Open breaker, a HalfOpen breaker
     ///   with a live probe, a model cooldown, or a full RPM
     ///   window refuses the send: `Err(reopen)` and nothing is
     ///   booked or claimed. HalfOpen with no live probe claims
@@ -1252,16 +1280,27 @@ impl HealthState {
         // Ephemeral circuit reads as closed (see
         // `reserve_claim`): no gate, no canary to claim.
         let mut cb = self.ensure_circuit(&mut cg, provider);
-        // A claim owner is exempt from the circuit/cooldown
-        // gate (the probe must finish judging the provider);
-        // only the RPM charge below applies to it.
-        let circuit = if claim.is_none() {
-            cb.as_deref_mut().and_then(circuit_blocker)
-        } else {
+        // Only the live probe owner is exempt from the
+        // circuit/cooldown gate (wave 83 batch B). A stolen
+        // same-episode token, a stale-episode token, and a
+        // token no circuit here issued all re-enter the
+        // gate as no claim: refused while a fresher probe
+        // is live or the breaker re-opened, re-claiming the
+        // canary when HalfOpen stands unclaimed, ordinary
+        // when Closed. The returned claim is then the live
+        // token, the fresh token, or `None` — never the
+        // superseded one.
+        let live_owner = cb.as_deref_mut().is_some_and(|cb| {
+            cb.current_state();
+            cb.owns_probe(claim)
+        });
+        let circuit = if live_owner {
             None
+        } else {
+            cb.as_deref_mut().and_then(circuit_blocker)
         };
         let half_open =
-            claim.is_none() && matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
+            !live_owner && matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
         let mut g = self.inner.write();
         if circuit.is_some() {
             // Report the max reopen; mint no entry and claim
@@ -1284,7 +1323,7 @@ impl HealthState {
         if let Some(e) = &mut e {
             e.last_touched = Instant::now();
             let (cooldown, rpm) = entry_blockers(e, Instant::now(), charge_rpm);
-            let cooldown = if claim.is_none() { cooldown } else { None };
+            let cooldown = if live_owner { None } else { cooldown };
             if let Some(Usability::Cooldown(t) | Usability::RateLimited(t)) =
                 blocked_usability(None, cooldown, rpm)
             {
@@ -1318,8 +1357,10 @@ impl HealthState {
             let token = ((cb.probe_episode & 0xffff_ffff) << 32) | (seq & 0xffff_ffff);
             cb.claim_probe(token);
             Some(token)
-        } else {
+        } else if live_owner {
             claim
+        } else {
+            None
         };
         Ok((claim, generation))
     }
@@ -1334,6 +1375,17 @@ impl HealthState {
     /// per admitted attempt that records no outcome; outcome
     /// records and `refund_reservation` already decrement.
     pub fn release_in_flight(&self, model: &str) {
+        self.release_in_flight_owned(model, true);
+    }
+
+    /// [`Self::release_in_flight`] carrying the
+    /// reservation's in-flight ownership (wave 83 batch
+    /// B): `false` (ephemeral reservation) releases
+    /// nothing, however the entry looks now.
+    pub fn release_in_flight_owned(&self, model: &str, in_flight_owned: bool) {
+        if !in_flight_owned {
+            return;
+        }
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.in_flight = e.in_flight.saturating_sub(1);
@@ -1399,6 +1451,24 @@ impl HealthState {
         outcome: Outcome,
         started: Option<Instant>,
         claim: Option<u64>,
+    ) {
+        self.record_since_claim_owned(model, outcome, started, claim, true);
+    }
+
+    /// [`Self::record_since_claim`] carrying the
+    /// reservation's in-flight ownership (wave 83 batch
+    /// B): the verdict (cooldown, breaker, error) lands
+    /// either way, but the `in_flight` decrement happens
+    /// only when this attempt incremented the entry. An
+    /// ephemeral attempt recording after a sibling minted
+    /// the entry must not eat the sibling's count.
+    pub fn record_since_claim_owned(
+        &self,
+        model: &str,
+        outcome: Outcome,
+        started: Option<Instant>,
+        claim: Option<u64>,
+        in_flight_owned: bool,
     ) {
         self.maybe_prune();
         let provider = provider_of(model);
@@ -1499,7 +1569,9 @@ impl HealthState {
         };
         let now = Instant::now();
         e.last_touched = now;
-        e.in_flight = e.in_flight.saturating_sub(1);
+        if in_flight_owned {
+            e.in_flight = e.in_flight.saturating_sub(1);
+        }
         // True when a fresher error was recorded after this
         // attempt started: this record's error/backoff verdict
         // is stale against it and must neither overwrite the
@@ -2269,7 +2341,15 @@ pub trait HealthView: Send + Sync {
     /// claim + RPM window generation; see
     /// [`HealthState::reserve_claim`]). Default: no tokens.
     fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Reservation) {
-        (self.reserve(candidate), Reservation::default())
+        let usability = self.reserve(candidate);
+        let in_flight_owned = usability.is_ready();
+        (
+            usability,
+            Reservation {
+                in_flight_owned,
+                ..Reservation::default()
+            },
+        )
     }
     fn peek(&self, candidate: &Candidate) -> Usability;
     fn record(&self, candidate: &Candidate, outcome: Outcome);
@@ -2291,6 +2371,20 @@ pub trait HealthView: Send + Sync {
     ) {
         self.record_since(candidate, outcome, started);
     }
+    /// [`Self::record_since_claim`] carrying in-flight
+    /// ownership (see
+    /// [`HealthState::record_since_claim_owned`]). Default:
+    /// ignore the flag.
+    fn record_since_claim_owned(
+        &self,
+        candidate: &Candidate,
+        outcome: Outcome,
+        started: Instant,
+        claim: Option<u64>,
+        _in_flight_owned: bool,
+    ) {
+        self.record_since_claim(candidate, outcome, started, claim);
+    }
     fn backoff_level(&self, model: &str) -> u32;
     /// Neutral release of a half-open canary claim that will never
     /// record an outcome (see [`HealthState::release_probe_claim`]).
@@ -2306,6 +2400,16 @@ pub trait HealthView: Send + Sync {
     /// [`HealthState::refund_reservation`]). Default no-op for
     /// views without accounting.
     fn refund_reservation(&self, _candidate: &Candidate, _generation: u64) {}
+    /// [`Self::refund_reservation`] carrying in-flight
+    /// ownership. Default: ignore the flag.
+    fn refund_reservation_owned(
+        &self,
+        candidate: &Candidate,
+        generation: u64,
+        _in_flight_owned: bool,
+    ) {
+        self.refund_reservation(candidate, generation);
+    }
     /// Book one additional RPM slot for an extra send inside an
     /// admitted attempt (see [`HealthState::charge_additional`]).
     /// `Ok(generation)` = charged (or no accounting);
@@ -2342,6 +2446,14 @@ pub trait HealthView: Send + Sync {
     /// (see [`HealthState::release_in_flight`]). Default no-op
     /// for views without accounting.
     fn release_in_flight(&self, _candidate: &Candidate) {}
+    /// [`Self::release_in_flight`] carrying in-flight
+    /// ownership: `false` releases nothing. Default:
+    /// honour the flag over the plain release.
+    fn release_in_flight_owned(&self, candidate: &Candidate, in_flight_owned: bool) {
+        if in_flight_owned {
+            self.release_in_flight(candidate);
+        }
+    }
     /// Attempts currently in flight for this candidate,
     /// without minting any state for an unseen model (see
     /// [`HealthState::in_flight`]). Default 0 for views
@@ -2378,6 +2490,22 @@ impl HealthView for HealthState {
     ) {
         self.record_since_claim(&candidate.model, outcome, Some(started), claim)
     }
+    fn record_since_claim_owned(
+        &self,
+        candidate: &Candidate,
+        outcome: Outcome,
+        started: Instant,
+        claim: Option<u64>,
+        in_flight_owned: bool,
+    ) {
+        self.record_since_claim_owned(
+            &candidate.model,
+            outcome,
+            Some(started),
+            claim,
+            in_flight_owned,
+        )
+    }
     fn backoff_level(&self, model: &str) -> u32 {
         self.backoff_level(model)
     }
@@ -2389,6 +2517,14 @@ impl HealthView for HealthState {
     }
     fn refund_reservation(&self, candidate: &Candidate, generation: u64) {
         self.refund_reservation(&candidate.model, generation)
+    }
+    fn refund_reservation_owned(
+        &self,
+        candidate: &Candidate,
+        generation: u64,
+        in_flight_owned: bool,
+    ) {
+        self.refund_reservation_owned(&candidate.model, generation, in_flight_owned)
     }
     fn charge_additional(&self, candidate: &Candidate) -> Result<u64, Instant> {
         self.charge_additional(&candidate.model)
@@ -2406,6 +2542,9 @@ impl HealthView for HealthState {
     }
     fn release_in_flight(&self, candidate: &Candidate) {
         self.release_in_flight(&candidate.model)
+    }
+    fn release_in_flight_owned(&self, candidate: &Candidate, in_flight_owned: bool) {
+        self.release_in_flight_owned(&candidate.model, in_flight_owned)
     }
     fn in_flight(&self, candidate: &Candidate) -> u32 {
         self.in_flight(&candidate.model)
@@ -3955,6 +4094,127 @@ mod tests {
             "A's post-close failure must not count toward a fresh trip"
         );
     }
+    #[test]
+    fn charge_retry_exempts_only_the_live_claim_owner() {
+        // Wave 83 batch B: any claim token used to skip the
+        // circuit/cooldown gate in charge_retry. Only the
+        // live owner is exempt; a stolen same-episode token
+        // is refused while a fresher probe is live and
+        // after a re-open; a stale-episode token is no
+        // claim. Refusals book no RPM slot.
+        let rpm_used = |h: &HealthState| {
+            h.snapshot()
+                .into_iter()
+                .find(|e| e.model == "p/m")
+                .map_or(0, |e| e.rpm_used)
+        };
+        // Live owner: exempt from a model cooldown, RPM
+        // still booked, same token returned.
+        let h = half_open_health();
+        h.set_rpm("p/m", 100, 100);
+        let (_, a) = h.reserve_claim("p/m");
+        h.inner.write().get_mut("p/m").unwrap().cooldown_until =
+            Some(Instant::now() + Duration::from_secs(60));
+        let before = rpm_used(&h);
+        let (claim, generation) = h
+            .charge_retry("p/m", a.claim, true)
+            .expect("live owner exempt");
+        assert_eq!(claim, a.claim);
+        assert!(generation.is_some());
+        assert_eq!(rpm_used(&h), before + 1, "owner retry books RPM");
+
+        // Stolen same-episode token while the fresher
+        // probe is live: refused, no RPM booked.
+        let h = half_open_health();
+        h.set_rpm("p/m", 100, 100);
+        h.circuits.write().get_mut("p").unwrap().probe_lease = Duration::from_millis(50);
+        let (_, a) = h.reserve_claim("p/m");
+        std::thread::sleep(Duration::from_millis(80));
+        let (_, b) = h.reserve_claim("p/m");
+        assert!(b.claim.is_some() && b.claim != a.claim, "lease stolen");
+        let before = rpm_used(&h);
+        assert!(
+            h.charge_retry("p/m", a.claim, true).is_err(),
+            "stolen token refused while fresher probe live"
+        );
+        assert_eq!(rpm_used(&h), before, "refusal books no RPM");
+        // The fresher owner itself is exempt.
+        assert!(h.charge_retry("p/m", b.claim, true).is_ok());
+
+        // Stolen token after the fresher probe re-opened
+        // the breaker: refused, no RPM booked.
+        h.record_since_claim("p/m", Outcome::fallback(500), None, b.claim);
+        assert_eq!(h.circuit_state("p"), CircuitState::Open);
+        let before = rpm_used(&h);
+        assert!(
+            h.charge_retry("p/m", a.claim, true).is_err(),
+            "stolen token refused after re-open"
+        );
+        assert_eq!(rpm_used(&h), before, "refusal books no RPM");
+
+        // Stale-episode token (sibling closed the breaker):
+        // no claim — ordinary admission, token dropped, a
+        // cooldown refuses it like any unclaimed retry.
+        let h = half_open_health();
+        let (_, a) = h.reserve_claim("p/m");
+        h.record_since_claim("p/m", Outcome::Success, None, a.claim);
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+        let (claim, _) = h
+            .charge_retry("p/m", a.claim, true)
+            .expect("closed breaker admits ordinary retry");
+        assert_eq!(claim, None, "stale token dropped, not carried");
+        h.inner.write().get_mut("p/m").unwrap().cooldown_until =
+            Some(Instant::now() + Duration::from_secs(60));
+        assert!(
+            h.charge_retry("p/m", a.claim, true).is_err(),
+            "stale token gets no cooldown exemption"
+        );
+    }
+
+    #[test]
+    fn ephemeral_reservation_never_decrements_a_sibling_entry() {
+        // Wave 83 batch B: an ephemeral reservation
+        // incremented nothing, but its record / neutral
+        // release decremented whatever entry existed by
+        // then — a sibling's in-flight count. Ownership
+        // rides the reservation now.
+        let h = cap_health(1, 100);
+        h.set_rpm("pinned/m", 100, 100);
+        let (usability, ephemeral) = h.reserve_claim("new/m");
+        assert!(usability.is_ready());
+        assert!(!ephemeral.in_flight_owned, "ephemeral owns no count");
+        assert!(h.last_touched("new/m").is_none());
+        // A sibling mints the entry (pinned) and reserves:
+        // in_flight 1, owned by the sibling.
+        h.set_rpm("new/m", 100, 100);
+        let (usability, sibling) = h.reserve_claim("new/m");
+        assert!(usability.is_ready());
+        assert!(sibling.in_flight_owned);
+        assert_eq!(h.in_flight("new/m"), 1);
+        // The ephemeral attempt's neutral release and
+        // record both leave the sibling's count standing;
+        // the verdict itself still lands.
+        h.release_in_flight_owned("new/m", ephemeral.in_flight_owned);
+        assert_eq!(h.in_flight("new/m"), 1, "neutral release ate sibling");
+        h.record_since_claim_owned(
+            "new/m",
+            Outcome::Success,
+            None,
+            ephemeral.claim,
+            ephemeral.in_flight_owned,
+        );
+        assert_eq!(h.in_flight("new/m"), 1, "record ate sibling");
+        // The sibling's own record decrements exactly once.
+        h.record_since_claim_owned(
+            "new/m",
+            Outcome::Success,
+            None,
+            sibling.claim,
+            sibling.in_flight_owned,
+        );
+        assert_eq!(h.in_flight("new/m"), 0);
+    }
+
     // -- hard caps ---------------------------------------------------
 
     fn cap_health(max_entries: usize, max_circuits: usize) -> HealthState {

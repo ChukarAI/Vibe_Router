@@ -459,6 +459,10 @@ struct AttemptFailure {
 #[derive(Clone)]
 struct AttemptGate {
     claim: Option<u64>,
+    /// In-flight ownership from the reservation (wave 83
+    /// batch B): false for an ephemeral reservation, whose
+    /// record/release must not decrement a sibling's entry.
+    in_flight_owned: bool,
     /// RPM window generation of the slot booked by the reserve;
     /// the guard presents it on refund so a stale refund cannot
     /// decrement a later window.
@@ -840,7 +844,11 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
                 } else {
                     // The initial-slot refund also releases the
                     // attempt's in-flight count.
-                    self.health.refund_reservation(&self.candidate, generation);
+                    self.health.refund_reservation_owned(
+                        &self.candidate,
+                        generation,
+                        self.in_flight_owned,
+                    );
                     in_flight_released = true;
                 }
             }
@@ -859,7 +867,8 @@ impl<H: HealthView> Drop for ReservationGuard<H> {
             .as_ref()
             .is_some_and(|signal| signal.pump_owns());
         if self.in_flight_owned && !in_flight_released && !pump_owns {
-            self.health.release_in_flight(&self.candidate);
+            self.health
+                .release_in_flight_owned(&self.candidate, self.in_flight_owned);
         }
         if self.release_claim && !pump_owns {
             self.health.release_probe_claim(&self.candidate, self.claim);
@@ -1569,6 +1578,7 @@ where
                 deadline: Some(deadline),
                 stream_total_timeout: None,
                 probe_claim: None,
+                in_flight_owned: false,
                 require_free: false,
                 require_tools: false,
                 require_vision: false,
@@ -3313,6 +3323,7 @@ where
                         has_alternative,
                         AttemptGate {
                             claim: reservation.claim,
+                            in_flight_owned: reservation.in_flight_owned,
                             rpm_generation: reservation.rpm_generation,
                             needs_tools,
                             has_image,
@@ -4085,7 +4096,7 @@ where
             contact: None,
             claim: gate.claim,
             release_claim: true,
-            in_flight_owned: true,
+            in_flight_owned: gate.in_flight_owned,
         };
         let (provider, upstream_model) = match split_model(&cand.model) {
             Some(parts) => parts,
@@ -4213,6 +4224,7 @@ where
             deadline: Some(member_deadline),
             stream_total_timeout: self.policy.stream_total_timeout,
             probe_claim: gate.claim,
+            in_flight_owned: gate.in_flight_owned,
             // Re-validated against the provider generation that
             // actually executes (see UpstreamRequest): candidates
             // were resolved against an earlier generation whose
@@ -4400,7 +4412,7 @@ where
                 // finish judging the provider.
                 match self.health.charge_retry(cand, gate.claim, true) {
                     Ok((claim, generation)) => {
-                        if gate.claim.is_none() && claim.is_some() {
+                        if claim.is_some() && claim != gate.claim {
                             retry_claim_acquired = true;
                         }
                         gate.claim = claim;
@@ -4484,11 +4496,12 @@ where
                     // applied at open). JSON responses are complete, so
                     // they still book immediately.
                     if !matches!(response, UpstreamResponse::Stream { .. }) {
-                        self.health.record_since_claim(
+                        self.health.record_since_claim_owned(
                             cand,
                             Outcome::Success,
                             attempt_started,
                             gate.claim,
+                            gate.in_flight_owned,
                         );
                     }
                     // Upstream status where one exists; an
@@ -4789,8 +4802,13 @@ where
                 other => other,
             }
         };
-        self.health
-            .record_since_claim(cand, outcome.clone(), attempt_started, gate.claim);
+        self.health.record_since_claim_owned(
+            cand,
+            outcome.clone(),
+            attempt_started,
+            gate.claim,
+            gate.in_flight_owned,
+        );
         // The verdict moved (or deliberately did not move) the
         // breaker; the guard's neutral release no longer applies,
         // and the record already decremented the in-flight
@@ -5813,6 +5831,23 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             ..
         } => {
             if (200..300).contains(status) {
+                // Defence in depth behind the transport gate
+                // (wave 83 batch B): a 2xx whose choices all
+                // finished in error, with no non-error usable
+                // choice, is a failure to fail over from —
+                // never a health success or a cacheable serve.
+                // A typed choice-level error classifies as
+                // itself; otherwise the generic 502. Mixed
+                // good+error bodies serve (the good choice).
+                if let Some((status, message, fields)) = all_error_finished(body) {
+                    return ResponseClass::Fail {
+                        status,
+                        body: message.clone(),
+                        client_body: message,
+                        fields,
+                        retry_after: *retry_after,
+                    };
+                }
                 ResponseClass::Ok
             } else {
                 let message = extract_error_message(body, *status);
@@ -5871,6 +5906,52 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             timeout: matches!(e.kind, TransportErrorKind::Timeout),
             message: format!("{}: {}", transport_kind(e.kind), e.message),
         },
+    }
+}
+
+/// `(status, message, fields)` when a 2xx body's choices
+/// all finished in error with no non-error usable choice
+/// (wave 83 batch B, see `classify_response`); `None`
+/// otherwise, including bodies with no `choices` array
+/// (side-endpoint shapes are not judged here).
+fn all_error_finished(body: &serde_json::Value) -> Option<(u16, String, UpstreamErrorFields)> {
+    let choices = body.get("choices").and_then(serde_json::Value::as_array)?;
+    if choices.is_empty()
+        || !choices
+            .iter()
+            .any(vibe_router_core::openai_choice_error_finished)
+        || choices.iter().any(|choice| {
+            !vibe_router_core::openai_choice_error_finished(choice)
+                && vibe_router_core::openai_choice_usable(choice)
+        })
+    {
+        return None;
+    }
+    let typed = choices
+        .iter()
+        .filter(|choice| vibe_router_core::openai_choice_error_finished(choice))
+        .find_map(|choice| match choice.get("error") {
+            Some(serde_json::Value::Object(error)) if !error.is_empty() => {
+                Some(serde_json::Value::Object(error.clone()))
+            }
+            Some(serde_json::Value::String(message)) if !message.trim().is_empty() => {
+                Some(serde_json::json!({"message": message}))
+            }
+            _ => None,
+        });
+    match typed {
+        Some(error) => {
+            let status = vibe_router_core::in_stream_error_status(&error).0;
+            let wrapped = serde_json::json!({"error": error});
+            let message = extract_error_message(&wrapped, status);
+            let fields = UpstreamErrorFields::from_body(&wrapped);
+            Some((status, message, fields))
+        }
+        None => Some((
+            502,
+            "upstream returned a 2xx response whose choices all finished in error".to_string(),
+            UpstreamErrorFields::default(),
+        )),
     }
 }
 

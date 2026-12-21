@@ -47,16 +47,17 @@ use tokio::sync::mpsc;
 use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_detail,
-    in_stream_error_status, ollama_body_usable, openai_body_usable, read_canonical_usage,
-    token_field_unreadable, Auth, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
-    Outcome, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent,
-    TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    in_stream_error_status, ollama_body_usable, openai_body_usable, openai_choice_error_finished,
+    openai_choice_usable, read_canonical_usage, token_field_unreadable, Auth, ContactSignal,
+    ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent,
+    ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
 };
-use vibe_router_translate::{NdjsonDecoder, SseDecoder};
+use vibe_router_translate::{chunk_is_pure_trailing_usage, NdjsonDecoder, SseDecoder};
 
 use crate::pool::InFlightGuard;
 use crate::proxy::{
@@ -1031,7 +1032,10 @@ impl HttpUpstream {
                 if let Some(error) = top_level_error_response(&body, dropped_fields) {
                     return (error, observed);
                 }
-                if !usable_json_completion(format, &body)
+                if let Some(error) = error_finished_response(&body, dropped_fields) {
+                    return (error, observed);
+                }
+                if !usable_json_completion(format, &body, &req.model)
                     && !prewarm_empty_success(req.prewarm, format, &body)
                 {
                     return (unusable_json_response(format, &body), observed);
@@ -1202,7 +1206,10 @@ impl HttpUpstream {
                 if let Some(error) = top_level_error_response(&body, dropped_fields) {
                     return (error, observed);
                 }
-                if !usable_json_completion(format, &body)
+                if let Some(error) = error_finished_response(&body, dropped_fields) {
+                    return (error, observed);
+                }
+                if !usable_json_completion(format, &body, &req.model)
                     && !prewarm_empty_success(req.prewarm, format, &body)
                 {
                     return (unusable_json_response(format, &body), observed);
@@ -1500,13 +1507,68 @@ fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> U
 /// format). Shared by the non-streaming path and the
 /// stream-request-answered-with-JSON path so the two gates cannot
 /// drift.
-fn usable_json_completion(format: WireFormat, body: &serde_json::Value) -> bool {
-    match format {
+fn usable_json_completion(format: WireFormat, body: &serde_json::Value, model: &str) -> bool {
+    let native = match format {
         WireFormat::OpenAi => openai_body_usable(body),
         WireFormat::Anthropic => anthropic_body_usable(body),
         WireFormat::Gemini => gemini_body_usable(body),
         WireFormat::Ollama => ollama_body_usable(body),
+    };
+    // The converted canonical body must carry a non-error
+    // usable choice too (wave 83 batch B): a native body
+    // whose conversion lands only error-finished (or empty)
+    // choices is not a success the driver may book, cache,
+    // or serve, whatever the native shape claimed.
+    native
+        && (format == WireFormat::OpenAi
+            || openai_body_usable(&convert_json_response(format, body, model)))
+}
+
+/// The classified failure for a 2xx JSON body whose choices
+/// all finished in error and one states a typed choice-level
+/// error (wave 83 batch B): classify by that error (a
+/// rate-limit choice cools the key and fails over as 429),
+/// never as success. `None` when a non-error usable choice
+/// serves (mixed good+error), or when no choice states a
+/// typed error — the unusable-body 502 then applies.
+fn error_finished_response(
+    body: &serde_json::Value,
+    dropped_fields: &[String],
+) -> Option<UpstreamResponse> {
+    let choices = body.get("choices").and_then(serde_json::Value::as_array)?;
+    if choices.is_empty()
+        || choices
+            .iter()
+            .any(|choice| !openai_choice_error_finished(choice) && openai_choice_usable(choice))
+    {
+        return None;
     }
+    let error = choices
+        .iter()
+        .filter(|choice| openai_choice_error_finished(choice))
+        .find_map(|choice| match choice.get("error") {
+            Some(serde_json::Value::Object(error)) if !error.is_empty() => {
+                Some(serde_json::Value::Object(error.clone()))
+            }
+            Some(serde_json::Value::String(message)) if !message.trim().is_empty() => {
+                Some(serde_json::json!({"message": message}))
+            }
+            _ => None,
+        })?;
+    let (status, retry_after) = in_stream_error_status(&error);
+    let mut error = error;
+    if error.get("code").is_none() {
+        if let Some(err_type) = error.get("type").and_then(serde_json::Value::as_str) {
+            error["code"] = serde_json::Value::String(err_type.to_string());
+        }
+    }
+    Some(UpstreamResponse::Json {
+        status,
+        body: serde_json::json!({"error": error}),
+        usage: None,
+        retry_after,
+        dropped_fields: dropped_fields.to_vec(),
+    })
 }
 
 /// The classified failure for a 2xx JSON body stating a
@@ -2278,6 +2340,7 @@ impl UpstreamClient for HttpUpstream {
                 Some(Arc::new(StreamCompletion {
                     started: Instant::now(),
                     probe_claim: req.probe_claim,
+                    in_flight_owned: req.in_flight_owned,
                     guard: None,
                     health: self.health.clone(),
                     model: format!("{}/{}", req.provider_id, req.model),
@@ -2366,6 +2429,13 @@ impl UpstreamClient for HttpUpstream {
             model_id: model_id.clone(),
             claim: None,
         };
+        // The claim this attempt currently carries: the
+        // driver's, replaced by whatever `charge_retry`
+        // returns (wave 83 batch B: a stolen/stale driver
+        // token re-enters the gate and may come back as a
+        // fresh claim or none — carrying the superseded
+        // token into the pump verdict was the bug).
+        let mut effective_claim = req.probe_claim;
 
         loop {
             if req
@@ -2448,15 +2518,15 @@ impl UpstreamClient for HttpUpstream {
                     // that (rotation past an unusable secret)
                     // the driver's reserve already covers the
                     // first contacted send.
-                    match health.charge_retry(
-                        &model_id,
-                        req.probe_claim.or(rotation_claim.claim),
-                        contacted,
-                    ) {
+                    match health.charge_retry(&model_id, effective_claim, contacted) {
                         Ok((claim, generation)) => {
-                            if req.probe_claim.is_none() {
-                                rotation_claim.claim = claim;
-                            }
+                            effective_claim = claim;
+                            // The guard owns only a claim
+                            // rotation acquired; the driver's
+                            // original token stays the
+                            // driver's to record/release.
+                            rotation_claim.claim =
+                                claim.filter(|claim| Some(*claim) != req.probe_claim);
                             extra_generation = generation;
                         }
                         Err(_) => {
@@ -2514,7 +2584,8 @@ impl UpstreamClient for HttpUpstream {
                 (
                     Some(Arc::new(StreamCompletion {
                         started,
-                        probe_claim: req.probe_claim.or(rotation_claim.claim),
+                        probe_claim: effective_claim,
+                        in_flight_owned: req.in_flight_owned,
                         guard: Some(guard),
                         health: self.health.clone(),
                         model: format!("{}/{}", req.provider_id, req.model),
@@ -3382,6 +3453,96 @@ impl UpstreamStream {
     }
 }
 
+/// Converted-frame facts the post-terminal bound
+/// classifies on (wave 83 batch B), aggregated over the
+/// chunks one native frame converted to.
+struct ConvertedFrameInfo {
+    choices: Vec<((bool, u64), bool)>,
+    is_error: bool,
+    error_finish: bool,
+    pure_trailing_usage: bool,
+    has_stated_usage: bool,
+}
+
+fn converted_frame_info(converted: &[String]) -> ConvertedFrameInfo {
+    let mut info = ConvertedFrameInfo {
+        choices: Vec::new(),
+        is_error: false,
+        error_finish: false,
+        pure_trailing_usage: false,
+        has_stated_usage: false,
+    };
+    for chunk in converted {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
+            continue;
+        };
+        info.is_error |= body_has_top_level_error(&value);
+        info.pure_trailing_usage |= chunk_is_pure_trailing_usage(&value);
+        info.has_stated_usage |= value
+            .get("usage")
+            .filter(|usage| usage.is_object())
+            .is_some_and(|usage| read_canonical_usage(usage).stated);
+        if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
+            for (position, choice) in choices.iter().enumerate() {
+                let identity = match choice.get("index").and_then(serde_json::Value::as_u64) {
+                    Some(index) => (true, index),
+                    None => (false, position as u64),
+                };
+                let finish = choice
+                    .get("finish_reason")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|finish| !finish.is_empty());
+                info.error_finish |= finish == Some("error");
+                info.choices.push((identity, finish.is_some()));
+            }
+        }
+    }
+    info
+}
+
+/// Finish a stream the post-terminal bound cut (wave 83
+/// batch B), honestly from the verdict evidence held:
+/// clean terminal evidence completes (`[DONE]` for native
+/// formats, then `Done`); an error finish / error payload
+/// / shapeless stream ends as the failure it stated. No
+/// truncation label over stated terminal evidence, and
+/// no fabricated clean end over an incomplete one.
+async fn bound_finish(
+    tx: &mpsc::Sender<StreamEvent>,
+    deadline: StreamDeadline,
+    format: WireFormat,
+    verdict: &StreamVerdict,
+    gated: bool,
+) -> PumpOutcome {
+    if verdict.is_failure() {
+        let message = if verdict.saw_error_finish {
+            "upstream stream ended with an error finish_reason"
+        } else if verdict.saw_error {
+            "upstream stream ended with an error"
+        } else {
+            "upstream stream ended without any content"
+        };
+        send_terminal(tx, StreamEvent::Error(message.to_string()), deadline).await;
+        return PumpOutcome::Failed {
+            timeout: false,
+            gated,
+            typed: verdict.error_status.clone(),
+        };
+    }
+    if format != WireFormat::OpenAi {
+        match forward(tx, "[DONE]".to_string(), deadline).await {
+            Ok(()) => {}
+            Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+            Err(ForwardError::TotalTimeout) => {
+                return total_timeout_kill(tx, deadline, gated).await;
+            }
+        }
+    }
+    send_terminal(tx, StreamEvent::Done, deadline).await;
+    PumpOutcome::Done
+}
+
 async fn pump_stream_inner(
     mut response: reqwest::Response,
     tx: mpsc::Sender<StreamEvent>,
@@ -3408,6 +3569,21 @@ async fn pump_stream_inner(
     let mut converter = UpstreamStream::new(format, model);
     let mut verdict = StreamVerdict::default();
     let mut first = true;
+    // Post-terminal pin bound (wave 83 batch B),
+    // choice-scoped like the chat relay: once every seen
+    // converted choice has finished, ignored/no-output
+    // frames (junk content for a finished choice, pings,
+    // repeat finishes) are dropped and bounded by count
+    // and elapsed instead of resetting the stall timeout
+    // forever. Trailing usage, error payloads/finishes,
+    // and unseen choices are preserved within the bound;
+    // an unseen choice reopens the stream.
+    let mut post_terminal = PostTerminalBound::new();
+    let mut seen_choices: std::collections::HashSet<(bool, u64)> = std::collections::HashSet::new();
+    let mut finished_choices: std::collections::HashSet<(bool, u64)> =
+        std::collections::HashSet::new();
+    let mut terminal_usage_seen = false;
+    const MAX_TRACKED_STREAM_CHOICES: usize = 4096;
     // One processing loop for transport chunks and the decoder's
     // EOF flush alike, so a terminal frame in the trailing bytes
     // terminates exactly like one mid-stream.
@@ -3471,7 +3647,6 @@ async fn pump_stream_inner(
             }
         };
         for (event, data) in frames {
-            verdict.observe(format, event.as_deref(), &data);
             let terminal = frame_terminal(format, event.as_deref(), &data);
             // Convert before the terminal verdict: usable is
             // judged on the converted chunks (wave 72 audit),
@@ -3479,6 +3654,41 @@ async fn pump_stream_inner(
             // content (a Gemini finishReason beside its text
             // part, an Ollama done beside its message).
             let converted = converter.push(&data);
+            // Post-terminal classification (wave 83 batch
+            // B) before the verdict observes the frame: an
+            // ignored frame's content/error must not move
+            // the verdict it is being ignored under.
+            let info = converted_frame_info(&converted);
+            let all_finished = !seen_choices.is_empty()
+                && seen_choices.iter().all(|id| finished_choices.contains(id));
+            if terminal == FrameTerminal::None && all_finished {
+                let has_unseen = info
+                    .choices
+                    .iter()
+                    .any(|(identity, _)| !seen_choices.contains(identity));
+                let preserved = info.is_error
+                    || info.error_finish
+                    || has_unseen
+                    || (info.pure_trailing_usage && !terminal_usage_seen);
+                if !preserved {
+                    if tx.is_closed() {
+                        return PumpOutcome::Abandoned;
+                    }
+                    if post_terminal.note_ignored(Instant::now()) {
+                        return bound_finish(&tx, deadline, format, &verdict, gated(&verdict))
+                            .await;
+                    }
+                    continue;
+                }
+                if post_terminal.note_preserved(Instant::now()) {
+                    return bound_finish(&tx, deadline, format, &verdict, gated(&verdict)).await;
+                }
+                if has_unseen {
+                    post_terminal.reset();
+                    terminal_usage_seen = false;
+                }
+            }
+            verdict.observe(format, event.as_deref(), &data);
             for chunk in &converted {
                 verdict.observe_converted(chunk);
             }
@@ -3517,6 +3727,22 @@ async fn pump_stream_inner(
                     Err(ForwardError::TotalTimeout) => {
                         return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
                     }
+                }
+            }
+            for (identity, finished) in &info.choices {
+                if seen_choices.len() < MAX_TRACKED_STREAM_CHOICES {
+                    seen_choices.insert(*identity);
+                }
+                if *finished && seen_choices.contains(identity) {
+                    finished_choices.insert(*identity);
+                }
+            }
+            if !seen_choices.is_empty()
+                && seen_choices.iter().all(|id| finished_choices.contains(id))
+            {
+                post_terminal.observe_terminal(Instant::now());
+                if info.has_stated_usage || info.pure_trailing_usage {
+                    terminal_usage_seen = true;
                 }
             }
             match terminal {
@@ -4382,6 +4608,11 @@ struct StreamCompletion {
     /// neutral release carry it so only the claim owner moves
     /// the breaker.
     probe_claim: Option<u64>,
+    /// Health in-flight ownership from the reservation
+    /// (wave 83 batch B): false for an ephemeral
+    /// reservation, whose verdict/neutral release must not
+    /// decrement a sibling's entry.
+    in_flight_owned: bool,
     /// RAII in-flight slot owner. Dropping the completion — pump
     /// exit, pre-stream failure, cancellation — releases the slot
     /// exactly once. `None` for pool-less providers.
@@ -4408,11 +4639,12 @@ struct StreamCompletion {
 impl StreamCompletion {
     fn success(&self) {
         if let Some(health) = &self.health {
-            health.record_since_claim(
+            health.record_since_claim_owned(
                 &self.model,
                 Outcome::Success,
                 Some(self.started),
                 self.probe_claim,
+                self.in_flight_owned,
             );
         }
         if let Some(guard) = &self.guard {
@@ -4475,7 +4707,13 @@ impl StreamCompletion {
             (outcome, KeyAction::None)
         };
         if let Some(health) = &self.health {
-            health.record_since_claim(&self.model, outcome, Some(self.started), self.probe_claim);
+            health.record_since_claim_owned(
+                &self.model,
+                outcome,
+                Some(self.started),
+                self.probe_claim,
+                self.in_flight_owned,
+            );
         }
         if let Some(guard) = &self.guard {
             let auth_failed = matches!(key_action, KeyAction::Auth);
@@ -4544,7 +4782,7 @@ impl StreamCompletion {
         }
         if let Some(health) = &self.health {
             health.release_probe_claim(&self.model, self.probe_claim);
-            health.release_in_flight(&self.model);
+            health.release_in_flight_owned(&self.model, self.in_flight_owned);
         }
     }
 }
@@ -6682,7 +6920,7 @@ mod tests {
             r#"{"promptFeedback":{"blockReason":"SAFETY"},"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
         )
         .unwrap();
-        assert!(!usable_json_completion(WireFormat::Gemini, &body));
+        assert!(!usable_json_completion(WireFormat::Gemini, &body, "m"));
         let v = verdict(
             WireFormat::Gemini,
             &[(

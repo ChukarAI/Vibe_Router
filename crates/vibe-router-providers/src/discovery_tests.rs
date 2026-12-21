@@ -679,6 +679,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         deadline: None,
         stream_total_timeout: None,
         probe_claim: None,
+        in_flight_owned: true,
         require_free: false,
         require_tools: false,
         require_vision: false,

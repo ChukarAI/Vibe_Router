@@ -370,6 +370,15 @@ pub struct UpstreamRequest {
     /// the claim; a stale attempt's late verdict cannot. `None`
     /// for ordinary (closed-breaker) attempts.
     pub probe_claim: Option<u64>,
+    /// True when the health reservation for this attempt
+    /// incremented the model's `in_flight` count, so the
+    /// stream pump's terminal/neutral record owns one
+    /// decrement. `false` for an ephemeral reservation
+    /// (health hard cap): the pump must not decrement an
+    /// entry a sibling minted later (wave 83 batch B).
+    /// Direct constructions without a reservation keep
+    /// the legacy `true`.
+    pub in_flight_owned: bool,
     /// The daily-budget gate restricted this request to known-free
     /// candidates at resolve time. The transport re-validates the
     /// *current* provider generation's stated free state before

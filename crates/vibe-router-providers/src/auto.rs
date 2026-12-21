@@ -235,8 +235,36 @@ impl AutoMember {
 fn unmetered(member: &AutoMember) -> bool {
     // A nonzero persisted operator rate meter-bills even a
     // stated-free / subscription member (wave 42 audit).
-    (member.free == Some(true) || member.subscription)
+    (effective_free(member) == Some(true) || member.subscription)
         && !member.persisted_rate.is_some_and(|rate| rate.is_nonzero())
+}
+
+/// The price ordering judges (wave 83 batch B): the judged
+/// price of declared + persisted operator rate, exactly as
+/// the price ceiling and `provider.sort: "price"` judge it.
+/// Ordering by the declared price alone ranked a
+/// stated-free member with a nonzero persisted rate as
+/// free, and a declared-cheap member with a dear persisted
+/// rate as cheap, while charging priced both at the
+/// persisted rate.
+fn judged_price(member: &AutoMember) -> Option<PriceMicros> {
+    vibe_router_core::judged_price(member.price_micros, member.persisted_rate)
+}
+
+/// Effective free state under the judged price (wave 83
+/// batch B), mirroring `Candidate::with_persisted_rate`: a
+/// nonzero persisted operator rate is known-paid whatever
+/// the free flag says; otherwise a judged price states
+/// free/paid by its zero-ness (a persisted zero rate is
+/// known-free); with no judged price the declared
+/// effective-free state stands.
+fn effective_free(member: &AutoMember) -> Option<bool> {
+    if member.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
+        return Some(false);
+    }
+    judged_price(member)
+        .map(|price| price.is_zero())
+        .or(member.free)
 }
 
 /// Description suffix stating the free-only filter, so a chain
@@ -339,7 +367,7 @@ pub fn generate_auto_combos(
     {
         match &member.identity {
             Some(identity) => groups.entry(identity.as_str()).or_default().push(member),
-            None if member.free == Some(true) => others.push(member),
+            None if effective_free(member) == Some(true) => others.push(member),
             None => {}
         }
     }
@@ -408,14 +436,18 @@ pub fn generate_auto_combos(
                         members
                             .iter()
                             .filter(|m| {
-                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                                m.chat_capable()
+                                    && m.identity.is_none()
+                                    && effective_free(m) == Some(true)
                             })
                             .filter(|m| !policy_eligible(m))
                             .count(),
                         members
                             .iter()
                             .filter(|m| {
-                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                                m.chat_capable()
+                                    && m.identity.is_none()
+                                    && effective_free(m) == Some(true)
                             })
                             .count(),
                     ),
@@ -424,14 +456,18 @@ pub fn generate_auto_combos(
                         members
                             .iter()
                             .filter(|m| {
-                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                                m.chat_capable()
+                                    && m.identity.is_none()
+                                    && effective_free(m) == Some(true)
                             })
                             .filter(|m| !ceiling_eligible(price_ceiling, m))
                             .count(),
                         members
                             .iter()
                             .filter(|m| {
-                                m.chat_capable() && m.identity.is_none() && m.free == Some(true)
+                                m.chat_capable()
+                                    && m.identity.is_none()
+                                    && effective_free(m) == Some(true)
                             })
                             .count(),
                     )
@@ -729,8 +765,8 @@ fn member_order(
             Some(false) => 2,
         }
     }
-    free_rank(a.free)
-        .cmp(&free_rank(b.free))
+    free_rank(effective_free(a))
+        .cmp(&free_rank(effective_free(b)))
         .then_with(|| tier_rank(a.tier).cmp(&tier_rank(b.tier)))
         .then_with(|| score_order(a, b))
         .then_with(|| measured_order(a, b, measured))
@@ -819,17 +855,18 @@ fn cheap_order(
     _measured: &HashMap<String, MeasuredStats>,
 ) -> std::cmp::Ordering {
     fn cheap_class(member: &AutoMember) -> u8 {
-        match (member.free, member.price_micros) {
-            // Known-free: an explicit free statement, or a stated
-            // zero price (effective_free already lets price win,
-            // so the two never disagree here).
+        // Judged price + effective free (wave 83 batch B):
+        // a nonzero persisted rate is priced/paid even on a
+        // stated-free member, and a persisted zero rate is
+        // known-free even with no declared price.
+        match (effective_free(member), judged_price(member)) {
             (Some(true), _) => 0,
-            // Stated (non-zero) price: orderable by price.
+            // Judged price stated: orderable by it. A
+            // unit-only persisted rate lands here too (its
+            // judged token price may be zero; the member is
+            // known-paid, never free-class).
             (_, Some(_)) => 1,
-            // Nothing stated either way.
             (None, None) => 2,
-            // Known to cost money, price unstated: cannot claim
-            // to be cheaper than an unknown.
             (Some(false), None) => 3,
         }
     }
@@ -842,15 +879,13 @@ fn cheap_order(
 /// Stated-price ordering key: total, then prompt, then
 /// completion; unpriced last.
 fn price_key(member: &AutoMember) -> (u64, u64, u64) {
-    member
-        .price_micros
-        .map_or((u64::MAX, u64::MAX, u64::MAX), |p| {
-            (
-                p.prompt.saturating_add(p.completion),
-                p.prompt,
-                p.completion,
-            )
-        })
+    judged_price(member).map_or((u64::MAX, u64::MAX, u64::MAX), |p| {
+        (
+            p.prompt.saturating_add(p.completion),
+            p.prompt,
+            p.completion,
+        )
+    })
 }
 
 /// The `auto/tiered` class of a member: 0 subscription
@@ -859,14 +894,21 @@ fn price_key(member: &AutoMember) -> (u64, u64, u64) {
 /// `effective_free`), 2 known-paid-unpriced or unknown, 3
 /// known-free (explicit statement or zero stated price).
 fn tiered_class(member: &AutoMember) -> u8 {
-    if member.subscription {
-        0
-    } else if member
-        .price_micros
-        .is_some_and(|p| p.prompt.saturating_add(p.completion) > 0)
-    {
+    // Judged price + effective free (wave 83 batch B): a
+    // nonzero persisted operator rate meter-bills even a
+    // subscription / stated-free member, so it classes as
+    // priced (its judged price orders it), never as
+    // subscription-sunk or known-free; a persisted zero
+    // rate is known-free. A subscription member's merely
+    // declared price still does not class it priced: the
+    // subscription is already paid.
+    if member.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
         1
-    } else if member.free == Some(true) {
+    } else if member.subscription {
+        0
+    } else if judged_price(member).is_some_and(|p| p.prompt.saturating_add(p.completion) > 0) {
+        1
+    } else if effective_free(member) == Some(true) {
         3
     } else {
         2
@@ -1762,6 +1804,119 @@ mod tests {
         assert_eq!(tiered.models.len(), AUTO_MODEL_MEMBER_CAP);
         assert_eq!(tiered.models[10], "f00/m");
         assert_eq!(tiered.models[63], "f53/m", "54 free fill the chain");
+    }
+
+    fn persisted(prompt: u64, completion: u64) -> vibe_router_core::PersistedRate {
+        vibe_router_core::PersistedRate {
+            prompt_micros: prompt,
+            completion_micros: completion,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ordering_judges_persisted_operator_rates() {
+        // Wave 83 batch B: auto ordering ranked by the
+        // uncorrected declared free/price while charging
+        // priced the persisted operator rate. A stated-free
+        // member with a dear persisted rate is known-paid
+        // priced; a persisted zero rate is known-free; a
+        // subscription member with a nonzero persisted rate
+        // classes priced, not subscription-sunk — in
+        // same-model, others, auto, auto/cheap, and
+        // auto/tiered (class counts included).
+        let mut stated_free_dear = free_member("a", "deepseek-chat");
+        stated_free_dear.persisted_rate = Some(persisted(4000, 4000));
+        let mut zero_rate = member("b", "deepseek-chat");
+        zero_rate.persisted_rate = Some(persisted(0, 0));
+        let mut declared_cheap_dear_rate = priced_member("c", "m2", 100, 100);
+        declared_cheap_dear_rate.persisted_rate = Some(persisted(800, 800));
+        let mut sub_metered = subscription_member("sub", "m3");
+        sub_metered.persisted_rate = Some(persisted(40, 40));
+        let free = free_member("free", "m4");
+        let mut unclear_metered = free_member("unclear-a", "free");
+        unclear_metered.persisted_rate = Some(persisted(40, 40));
+        let mut unclear_zero = member("unclear-b", "model");
+        unclear_zero.persisted_rate = Some(persisted(0, 0));
+        let members = vec![
+            stated_free_dear,
+            zero_rate,
+            declared_cheap_dear_rate,
+            sub_metered,
+            free,
+            unclear_metered,
+            unclear_zero,
+        ];
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        // Same-model: known-free (zero rate) before
+        // known-paid (stated-free but metered).
+        assert_eq!(
+            combo(&combos, "deepseek-chat").models,
+            vec!["b/deepseek-chat", "a/deepseek-chat"]
+        );
+        // Others: only the effectively-free unclear entry.
+        assert_eq!(combo(&combos, "others").models, vec!["unclear-b/model"]);
+        // Auto: every effectively-free member before every
+        // metered one, whatever the declared flag said.
+        let auto = &combo(&combos, "auto").models;
+        let pos = |id: &str| auto.iter().position(|m| m == id).unwrap();
+        for free_id in ["b/deepseek-chat", "free/m4", "unclear-b/model"] {
+            for paid_id in ["a/deepseek-chat", "c/m2", "sub/m3", "unclear-a/free"] {
+                assert!(pos(free_id) < pos(paid_id), "auto: {auto:?}");
+            }
+        }
+        // Cheap: judged price orders the priced class
+        // (sub 90 judged, unclear-a 90, c 1800 judged over
+        // its declared 200, a 9000 judged).
+        let cheap = &combo(&combos, "auto/cheap").models;
+        let cpos = |id: &str| cheap.iter().position(|m| m == id).unwrap();
+        assert!(cpos("free/m4") < cpos("sub/m3"), "cheap: {cheap:?}");
+        assert!(cpos("sub/m3") < cpos("c/m2"), "cheap: {cheap:?}");
+        assert!(cpos("c/m2") < cpos("a/deepseek-chat"), "cheap: {cheap:?}");
+        // Tiered: no subscription class (the only
+        // subscription member meter-bills), priced counts
+        // every metered member, known-free counts the
+        // zero-rate members.
+        let tiered = combo(&combos, "auto/tiered");
+        let description = tiered.description.as_deref().unwrap();
+        assert!(
+            description.contains(
+                "classes kept/declared: subscription 0/0, priced 4/4, \
+                 unknown-or-unpriced-paid 0/0, known-free 3/3"
+            ),
+            "tiered counts judge persisted rates: {description}"
+        );
+        assert_eq!(
+            tiered.models.last().map(String::as_str),
+            Some("unclear-b/model")
+        );
+
+        // Tiered free reserve: stated-free-but-metered
+        // members must not consume the reserved free slots.
+        let mut members: Vec<AutoMember> = (0..70)
+            .map(|i| priced_member(&format!("p{i:02}"), "m", 100 + i, 100))
+            .collect();
+        for i in 0..20 {
+            let mut metered = free_member(&format!("x{i:02}"), "m");
+            metered.persisted_rate = Some(persisted(40, 40));
+            members.push(metered);
+        }
+        for i in 0..8 {
+            members.push(free_member(&format!("f{i:02}"), "m"));
+        }
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        let tiered = combo(&combos, "auto/tiered");
+        assert_eq!(
+            &tiered.models[56..],
+            &["f00/m", "f01/m", "f02/m", "f03/m", "f04/m", "f05/m", "f06/m", "f07/m"],
+            "reserved slots hold truly-free members: {:?}",
+            tiered.models
+        );
+        let description = tiered.description.as_deref().unwrap();
+        assert!(
+            description.contains("known-free 8/8"),
+            "metered stated-free members are not known-free: {description}"
+        );
     }
 
     #[test]

@@ -24,7 +24,8 @@ use axum::routing::{delete, get, post};
 use axum::{middleware, Json, Router};
 use serde_json::{json, Value};
 use vibe_router_core::{
-    capped_echo, Candidate, ModelInfo, ModelRegistry, PriceMicros, RouterError, UpstreamResponse,
+    capped_echo, Candidate, ModelInfo, ModelRegistry, PostTerminalBound, PriceMicros, RouterError,
+    UpstreamResponse,
 };
 
 use crate::assignment::{augment_advertised_models, configured_role_model_names, get_assignment};
@@ -11723,6 +11724,12 @@ pub(crate) async fn anthropic_stream_task(
     let mut saw_error_payload = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
+    // Post-terminal pin bound (wave 83 batch B), as on
+    // the chat relay: ignored frames after the translator
+    // finished / awaits only trailing usage are bounded
+    // by count and elapsed and no longer reset the
+    // heartbeat.
+    let mut post_terminal = PostTerminalBound::new();
     let deadline = sse::send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -11758,6 +11765,10 @@ pub(crate) async fn anthropic_stream_task(
                 let is_error_gate = parsed_gate
                     .as_ref()
                     .is_some_and(vibe_router_core::body_has_top_level_error);
+                let post_terminal_state = stream_state.finished || stream_state.finish_pending();
+                if post_terminal_state {
+                    post_terminal.observe_terminal(Instant::now());
+                }
                 if chunk_data.trim() != "[DONE]"
                     && !is_error_gate
                     // An error finish on any choice books
@@ -11771,8 +11782,40 @@ pub(crate) async fn anthropic_stream_task(
                                 .as_ref()
                                 .is_some_and(vibe_router_translate::chunk_is_pure_trailing_usage)))
                 {
-                    ticker.reset();
+                    // Ignored post-terminal frame (wave 83
+                    // batch B): check client closure (no
+                    // send notices it here), do not reset
+                    // the heartbeat, and finish from the
+                    // evidence held once the count/elapsed
+                    // bound is exceeded. The post-loop
+                    // flush sends the terminal events.
+                    if tx.is_closed() {
+                        client_disconnected = true;
+                        break 'stream;
+                    }
+                    if post_terminal.note_ignored(Instant::now()) {
+                        upstream_completed = saw_usable
+                            && !stream_state.errored
+                            && !saw_error_payload
+                            && saw_terminal_evidence
+                            && !saw_error_finish;
+                        break 'stream;
+                    }
                     continue 'stream;
+                }
+                if post_terminal_state
+                    && chunk_data.trim() != "[DONE]"
+                    && post_terminal.note_preserved(Instant::now())
+                {
+                    // Preserved frame past the elapsed
+                    // bound: too late to preserve, finish
+                    // from prior evidence.
+                    upstream_completed = saw_usable
+                        && !stream_state.errored
+                        && !saw_error_payload
+                        && saw_terminal_evidence
+                        && !saw_error_finish;
+                    break 'stream;
                 }
                 acc.observe(&chunk_data);
                 // Usable-payload gate (core predicate): envelope-only
@@ -12085,6 +12128,12 @@ pub(crate) async fn responses_stream_task(
     let mut saw_error_payload = false;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
+    // Post-terminal pin bound (wave 83 batch B), as on
+    // the chat relay: ignored frames after the translator
+    // finished / awaits only trailing usage are bounded
+    // by count and elapsed and no longer reset the
+    // heartbeat.
+    let mut post_terminal = PostTerminalBound::new();
     let deadline = sse::send_deadline(heartbeat);
     let mut ticker = tokio::time::interval(heartbeat.max(std::time::Duration::from_millis(1)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -12115,6 +12164,10 @@ pub(crate) async fn responses_stream_task(
                 let is_error_gate = parsed_gate
                     .as_ref()
                     .is_some_and(vibe_router_core::body_has_top_level_error);
+                let post_terminal_state = stream_state.finished || stream_state.finish_pending();
+                if post_terminal_state {
+                    post_terminal.observe_terminal(Instant::now());
+                }
                 if chunk_data.trim() != "[DONE]"
                     && !is_error_gate
                     // An error finish on any choice books
@@ -12128,8 +12181,40 @@ pub(crate) async fn responses_stream_task(
                                 .as_ref()
                                 .is_some_and(vibe_router_translate::chunk_is_pure_trailing_usage)))
                 {
-                    ticker.reset();
+                    // Ignored post-terminal frame (wave 83
+                    // batch B): check client closure (no
+                    // send notices it here), do not reset
+                    // the heartbeat, and finish from the
+                    // evidence held once the count/elapsed
+                    // bound is exceeded. The post-loop
+                    // flush sends the terminal events.
+                    if tx.is_closed() {
+                        client_disconnected = true;
+                        break 'stream;
+                    }
+                    if post_terminal.note_ignored(Instant::now()) {
+                        upstream_completed = saw_usable
+                            && !stream_state.errored
+                            && !saw_error_payload
+                            && saw_terminal_evidence
+                            && !saw_error_finish;
+                        break 'stream;
+                    }
                     continue 'stream;
+                }
+                if post_terminal_state
+                    && chunk_data.trim() != "[DONE]"
+                    && post_terminal.note_preserved(Instant::now())
+                {
+                    // Preserved frame past the elapsed
+                    // bound: too late to preserve, finish
+                    // from prior evidence.
+                    upstream_completed = saw_usable
+                        && !stream_state.errored
+                        && !saw_error_payload
+                        && saw_terminal_evidence
+                        && !saw_error_finish;
+                    break 'stream;
                 }
                 acc.observe(&chunk_data);
                 // Usable-payload gate, as on the Anthropic relay:
@@ -21660,6 +21745,94 @@ mod batch3_tests {
                     .any(|f| f.contains("POST") || f.contains("999")),
                 "{frames:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_terminal_junk_forever_bounded_anthropic_and_responses() {
+        // Wave 83 batch B: finish+usage, then ignored
+        // frames forever, channel never closes. Both
+        // relays pinned (heartbeat reset per junk frame);
+        // the bound finishes from the evidence held.
+        let finish = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+        let junk = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"POST"},"finish_reason":null}]}"#;
+        let fill = |etx: tokio::sync::mpsc::Sender<vibe_router_core::StreamEvent>| async move {
+            let _ = etx
+                .send(vibe_router_core::StreamEvent::Chunk(finish.into()))
+                .await;
+            for _ in 0..300 {
+                let _ = etx
+                    .send(vibe_router_core::StreamEvent::Chunk(junk.into()))
+                    .await;
+            }
+            etx
+        };
+        // Anthropic surface.
+        {
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(4096);
+            let etx = fill(etx).await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                frames
+            });
+            let (completed, disconnected, usage, ..) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                anthropic_stream_task(
+                    erx,
+                    "claude-test",
+                    Vec::new(),
+                    tx,
+                    std::time::Duration::from_millis(20),
+                    None,
+                ),
+            )
+            .await
+            .expect("bound ends the anthropic relay without EOF");
+            drop(etx);
+            let frames = collector.await.expect("collector ok");
+            assert!(completed && !disconnected, "{frames:?}");
+            assert_eq!(usage, vibe_router_core::Usage::reported(3, 1));
+            assert!(
+                frames.iter().any(|f| f.contains("message_stop")),
+                "{frames:?}"
+            );
+            assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
+        }
+        // Responses surface.
+        {
+            let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+                &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+            )
+            .expect("responses request translates");
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(4096);
+            let etx = fill(etx).await;
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                frames
+            });
+            let (completed, disconnected, usage, ..) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None),
+            )
+            .await
+            .expect("bound ends the responses relay without EOF");
+            drop(etx);
+            let frames = collector.await.expect("collector ok");
+            assert!(completed && !disconnected, "{frames:?}");
+            assert_eq!(usage, vibe_router_core::Usage::reported(3, 1));
+            assert!(
+                frames.iter().any(|f| f.contains("response.completed")),
+                "{frames:?}"
+            );
+            assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
         }
     }
 

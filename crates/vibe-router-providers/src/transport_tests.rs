@@ -108,6 +108,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         deadline: None,
         stream_total_timeout: None,
         probe_claim: None,
+        in_flight_owned: true,
         require_free: false,
         require_tools: false,
         require_vision: false,
@@ -176,6 +177,44 @@ async fn error_plus_usable_json_classifies_by_the_error() {
                 assert_eq!(body["error"]["type"], "rate_limit_error");
             }
             other => panic!("stream={stream}: expected Json, got {other:?}"),
+        }
+    }
+}
+
+/// Wave 83 batch B: a 2xx JSON body whose choices all
+/// finished in error (padded spelling included) is
+/// unusable/typed-error, never a success — non-streaming
+/// and stream-request-answered-with-JSON alike. A typed
+/// choice error classifies as itself; a mixed good+error
+/// body still serves.
+#[tokio::test]
+async fn all_error_finished_json_is_not_success() {
+    let cases: [(&str, u16); 3] = [
+        (
+            r#"{"choices":[{"message":{"content":"hi"},"finish_reason":" error "}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#,
+            502,
+        ),
+        (
+            r#"{"choices":[{"message":{"content":""},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error"}}]}"#,
+            429,
+        ),
+        (
+            r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"error"},{"message":{"content":"real"},"finish_reason":"stop"}]}"#,
+            200,
+        ),
+    ];
+    for (body, want) in cases {
+        for stream in [false, true] {
+            let mock = MockUpstream::json(200, "OK", body).await;
+            let resp = upstream_for(&mock)
+                .execute(req("mock", stream, Duration::from_secs(5)))
+                .await;
+            match resp {
+                UpstreamResponse::Json { status, body, .. } => {
+                    assert_eq!(status, want, "stream={stream}: {body}");
+                }
+                other => panic!("stream={stream}: expected Json, got {other:?}"),
+            }
         }
     }
 }
@@ -639,6 +678,64 @@ async fn stream_forwards_decoded_chunks_then_done() {
     assert_eq!(datas.len(), 4, "3 JSON chunks + [DONE]");
     assert!(datas[0].contains("Hel"));
     assert_eq!(datas[3], "[DONE]");
+}
+
+/// Wave 83 batch B: content+finish, then ignored frames
+/// forever, never [DONE], then silence. The pump pinned
+/// (each junk frame reset the stall timeout); the bound
+/// finishes from the terminal evidence, drops the junk,
+/// and books health success. Trailing usage inside the
+/// bound is preserved.
+#[tokio::test]
+async fn post_terminal_junk_forever_is_bounded_in_the_pump() {
+    let mut chunks = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n".to_string(),
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n".to_string(),
+    ];
+    chunks.extend((0..300).map(|_| {
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"POST\"},\"finish_reason\":null}]}\n\n".to_string()
+    }));
+    let mock = MockUpstream::sse_then_silence(chunks, Duration::from_secs(30)).await;
+    let health = Arc::new(vibe_router_health::HealthState::default());
+    let upstream = upstream_for(&mock).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), events.recv()).await {
+            Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
+            Ok(Some(StreamEvent::Done)) => break,
+            other => panic!("bound must finish the pump cleanly, got {other:?}"),
+        }
+    }
+    assert!(
+        datas.iter().any(|d| d.contains("hi")),
+        "content forwarded: {datas:?}"
+    );
+    assert!(
+        datas.iter().any(|d| d.contains("prompt_tokens")),
+        "trailing usage preserved: {datas:?}"
+    );
+    assert!(
+        !datas.iter().any(|d| d.contains("POST")),
+        "post-terminal junk dropped: {datas:?}"
+    );
+    // Health success, not a stall/truncation failure.
+    let mut success = false;
+    for _ in 0..100 {
+        if let Some(h) = health.snapshot().into_iter().find(|h| h.model == "mock/m1") {
+            if h.last_success_at.is_some() && h.last_error.is_none() {
+                success = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(success, "bound finish books health success");
 }
 
 #[tokio::test]

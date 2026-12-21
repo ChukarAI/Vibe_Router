@@ -33,11 +33,11 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vibe_router_core::{
     body_has_top_level_error, in_stream_error_status, openai_body_usable, read_canonical_usage,
-    Candidate, StreamEvent, UpstreamErrorFields, UpstreamResponse, Usage,
+    Candidate, PostTerminalBound, StreamEvent, UpstreamErrorFields, UpstreamResponse, Usage,
 };
 use vibe_router_translate::{
     chunk_is_pure_trailing_usage, encode_frame, ToolFinishStreamNormalizer, UsageAccumulator,
@@ -420,6 +420,12 @@ pub(crate) async fn relay_with_heartbeat(
     let mut finished_choices: HashSet<(bool, u64)> = HashSet::new();
     let mut terminal_seen = false;
     let mut terminal_usage_seen = false;
+    // Post-terminal pin bound (wave 83 batch B): ignored
+    // frames after every seen choice finished are bounded
+    // by count and elapsed; they no longer reset the
+    // heartbeat, so a junk-forever upstream neither pins
+    // the relay nor hides a client disconnect.
+    let mut post_terminal = PostTerminalBound::new();
     let record_cap = record_cap.map(|cap| cap.min(MAX_RECORDED_BYTES));
     // Frame-count bound derived from the byte cap: each frame
     // costs at least RECORDED_FRAME_OVERHEAD of recorded memory,
@@ -483,14 +489,37 @@ pub(crate) async fn relay_with_heartbeat(
                     && !has_unseen_choice
                     && !(inspected.pure_trailing_usage && !terminal_usage_seen)
                 {
-                    ticker.reset();
+                    // Ignored post-terminal frame: check the
+                    // client is still there (no send happens
+                    // on this path to notice otherwise), do
+                    // not reset the heartbeat, and finish
+                    // from the terminal evidence once the
+                    // count/elapsed bound is exceeded.
+                    if out.is_closed() {
+                        outcome.client_disconnected = true;
+                        break 'relay;
+                    }
+                    if post_terminal.note_ignored(Instant::now()) {
+                        terminal = Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
+                        break 'relay;
+                    }
                     continue 'relay;
                 }
                 if terminal_seen && has_unseen_choice {
+                    // Reopened: the bound forgets the earlier
+                    // terminal evidence entirely.
+                    post_terminal.reset();
                     // A new choice reopens the stream: any
                     // usage stated for the earlier choices
                     // is not the terminal usage yet.
                     terminal_usage_seen = false;
+                } else if terminal_seen && post_terminal.note_preserved(Instant::now()) {
+                    // A preserved frame (trailing usage /
+                    // error) arriving past the elapsed bound
+                    // is too late to preserve: finish from
+                    // the evidence already held.
+                    terminal = Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
+                    break 'relay;
                 }
                 for (identity, finished) in &inspected.choices {
                     if seen_choices.len() < MAX_TRACKED_STREAM_CHOICES {
@@ -502,6 +531,9 @@ pub(crate) async fn relay_with_heartbeat(
                 }
                 terminal_seen = !seen_choices.is_empty()
                     && seen_choices.iter().all(|id| finished_choices.contains(id));
+                if terminal_seen {
+                    post_terminal.observe_terminal(Instant::now());
+                }
                 if terminal_seen && (inspected.has_stated_usage || inspected.pure_trailing_usage) {
                     terminal_usage_seen = true;
                 }
@@ -814,6 +846,25 @@ pub(crate) async fn relay_with_heartbeat(
         }
     }
     outcome
+}
+
+/// The terminal verdict when the post-terminal bound
+/// cuts a stream (wave 83 batch B): finish honestly from
+/// the evidence held — clean evidence completes as EOF
+/// (the terminal sequence synthesizes `[DONE]`), an error
+/// finish / error payload / shapeless stream ends as the
+/// failure it already stated, never a fabricated clean
+/// end and never truncation over stated terminal evidence.
+fn bound_terminal(saw_usable: bool, saw_error: bool, saw_error_finish: bool) -> Terminal {
+    if saw_error_finish {
+        Terminal::Error("upstream stream ended with an error finish_reason".to_string())
+    } else if saw_error {
+        Terminal::Error("upstream stream ended with an error".to_string())
+    } else if !saw_usable {
+        Terminal::Error("upstream stream ended without any content".to_string())
+    } else {
+        Terminal::Eof
+    }
 }
 
 /// One chunk's inspection, in a single parse.
@@ -1287,6 +1338,88 @@ mod tests {
         assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
         assert_ne!(outcome.usage.prompt_tokens, 999, "{:?}", outcome.usage);
         assert_ne!(outcome.usage.completion_tokens, 999, "{:?}", outcome.usage);
+    }
+
+    #[tokio::test]
+    async fn post_terminal_junk_forever_is_bounded_and_finishes_from_evidence() {
+        // Wave 83 batch B: content+finish, then ignored
+        // frames forever, never [DONE]. The relay pinned
+        // (heartbeat reset per junk frame) until the
+        // upstream or client gave up. The bound finishes
+        // honestly from the terminal evidence; trailing
+        // usage and a typed error inside the bound are
+        // still preserved.
+        let finish = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#;
+        let junk = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"POST"},"finish_reason":null}]}"#;
+        let run_open = |events: Vec<StreamEvent>| async move {
+            let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(4096);
+            for event in events {
+                etx.send(event).await.expect("event queued");
+            }
+            // Sender stays open: no EOF, no [DONE] — only
+            // the bound can end the relay.
+            let resp = UpstreamResponse::Stream {
+                status: 200,
+                events: erx,
+                dropped_fields: Vec::new(),
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).trim().to_string());
+                }
+                frames
+            });
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                relay(
+                    &Candidate::direct("a/x"),
+                    resp,
+                    "m",
+                    tx,
+                    RelayOptions::new(Some(MAX_RECORDED_BYTES)),
+                ),
+            )
+            .await
+            .expect("bound ends the relay without EOF/[DONE]");
+            drop(etx);
+            let frames = collector.await.expect("collector ok");
+            (frames, outcome)
+        };
+        // Junk forever after finish: completes, [DONE]
+        // synthesized, junk never relayed.
+        let mut events = vec![StreamEvent::Chunk(finish.into())];
+        events.extend((0..300).map(|_| StreamEvent::Chunk(junk.into())));
+        let (frames, outcome) = run_open(events).await;
+        assert!(outcome.completed, "{frames:?}");
+        assert!(outcome.upstream_completed);
+        assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
+        assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
+        // Trailing usage inside the bound is preserved,
+        // then junk is bounded.
+        let mut events = vec![
+            StreamEvent::Chunk(finish.into()),
+            StreamEvent::Chunk(
+                r#"{"id":"c1","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#
+                    .into(),
+            ),
+        ];
+        events.extend((0..300).map(|_| StreamEvent::Chunk(junk.into())));
+        let (_frames, outcome) = run_open(events).await;
+        assert!(outcome.completed);
+        assert_eq!(outcome.usage, Usage::reported(3, 1));
+        // A typed error inside the bound still surfaces
+        // and books failure, not the clean finish.
+        let mut events = vec![StreamEvent::Chunk(finish.into())];
+        events.extend((0..10).map(|_| StreamEvent::Chunk(junk.into())));
+        events.push(StreamEvent::Chunk(
+            r#"{"error":{"message":"slow down","type":"rate_limit_error"}}"#.into(),
+        ));
+        events.extend((0..300).map(|_| StreamEvent::Chunk(junk.into())));
+        let (_frames, outcome) = run_open(events).await;
+        assert!(!outcome.completed, "typed error after finish books failure");
+        assert_eq!(outcome.error_status, Some(429));
     }
 
     #[tokio::test]

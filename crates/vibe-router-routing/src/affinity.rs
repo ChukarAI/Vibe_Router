@@ -193,6 +193,17 @@ fn capped_expiry(created_at: Instant, ttl: Duration, now: Instant) -> Instant {
     }
 }
 
+/// Entries one prune pass may reap (wave 83 batch B):
+/// pruning at capacity used to scan the whole map under
+/// the mutex (65536 entries) on every record that found
+/// the store full. With the expiry index a pass examines
+/// only the earliest-expiring entries, and this bound
+/// caps even that; capacity eviction still reaps expired
+/// entries before live LRU victims (see
+/// `Inner::evict_to_capacity`), so the bound never trades
+/// a live pin for an expired one.
+const PRUNE_BOUND: usize = 64;
+
 struct Inner {
     map: HashMap<[u8; 16], Entry>,
     /// `(seq, key)` in ascending last-touch order: the first
@@ -200,6 +211,11 @@ struct Inner {
     /// `map` so eviction and resize are O(log n) per entry
     /// instead of a scan at capacity 65536.
     order: BTreeMap<(u64, [u8; 16]), ()>,
+    /// `(expires_at, key)` in ascending expiry order, kept
+    /// in lockstep with `map` (wave 83 batch B): expired
+    /// entries reap from the front in O(log n) each instead
+    /// of a full-map scan under the mutex at capacity.
+    expiry: BTreeMap<(Instant, [u8; 16]), ()>,
     capacity: usize,
     /// The TTL from the latest reload (`set_ttl`), if any:
     /// records/refreshes clamp to it, so an in-flight request
@@ -241,32 +257,68 @@ impl Inner {
     fn remove(&mut self, key: &[u8; 16]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         self.order.remove(&(entry.seq, *key));
+        self.expiry.remove(&(entry.expires_at, *key));
         Some(entry)
     }
 
-    /// Drop expired entries, counting them as evictions.
-    /// Called when capacity pressure makes the scan pay for
-    /// itself (a full store, a shrink), never per lookup.
-    fn prune_expired(&mut self, now: Instant) {
-        let expired: Vec<[u8; 16]> = self
-            .map
-            .iter()
-            .filter(|(_, entry)| entry.expires_at <= now)
-            .map(|(key, _)| *key)
-            .collect();
-        for key in expired {
-            if self.remove(&key).is_some() {
-                self.evictions = self.evictions.saturating_add(1);
-            }
+    /// Move one entry's expiry, keeping the expiry index
+    /// in lockstep. No-op for an absent key.
+    fn set_expiry(&mut self, key: [u8; 16], expires_at: Instant) {
+        if let Some(entry) = self.map.get_mut(&key) {
+            self.expiry.remove(&(entry.expires_at, key));
+            entry.expires_at = expires_at;
+            self.expiry.insert((expires_at, key), ());
         }
     }
 
-    /// Evict least-recently-touched entries until the store
-    /// fits `capacity`.
-    fn evict_to_capacity(&mut self) {
-        while self.map.len() > self.capacity {
-            let Some((&(_, key), _)) = self.order.iter().next() else {
+    /// Drop expired entries, counting them as evictions,
+    /// examining only the earliest-expiring entries from
+    /// the expiry index and reaping at most
+    /// [`PRUNE_BOUND`] per pass (wave 83 batch B: bounded,
+    /// amortized work under the mutex — each entry is
+    /// examined as the earliest at most once before it is
+    /// reaped or refreshed past the front). Returns the
+    /// number of index entries examined, the bounded-work
+    /// proof tests assert on. Called when capacity
+    /// pressure makes reaping pay for itself (a full
+    /// store, a shrink), never per lookup.
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        let mut examined = 0;
+        while examined < PRUNE_BOUND {
+            let Some((&(expires_at, key), _)) = self.expiry.iter().next() else {
                 break;
+            };
+            examined += 1;
+            if expires_at > now {
+                break;
+            }
+            if self.remove(&key).is_some() {
+                self.evictions = self.evictions.saturating_add(1);
+            } else {
+                break;
+            }
+        }
+        examined
+    }
+
+    /// Evict entries until the store fits `capacity`:
+    /// expired entries first (earliest expiry, from the
+    /// index), then least-recently-touched live entries.
+    /// Each eviction is O(log n); a record at capacity
+    /// evicts at most one.
+    fn evict_to_capacity(&mut self, now: Instant) {
+        while self.map.len() > self.capacity {
+            let expired_key = self
+                .expiry
+                .iter()
+                .next()
+                .and_then(|(&(expires_at, key), _)| (expires_at <= now).then_some(key));
+            let key = match expired_key {
+                Some(key) => key,
+                None => match self.order.iter().next() {
+                    Some((&(_, key), _)) => key,
+                    None => break,
+                },
             };
             if self.remove(&key).is_some() {
                 self.evictions = self.evictions.saturating_add(1);
@@ -294,6 +346,7 @@ impl AffinityStore {
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
                 order: BTreeMap::new(),
+                expiry: BTreeMap::new(),
                 // Config validation bounds this to
                 // 16..=65536; clamp anyway so no caller can
                 // build a store that evicts every pin on
@@ -354,35 +407,42 @@ impl AffinityStore {
         let mut inner = self.lock();
         let ttl = inner.effective_ttl(ttl);
         inner.records = inner.records.saturating_add(1);
-        if let Some(entry) = inner.map.get_mut(&key) {
-            if entry.model == model && entry.expires_at > now {
-                entry.expires_at = capped_expiry(entry.created_at, ttl, now);
-            } else {
-                entry.model = model.to_string();
-                entry.created_at = now;
-                entry.expires_at = now.checked_add(ttl).unwrap_or(now);
-                entry.spill_counter.store(0, Ordering::Relaxed);
-            }
-            entry.refreshed_at = now;
+        if inner.map.contains_key(&key) {
+            let expires_at = {
+                let entry = inner.map.get_mut(&key).expect("checked present");
+                let expires_at = if entry.model == model && entry.expires_at > now {
+                    capped_expiry(entry.created_at, ttl, now)
+                } else {
+                    entry.model = model.to_string();
+                    entry.created_at = now;
+                    entry.spill_counter.store(0, Ordering::Relaxed);
+                    now.checked_add(ttl).unwrap_or(now)
+                };
+                entry.refreshed_at = now;
+                expires_at
+            };
+            inner.set_expiry(key, expires_at);
             inner.touch(key);
             return;
         }
         if inner.map.len() >= inner.capacity {
             inner.prune_expired(now);
         }
+        let expires_at = now.checked_add(ttl).unwrap_or(now);
         inner.map.insert(
             key,
             Entry {
                 model: model.to_string(),
                 created_at: now,
                 refreshed_at: now,
-                expires_at: now.checked_add(ttl).unwrap_or(now),
+                expires_at,
                 seq: 0,
                 spill_counter: AtomicU64::new(0),
             },
         );
+        inner.expiry.insert((expires_at, key), ());
         inner.touch(key);
-        inner.evict_to_capacity();
+        inner.evict_to_capacity(now);
     }
 
     /// Refresh a merely-blocked pin's TTL (the pin could not
@@ -396,12 +456,16 @@ impl AffinityStore {
     pub fn refresh_blocked(&self, key: &[u8; 16], ttl: Duration, now: Instant) {
         let mut inner = self.lock();
         let ttl = inner.effective_ttl(ttl);
-        if let Some(entry) = inner.map.get_mut(key) {
-            if entry.expires_at > now {
-                entry.expires_at = capped_expiry(entry.created_at, ttl, now);
+        let expires_at = match inner.map.get_mut(key) {
+            Some(entry) if entry.expires_at > now => {
                 entry.refreshed_at = now;
-                inner.touch(*key);
+                Some(capped_expiry(entry.created_at, ttl, now))
             }
+            _ => None,
+        };
+        if let Some(expires_at) = expires_at {
+            inner.set_expiry(*key, expires_at);
+            inner.touch(*key);
         }
     }
 
@@ -433,7 +497,7 @@ impl AffinityStore {
         inner.capacity = capacity.max(1);
         if inner.map.len() > inner.capacity {
             inner.prune_expired(now);
-            inner.evict_to_capacity();
+            inner.evict_to_capacity(now);
         }
     }
 
@@ -467,6 +531,14 @@ impl AffinityStore {
             }
             entry.expires_at = expiry;
         }
+        // Rebuild the expiry index under the clamped
+        // expiries (reload path; the request path never
+        // pays this).
+        inner.expiry = inner
+            .map
+            .iter()
+            .map(|(key, entry)| ((entry.expires_at, *key), ()))
+            .collect();
         inner.prune_expired(now);
     }
 
@@ -774,6 +846,59 @@ mod tests {
             None,
             "old-TTL record cannot re-extend past the shrink"
         );
+    }
+
+    fn key32(n: u32) -> [u8; 16] {
+        let mut key = [0u8; 16];
+        key[..4].copy_from_slice(&n.to_be_bytes());
+        key
+    }
+
+    #[test]
+    fn prune_is_bounded_and_expired_reap_before_live_lru() {
+        // Wave 83 batch B: prune at capacity scanned the
+        // whole map under the mutex. The expiry index +
+        // bound cap one pass's examined entries, and
+        // capacity eviction still reaps expired entries
+        // before live LRU victims past that bound.
+        let now = Instant::now();
+        let store = AffinityStore::new(20_000);
+        for n in 0..10_000u32 {
+            store.record(key32(n), "a/x", Duration::from_secs(60), now);
+        }
+        let later = now + Duration::from_secs(61);
+        let examined = store.lock().prune_expired(later);
+        assert!(
+            examined <= PRUNE_BOUND,
+            "one prune pass examined {examined} of 10000 expired entries"
+        );
+        assert_eq!(store.counters().entries, 10_000 - PRUNE_BOUND);
+
+        // Shrink far past the prune bound: every eviction
+        // takes an expired entry, never the live LRU pin.
+        let store = AffinityStore::new(200);
+        store.record(key(1), "live/x", Duration::from_secs(600), now);
+        for n in 0..199u32 {
+            store.record(key32(n + 10), "a/x", Duration::from_secs(60), now);
+        }
+        // Live pin is the least-recently touched.
+        store.set_capacity(50, later);
+        assert_eq!(store.counters().entries, 50);
+        assert_eq!(
+            store.lookup(&key(1), later).as_deref(),
+            Some("live/x"),
+            "expired entries reaped before the live LRU pin"
+        );
+
+        // A refresh moves the expiry index entry: the pin
+        // is not reaped at its original expiry.
+        let store = AffinityStore::new(4);
+        store.record(key(1), "a/x", Duration::from_secs(60), now);
+        store.record(key(2), "b/y", Duration::from_secs(600), now);
+        store.refresh_blocked(&key(1), Duration::from_secs(600), now);
+        let examined = store.lock().prune_expired(now + Duration::from_secs(61));
+        assert_eq!(examined, 1, "only the earliest (live) expiry examined");
+        assert_eq!(store.counters().entries, 2, "refreshed pin not reaped");
     }
 
     #[test]

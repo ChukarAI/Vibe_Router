@@ -3179,6 +3179,49 @@ async fn blocked_primary_served_by_fallback_is_not_cacheable() {
 }
 
 #[tokio::test]
+async fn all_error_finished_primary_fails_over_without_health_success() {
+    // Wave 83 batch B: a 2xx whose choices all finished in
+    // error (padded spelling) booked health success, never
+    // failed over, and was cacheable as the primary's
+    // answer. It fails over, books no success, and the
+    // fallback serve is not cacheable as the primary's.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            200,
+            serde_json::json!({"choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": " error ",
+            }]}),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = health_router(chains, scripts, health.clone());
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    let routed = r.route(body).await.unwrap();
+    assert_eq!(routed.provider, "b", "error-finished primary fails over");
+    assert_eq!(routed.fell_back_past, 1, "not cacheable as primary's");
+    let entry = health
+        .snapshot()
+        .into_iter()
+        .find(|e| e.model == "a/x")
+        .expect("primary health entry");
+    assert!(entry.last_success_at.is_none(), "no health success booked");
+    assert!(entry.last_error.is_some(), "failure verdict booked");
+}
+
+#[tokio::test]
 async fn capability_skipped_primary_served_by_fallback_is_not_cacheable() {
     let mut metadata = HashMap::new();
     metadata.insert("a/x".to_string(), (Some(false), None, None));

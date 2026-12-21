@@ -24,6 +24,8 @@
 //! booking it as success poisons health, the usage ledger, and
 //! the stream cache with an empty answer.
 
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 
 fn non_empty_str(v: Option<&Value>) -> bool {
@@ -204,7 +206,23 @@ pub fn body_has_top_level_error(body: &Value) -> bool {
     }
 }
 
-/// An OpenAI-shaped body/chunk: any choice with usable payload.
+/// True when one choice finished in error: a trimmed
+/// `finish_reason: "error"` (a padded `" error "` is the
+/// error it states, wave 83 batch B). Such a choice's
+/// payload, however usable-shaped, is not a completion.
+pub fn openai_choice_error_finished(choice: &Value) -> bool {
+    choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        == Some("error")
+}
+
+/// An OpenAI-shaped body/chunk: any *non-error-finished*
+/// choice with usable payload (wave 83 batch B: a body
+/// whose every usable choice finished in error booked
+/// success, cached, and never failed over; one good choice
+/// beside an error-finished sibling still serves).
 /// Usage-only chunks (`choices: []`) and shapeless choices
 /// (`{"choices":[{}]}`) are not usable, and neither is a body
 /// stating a top-level error beside its payload.
@@ -213,7 +231,11 @@ pub fn openai_body_usable(body: &Value) -> bool {
         && body
             .get("choices")
             .and_then(Value::as_array)
-            .is_some_and(|choices| choices.iter().any(openai_choice_usable))
+            .is_some_and(|choices| {
+                choices.iter().any(|choice| {
+                    !openai_choice_error_finished(choice) && openai_choice_usable(choice)
+                })
+            })
 }
 
 /// One Anthropic content block (non-streaming `content[]` entry or
@@ -249,6 +271,11 @@ pub fn anthropic_block_usable(block: &Value) -> bool {
 /// usable block. `{"type":"message","content":[]}` is not usable.
 pub fn anthropic_body_usable(body: &Value) -> bool {
     !body_has_top_level_error(body)
+        && body
+            .get("stop_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            != Some("error")
         && body
             .get("content")
             .and_then(Value::as_array)
@@ -322,6 +349,15 @@ pub fn gemini_body_usable(body: &Value) -> bool {
             .get("candidates")
             .and_then(Value::as_array)
             .and_then(|candidates| candidates.first())
+            .and_then(|candidate| candidate.get("finishReason"))
+            .and_then(Value::as_str)
+            .map(|r| r.trim().to_ascii_lowercase())
+            .as_deref()
+            != Some("error")
+        && body
+            .get("candidates")
+            .and_then(Value::as_array)
+            .and_then(|candidates| candidates.first())
             .and_then(|candidate| candidate.get("content"))
             .and_then(|content| content.get("parts"))
             .and_then(Value::as_array)
@@ -334,7 +370,13 @@ pub fn gemini_body_usable(body: &Value) -> bool {
 /// a `done: true` envelope with an empty message, and a
 /// usage-only terminal line are not usable.
 pub fn ollama_body_usable(body: &Value) -> bool {
-    if body_has_top_level_error(body) {
+    if body_has_top_level_error(body)
+        || body
+            .get("done_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            == Some("error")
+    {
         return false;
     }
     let Some(message) = body.get("message") else {
@@ -359,6 +401,87 @@ pub fn ollama_body_usable(body: &Value) -> bool {
                     })
             })
         })
+}
+
+/// Post-terminal stream bound (wave 83 batch B): after
+/// terminal evidence (every seen choice finished, or a
+/// translator's finished/finish-pending state), a stream
+/// may still legitimately deliver a pure trailing usage
+/// chunk, an error payload, or a frame for a choice never
+/// seen before. What it may not do is pin the relay, the
+/// pump, the key slot, and the concurrency permit forever
+/// with ignored/no-output frames that keep resetting the
+/// per-chunk stall timeout and the client heartbeat: an
+/// upstream sending content+finish and then junk forever,
+/// never `[DONE]`, held all of them unbounded. Consecutive
+/// ignored frames are bounded by count AND by elapsed time
+/// since terminal evidence; preserved frames reset the
+/// consecutive count but never the elapsed clock, so
+/// alternating junk with usage-shaped frames cannot extend
+/// the pin past the elapsed bound either. A frame that
+/// reopens the stream (an unseen choice in the chat relay)
+/// resets both via [`PostTerminalBound::reset`].
+pub const POST_TERMINAL_MAX_IGNORED_FRAMES: usize = 128;
+/// Elapsed half of the post-terminal bound: generous for a
+/// trailing usage chunk (providers send it immediately),
+/// far below any request budget.
+pub const POST_TERMINAL_MAX_ELAPSED: Duration = Duration::from_secs(60);
+
+/// The shared post-terminal bound tracker, one per relay /
+/// pump. Callers classify each post-terminal frame as
+/// ignored or preserved; this only counts and clocks.
+#[derive(Debug, Default)]
+pub struct PostTerminalBound {
+    terminal_since: Option<Instant>,
+    ignored: usize,
+}
+
+impl PostTerminalBound {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Terminal evidence stands from `now` (first call wins:
+    /// later evidence does not restart the elapsed clock).
+    pub fn observe_terminal(&mut self, now: Instant) {
+        if self.terminal_since.is_none() {
+            self.terminal_since = Some(now);
+        }
+    }
+
+    /// The stream reopened (a choice never seen before is
+    /// live content, not post-terminal junk): forget the
+    /// bound until terminal evidence stands again.
+    pub fn reset(&mut self) {
+        self.terminal_since = None;
+        self.ignored = 0;
+    }
+
+    /// True when the elapsed bound already passed at `now`.
+    pub fn elapsed_exceeded(&self, now: Instant) -> bool {
+        self.terminal_since
+            .is_some_and(|since| now.saturating_duration_since(since) > POST_TERMINAL_MAX_ELAPSED)
+    }
+
+    /// Count one ignored/no-output post-terminal frame;
+    /// true when either bound is exceeded and the caller
+    /// must finish from the evidence it already has.
+    pub fn note_ignored(&mut self, now: Instant) -> bool {
+        self.observe_terminal(now);
+        self.ignored = self.ignored.saturating_add(1);
+        self.ignored > POST_TERMINAL_MAX_IGNORED_FRAMES || self.elapsed_exceeded(now)
+    }
+
+    /// A preserved post-terminal frame (trailing usage,
+    /// error payload): resets the consecutive count, never
+    /// the elapsed clock. True when the elapsed bound
+    /// already passed, so the frame arrived too late to
+    /// preserve and the caller finishes from prior evidence.
+    pub fn note_preserved(&mut self, now: Instant) -> bool {
+        self.observe_terminal(now);
+        self.ignored = 0;
+        self.elapsed_exceeded(now)
+    }
 }
 
 /// A stated token field in a spelling `as_u64` cannot read —
@@ -603,6 +726,63 @@ mod tests {
             {"message": {"content": "real"}, "finish_reason": "stop"},
         ]});
         assert!(openai_body_usable(&mixed), "{mixed}");
+    }
+
+    #[test]
+    fn all_error_finished_choices_are_not_usable() {
+        // Wave 83 batch B: usable-shaped content on choices
+        // that all finished in error (padded spelling
+        // included) is no completion; a good sibling serves.
+        for body in [
+            json!({"choices": [{"message": {"content": "hi"}, "finish_reason": "error"}]}),
+            json!({"choices": [{"message": {"content": "hi"}, "finish_reason": " error "}]}),
+            json!({"choices": [
+                {"message": {"content": "hi"}, "finish_reason": "error"},
+                {"message": {"content": ""}, "finish_reason": "stop"},
+            ]}),
+        ] {
+            assert!(!openai_body_usable(&body), "{body}");
+        }
+        let mixed = json!({"choices": [
+            {"message": {"content": "hi"}, "finish_reason": " error "},
+            {"message": {"content": "real"}, "finish_reason": "stop"},
+        ]});
+        assert!(openai_body_usable(&mixed), "{mixed}");
+        // Native spellings of an error finish are the same.
+        assert!(!anthropic_body_usable(&json!({
+            "type": "message", "stop_reason": "error",
+            "content": [{"type": "text", "text": "hi"}]})));
+        assert!(!gemini_body_usable(&json!({
+            "candidates": [{"finishReason": "ERROR",
+                "content": {"parts": [{"text": "hi"}]}}]})));
+        assert!(!ollama_body_usable(&json!({
+            "done": true, "done_reason": "error",
+            "message": {"content": "hi"}})));
+    }
+
+    #[test]
+    fn post_terminal_bound_counts_and_clocks() {
+        let t0 = Instant::now();
+        let mut bound = PostTerminalBound::new();
+        bound.observe_terminal(t0);
+        // Count bound: exactly the allowance passes, one
+        // more exceeds.
+        for _ in 0..POST_TERMINAL_MAX_IGNORED_FRAMES {
+            assert!(!bound.note_ignored(t0));
+        }
+        assert!(bound.note_ignored(t0), "count bound");
+        // A preserved frame resets the consecutive count...
+        assert!(!bound.note_preserved(t0));
+        assert!(!bound.note_ignored(t0));
+        // ...but never the elapsed clock.
+        let late = t0 + POST_TERMINAL_MAX_ELAPSED + Duration::from_secs(1);
+        assert!(bound.note_preserved(late), "elapsed bound on preserved");
+        assert!(bound.elapsed_exceeded(late));
+        // Reopening resets both halves.
+        bound.reset();
+        assert!(!bound.elapsed_exceeded(late));
+        bound.observe_terminal(late);
+        assert!(!bound.note_ignored(late));
     }
 
     #[test]
