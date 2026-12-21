@@ -6,6 +6,39 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 82 audit fixes + external VM deploy** (batches A-D).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: `config validate` mirrors serve secret handling
+  with `--strict`, pooled-key warning wording, and the
+  catalog header-value fingerprint is a digest. Batch B:
+  usage rows book the stated upstream error code prefixed,
+  typed stream rows are non-null, local refusals are
+  excluded from aggregates, and a capped member reserves
+  the alternative send. Batch C: ranked passthrough is
+  visible in assignment/models, absurd usage books
+  unpriced, a passthrough badge sits beside declared, and
+  costs latency is null when fresh. The five wave-81
+  deferred-from-audit items (validate divergence, catalog
+  fingerprint, `error_code`, member-cap residual,
+  passthrough ranking) are closed. External VM
+  `vibe-router1`: wave-82 binary deployed 2026-12-21
+  (sha256-verified upload, wave-81 binary kept as backup),
+  authenticated assignment `200` with tier in the role
+  view (boss/code/debug strong
+  `nararouter/glm-5.3-flash-free` 0.605, chat standard
+  Groq `gpt-oss-120b` 0.431, all `observed_success`),
+  unauthenticated `401`; no bounded completion was run
+  this wave. Local assignment verified `200`, catalog 61
+  entries (24 stated tier, 48 latency), all roles
+  `observed_success`. Numbers (wave 82): binary
+  14,434,904 bytes (14.43 MB / 13.77 MiB), 2322 tests
+  (2320 pass / 1 sandbox UDP fail / 1 guardrails-rename
+  timing flake under load), 82 waves, sampler 4039
+  one-minute samples (4002 assignment 200, 37 non-200
+  rows), RSS mean 14.76 MiB, live catalog 61 entries
+  (24 stated tier strong 9/standard 11/weak 4, 48
+  latency), zero-key demo 12 beats exit 0.
+
 - **Wave 81 audit fixes + external VM deploy** (batches A-D).
   Proof-and-launch focus continues: no marginal features.
   Batch A: upstream error `code`/`param`/`type` are
