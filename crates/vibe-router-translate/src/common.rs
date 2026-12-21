@@ -995,6 +995,10 @@ pub(crate) fn openai_error_payload_typed(error: &Value, default_type: &str) -> S
         Some(code) if !code.is_null() => out["code"] = code.clone(),
         _ => out["code"] = json!(err_type),
     }
+    // The stated rejected parameter (wave 81 batch A),
+    // bounded like the terminal envelope's: garbage reads
+    // as no param, never echoed markup.
+    out["param"] = json!(vibe_router_core::UpstreamErrorFields::from_error_value(error).param);
     for field in ["status", "retry_after"] {
         if let Some(value) = error.get(field).filter(|v| !v.is_null()) {
             out[field] = value.clone();

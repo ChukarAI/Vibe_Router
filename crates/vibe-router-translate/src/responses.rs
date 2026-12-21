@@ -3443,12 +3443,21 @@ pub fn openai_chunk_to_responses_events(
             .and_then(Value::as_str)
             .or_else(|| err.as_str())
             .unwrap_or("upstream stream error");
-        let code = err
-            .get("code")
-            .and_then(Value::as_str)
-            .or_else(|| err.get("type").and_then(Value::as_str))
-            .unwrap_or("server_error");
-        out.extend(responses_stream_error_events_typed(state, message, code));
+        // Bounded stated fields (wave 81 batch A): a numeric
+        // code stays numeric and the param rides along,
+        // instead of flattening to a type string / null.
+        let fields = vibe_router_core::UpstreamErrorFields::from_error_value(&err);
+        let code = fields
+            .code
+            .clone()
+            .or_else(|| fields.err_type.clone().map(Value::String))
+            .unwrap_or_else(|| json!("server_error"));
+        out.extend(responses_stream_error_events_typed(
+            state,
+            message,
+            &code,
+            fields.param.as_deref(),
+        ));
         return out;
     }
 
@@ -3622,15 +3631,17 @@ pub fn responses_stream_error_events(
     state: &mut ResponsesStreamState,
     message: &str,
 ) -> Vec<String> {
-    responses_stream_error_events_typed(state, message, "server_error")
+    responses_stream_error_events_typed(state, message, &json!("server_error"), None)
 }
 
 /// [`responses_stream_error_events`] preserving an upstream error
-/// code.
+/// code (string or numeric, wave 81 batch A) and its stated
+/// rejected parameter.
 pub fn responses_stream_error_events_typed(
     state: &mut ResponsesStreamState,
     message: &str,
-    code: &str,
+    code: &Value,
+    param: Option<&str>,
 ) -> Vec<String> {
     let mut out = Vec::new();
     if state.finished {
@@ -3647,7 +3658,7 @@ pub fn responses_stream_error_events_typed(
     state.emit(
         &mut out,
         "error",
-        json!({"code": code, "message": message, "param": null}),
+        json!({"code": code, "message": message, "param": param}),
     );
     let usage = if state.usage_reported {
         state.usage_value()
@@ -4975,6 +4986,23 @@ mod tests {
         assert!(!joined.contains("999"), "{joined}");
         let events = parse_events(&frames);
         assert_eq!(events.last().unwrap()["type"], "response.completed");
+    }
+
+    #[test]
+    fn stream_error_preserves_numeric_code_and_param() {
+        // Wave 81 batch A: a Gemini-shaped numeric code was
+        // flattened to the type/server_error string and the
+        // stated param dropped on the Responses surface.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx);
+        let frames = openai_chunk_to_responses_events(
+            r#"{"error":{"message":"quota","code":429,"param":"temperature"}}"#,
+            &mut state,
+        );
+        let events = parse_events(&frames);
+        assert_eq!(events[2]["code"], 429, "{events:?}");
+        assert_eq!(events[2]["param"], "temperature", "{events:?}");
+        assert_eq!(events[3]["response"]["error"]["code"], 429, "{events:?}");
     }
 
     #[test]

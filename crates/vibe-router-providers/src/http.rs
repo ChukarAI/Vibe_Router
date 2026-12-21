@@ -2197,8 +2197,14 @@ impl UpstreamClient for HttpUpstream {
             let mut body = match shaped {
                 Ok(body) => body,
                 Err(message) => {
+                    // A converter refusal is the request's
+                    // fault for this candidate's wire shape
+                    // (wave 81 batch A): FormatMismatch, like
+                    // the side-endpoint refusals, so a chain
+                    // of only such candidates terminally reads
+                    // 400, not a 503 availability failure.
                     return UpstreamResponse::Transport(transport(
-                        TransportErrorKind::NotContacted,
+                        TransportErrorKind::FormatMismatch,
                         format!("request cannot be expressed in {format} shape: {message}"),
                     ));
                 }

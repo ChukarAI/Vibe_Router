@@ -2083,6 +2083,23 @@ mod tests {
     }
 
     #[test]
+    fn stream_error_payload_preserves_param() {
+        // Wave 81 batch A: the typed error payload dropped
+        // the stated `param`, so streamed clients could not
+        // tell which field the upstream rejected.
+        let mut s = GeminiToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"error": {"code": 400, "message": "bad temperature",
+                              "status": "INVALID_ARGUMENT",
+                              "param": "temperature"}})
+            .to_string(),
+        );
+        let err: Value = serde_json::from_str(out.last().unwrap()).unwrap();
+        assert_eq!(err["error"]["param"], "temperature", "{err}");
+        assert_eq!(err["error"]["code"], 400, "{err}");
+    }
+
+    #[test]
     fn wave78_error_block_truncation_preserve_usage_and_code() {
         // Error after usage: usage chunk rides before the
         // error payload; the numeric code survives for

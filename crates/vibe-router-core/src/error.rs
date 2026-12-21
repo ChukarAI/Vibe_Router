@@ -26,6 +26,91 @@ pub fn capped_echo(value: &str) -> String {
     out
 }
 
+/// The upstream's own stated error classification, bounded
+/// (wave 81 batch A): `error.code` (a code-shaped string, or
+/// a numeric code as Gemini states it), `error.param`, and
+/// `error.type` (else a string `error.status`, Gemini's
+/// spelling). These used to be destroyed terminally, so a
+/// 429 `insufficient_quota` read as a plain rate limit and a
+/// 400 never named the rejected parameter. Garbage, markup,
+/// and overlong values are dropped here, so every consumer
+/// can echo what survives without re-validating.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpstreamErrorFields {
+    /// Stated `error.code`: a bounded code-shaped string or
+    /// an integer, kept as its JSON value so a numeric code
+    /// stays numeric on the client envelope.
+    pub code: Option<serde_json::Value>,
+    /// Stated `error.param`: the rejected field name,
+    /// charset- and length-bounded.
+    pub param: Option<String>,
+    /// Stated `error.type`, else a string `error.status`.
+    pub err_type: Option<String>,
+}
+
+impl UpstreamErrorFields {
+    /// Extract the bounded fields from an upstream error
+    /// body (`{"error": {...}}`); anything else is empty.
+    pub fn from_body(body: &serde_json::Value) -> Self {
+        body.get("error")
+            .map_or_else(Self::default, Self::from_error_value)
+    }
+
+    /// Extract the bounded fields from the `error` value
+    /// itself (the in-stream converters hold that shape).
+    pub fn from_error_value(error: &serde_json::Value) -> Self {
+        let code = match error.get("code") {
+            Some(serde_json::Value::String(code)) => bounded_token(code, 64, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+            })
+            .map(serde_json::Value::String),
+            Some(value @ serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
+                Some(value.clone())
+            }
+            _ => None,
+        };
+        let param = error
+            .get("param")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|param| {
+                bounded_token(param, 128, |c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-')
+                })
+            });
+        let err_type = ["type", "status"]
+            .iter()
+            .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))
+            .find_map(|t| {
+                bounded_token(t, 64, |c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+                })
+            });
+        Self {
+            code,
+            param,
+            err_type,
+        }
+    }
+
+    /// Nothing stated survived bounding.
+    pub fn is_empty(&self) -> bool {
+        self.code.is_none() && self.param.is_none() && self.err_type.is_none()
+    }
+}
+
+/// A stated token that is safe to echo: trimmed, non-empty,
+/// at most `max` chars, every char in the caller's charset.
+/// Anything else (markup, spaces, overlong) is `None`, so
+/// the caller falls back to its own default.
+fn bounded_token(value: &str, max: usize, allowed: impl Fn(char) -> bool) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > max || !value.chars().all(allowed) {
+        None
+    } else {
+        Some(value.to_string())
+    }
+}
+
 /// Every error the router can surface to a client or log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterError {
@@ -46,6 +131,12 @@ pub enum RouterError {
         requested: String,
         retry_after_secs: Option<u32>,
         detail: String,
+        /// The terminal upstream's stated code/param/type
+        /// (wave 81 batch A); empty when the limit is local
+        /// or the upstream stated nothing usable. Boxed: the
+        /// fields would push every `RouterResult` past
+        /// clippy's large-err bound.
+        upstream: Box<UpstreamErrorFields>,
     },
     /// 429 — the configured daily spend cap is reached and no
     /// known-free candidate can serve the request. Distinct from
@@ -70,6 +161,9 @@ pub enum RouterError {
         requested: String,
         detail: String,
         retry_after_secs: Option<u32>,
+        /// The terminal upstream's stated code/param/type
+        /// (wave 81 batch A); empty for local blocks.
+        upstream: Box<UpstreamErrorFields>,
     },
     /// 504 — every candidate exceeded its timeout budget.
     Timeout {
@@ -79,6 +173,9 @@ pub enum RouterError {
         /// when the terminal 504 carried one (wave 48 audit:
         /// it was dropped here, unlike the 429/402/503 arms).
         retry_after_secs: Option<u32>,
+        /// The terminal upstream's stated code/param/type
+        /// (wave 81 batch A); empty for a plain timeout.
+        upstream: Box<UpstreamErrorFields>,
     },
     /// 503 — the global concurrency gate is saturated: either
     /// the concurrent-request cap
@@ -140,6 +237,9 @@ pub enum RouterError {
         /// when it sent one: preserved on the client response
         /// instead of being dropped with the envelope rewrite.
         retry_after_secs: Option<u32>,
+        /// The upstream's stated code/param/type (wave 81
+        /// batch A), echoed on the client envelope.
+        upstream: Box<UpstreamErrorFields>,
     },
 }
 
@@ -166,8 +266,29 @@ impl RouterError {
         }
     }
 
-    /// The OpenAI error `type` field for this error.
-    pub fn error_type(&self) -> &'static str {
+    /// The terminal upstream's stated error fields, when
+    /// this variant can carry them (wave 81 batch A).
+    pub fn upstream_fields(&self) -> Option<&UpstreamErrorFields> {
+        match self {
+            RouterError::RateLimited { upstream, .. }
+            | RouterError::AllUnavailable { upstream, .. }
+            | RouterError::Timeout { upstream, .. }
+            | RouterError::Upstream { upstream, .. } => Some(upstream),
+            _ => None,
+        }
+    }
+
+    /// The OpenAI error `type` field for this error: the
+    /// upstream's stated type when it survived bounding
+    /// (a 401 `authentication_error` must not flatten to
+    /// `invalid_request_error`), else the router default.
+    pub fn error_type(&self) -> &str {
+        if let Some(err_type) = self
+            .upstream_fields()
+            .and_then(|fields| fields.err_type.as_deref())
+        {
+            return err_type;
+        }
         match self {
             RouterError::BadRequest(_) => "invalid_request_error",
             RouterError::Unauthorized(_) => "authentication_error",
@@ -214,6 +335,26 @@ impl RouterError {
             RouterError::Internal(_) => "internal_server_error",
             RouterError::Upstream { .. } => "upstream_error",
         }
+    }
+
+    /// The client envelope's `code`: the upstream's stated
+    /// code (string or numeric) when present, else the
+    /// router default from [`Self::code`].
+    pub fn code_value(&self) -> serde_json::Value {
+        match self
+            .upstream_fields()
+            .and_then(|fields| fields.code.clone())
+        {
+            Some(code) => code,
+            None => serde_json::Value::String(self.code().to_string()),
+        }
+    }
+
+    /// The upstream's stated rejected parameter, when it
+    /// survived bounding.
+    pub fn param(&self) -> Option<&str> {
+        self.upstream_fields()
+            .and_then(|fields| fields.param.as_deref())
     }
 
     /// Human-readable message, safe to hand back to the client.
@@ -322,8 +463,8 @@ impl RouterError {
             "error": {
                 "message": self.message(),
                 "type": self.error_type(),
-                "code": self.code(),
-                "param": null,
+                "code": self.code_value(),
+                "param": self.param(),
             }
         })
     }
@@ -444,26 +585,53 @@ mod tests {
             requested: "m".into(),
             retry_after_secs: Some(0),
             detail: "d".into(),
+            upstream: Box::default(),
         };
         assert_eq!(zero.retry_after_secs(), Some(1));
         let huge = RouterError::AllUnavailable {
             requested: "m".into(),
             detail: "d".into(),
             retry_after_secs: Some(u32::MAX),
+            upstream: Box::default(),
         };
         assert_eq!(huge.retry_after_secs(), Some(86_400));
         let normal = RouterError::RateLimited {
             requested: "m".into(),
             retry_after_secs: Some(30),
             detail: "d".into(),
+            upstream: Box::default(),
         };
         assert_eq!(normal.retry_after_secs(), Some(30));
         let none = RouterError::RateLimited {
             requested: "m".into(),
             retry_after_secs: None,
             detail: "d".into(),
+            upstream: Box::default(),
         };
         assert_eq!(none.retry_after_secs(), None);
+    }
+
+    #[test]
+    fn upstream_error_fields_are_bounded() {
+        // Wave 81 batch A: stated fields survive only in
+        // bounded, echo-safe shape.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({"error": {
+            "code": 429, "status": "RESOURCE_EXHAUSTED",
+            "param": "messages[0].content"}}));
+        assert_eq!(fields.code, Some(serde_json::json!(429)));
+        assert_eq!(fields.err_type.as_deref(), Some("RESOURCE_EXHAUSTED"));
+        assert_eq!(fields.param.as_deref(), Some("messages[0].content"));
+        for body in [
+            serde_json::json!({"error": {"code": "<b>x</b>", "type": "a b",
+                "param": "a/b"}}),
+            serde_json::json!({"error": {"code": "x".repeat(65),
+                "param": "y".repeat(129)}}),
+            serde_json::json!({"error": {"code": 1.5}}),
+            serde_json::json!({"error": "boom"}),
+            serde_json::json!({}),
+        ] {
+            assert!(UpstreamErrorFields::from_body(&body).is_empty(), "{body}");
+        }
     }
 
     #[test]

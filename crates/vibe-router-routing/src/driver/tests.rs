@@ -9745,3 +9745,236 @@ async fn explanation_deadline_fields_only_when_client_set() {
     assert_eq!(e.deadline_ms, Some(5_000));
     assert!(!e.deadline_exhausted);
 }
+
+// -- wave 81 batch A: upstream error fields + converter refusals -----------
+
+#[tokio::test]
+async fn upstream_error_fields_survive_terminal_selection() {
+    // The upstream's stated code/param/type used to be
+    // destroyed terminally: every failure read
+    // `upstream_error` / `rate_limit_exceeded` with
+    // `param: null`, so clients could not branch on
+    // `insufficient_quota` vs a plain rate limit, or fix
+    // the named parameter.
+    let cases: [(
+        u16,
+        serde_json::Value,
+        serde_json::Value,
+        &str,
+        serde_json::Value,
+    ); 5] = [
+        (
+            400,
+            serde_json::json!({"error": {"message": "temperature too high",
+                "code": "invalid_value", "type": "invalid_request_error",
+                "param": "temperature"}}),
+            serde_json::json!("invalid_value"),
+            "invalid_request_error",
+            serde_json::json!("temperature"),
+        ),
+        (
+            429,
+            serde_json::json!({"error": {"message": "quota exhausted",
+                "code": "insufficient_quota", "type": "insufficient_quota",
+                "param": null}}),
+            serde_json::json!("insufficient_quota"),
+            "insufficient_quota",
+            serde_json::Value::Null,
+        ),
+        (
+            401,
+            serde_json::json!({"error": {"message": "bad key",
+                "code": "invalid_api_key", "type": "authentication_error"}}),
+            serde_json::json!("invalid_api_key"),
+            "authentication_error",
+            serde_json::Value::Null,
+        ),
+        (
+            404,
+            serde_json::json!({"error": {"message": "no such model",
+                "code": "model_not_found", "type": "invalid_request_error",
+                "param": "model"}}),
+            serde_json::json!("model_not_found"),
+            "invalid_request_error",
+            serde_json::json!("model"),
+        ),
+        // Gemini shape: numeric code, `status` carries the type.
+        (
+            429,
+            serde_json::json!({"error": {"code": 429, "message": "quota",
+                "status": "RESOURCE_EXHAUSTED"}}),
+            serde_json::json!(429),
+            "RESOURCE_EXHAUSTED",
+            serde_json::Value::Null,
+        ),
+    ];
+    for (status, body, code, err_type, param) in cases {
+        let mut chains = HashMap::new();
+        chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+        let mut scripts = HashMap::new();
+        scripts.insert("m".to_string(), vec![Script::Json(status, body)]);
+        let r = router_with(chains, scripts, quick_policy());
+        let err = r
+            .route(serde_json::json!({"model": "p/m", "messages": []}))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), status, "{}", err.message());
+        let json = err.to_json();
+        assert_eq!(json["error"]["code"], code, "{status}: {json}");
+        assert_eq!(json["error"]["type"], err_type, "{status}: {json}");
+        assert_eq!(json["error"]["param"], param, "{status}: {json}");
+        // The classifier still sees the code appended to its
+        // detail, but the client message must not duplicate
+        // it once it rides structured.
+        assert!(
+            !err.message().contains("(code:"),
+            "{status}: {}",
+            err.message()
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_error_fields_are_the_terminal_winners_and_garbage_falls_back() {
+    // Failover A 503 then B 429: the terminal fields are B's,
+    // not A's and not the router defaults.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            503,
+            serde_json::json!({"error": {"message": "overloaded",
+                "code": "overloaded_a", "type": "server_error",
+                "param": "a_param"}}),
+        )],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(
+            429,
+            serde_json::json!({"error": {"message": "quota exhausted",
+                "code": "insufficient_quota", "type": "insufficient_quota"}}),
+        )],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let err = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 429);
+    let json = err.to_json();
+    assert_eq!(json["error"]["code"], "insufficient_quota", "{json}");
+    assert_eq!(json["error"]["type"], "insufficient_quota", "{json}");
+    assert_eq!(json["error"]["param"], serde_json::Value::Null, "{json}");
+
+    // Garbage / markup / overlong stated fields fall back to
+    // the router defaults instead of echoing upstream junk.
+    let long = "x".repeat(200);
+    for (status, code, err_type) in [
+        (400, "upstream_error", "invalid_request_error"),
+        (429, "rate_limit_exceeded", "rate_limit_error"),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "m".to_string(),
+            vec![Script::Json(
+                status,
+                serde_json::json!({"error": {"message": "bad",
+                    "code": "<script>alert(1)</script>",
+                    "type": long,
+                    "param": "a b<script>"}}),
+            )],
+        );
+        let r = router_with(chains, scripts, quick_policy());
+        let err = r
+            .route(serde_json::json!({"model": "p/m", "messages": []}))
+            .await
+            .unwrap_err();
+        let json = err.to_json();
+        assert_eq!(json["error"]["code"], code, "{status}: {json}");
+        assert_eq!(json["error"]["type"], err_type, "{status}: {json}");
+        assert_eq!(json["error"]["param"], serde_json::Value::Null, "{json}");
+    }
+}
+
+#[tokio::test]
+async fn converter_refusal_chain_terminals() {
+    // A chain where every candidate refuses locally because
+    // the request cannot be expressed in its wire shape is a
+    // 400, not a 503 availability failure.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert("m".to_string(), vec![Script::FormatMismatch]);
+    let r = router_with(chains, scripts, quick_policy());
+    let err = r
+        .route(serde_json::json!({"model": "p/m", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 400, "{}", err.message());
+
+    // Mixed chain: the refusal fails over and the capable
+    // candidate serves.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::FormatMismatch]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "b");
+
+    // Refusal plus a merely-cooling candidate: the blocked
+    // verdict with Retry-After is actionable, not the 400.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(60),
+    ));
+    health.record("b/y", Outcome::fallback(503));
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::FormatMismatch]);
+    let r = health_router(chains, scripts, health);
+    let err = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 503, "{}", err.message());
+    assert!(
+        err.retry_after_secs().is_some_and(|secs| secs > 0),
+        "blocked reopen advertised"
+    );
+
+    // A generic local refusal (SSRF block, missing secret)
+    // stays 503: it is not the request's fault.
+    let mut chains = HashMap::new();
+    chains.insert("p/m".to_string(), vec!["p/m".to_string()]);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "m".to_string(),
+        vec![Script::Local("SSRF guard blocked the target".into())],
+    );
+    let r = router_with(chains, scripts, quick_policy());
+    let err = r
+        .route(serde_json::json!({"model": "p/m", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 503, "{}", err.message());
+}

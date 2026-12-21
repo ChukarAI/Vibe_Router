@@ -189,7 +189,32 @@ fn anthropic_error_type(status: u16) -> &'static str {
 /// in-stream error event (wave 76 audit: the committed
 /// frame flattened every failure to `api_error`, hiding
 /// rate-limit/auth retryability the status already knew).
-fn anthropic_error_type_for(err: &RouterError) -> &'static str {
+fn anthropic_error_type_for(err: &RouterError) -> &str {
+    // A stated Anthropic-shaped type wins over the status
+    // map (wave 81 batch A): an upstream 503 that stated
+    // `overloaded_error` is the overload signal Anthropic
+    // clients branch on, not a generic `api_error`. A stated
+    // type outside Anthropic's vocabulary (Gemini's
+    // `RESOURCE_EXHAUSTED`) falls back to the status map.
+    if let Some(stated) = err
+        .upstream_fields()
+        .and_then(|fields| fields.err_type.as_deref())
+    {
+        if matches!(
+            stated,
+            "invalid_request_error"
+                | "authentication_error"
+                | "permission_error"
+                | "not_found_error"
+                | "request_too_large"
+                | "rate_limit_error"
+                | "overloaded_error"
+                | "api_error"
+                | "billing_error"
+        ) {
+            return stated;
+        }
+    }
     // Local saturation is Anthropic's `overloaded_error` (the
     // type clients branch on for backoff), at our 503 — not the
     // generic `api_error` other 503s carry.
@@ -9913,7 +9938,8 @@ fn responses_committed_stream(
                 for ev in vibe_router_translate::responses_stream_error_events_typed(
                     &mut stream_state,
                     &err.message(),
-                    err.code(),
+                    &err.code_value(),
+                    err.param(),
                 ) {
                     if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                         .await
@@ -10082,7 +10108,8 @@ fn responses_committed_stream(
                         for ev in vibe_router_translate::responses_stream_error_events_typed(
                             &mut stream_state,
                             &err.message(),
-                            err.code(),
+                            &err.code_value(),
+                            err.param(),
                         ) {
                             if sse::send_frame(&tx, ev.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                                 .await
@@ -11115,7 +11142,7 @@ fn chunk_terminal_evidence(chunk_data: &str, parsed: Option<&Value>) -> (bool, b
 fn typed_error_payload(
     parsed: Option<&Value>,
     error_status: &mut Option<u16>,
-) -> Option<(String, String, String)> {
+) -> Option<(String, String, Value, Option<String>)> {
     // Shared top-level-error predicate (wave 78 audit): a
     // bare `type: "error"` chunk is the error it states;
     // empty/false/blank `error` beside usable content is a
@@ -11138,19 +11165,26 @@ fn typed_error_payload(
         .or_else(|| error.as_str())
         .unwrap_or("upstream stream error")
         .to_string();
-    let err_type = error
-        .get("type")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("code").and_then(Value::as_str))
-        .unwrap_or("api_error")
-        .to_string();
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("type").and_then(Value::as_str))
-        .unwrap_or("server_error")
-        .to_string();
-    Some((message, err_type, code))
+    // Bounded stated fields (wave 81 batch A): a numeric
+    // code stays numeric and the param rides along.
+    let fields = vibe_router_core::UpstreamErrorFields::from_error_value(error);
+    let err_type = fields
+        .err_type
+        .clone()
+        .or_else(|| {
+            fields
+                .code
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "api_error".to_string());
+    let code = fields
+        .code
+        .clone()
+        .or_else(|| fields.err_type.clone().map(Value::String))
+        .unwrap_or_else(|| json!("server_error"));
+    Some((message, err_type, code, fields.param))
 }
 
 /// Drive one Anthropic streaming response: translate upstream
@@ -11284,7 +11318,7 @@ pub(crate) async fn anthropic_stream_task(
                     ticker.reset();
                     continue 'stream;
                 }
-                if let Some((message, err_type, _code)) = &typed_error {
+                if let Some((message, err_type, _code, _param)) = &typed_error {
                     if stream_state.finished && !held_terminal.is_empty() {
                         // Error after the finish chunk, clean
                         // terminal still held for cost: drop
@@ -11620,7 +11654,7 @@ pub(crate) async fn responses_stream_task(
                     ticker.reset();
                     continue 'stream;
                 }
-                if let Some((message, _err_type, code)) = &typed_error {
+                if let Some((message, _err_type, code, param)) = &typed_error {
                     if stream_state.finished && !held_terminal.is_empty() {
                         // Error after the finish chunk, clean
                         // terminal still held: drop it and
@@ -11632,6 +11666,7 @@ pub(crate) async fn responses_stream_task(
                             &mut stream_state,
                             message,
                             code,
+                            param.as_deref(),
                         );
                         if send_stream_events(
                             &tx,
@@ -24042,5 +24077,39 @@ mod wave79_batch_c_tests {
         ] {
             assert_eq!(validate_side_shape(operation, &body), None, "{body}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wave81_batch_a_tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_surface_prefers_stated_anthropic_type() {
+        // Wave 81 batch A: a stated Anthropic-shaped type
+        // beats the status map; a stated type outside
+        // Anthropic's vocabulary falls back to it.
+        let overloaded = RouterError::AllUnavailable {
+            requested: "m".into(),
+            detail: "overloaded".into(),
+            retry_after_secs: None,
+            upstream: Box::new(vibe_router_core::UpstreamErrorFields {
+                code: None,
+                param: None,
+                err_type: Some("overloaded_error".into()),
+            }),
+        };
+        assert_eq!(anthropic_error_type_for(&overloaded), "overloaded_error");
+        let gemini = RouterError::RateLimited {
+            requested: "m".into(),
+            retry_after_secs: None,
+            detail: "quota".into(),
+            upstream: Box::new(vibe_router_core::UpstreamErrorFields {
+                code: Some(json!(429)),
+                param: None,
+                err_type: Some("RESOURCE_EXHAUSTED".into()),
+            }),
+        };
+        assert_eq!(anthropic_error_type_for(&gemini), "rate_limit_error");
     }
 }

@@ -59,6 +59,7 @@ mod tests {
                     requested: "m".into(),
                     retry_after_secs: None,
                     detail: "d".into(),
+                    upstream: Box::default(),
                 },
                 429,
             ),
@@ -74,6 +75,7 @@ mod tests {
                     requested: "m".into(),
                     detail: "d".into(),
                     retry_after_secs: None,
+                    upstream: Box::default(),
                 },
                 503,
             ),
@@ -82,6 +84,7 @@ mod tests {
                     requested: "m".into(),
                     detail: "d".into(),
                     retry_after_secs: None,
+                    upstream: Box::default(),
                 },
                 504,
             ),
@@ -122,6 +125,7 @@ mod tests {
             requested: "m".into(),
             retry_after_secs: Some(7),
             detail: "d".into(),
+            upstream: Box::default(),
         };
         let resp = into_response(&err);
         assert_eq!(resp.status().as_u16(), 429);
@@ -206,6 +210,7 @@ mod tests {
             requested: "m".into(),
             retry_after_secs: None,
             detail: "d".into(),
+            upstream: Box::default(),
         };
         let resp = into_response(&err);
         assert!(resp
@@ -220,6 +225,7 @@ mod tests {
             status: 400,
             message: "context length exceeded".into(),
             retry_after_secs: None,
+            upstream: Box::default(),
         };
         assert_eq!(into_response(&err).status().as_u16(), 400);
         assert_eq!(err.to_json()["error"]["message"], "context length exceeded");

@@ -3651,9 +3651,9 @@ async fn anthropic_beta_header_forwarded_only_to_anthropic_upstreams() {
 }
 
 #[tokio::test]
-async fn untranslatable_request_to_anthropic_is_not_contacted() {
+async fn untranslatable_request_to_anthropic_is_format_mismatch() {
     // Item 4: content with no Anthropic shape fails over
-    // (NotContacted, no health verdict) instead of being silently
+    // (FormatMismatch, no health verdict) instead of being silently
     // dropped from the request sent upstream.
     let mock = MockUpstream::json(200, "OK", r#"{"type":"message","content":[]}"#).await;
     let mut r = req("mock", false, Duration::from_secs(5));
@@ -3668,10 +3668,10 @@ async fn untranslatable_request_to_anthropic_is_not_contacted() {
         .await;
     match resp {
         UpstreamResponse::Transport(e) => {
-            assert_eq!(e.kind, TransportErrorKind::NotContacted);
+            assert_eq!(e.kind, TransportErrorKind::FormatMismatch);
             assert!(e.message.contains("input_audio"), "{}", e.message);
         }
-        other => panic!("expected NotContacted transport, got {other:?}"),
+        other => panic!("expected FormatMismatch transport, got {other:?}"),
     }
     assert_eq!(mock.request_count(), 0);
 }
@@ -4643,7 +4643,7 @@ async fn prewarm_empty_gate_is_narrow_and_non_anthropic_skipped() {
 }
 
 #[tokio::test]
-async fn untranslatable_request_to_gemini_and_ollama_is_not_contacted() {
+async fn untranslatable_request_to_gemini_and_ollama_is_format_mismatch() {
     // Gemini: an http image URL has no inline-data spelling.
     let mock = MockUpstream::json(200, "OK", GEMINI_OK).await;
     let mut r = req("mock", false, Duration::from_secs(5));
@@ -4662,10 +4662,10 @@ async fn untranslatable_request_to_gemini_and_ollama_is_not_contacted() {
     .await;
     match resp {
         UpstreamResponse::Transport(e) => {
-            assert_eq!(e.kind, TransportErrorKind::NotContacted);
+            assert_eq!(e.kind, TransportErrorKind::FormatMismatch);
             assert!(e.message.contains("gemini"), "{}", e.message);
         }
-        other => panic!("expected NotContacted, got {other:?}"),
+        other => panic!("expected FormatMismatch, got {other:?}"),
     }
     assert_eq!(mock.request_count(), 0);
 
@@ -4687,10 +4687,10 @@ async fn untranslatable_request_to_gemini_and_ollama_is_not_contacted() {
     .await;
     match resp {
         UpstreamResponse::Transport(e) => {
-            assert_eq!(e.kind, TransportErrorKind::NotContacted);
+            assert_eq!(e.kind, TransportErrorKind::FormatMismatch);
             assert!(e.message.contains("ollama"), "{}", e.message);
         }
-        other => panic!("expected NotContacted, got {other:?}"),
+        other => panic!("expected FormatMismatch, got {other:?}"),
     }
     assert_eq!(mock.request_count(), 0);
 }
@@ -4978,4 +4978,32 @@ async fn trace_context_forwarded_on_multipart() {
         text.contains(&format!("tracestate: {}", TRACESTATE.to_ascii_lowercase())),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn anthropic_converter_refusal_is_format_mismatch_uncontacted() {
+    // Wave 81 batch A: a native converter refusal
+    // (`response_format: json_object` has no Anthropic
+    // spelling) used to surface as NotContacted, so an
+    // Anthropic-only chain terminally read 503 instead of
+    // the 400 the request deserves. It is a format
+    // mismatch, like the side-endpoint refusals.
+    let mock = MockUpstream::json(200, "OK", "{}").await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.body = serde_json::json!({
+        "model": "m1",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"}
+    });
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::FormatMismatch, "{}", e.message);
+            assert!(e.message.contains("json_object"), "{}", e.message);
+        }
+        other => panic!("expected FormatMismatch, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0, "never contacted");
 }

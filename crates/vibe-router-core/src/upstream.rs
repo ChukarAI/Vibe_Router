@@ -654,9 +654,14 @@ pub enum TransportErrorKind {
     /// no upstream evidence exists, so the candidate must not be
     /// cooled or counted toward the circuit breaker.
     NotContacted,
-    /// The attempt never contacted an upstream because the request
-    /// requires Anthropic format (`require_anthropic_format`) and
-    /// this candidate is not Anthropic-format. Like
+    /// The attempt never contacted an upstream because the
+    /// request cannot be expressed in this candidate's wire
+    /// shape: it requires Anthropic format
+    /// (`require_anthropic_format`) and this candidate is not
+    /// Anthropic-format, the native converter refused a field
+    /// with no spelling in that shape (`response_format:
+    /// json_object` toward Anthropic, audio toward Anthropic,
+    /// …), or a side endpoint cannot be derived. Like
     /// [`Self::NotContacted`] for health/RPM accounting — no
     /// upstream evidence, the driver fails over — but distinct so
     /// a chain where every candidate refuses this way surfaces as

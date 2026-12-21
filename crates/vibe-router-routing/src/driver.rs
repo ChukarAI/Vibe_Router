@@ -22,7 +22,7 @@ use vibe_router_core::{
     Candidate, ClientDeadline, ComboStrategy, ContactSignal, DataPolicyExclusion, DeadlineSource,
     ErrorClassifier, ModelRegistry, MultipartPart, Outcome, PriceCeilingExclusion, Resolution,
     RouterError, RouterResult, TraceContext, TransportErrorKind, TtftSignal, UpstreamClient,
-    UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage,
+    UpstreamErrorFields, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage,
 };
 use vibe_router_health::{HealthView, Usability};
 
@@ -397,7 +397,9 @@ fn ms_until(t: Instant) -> u64 {
 /// (429/401/403) rather than the router's 502/503 wrapper.
 struct AttemptFailure {
     status: u16,
-    err: RouterError,
+    // Boxed: unboxed it pushes the attempt result past
+    // clippy's large-err bound (wave 81 batch A fields).
+    err: Box<RouterError>,
     /// An upstream was actually contacted during this attempt.
     /// Local refusals (vanished provider, SSRF block, all keys
     /// cooling, missing secret) and pre-contact deadline/budget
@@ -438,6 +440,10 @@ struct AttemptFailure {
     /// client bound (not a clamped operator bound, not a
     /// per-member cap) is what bound it.
     deadline_exhausted: bool,
+    /// The upstream's stated code/param/type on a contacted
+    /// error response (wave 81 batch A), carried so terminal
+    /// selection echoes the winner's fields, not defaults.
+    upstream: Box<UpstreamErrorFields>,
     /// This attempt's explanation entry, built where the
     /// verdict/status/sends are known; the driver pushes it
     /// into the sink verbatim.
@@ -486,6 +492,9 @@ struct TerminalFailure {
     /// instant at record time so failover time already spent
     /// is not advertised twice.
     retry_after: Option<Instant>,
+    /// The upstream's stated code/param/type (see
+    /// `AttemptFailure`): the terminal winner keeps its own.
+    upstream: UpstreamErrorFields,
 }
 
 /// How informative a terminal status is, most first: 429 (the
@@ -3080,6 +3089,7 @@ where
                                 format_mismatch: false,
                                 context_overflow: false,
                                 retry_after: None,
+                                upstream: UpstreamErrorFields::default(),
                             },
                         );
                     } else {
@@ -3179,6 +3189,7 @@ where
                             format_mismatch: false,
                             context_overflow: false,
                             retry_after: None,
+                            upstream: UpstreamErrorFields::default(),
                         },
                     );
                     pos += 1;
@@ -3369,7 +3380,7 @@ where
                                     && blocked_ever.contains(&c.model)
                                     && c.context_length.is_none_or(|w| w > overflow_floor_now)
                             }));
-                        if matches!(f.err, RouterError::Upstream { .. }) && !larger_remains {
+                        if matches!(*f.err, RouterError::Upstream { .. }) && !larger_remains {
                             explain_push!(*f.explanation);
                             // Parity with the success path (wave 33
                             // audit M3): only demoted/budget-skipped
@@ -3421,7 +3432,7 @@ where
                             // retry may reach it; the
                             // chain-stopping error must not
                             // drop it.
-                            let mut err = f.err;
+                            let mut err = *f.err;
                             if let RouterError::Upstream {
                                 retry_after_secs, ..
                             } = &mut err
@@ -3514,13 +3525,14 @@ where
                                 TerminalFailure {
                                     status: f.status,
                                     detail: f.err.message(),
-                                    malformed: matches!(f.err, RouterError::ModelNotFound { .. }),
+                                    malformed: matches!(*f.err, RouterError::ModelNotFound { .. }),
                                     budget: f.budget,
                                     format_mismatch: f.format_mismatch,
                                     context_overflow: f.context_overflow,
                                     retry_after: f
                                         .retry_after
                                         .map(|d| instant_plus(Instant::now(), d)),
+                                    upstream: (*f.upstream).clone(),
                                 },
                             );
                         }
@@ -3769,12 +3781,14 @@ where
                             requested,
                             retry_after_secs: Some(secs_until(until)),
                             detail: "a larger-context candidate is rate-limited".to_string(),
+                            upstream: Box::default(),
                         }
                     } else {
                         RouterError::AllUnavailable {
                             requested,
                             detail: "a larger-context candidate is cooling down".to_string(),
                             retry_after_secs: Some(secs_until(until)),
+                            upstream: Box::default(),
                         }
                     });
                 }
@@ -3839,6 +3853,7 @@ where
                                 .map(secs_until),
                         },
                         detail: best.detail,
+                        upstream: Box::new(best.upstream),
                     },
                     // Preserve explicit terminal statuses
                     // instead of masking them behind a 503:
@@ -3864,6 +3879,7 @@ where
                             .flatten()
                             .min()
                             .map(secs_until),
+                        upstream: Box::new(best.upstream),
                     },
                     // Propagate a chain-wide timeout as 504 — masking
                     // it as 503 would hide "the upstream never
@@ -3879,6 +3895,7 @@ where
                             .flatten()
                             .min()
                             .map(secs_until),
+                        upstream: Box::new(best.upstream),
                     },
                     _ => RouterError::AllUnavailable {
                         requested,
@@ -3892,6 +3909,7 @@ where
                             .flatten()
                             .min()
                             .map(secs_until),
+                        upstream: Box::new(best.upstream),
                     },
                 });
             }
@@ -3902,6 +3920,7 @@ where
                 requested,
                 retry_after_secs: Some(secs_until(until)),
                 detail: "all candidates are rate-limited".to_string(),
+                upstream: Box::default(),
             });
         }
         if let Some(until) = blocked_cooldown {
@@ -3913,12 +3932,14 @@ where
                      earliest reopen in ~{secs}s"
                 ),
                 retry_after_secs: Some(secs),
+                upstream: Box::default(),
             });
         }
         Err(RouterError::AllUnavailable {
             requested,
             detail: "no candidate was available".to_string(),
             retry_after_secs: None,
+            upstream: Box::default(),
         })
     }
 
@@ -4016,10 +4037,10 @@ where
                 // contacted, so no outcome is recorded against it.
                 return Err(AttemptFailure {
                     status: 404,
-                    err: RouterError::ModelNotFound {
+                    err: Box::new(RouterError::ModelNotFound {
                         requested: cand.model.clone(),
                         detail: "malformed `provider/model` id".into(),
-                    },
+                    }),
                     budget: false,
                     format_mismatch: false,
                     context_overflow: false,
@@ -4027,6 +4048,7 @@ where
                     blocked_until: None,
                     retry_after: None,
                     deadline_exhausted: false,
+                    upstream: Box::default(),
                     explanation: entry(
                         AttemptOutcomeCode::Malformed,
                         Some(404),
@@ -4155,7 +4177,13 @@ where
         // the local/budget break paths, which return or record
         // the previous contacted verdict.
         let mut status = 503u16;
+        // `detail` is the classifier's view (stated code
+        // appended, wave 81 batch A); `client_detail` is the
+        // same message without that append, since the code
+        // now rides structured on the envelope.
         let mut detail = String::new();
+        let mut client_detail = String::new();
+        let mut upstream_fields = UpstreamErrorFields::default();
         let mut timed_out = false;
         // Whether the last failure produced no upstream HTTP status at
         // all (connect/DNS/read error): the Fallback detail must not then
@@ -4192,7 +4220,7 @@ where
                     // releases a canary claim neutrally.
                     return Err(AttemptFailure {
                         status: 504,
-                        err: RouterError::Timeout {
+                        err: Box::new(RouterError::Timeout {
                             requested: cand.model.clone(),
                             detail: if member_capped {
                                 "per-member budget exhausted".into()
@@ -4202,7 +4230,8 @@ where
                                 "request budget exhausted".into()
                             },
                             retry_after_secs: None,
-                        },
+                            upstream: Box::default(),
+                        }),
                         budget: false,
                         format_mismatch: false,
                         context_overflow: false,
@@ -4210,6 +4239,7 @@ where
                         blocked_until: None,
                         retry_after: None,
                         deadline_exhausted: client_binding && !member_capped,
+                        upstream: Box::default(),
                         explanation: entry(
                             AttemptOutcomeCode::NotTriedDeadline,
                             None,
@@ -4244,12 +4274,12 @@ where
                         // Guard refunds/releases: never contacted.
                         return Err(AttemptFailure {
                             status: 429,
-                            err: RouterError::BudgetExceeded {
+                            err: Box::new(RouterError::BudgetExceeded {
                                 requested: cand.model.clone(),
                                 detail: "daily spend cap reached and this candidate is not                                          known-free; the budget resets at UTC midnight"
                                     .into(),
                                 retry_after_secs: None,
-                            },
+                            }),
                             budget: true,
                             format_mismatch: false,
                             context_overflow: false,
@@ -4257,6 +4287,7 @@ where
                             blocked_until: None,
                             retry_after: None,
                             deadline_exhausted: false,
+                            upstream: Box::default(),
                             explanation: entry(
                                 AttemptOutcomeCode::BudgetBlocked,
                                 Some(429),
@@ -4425,6 +4456,8 @@ where
                 ResponseClass::Fail {
                     status: s,
                     body: m,
+                    client_body,
+                    fields,
                     retry_after,
                 } => {
                     *attempts_used = attempts_used.saturating_add(sends_made.max(1));
@@ -4432,6 +4465,8 @@ where
                     guard.contacted();
                     status = s;
                     detail = m;
+                    client_detail = client_body;
+                    upstream_fields = fields;
                     timed_out = false;
                     transport_failure = false;
                     upstream_retry_after = retry_after;
@@ -4445,6 +4480,8 @@ where
                     guard.contacted();
                     status = if timeout { 504 } else { 502 };
                     detail = message;
+                    client_detail = detail.clone();
+                    upstream_fields = UpstreamErrorFields::default();
                     timed_out = timeout;
                     transport_failure = true;
                     upstream_retry_after = None;
@@ -4495,6 +4532,7 @@ where
                                     detail: format!("{}: {}", cand.model, truncate(&message)),
                                     retry_after_secs: retry_after
                                         .map(|d| secs_until(instant_plus(Instant::now(), d))),
+                                    upstream: Box::default(),
                                 },
                             )
                         };
@@ -4534,7 +4572,7 @@ where
                         };
                         return Err(AttemptFailure {
                             status,
-                            err,
+                            err: Box::new(err),
                             budget: false,
                             contacted: sends_made > 0,
                             blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
@@ -4542,6 +4580,7 @@ where
                             format_mismatch,
                             context_overflow: false,
                             deadline_exhausted: false,
+                            upstream: Box::default(),
                             explanation,
                         });
                     }
@@ -4692,12 +4731,12 @@ where
         if budget_blocked {
             return Err(AttemptFailure {
                 status: 429,
-                err: RouterError::BudgetExceeded {
+                err: Box::new(RouterError::BudgetExceeded {
                     requested: cand.model.clone(),
                     detail: "daily spend cap reached during failover and this candidate is                              not known-free; the budget resets at UTC midnight"
                         .into(),
                     retry_after_secs: blocked_until.map(secs_until),
-                },
+                }),
                 budget: true,
                 format_mismatch: false,
                 context_overflow: false,
@@ -4705,6 +4744,7 @@ where
                 blocked_until,
                 retry_after: upstream_retry_after,
                 deadline_exhausted,
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::BudgetBlocked,
                     Some(429),
@@ -4720,14 +4760,15 @@ where
         match outcome {
             Outcome::ClientError { status } => Err(AttemptFailure {
                 status,
-                err: RouterError::Upstream {
+                err: Box::new(RouterError::Upstream {
                     status,
-                    message: truncate(&detail),
+                    message: truncate(&client_detail),
                     retry_after_secs: upstream_retry_after.map(|d| {
                         u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
                             .unwrap_or(u32::MAX)
                     }),
-                },
+                    upstream: Box::new(upstream_fields.clone()),
+                }),
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
@@ -4735,6 +4776,7 @@ where
                 blocked_until,
                 retry_after: upstream_retry_after,
                 deadline_exhausted,
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::ClientError,
                     Some(status),
@@ -4754,14 +4796,15 @@ where
             // overflow evidence already rules out.
             Outcome::ContextOverflow { status } => Err(AttemptFailure {
                 status,
-                err: RouterError::Upstream {
+                err: Box::new(RouterError::Upstream {
                     status,
-                    message: truncate(&detail),
+                    message: truncate(&client_detail),
                     retry_after_secs: upstream_retry_after.map(|d| {
                         u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
                             .unwrap_or(u32::MAX)
                     }),
-                },
+                    upstream: Box::new(upstream_fields.clone()),
+                }),
                 budget: false,
                 format_mismatch: false,
                 context_overflow: true,
@@ -4769,6 +4812,7 @@ where
                 blocked_until,
                 retry_after: upstream_retry_after,
                 deadline_exhausted,
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::ContextOverflow,
                     Some(status),
@@ -4781,7 +4825,7 @@ where
             }),
             Outcome::TimedOut => Err(AttemptFailure {
                 status: 504,
-                err: RouterError::Timeout {
+                err: Box::new(RouterError::Timeout {
                     requested: cand.model.clone(),
                     // Cut at the client deadline (not a
                     // member cap, not an upstream that
@@ -4792,13 +4836,14 @@ where
                         d.client_binding() && !member_capped && Instant::now() >= deadline
                     }) {
                         Some(d) => d.exhausted_detail(),
-                        None => truncate(&detail),
+                        None => truncate(&client_detail),
                     },
                     retry_after_secs: upstream_retry_after.map(|d| {
                         u32::try_from(d.as_secs().saturating_add(u64::from(d.subsec_nanos() > 0)))
                             .unwrap_or(u32::MAX)
                     }),
-                },
+                    upstream: Box::new(upstream_fields.clone()),
+                }),
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
@@ -4807,6 +4852,7 @@ where
                 retry_after: upstream_retry_after,
                 deadline_exhausted: deadline_exhausted
                     || (client_binding && !member_capped && Instant::now() >= deadline),
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(504),
@@ -4819,19 +4865,19 @@ where
             }),
             Outcome::Fallback(f) => Err(AttemptFailure {
                 status: f.status,
-                err: RouterError::BadGateway {
+                err: Box::new(RouterError::BadGateway {
                     provider: provider.to_string(),
                     detail: if transport_failure {
-                        format!("{}: {}", cand.model, truncate(&detail))
+                        format!("{}: {}", cand.model, truncate(&client_detail))
                     } else {
                         format!(
                             "{} (upstream {}): {}",
                             cand.model,
                             f.status,
-                            truncate(&detail)
+                            truncate(&client_detail)
                         )
                     },
-                },
+                }),
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
@@ -4839,6 +4885,7 @@ where
                 blocked_until,
                 retry_after: upstream_retry_after,
                 deadline_exhausted,
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(f.status),
@@ -4855,15 +4902,15 @@ where
             // the upstream status (401/403) if the chain ends.
             Outcome::FailoverNoCooldown { status } => Err(AttemptFailure {
                 status,
-                err: RouterError::BadGateway {
+                err: Box::new(RouterError::BadGateway {
                     provider: provider.to_string(),
                     detail: format!(
                         "{} (upstream {}): {}",
                         cand.model,
                         status,
-                        truncate(&detail)
+                        truncate(&client_detail)
                     ),
-                },
+                }),
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
@@ -4871,6 +4918,7 @@ where
                 blocked_until,
                 retry_after: upstream_retry_after,
                 deadline_exhausted,
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(status),
@@ -4885,10 +4933,10 @@ where
             // classifier output can panic the request task.
             Outcome::Success => Err(AttemptFailure {
                 status,
-                err: RouterError::BadGateway {
+                err: Box::new(RouterError::BadGateway {
                     provider: provider.to_string(),
-                    detail: format!("{}: {}", cand.model, truncate(&detail)),
-                },
+                    detail: format!("{}: {}", cand.model, truncate(&client_detail)),
+                }),
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
@@ -4896,6 +4944,7 @@ where
                 blocked_until,
                 retry_after: upstream_retry_after,
                 deadline_exhausted,
+                upstream: Box::new(upstream_fields.clone()),
                 explanation: entry(
                     AttemptOutcomeCode::Failed,
                     Some(status),
@@ -5647,9 +5696,15 @@ enum ResponseClass {
     Ok,
     /// An HTTP error: status + the message extracted from the
     /// body + the upstream's stated wait, when it sent one.
+    /// `body` is the classifier's view (stated code appended
+    /// so its text rules see it); `client_body` is the same
+    /// message without that append, since the code now rides
+    /// structured in `fields` (wave 81 batch A).
     Fail {
         status: u16,
         body: String,
+        client_body: String,
+        fields: UpstreamErrorFields,
         retry_after: Option<std::time::Duration>,
     },
     /// Never got a parseable HTTP response.
@@ -5677,9 +5732,22 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             if (200..300).contains(status) {
                 ResponseClass::Ok
             } else {
+                let message = extract_error_message(body, *status);
+                let fields = UpstreamErrorFields::from_body(body);
+                // The classifier keeps the appended code; the
+                // client message drops it once the code rides
+                // structured, instead of stating it twice.
+                let client_body = match fields.code.as_ref().and_then(|c| c.as_str()) {
+                    Some(code) => message
+                        .strip_suffix(&format!(" (code: {code})"))
+                        .map_or_else(|| message.clone(), str::to_string),
+                    None => message.clone(),
+                };
                 ResponseClass::Fail {
                     status: *status,
-                    body: extract_error_message(body, *status),
+                    body: message,
+                    client_body,
+                    fields,
                     retry_after: *retry_after,
                 }
             }
@@ -5692,9 +5760,12 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             } else {
                 // The transport only builds Binary for 2xx; a
                 // non-2xx here is still an HTTP failure verdict.
+                let message = format!("upstream returned HTTP {status}");
                 ResponseClass::Fail {
                     status: *status,
-                    body: format!("upstream returned HTTP {status}"),
+                    client_body: message.clone(),
+                    body: message,
+                    fields: UpstreamErrorFields::default(),
                     retry_after: None,
                 }
             }
