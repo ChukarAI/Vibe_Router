@@ -766,6 +766,39 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            // `input_examples` / `eager_input_streaming`
+            // (wave 80 batch B): preserved verbatim above,
+            // but toward a non-Anthropic upstream they
+            // vanished unmarked — examples change model
+            // behaviour, eager streaming changes delivery.
+            // Require Anthropic format when either states
+            // a real effect; wrong types are loud.
+            if let Some(examples) = t.get("input_examples").filter(|v| !v.is_null()) {
+                match examples.as_array() {
+                    Some(items) if !items.is_empty() => push_anthropic_only_reason(
+                        &mut anthropic_only_reasons,
+                        "`input_examples`".to_string(),
+                    ),
+                    Some(_) => {}
+                    None => {
+                        return Err(format!("tool `{name}`: `input_examples` must be an array"))
+                    }
+                }
+            }
+            if let Some(eager) = t.get("eager_input_streaming").filter(|v| !v.is_null()) {
+                match eager.as_bool() {
+                    Some(true) => push_anthropic_only_reason(
+                        &mut anthropic_only_reasons,
+                        "`eager_input_streaming`".to_string(),
+                    ),
+                    Some(false) => {}
+                    None => {
+                        return Err(format!(
+                            "tool `{name}`: `eager_input_streaming` must be a boolean"
+                        ))
+                    }
+                }
+            }
             openai_tools.push(tool);
         }
         if !openai_tools.is_empty() {
@@ -1083,7 +1116,11 @@ fn message_needs_preservation(role: &str, blocks: &[Value]) -> bool {
                 }
             }
             "tool_use" => {
+                // `caller` (wave 80 batch B) has no
+                // canonical spelling: without preservation
+                // it was lost even Anthropic-to-Anthropic.
                 if block.get("cache_control").is_some()
+                    || block.get("caller").is_some_and(|v| !v.is_null())
                     || !block.get("input").is_some_and(Value::is_object)
                 {
                     return true;
@@ -1805,14 +1842,27 @@ pub fn openai_to_anthropic_response_with_stops(
     // input/output-stated usage reported 0/0 here).
     let usage_src = openai.get("usage");
     let canonical = usage_src.map(vibe_router_core::read_canonical_usage);
-    let prompt_tokens = canonical.and_then(|u| u.prompt_tokens).unwrap_or(0);
-    let completion_tokens = canonical.and_then(|u| u.completion_tokens).unwrap_or(0);
+    let prompt_tokens = canonical.and_then(|u| u.prompt_tokens);
+    let completion_tokens = canonical.and_then(|u| u.completion_tokens);
     let read = canonical.map(|u| u.cache_read_input_tokens).unwrap_or(0);
     let creation = canonical
         .map(|u| u.cache_creation_input_tokens)
         .unwrap_or(0);
-    let input_tokens = prompt_tokens.saturating_sub(read).saturating_sub(creation);
-    let mut usage = json!({"input_tokens": input_tokens, "output_tokens": completion_tokens});
+    // Unknown sides are omitted, never fabricated zeros
+    // (wave 80 batch B: absent usage reported 0/0 and
+    // partial 10/0 beside a recorded cost). The usage
+    // object itself stays — the Anthropic schema and
+    // Claude Code expect it, and the stream path already
+    // omits unknown sides the same way (`message_start`
+    // carries no usage, `message_delta` only stated
+    // sides). Stated zeros stay reported zeros.
+    let mut usage = json!({});
+    if let Some(prompt_tokens) = prompt_tokens {
+        usage["input_tokens"] = json!(prompt_tokens.saturating_sub(read).saturating_sub(creation));
+    }
+    if let Some(completion_tokens) = completion_tokens {
+        usage["output_tokens"] = json!(completion_tokens);
+    }
     if read > 0 {
         usage["cache_read_input_tokens"] = json!(read);
     }
@@ -1859,19 +1909,27 @@ pub fn openai_to_anthropic_response_with_stops(
 /// other block type replays as start/stop with the block as-is.
 pub fn anthropic_response_to_stream_events(message: &Value) -> Vec<String> {
     let usage = message.get("usage").cloned().unwrap_or_else(|| json!({}));
-    let input_tokens = usage
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    // Only stated sides ride (wave 80 batch B): an
+    // unknown side replayed as 0 is the fabricated-zero
+    // bug in stream spelling. `message_start` keeps its
+    // protocol `output_tokens: 0` placeholder only when
+    // the output side is actually known to follow.
+    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
     // Cache / server-tool usage rides both usage objects, as in
     // the real stream (message_start carries the input side,
     // message_delta the cumulative totals).
-    let mut start_usage = json!({"input_tokens": input_tokens, "output_tokens": 0});
-    let mut delta_usage = json!({"output_tokens": output_tokens});
+    let mut start_usage = json!({});
+    if let Some(input_tokens) = input_tokens {
+        start_usage["input_tokens"] = json!(input_tokens);
+    }
+    if output_tokens.is_some() {
+        start_usage["output_tokens"] = json!(0);
+    }
+    let mut delta_usage = json!({});
+    if let Some(output_tokens) = output_tokens {
+        delta_usage["output_tokens"] = json!(output_tokens);
+    }
     for field in [
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
@@ -5791,5 +5849,121 @@ mod tests {
         let joined = openai_chunk_to_anthropic_events(&chunk.to_string(), &mut state).join("");
         assert!(joined.contains("rate_limit_error"), "{joined}");
         assert!(joined.contains("slow down"), "{joined}");
+    }
+
+    #[test]
+    fn wave80_usage_partial_tool_examples_and_caller() {
+        // Wave 80 batch B: absent/partial usage fabricated
+        // zeros; input_examples/eager_input_streaming
+        // vanished toward non-Anthropic upstreams unmarked;
+        // tool_use.caller was lost even Anthropic-to-
+        // Anthropic (no preservation trigger).
+        let resp = |usage: Value| {
+            let mut body = json!({"id": "chatcmpl-1", "choices": [{
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }]});
+            if !usage.is_null() {
+                body["usage"] = usage;
+            }
+            openai_to_anthropic_response(&body, "m")
+        };
+        // Usage object stays (schema), unknown sides omitted.
+        assert_eq!(resp(Value::Null)["usage"], json!({}));
+        let partial = resp(json!({"prompt_tokens": 10}));
+        assert_eq!(partial["usage"]["input_tokens"], 10, "{partial}");
+        assert!(partial["usage"].get("output_tokens").is_none(), "{partial}");
+        let partial = resp(json!({"completion_tokens": 5}));
+        assert_eq!(partial["usage"]["output_tokens"], 5, "{partial}");
+        assert!(partial["usage"].get("input_tokens").is_none(), "{partial}");
+        let zero = resp(json!({"prompt_tokens": 0, "completion_tokens": 0}));
+        assert_eq!(zero["usage"]["input_tokens"], 0, "{zero}");
+        assert_eq!(zero["usage"]["output_tokens"], 0, "{zero}");
+        // Replay-to-stream keeps the same honesty.
+        let events = anthropic_response_to_stream_events(&resp(json!({
+            "prompt_tokens": 10
+        })));
+        let joined = events.join("");
+        assert!(!joined.contains("\"output_tokens\":0"), "{joined}");
+        assert!(joined.contains("\"input_tokens\":10"), "{joined}");
+
+        let base = |extra: Value| {
+            let mut body = json!({
+                "model": "m", "max_tokens": 512,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            body
+        };
+        for tool in [
+            json!({"name": "f", "type": "custom",
+                   "input_schema": {"type": "object"},
+                   "input_examples": [{"x": 1}]}),
+            json!({"name": "f", "type": "custom",
+                   "input_schema": {"type": "object"},
+                   "eager_input_streaming": true}),
+        ] {
+            let out = anthropic_to_openai_request(&base(json!({"tools": [tool.clone()]}))).unwrap();
+            assert_eq!(out["_vibe_require_anthropic_format"], true, "{tool}: {out}");
+            assert_eq!(out["tools"][0]["_vibe_anthropic_tool"], tool, "{out}");
+            let reason = out["_vibe_require_anthropic_reason"].as_str().unwrap();
+            assert!(
+                reason.contains("input_examples") || reason.contains("eager_input_streaming"),
+                "{reason}"
+            );
+        }
+        // Inert spellings do not mark; wrong types are loud.
+        let out = anthropic_to_openai_request(&base(json!({"tools": [
+            {"name": "f", "type": "custom",
+             "input_schema": {"type": "object"},
+             "input_examples": [], "eager_input_streaming": false}
+        ]})))
+        .unwrap();
+        assert!(out.get("_vibe_require_anthropic_format").is_none(), "{out}");
+        for tool in [
+            json!({"name": "f", "input_schema": {"type": "object"},
+                   "input_examples": {"x": 1}}),
+            json!({"name": "f", "input_schema": {"type": "object"},
+                   "eager_input_streaming": "yes"}),
+        ] {
+            let err = anthropic_to_openai_request(&base(json!({"tools": [tool]})))
+                .expect_err("wrong type must refuse");
+            assert!(
+                err.contains("input_examples") || err.contains("eager_input_streaming"),
+                "{err}"
+            );
+        }
+
+        // caller triggers verbatim preservation.
+        let out = anthropic_to_openai_request(&json!({
+            "model": "m", "max_tokens": 512,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "f",
+                     "input": {"x": 1},
+                     "caller": {"type": "code_execution_20250825",
+                                "tool_id": "srvtoolu_1"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": "ok"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        let preserved = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|m| m.get("_vibe_anthropic_blocks"))
+            .expect("caller blocks preserved");
+        assert_eq!(preserved[0]["caller"]["tool_id"], "srvtoolu_1", "{out}");
     }
 }

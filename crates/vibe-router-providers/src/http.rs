@@ -1029,7 +1029,7 @@ impl HttpUpstream {
                 {
                     return (unusable_json_response(format, &body), observed);
                 }
-            } else if !usable_side_json(req.operation, &req.body, &body) {
+            } else if !usable_side_json(req.operation, &req.body, req.multipart.as_deref(), &body) {
                 return (unusable_side_response(req.operation), observed);
             }
         }
@@ -1200,7 +1200,7 @@ impl HttpUpstream {
                 {
                     return (unusable_json_response(format, &body), observed);
                 }
-            } else if !usable_side_json(req.operation, &req.body, &body) {
+            } else if !usable_side_json(req.operation, &req.body, req.multipart.as_deref(), &body) {
                 return (unusable_side_response(req.operation), observed);
             }
             let converted = if req.operation == UpstreamOperation::Chat {
@@ -4687,6 +4687,36 @@ fn side_indexes_permutation(items: &[serde_json::Value], n: usize, required: boo
     seen.iter().all(|slot| *slot)
 }
 
+/// How many images one side request asked for: the
+/// stated `n` (generations JSON field, edits multipart
+/// form field), defaulting to 1 when absent/`null`.
+/// `None` for a stated spelling the server validation
+/// already rejects (non-integer, zero, a filename-bearing
+/// or duplicated `n` part): no count is invented.
+fn requested_images(
+    request: &serde_json::Value,
+    multipart: Option<&[MultipartPart]>,
+) -> Option<usize> {
+    if let Some(parts) = multipart {
+        let mut stated = parts.iter().filter(|part| part.name == "n");
+        let Some(part) = stated.next() else {
+            return Some(1);
+        };
+        if stated.next().is_some() || part.filename.is_some() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&part.data);
+        return text.trim().parse::<usize>().ok().filter(|n| *n > 0);
+    }
+    match request.get("n") {
+        None | Some(serde_json::Value::Null) => Some(1),
+        Some(value) => value
+            .as_u64()
+            .filter(|n| *n > 0)
+            .and_then(|n| usize::try_from(n).ok()),
+    }
+}
+
 /// A 2xx side-endpoint answer carries usable payload for its
 /// operation: embeddings `data` entries each with a
 /// non-empty numeric `embedding` array or base64 string,
@@ -4711,12 +4741,19 @@ fn side_indexes_permutation(items: &[serde_json::Value], n: usize, required: boo
 /// the gap), and rerank indexes must lie inside the
 /// document range without duplicates (`top_n` may return
 /// fewer, never a document that was not sent, never one
-/// twice). Images short-`n` stays owner policy, unchecked.
-/// Anything else is a broken upstream (502, fail over),
-/// never a fabricated empty success.
+/// twice), and rerank results must not exceed a stated
+/// `top_n`. Images: short-`n` is deliberate documented
+/// policy (wave 58 e2e: `n: 3` returning 2 prices the 2
+/// returned; edits `n: 2` returning 1 likewise) and stays
+/// usable, but over-`n` (wave 80 batch B) is unusable:
+/// the client asked for `n` (default 1) and every extra
+/// image was accepted and priced. Anything else is a
+/// broken upstream (502, fail over), never a
+/// fabricated empty success.
 fn usable_side_json(
     operation: UpstreamOperation,
     request: &serde_json::Value,
+    multipart: Option<&[MultipartPart]>,
     body: &serde_json::Value,
 ) -> bool {
     let non_blank_str = |value: &serde_json::Value, key: &str| {
@@ -4762,9 +4799,20 @@ fn usable_side_json(
                 })
         }
         UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => {
-            every_entry("data", &|item| {
-                non_blank_str(item, "b64_json") || non_blank_str(item, "url")
-            })
+            // Over-`n` gates (wave 80 batch B); short-`n`
+            // stays usable per the documented policy in
+            // the fn doc. An unreadable stated `n` (shape
+            // the server already rejects) leaves the
+            // shape gate alone.
+            let within_n = requested_images(request, multipart).is_none_or(|n| {
+                body.get("data")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|items| items.len() <= n)
+            });
+            within_n
+                && every_entry("data", &|item| {
+                    non_blank_str(item, "b64_json") || non_blank_str(item, "url")
+                })
         }
         UpstreamOperation::Rerank => {
             let usable = |item: &serde_json::Value| {
@@ -4781,6 +4829,21 @@ fn usable_side_json(
                 let Some(items) = body.get(key).and_then(serde_json::Value::as_array) else {
                     return true;
                 };
+                // Over-return vs a stated `top_n` (wave 80
+                // batch B): the client capped the answer
+                // and the extra results passed clean. An
+                // unreadable `top_n` is the server's 400,
+                // not the upstream's fault, so it caps
+                // nothing here.
+                if let Some(top_n) = request
+                    .get("top_n")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|top_n| *top_n > 0)
+                {
+                    if items.len() as u64 > top_n {
+                        return false;
+                    }
+                }
                 let documents = side_input_count(operation, request);
                 let mut seen: Vec<u64> = Vec::new();
                 items.iter().all(|item| {
@@ -5796,7 +5859,7 @@ mod tests {
                 serde_json::json!({"data": [{"b64_json": 42}]}),
             ] {
                 assert!(
-                    !usable_side_json(operation, &serde_json::json!({}), &body),
+                    !usable_side_json(operation, &serde_json::json!({}), None, &body),
                     "{operation:?} {body}"
                 );
             }
@@ -5808,8 +5871,9 @@ mod tests {
                     {"b64_json": "QUJD"}
                 ]}),
             ] {
+                // n=2: one image is short-n policy, two exact.
                 assert!(
-                    usable_side_json(operation, &serde_json::json!({}), &body),
+                    usable_side_json(operation, &serde_json::json!({"n": 2}), None, &body),
                     "{operation:?} {body}"
                 );
             }
@@ -5822,7 +5886,7 @@ mod tests {
                 serde_json::json!({"data": [{"url": "https://example.test/i.png"}, null]}),
             ] {
                 assert!(
-                    !usable_side_json(operation, &serde_json::json!({}), &body),
+                    !usable_side_json(operation, &serde_json::json!({}), None, &body),
                     "{operation:?} {body}"
                 );
             }
@@ -5843,7 +5907,7 @@ mod tests {
                 serde_json::json!({"segments": [{"text": "hello"}, null]}),
             ] {
                 assert!(
-                    !usable_side_json(operation, &serde_json::json!({}), &body),
+                    !usable_side_json(operation, &serde_json::json!({}), None, &body),
                     "{operation:?} {body}"
                 );
             }
@@ -5856,7 +5920,7 @@ mod tests {
                 serde_json::json!({"text": "", "segments": []}),
             ] {
                 assert!(
-                    usable_side_json(operation, &serde_json::json!({}), &body),
+                    usable_side_json(operation, &serde_json::json!({}), None, &body),
                     "{operation:?} {body}"
                 );
             }
@@ -5875,6 +5939,7 @@ mod tests {
                 !usable_side_json(
                     UpstreamOperation::Embeddings,
                     &serde_json::json!({"input": "x"}),
+                    None,
                     &body
                 ),
                 "{body}"
@@ -5888,6 +5953,7 @@ mod tests {
                 usable_side_json(
                     UpstreamOperation::Embeddings,
                     &serde_json::json!({"input": "x"}),
+                    None,
                     &body
                 ),
                 "{body}"
@@ -5898,6 +5964,7 @@ mod tests {
         assert!(!usable_side_json(
             UpstreamOperation::Embeddings,
             &serde_json::json!({"input": ["x", "y"]}),
+            None,
             &serde_json::json!({"data": [
                 {"index": 0, "embedding": [0.0]}, {}
             ]})
@@ -5923,6 +5990,7 @@ mod tests {
                 !usable_side_json(
                     UpstreamOperation::Rerank,
                     &serde_json::json!({"documents": ["a", "b"]}),
+                    None,
                     &body
                 ),
                 "{body}"
@@ -5936,6 +6004,7 @@ mod tests {
                 usable_side_json(
                     UpstreamOperation::Rerank,
                     &serde_json::json!({"documents": ["a", "b"]}),
+                    None,
                     &body
                 ),
                 "{body}"
@@ -5951,6 +6020,7 @@ mod tests {
                 !usable_side_json(
                     UpstreamOperation::Moderations,
                     &serde_json::json!({"input": "x"}),
+                    None,
                     &body
                 ),
                 "{body}"
@@ -5959,6 +6029,7 @@ mod tests {
         assert!(usable_side_json(
             UpstreamOperation::Moderations,
             &serde_json::json!({"input": "x"}),
+            None,
             &serde_json::json!({"results": [{"flagged": false}]})
         ));
         // Wave 60 audit: junk beside a real moderation
@@ -5966,6 +6037,7 @@ mod tests {
         assert!(!usable_side_json(
             UpstreamOperation::Moderations,
             &serde_json::json!({"input": ["x", "y"]}),
+            None,
             &serde_json::json!({"results": [{"flagged": false}, null]})
         ));
     }
@@ -5976,7 +6048,7 @@ mod tests {
         // request, and explicit HTML/non-audio binary
         // answers, were booked as success.
         let emb = |request: serde_json::Value, body: serde_json::Value| {
-            usable_side_json(UpstreamOperation::Embeddings, &request, &body)
+            usable_side_json(UpstreamOperation::Embeddings, &request, None, &body)
         };
         let two = serde_json::json!({"input": ["a", "b"]});
         assert!(emb(
@@ -6022,7 +6094,7 @@ mod tests {
         ));
 
         let moderation = |request: serde_json::Value, body: serde_json::Value| {
-            usable_side_json(UpstreamOperation::Moderations, &request, &body)
+            usable_side_json(UpstreamOperation::Moderations, &request, None, &body)
         };
         assert!(moderation(
             serde_json::json!({"input": ["a", "b"]}),
@@ -6053,6 +6125,7 @@ mod tests {
             usable_side_json(
                 UpstreamOperation::Rerank,
                 &serde_json::json!({"documents": ["a", "b", "c"]}),
+                None,
                 &body,
             )
         };
@@ -6758,5 +6831,107 @@ mod tests {
             let v = verdict(WireFormat::Ollama, &[(None, frame)]);
             assert!(!v.is_failure(), "usable Ollama frame: {frame}");
         }
+    }
+
+    #[test]
+    fn wave80_images_over_n_and_rerank_over_top_n_unusable() {
+        // Wave 80 batch B: over-`n` images passed clean and
+        // priced every returned image; short-`n` is the
+        // deliberate documented policy (e2e n=3 -> 2 priced
+        // 2, edits n=2 -> 1) and stays usable. Rerank
+        // over-return vs `top_n` passed likewise.
+        let img = |url: &str| serde_json::json!({"url": url});
+        for operation in [
+            UpstreamOperation::ImagesGenerations,
+            UpstreamOperation::ImagesEdits,
+        ] {
+            // Over-n, including the default n=1.
+            assert!(
+                !usable_side_json(
+                    operation,
+                    &serde_json::json!({"n": 1}),
+                    None,
+                    &serde_json::json!({"data": [img("https://x.test/a.png"),
+                                             img("https://x.test/b.png")]}),
+                ),
+                "{operation:?} over-n"
+            );
+            assert!(
+                !usable_side_json(
+                    operation,
+                    &serde_json::json!({}),
+                    None,
+                    &serde_json::json!({"data": [img("https://x.test/a.png"),
+                                             img("https://x.test/b.png")]}),
+                ),
+                "{operation:?} over default n"
+            );
+            // Short-n and exact-n stay usable (policy).
+            assert!(
+                usable_side_json(
+                    operation,
+                    &serde_json::json!({"n": 4}),
+                    None,
+                    &serde_json::json!({"data": [img("https://x.test/a.png")]}),
+                ),
+                "{operation:?} short-n policy"
+            );
+            assert!(
+                usable_side_json(
+                    operation,
+                    &serde_json::json!({"n": 2}),
+                    None,
+                    &serde_json::json!({"data": [img("https://x.test/a.png"),
+                                             img("https://x.test/b.png")]}),
+                ),
+                "{operation:?} exact-n"
+            );
+        }
+        // Edits reads `n` from the multipart form field.
+        let part = |name: &str, data: &str| MultipartPart {
+            name: name.to_string(),
+            filename: None,
+            content_type: None,
+            data: data.as_bytes().to_vec(),
+        };
+        let two = serde_json::json!({"data": [img("https://x.test/a.png"),
+                                              img("https://x.test/b.png")]});
+        assert!(!usable_side_json(
+            UpstreamOperation::ImagesEdits,
+            &serde_json::json!({"model": "m"}),
+            Some(&[part("n", "1")]),
+            &two,
+        ));
+        assert!(usable_side_json(
+            UpstreamOperation::ImagesEdits,
+            &serde_json::json!({"model": "m"}),
+            Some(&[part("n", "2")]),
+            &two,
+        ));
+        // Rerank: more results than top_n is unusable, in
+        // either spelling; at/under top_n stays usable.
+        let rerank = |request: serde_json::Value, body: serde_json::Value| {
+            usable_side_json(UpstreamOperation::Rerank, &request, None, &body)
+        };
+        let docs = serde_json::json!({"documents": ["a", "b", "c"], "top_n": 1});
+        assert!(!rerank(
+            docs.clone(),
+            serde_json::json!({"results": [
+                {"index": 0, "relevance_score": 0.9},
+                {"index": 1, "relevance_score": 0.1}
+            ]})
+        ));
+        assert!(!rerank(
+            docs.clone(),
+            serde_json::json!({"data": [
+                {"index": 0, "score": 0.9}, {"index": 1, "score": 0.1}
+            ]})
+        ));
+        assert!(rerank(
+            docs,
+            serde_json::json!({"results": [
+                {"index": 2, "relevance_score": 0.9}
+            ]})
+        ));
     }
 }

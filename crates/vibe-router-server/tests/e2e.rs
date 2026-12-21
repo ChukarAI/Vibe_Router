@@ -12715,10 +12715,13 @@ async fn side_combo_skips_incapable_and_fails_over() {
 
 #[tokio::test]
 async fn rerank_and_moderations_route_verbatim() {
+    // top_n: 1 below, so the mock returns one result:
+    // over-return vs top_n is unusable since wave 80
+    // batch B (this fixture used to return 2 and pass).
     let mut rerank_mock = MockUpstream::json(
         200,
         "OK",
-        r#"{"id":"r1","results":[{"index":1,"relevance_score":0.9},{"index":0,"relevance_score":0.1}]}"#,
+        r#"{"id":"r1","results":[{"index":1,"relevance_score":0.9}]}"#,
     )
     .await;
     let cfg = side_cfg(

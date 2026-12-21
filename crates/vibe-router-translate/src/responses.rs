@@ -706,6 +706,26 @@ fn canonical_function_tool(
     Ok(json!({"type": "function", "function": function}))
 }
 
+/// Unknown keys on a tool / `tool_choice` object are a
+/// loud 400 naming `param.<key>` (wave 80 batch B):
+/// `defer_loading` and friends vanished toward the
+/// upstream with no signal, then the response echo
+/// (`ctx.tools` / `ctx.tool_choice` verbatim) showed
+/// them as honoured. Allowlist per spelling, like the
+/// `reasoning` / `text` nested allowlists; a `null`
+/// value spells unset and passes.
+fn check_tool_keys(tool: &Value, param: &str, allowed: &[&str]) -> Result<()> {
+    let Some(obj) = tool.as_object() else {
+        return Ok(());
+    };
+    for (key, value) in obj {
+        if !value.is_null() && !allowed.contains(&key.as_str()) {
+            return Err(unknown_nested_key(param, key));
+        }
+    }
+    Ok(())
+}
+
 /// Flat Responses tools → nested canonical function tools.
 /// Returns the canonical list and the declared names.
 /// Namespace tools (wave 79, Codex) flatten: each inner
@@ -742,6 +762,15 @@ fn translate_tools(
         let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
         match kind {
             "function" | "custom" => {
+                check_tool_keys(
+                    tool,
+                    &format!("tools[{i}]"),
+                    if kind == "function" {
+                        &["type", "name", "description", "parameters", "strict"]
+                    } else {
+                        &["type", "name", "description", "format"]
+                    },
+                )?;
                 if name.is_empty() {
                     return Err(ResponsesError::new(
                         format!("`tools[{i}].name` is required"),
@@ -764,6 +793,11 @@ fn translate_tools(
                 }
             }
             "namespace" => {
+                check_tool_keys(
+                    tool,
+                    &format!("tools[{i}]"),
+                    &["type", "name", "description", "tools"],
+                )?;
                 if name.is_empty() {
                     return Err(ResponsesError::new(
                         format!("`tools[{i}].name` is required"),
@@ -798,6 +832,11 @@ fn translate_tools(
                             format!("{param}.type"),
                         ));
                     }
+                    check_tool_keys(
+                        inner,
+                        &param,
+                        &["type", "name", "description", "parameters", "strict"],
+                    )?;
                     let inner_name = inner.get("name").and_then(Value::as_str).unwrap_or("");
                     if inner_name.is_empty() {
                         return Err(ResponsesError::new(
@@ -878,6 +917,11 @@ fn translate_tools(
                     format!("tools[{i}].format"),
                 ));
             }
+            check_tool_keys(
+                format,
+                &format!("tools[{i}].format"),
+                &["type", "syntax", "definition"],
+            )?;
             match format.get("type").and_then(Value::as_str) {
                 Some("text") => {}
                 Some("grammar") => {
@@ -1086,6 +1130,7 @@ fn translate_tool_choice(
     let kind = choice.get("type").and_then(Value::as_str).unwrap_or("");
     match kind {
         "function" | "custom" => {
+            check_tool_keys(choice, "tool_choice", &["type", "name", "namespace"])?;
             // A custom tool is a canonical function tool, and
             // a namespace inner tool resolves to its encoded
             // name, so every spelling lands on the same
@@ -1097,6 +1142,7 @@ fn translate_tool_choice(
             })
         }
         "namespace" => {
+            check_tool_keys(choice, "tool_choice", &["type", "name"])?;
             // Choosing a namespace means calling one of its
             // tools: filter the canonical list to the
             // namespace and require a call, enforced by
@@ -1108,6 +1154,7 @@ fn translate_tool_choice(
             })
         }
         "allowed_tools" => {
+            check_tool_keys(choice, "tool_choice", &["type", "mode", "tools"])?;
             let mode = choice.get("mode").and_then(Value::as_str).unwrap_or("");
             if !matches!(mode, "auto" | "required") {
                 return Err(ResponsesError::new(
@@ -1133,9 +1180,11 @@ fn translate_tool_choice(
                 let entry_kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
                 match entry_kind {
                     "function" | "custom" => {
+                        check_tool_keys(entry, &param, &["type", "name", "namespace"])?;
                         allowed.insert(resolve_tool_choice_name(ctx, declared, entry, &param)?);
                     }
                     "namespace" => {
+                        check_tool_keys(entry, &param, &["type", "name"])?;
                         allowed.extend(namespace_choice_names(ctx, entry, &param)?);
                     }
                     _ => {
@@ -1745,10 +1794,19 @@ fn translate_input(
                         }
                     }
                 } else {
+                    // A wrong-typed custom input was
+                    // stringified into a fabricated argument
+                    // (wave 80 batch B; the function_call
+                    // twin already refuses scalars).
                     let input = match item_obj.get("input") {
                         None | Some(Value::Null) => String::new(),
                         Some(Value::String(s)) => s.clone(),
-                        Some(other) => other.to_string(),
+                        Some(_) => {
+                            return Err(ResponsesError::new(
+                                format!("`input[{i}].input` must be a string"),
+                                format!("input[{i}].input"),
+                            ));
+                        }
                     };
                     json!({"input": input}).to_string()
                 };
@@ -1985,15 +2043,23 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
 
 // ---------------------------------------------------------------- response
 
-/// Usage in Responses shape from a canonical usage object. Honest
-/// zeros when the upstream reported nothing — never estimated.
+/// Usage in Responses shape from a canonical usage object.
+/// Unknown sides are never fabricated zeros (wave 80
+/// batch B: absent usage reported 0/0 and partial usage
+/// 10/0 beside a recorded cost): no known side is
+/// `null` (the shape the stream snapshots and the error
+/// terminal already use), a partial bill carries only
+/// its known side(s) and no `total_tokens`. Stated zeros
+/// stay reported zeros. Detail breakdowns ride their
+/// known side (a stated cache/reasoning count rides even
+/// when its side total was not stated).
 fn responses_usage(usage: Option<&Value>) -> Value {
     // One canonical reader (wave 78 audit): input/output-
     // stated usage reported 0/0 here, and Anthropic
     // top-level cache fields add back into the input total.
     let canonical = usage.map(vibe_router_core::read_canonical_usage);
-    let input = canonical.and_then(|u| u.prompt_tokens).unwrap_or(0);
-    let output = canonical.and_then(|u| u.completion_tokens).unwrap_or(0);
+    let input = canonical.and_then(|u| u.prompt_tokens);
+    let output = canonical.and_then(|u| u.completion_tokens);
     let cached = canonical.map(|u| u.cache_read_input_tokens).unwrap_or(0);
     let cache_write = canonical
         .map(|u| u.cache_creation_input_tokens)
@@ -2001,15 +2067,33 @@ fn responses_usage(usage: Option<&Value>) -> Value {
     let reasoning = usage
         .and_then(|u| u.get("completion_tokens_details"))
         .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    json!({
-        "input_tokens": input,
-        "input_tokens_details": {"cached_tokens": cached, "cache_write_tokens": cache_write},
-        "output_tokens": output,
-        "output_tokens_details": {"reasoning_tokens": reasoning},
-        "total_tokens": input.saturating_add(output)
-    })
+        .and_then(Value::as_u64);
+    if input.is_none()
+        && output.is_none()
+        && cached == 0
+        && cache_write == 0
+        && reasoning.is_none_or(|r| r == 0)
+    {
+        return Value::Null;
+    }
+    let mut value = json!({});
+    if let Some(input) = input {
+        value["input_tokens"] = json!(input);
+    }
+    if input.is_some() || cached > 0 || cache_write > 0 {
+        value["input_tokens_details"] =
+            json!({"cached_tokens": cached, "cache_write_tokens": cache_write});
+    }
+    if let Some(output) = output {
+        value["output_tokens"] = json!(output);
+    }
+    if output.is_some() || reasoning.is_some_and(|r| r > 0) {
+        value["output_tokens_details"] = json!({"reasoning_tokens": reasoning.unwrap_or(0)});
+    }
+    if let (Some(input), Some(output)) = (input, output) {
+        value["total_tokens"] = json!(input.saturating_add(output));
+    }
+    value
 }
 
 /// The full response object. Echo fields come only from `ctx`;
@@ -2449,8 +2533,8 @@ pub struct ResponsesStreamState {
     finish_pending: bool,
     /// Canonical usage fields as reported (merged across chunks).
     usage_reported: bool,
-    prompt_tokens: u64,
-    completion_tokens: u64,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
     cached_tokens: u64,
     cache_write_tokens: u64,
     reasoning_tokens: u64,
@@ -2497,8 +2581,8 @@ impl ResponsesStreamState {
             finish_locked: false,
             finish_pending: false,
             usage_reported: false,
-            prompt_tokens: 0,
-            completion_tokens: 0,
+            prompt_tokens: None,
+            completion_tokens: None,
             cached_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
@@ -2539,15 +2623,22 @@ impl ResponsesStreamState {
     }
 
     fn usage_value(&self) -> Value {
-        responses_usage(Some(&json!({
-            "prompt_tokens": self.prompt_tokens,
-            "completion_tokens": self.completion_tokens,
+        // Only stated sides ride (wave 80 batch B): an
+        // unstated side is unknown, never a reported 0.
+        let mut usage = json!({
             "prompt_tokens_details": {
                 "cached_tokens": self.cached_tokens,
                 "cache_write_tokens": self.cache_write_tokens
             },
             "completion_tokens_details": {"reasoning_tokens": self.reasoning_tokens}
-        })))
+        });
+        if let Some(prompt) = self.prompt_tokens {
+            usage["prompt_tokens"] = json!(prompt);
+        }
+        if let Some(completion) = self.completion_tokens {
+            usage["completion_tokens"] = json!(completion);
+        }
+        responses_usage(Some(&usage))
     }
 
     /// Final shape of one item for `output_item.done` and the
@@ -3381,10 +3472,10 @@ pub fn openai_chunk_to_responses_events(
         let canonical = vibe_router_core::read_canonical_usage(usage);
         saw_usage = canonical.stated;
         if let Some(v) = canonical.prompt_tokens {
-            state.prompt_tokens = v;
+            state.prompt_tokens = Some(v);
         }
         if let Some(v) = canonical.completion_tokens {
-            state.completion_tokens = v;
+            state.completion_tokens = Some(v);
         }
         if canonical.cache_read_input_tokens > 0 {
             state.cached_tokens = canonical.cache_read_input_tokens;
@@ -4454,7 +4545,7 @@ mod tests {
     }
 
     #[test]
-    fn response_incomplete_and_honest_zero_usage() {
+    fn response_incomplete_and_unknown_usage_is_null() {
         let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
         for (finish, reason) in [
             ("length", "max_output_tokens"),
@@ -4471,8 +4562,9 @@ mod tests {
             assert_eq!(resp["incomplete_details"]["reason"], reason);
             assert_eq!(resp["output"][0]["status"], "incomplete");
             assert_eq!(resp["output"][0]["content"][0]["text"], "partial");
-            assert_eq!(resp["usage"]["input_tokens"], 0);
-            assert_eq!(resp["usage"]["total_tokens"], 0);
+            // No usage stated: null, never fabricated 0/0
+            // (wave 80 batch B).
+            assert!(resp["usage"].is_null(), "{resp}");
         }
         // Reasoning text without a summary request: no item.
         let resp = openai_to_responses_response(
@@ -4798,8 +4890,9 @@ mod tests {
             terminal["response"]["output"][0]["arguments"],
             "{\"cmd\":\"ls\"}"
         );
-        // No usage reported: honest zeros in the terminal.
-        assert_eq!(terminal["response"]["usage"]["total_tokens"], 0);
+        // No usage reported: null in the terminal, never
+        // fabricated zeros (wave 80 batch B).
+        assert!(terminal["response"]["usage"].is_null(), "{terminal}");
     }
 
     #[test]
@@ -5537,5 +5630,131 @@ mod tests {
             {"role": "user", "content": "hi"}
         ]}));
         assert_eq!(err.param.as_deref(), Some("input[0].namespace"));
+    }
+
+    #[test]
+    fn wave80_usage_unknown_sides_and_tool_keys_and_custom_input() {
+        // Wave 80 batch B: absent/partial usage fabricated
+        // reported zeros; unknown tool/tool_choice keys
+        // vanished then echoed as honoured; a wrong-typed
+        // custom_tool_call.input was stringified.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
+        let resp = |usage: Value| {
+            let mut body = json!({"choices": [{
+                "message": {"role": "assistant", "content": "hi"},
+                "finish_reason": "stop"
+            }]});
+            if !usage.is_null() {
+                body["usage"] = usage;
+            }
+            openai_to_responses_response(&body, &ctx)
+        };
+        // No usage stated: null, like the stream snapshots.
+        assert!(resp(Value::Null)["usage"].is_null());
+        assert!(resp(json!({}))["usage"].is_null());
+        // Partial: only the known side, no fabricated zero,
+        // no total from one side.
+        let partial = resp(json!({"prompt_tokens": 10}));
+        assert_eq!(partial["usage"]["input_tokens"], 10, "{partial}");
+        assert!(partial["usage"].get("output_tokens").is_none(), "{partial}");
+        assert!(partial["usage"].get("total_tokens").is_none(), "{partial}");
+        let partial = resp(json!({"completion_tokens": 5}));
+        assert_eq!(partial["usage"]["output_tokens"], 5, "{partial}");
+        assert!(partial["usage"].get("input_tokens").is_none(), "{partial}");
+        // Stated zeros stay reported zeros.
+        let zero = resp(json!({"prompt_tokens": 0, "completion_tokens": 0}));
+        assert_eq!(zero["usage"]["input_tokens"], 0, "{zero}");
+        assert_eq!(zero["usage"]["total_tokens"], 0, "{zero}");
+
+        // Stream terminal with no usage: null, not 0/0.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            "[DONE]",
+        ] {
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+        }
+        let events = parse_events(&frames);
+        assert!(
+            events.last().unwrap()["response"]["usage"].is_null(),
+            "{events:?}"
+        );
+
+        // Unknown keys on every tool spelling + tool_choice.
+        for (body, param) in [
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "function", "name": "f", "defer_loading": true}]}),
+                "tools[0].defer_loading",
+            ),
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "custom", "name": "f", "defer_loading": true}]}),
+                "tools[0].defer_loading",
+            ),
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "namespace", "name": "ns", "tools": [
+                        {"type": "function", "name": "f",
+                         "defer_loading": true}]}]}),
+                "tools[0].tools[0].defer_loading",
+            ),
+            (
+                json!({"model": "m", "input": "hi", "tools": [
+                    {"type": "namespace", "name": "ns", "defer_loading": true,
+                     "tools": [{"type": "function", "name": "f"}]}]}),
+                "tools[0].defer_loading",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "tools": [{"type": "function", "name": "f"}],
+                       "tool_choice": {"type": "function", "name": "f",
+                                       "defer_loading": true}}),
+                "tool_choice.defer_loading",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "tools": [{"type": "function", "name": "f"}],
+                       "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                                       "tools": [{"type": "function",
+                                                  "name": "f", "bogus": 1}]}}),
+                "tool_choice.tools[0].bogus",
+            ),
+            (
+                json!({"model": "m", "input": "hi",
+                       "tools": [{"type": "function", "name": "f"}],
+                       "tool_choice": {"type": "allowed_tools", "mode": "auto",
+                                       "bogus": 1,
+                                       "tools": [{"type": "function",
+                                                  "name": "f"}]}}),
+                "tool_choice.bogus",
+            ),
+        ] {
+            let err = reject(body);
+            assert_eq!(err.param.as_deref(), Some(param), "{}", err.message);
+        }
+        // Null spells unset, as elsewhere on this surface.
+        translate(json!({"model": "m", "input": "hi", "tools": [
+            {"type": "function", "name": "f", "defer_loading": null}]}));
+
+        // Wrong-typed custom input is loud, never stringified.
+        for input in [json!(42), json!(true), json!(["x"]), json!({"x": 1})] {
+            let err = reject(json!({"model": "m", "input": [
+                {"type": "custom_tool_call", "call_id": "c1", "name": "f",
+                 "input": input},
+                {"type": "custom_tool_call_output", "call_id": "c1",
+                 "output": "ok"},
+                {"role": "user", "content": "hi"}
+            ]}));
+            assert_eq!(
+                err.param.as_deref(),
+                Some("input[0].input"),
+                "{}",
+                err.message
+            );
+            assert!(err.message.contains("must be a string"), "{}", err.message);
+        }
     }
 }

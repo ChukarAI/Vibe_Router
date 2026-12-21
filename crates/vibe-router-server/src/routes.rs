@@ -2805,6 +2805,63 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     if present("parallel_tool_calls").is_some_and(|v| !v.is_boolean()) {
         return Some("`parallel_tool_calls` must be a boolean".into());
     }
+    // Conflicting reasoning spellings (wave 80 batch B):
+    // flat `reasoning_effort` won and a disagreeing
+    // nested `reasoning.effort` / Ollama `think` vanished
+    // silently (toward an OpenAI upstream both forwarded
+    // for it to pick). Disagreement is a loud 400; equal
+    // values (max == xhigh) and a boolean `think` that
+    // agrees with the level pass. Wrong-typed spellings
+    // keep their existing handling (converter-loud /
+    // forwarded), only readable disagreements refuse.
+    {
+        let normalize = |effort: &str| {
+            let effort = effort.trim().to_ascii_lowercase();
+            if effort == "max" {
+                "xhigh".to_string()
+            } else {
+                effort
+            }
+        };
+        let flat = present("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(normalize)
+            .filter(|e| !e.is_empty());
+        let nested = present("reasoning")
+            .and_then(|r| r.get("effort"))
+            .filter(|v| !v.is_null())
+            .and_then(Value::as_str)
+            .map(normalize)
+            .filter(|e| !e.is_empty());
+        if let (Some(flat), Some(nested)) = (&flat, &nested) {
+            if flat != nested {
+                return Some(
+                    "`reasoning_effort` and `reasoning.effort` disagree; \
+                     state one reasoning effort"
+                        .into(),
+                );
+            }
+        }
+        let level = flat.or(nested);
+        if let (Some(level), Some(think)) = (&level, present("think")) {
+            let disagrees = match think {
+                Value::Bool(false) => level != "none",
+                Value::Bool(true) => level == "none",
+                Value::String(spelling) => {
+                    let spelling = normalize(spelling);
+                    !spelling.is_empty() && &spelling != level
+                }
+                _ => false,
+            };
+            if disagrees {
+                return Some(
+                    "`think` and `reasoning_effort` disagree; \
+                     state one reasoning effort"
+                        .into(),
+                );
+            }
+        }
+    }
     if present("seed").is_some_and(|v| v.as_i64().is_none() && v.as_u64().is_none()) {
         return Some("`seed` must be an integer".into());
     }
@@ -6561,6 +6618,14 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             if bad_token_id(input) {
                 return Some("`input` token ids must be non-negative integers".into());
             }
+            // `dimensions` wrong-typed/out-of-range
+            // forwarded (wave 80 batch B) beside the loud
+            // token-id check above.
+            if let Some(dimensions) = body.get("dimensions").filter(|v| !v.is_null()) {
+                if dimensions.as_u64().is_none_or(|d| d == 0) {
+                    return Some("`dimensions` must be a positive integer".into());
+                }
+            }
             // Top level is a string or an array (of strings /
             // token ids); a bare number is not an input.
             let counted = match input {
@@ -6683,6 +6748,17 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             if documents.is_empty() || documents.len() > 1000 {
                 return Some("`documents` must contain between 1 and 1000 entries".into());
             }
+            // `top_n` wrong-typed/out-of-range forwarded
+            // (wave 80 batch B): `"1"`, 0, -1, 1.5 reached
+            // the upstream to reinterpret. A `top_n` above
+            // the document count stays allowed (return
+            // all); over-return vs it gates in the
+            // transport's usable-payload check.
+            if let Some(top_n) = body.get("top_n").filter(|v| !v.is_null()) {
+                if top_n.as_u64().is_none_or(|n| n == 0) {
+                    return Some("`top_n` must be a positive integer".into());
+                }
+            }
             // Documents are strings, or objects carrying `text`
             // (the Cohere shape); either way the text is bounded.
             for doc in documents {
@@ -6708,18 +6784,35 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
             None
         }
-        UpstreamOperation::AudioSpeech => match body.get("input").and_then(Value::as_str) {
-            Some(input) if !input.is_empty() => {
-                if input.chars().count() > MAX_SPEECH_INPUT_CHARS {
-                    Some(format!(
-                        "`input` exceeds {MAX_SPEECH_INPUT_CHARS} characters"
-                    ))
-                } else {
-                    None
+        UpstreamOperation::AudioSpeech => {
+            // `voice`/`speed` wrong types forwarded (wave
+            // 80 batch B) beside the loud `input` check.
+            // Absent/null stays allowed (upstream default
+            // voice); a stated voice must name one, a
+            // stated speed must be a number.
+            if let Some(voice) = body.get("voice").filter(|v| !v.is_null()) {
+                if !voice.as_str().is_some_and(|v| !v.trim().is_empty()) {
+                    return Some("`voice` must be a non-empty string".into());
                 }
             }
-            _ => Some("`input` is required and must be a non-empty string".into()),
-        },
+            if let Some(speed) = body.get("speed").filter(|v| !v.is_null()) {
+                if !speed.is_number() {
+                    return Some("`speed` must be a number".into());
+                }
+            }
+            match body.get("input").and_then(Value::as_str) {
+                Some(input) if !input.is_empty() => {
+                    if input.chars().count() > MAX_SPEECH_INPUT_CHARS {
+                        Some(format!(
+                            "`input` exceeds {MAX_SPEECH_INPUT_CHARS} characters"
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => Some("`input` is required and must be a non-empty string".into()),
+            }
+        }
         UpstreamOperation::ImagesGenerations => {
             match body.get("prompt").and_then(Value::as_str) {
                 Some(prompt) if !prompt.is_empty() => {
@@ -23787,5 +23880,138 @@ mod wave79_batch_c_tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn wave80_reasoning_conflicts_and_side_field_types() {
+        // Wave 80 batch B: conflicting reasoning spellings
+        // (flat won, nested/think vanished) and wrong-typed
+        // rerank top_n / speech voice+speed / embeddings
+        // dimensions forwarded unvalidated.
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "m", "messages": [
+                {"role": "user", "content": "hi"}
+            ]});
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            body
+        };
+        for extra in [
+            json!({"reasoning_effort": "high",
+                   "reasoning": {"effort": "low"}}),
+            json!({"reasoning_effort": "high", "think": false}),
+            json!({"reasoning_effort": "none", "think": true}),
+            json!({"reasoning": {"effort": "low"}, "think": false}),
+            json!({"reasoning_effort": "high", "think": "low"}),
+        ] {
+            let message = validate_chat_shape(&chat(extra.clone()))
+                .unwrap_or_else(|| panic!("{extra} accepted"));
+            assert!(message.contains("disagree"), "{extra}: {message}");
+        }
+        for extra in [
+            json!({"reasoning_effort": "high",
+                   "reasoning": {"effort": "high"}}),
+            json!({"reasoning_effort": "xhigh",
+                   "reasoning": {"effort": "max"}}),
+            json!({"reasoning_effort": "none", "think": false}),
+            json!({"reasoning_effort": "high", "think": true}),
+            json!({"reasoning_effort": "high", "think": "high"}),
+            json!({"reasoning_effort": "high"}),
+            json!({"think": false}),
+        ] {
+            assert_eq!(validate_chat_shape(&chat(extra.clone())), None, "{extra}");
+        }
+
+        for (operation, body, needle) in [
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"], "top_n": "1"}),
+                "top_n",
+            ),
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"], "top_n": 0}),
+                "top_n",
+            ),
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"], "top_n": -1}),
+                "top_n",
+            ),
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"], "top_n": 1.5}),
+                "top_n",
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": 42}),
+                "voice",
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": ""}),
+                "voice",
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy", "speed": "fast"}),
+                "speed",
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "x", "dimensions": "256"}),
+                "dimensions",
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "x", "dimensions": 0}),
+                "dimensions",
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "x", "dimensions": -3}),
+                "dimensions",
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "x", "dimensions": 1.5}),
+                "dimensions",
+            ),
+        ] {
+            let message = validate_side_shape(operation, &body)
+                .unwrap_or_else(|| panic!("{operation:?} {body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for (operation, body) in [
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"], "top_n": 1}),
+            ),
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"], "top_n": null}),
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy", "speed": 1.25}),
+            ),
+            (UpstreamOperation::AudioSpeech, json!({"input": "hi"})),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "x", "dimensions": 256}),
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "x", "dimensions": null}),
+            ),
+        ] {
+            assert_eq!(validate_side_shape(operation, &body), None, "{body}");
+        }
     }
 }
