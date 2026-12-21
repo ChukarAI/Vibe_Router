@@ -1547,6 +1547,41 @@ fn merged_anthropic_beta(headers: &axum::http::HeaderMap) -> Option<String> {
     valid_anthropic_beta(&merged).then_some(merged)
 }
 
+/// Park the client's `anthropic-beta` header on the
+/// canonical body as the internal marker the driver
+/// extracts into the upstream request (transport forwards
+/// it to Anthropic-format upstreams only). Set only from
+/// the header, never a client body field (callers strip
+/// `_vibe_*` at ingress first), and set BEFORE guardrails
+/// so the value scans like every other forwarded carrier
+/// and BEFORE the cache key, because beta flags shape the
+/// response. Wave 80 batch C: chat and Responses dropped
+/// the header silently; all three generating surfaces now
+/// share this.
+fn inject_anthropic_beta(body: &mut Value, headers: &axum::http::HeaderMap) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
+    }
+    if let Some(beta) = merged_anthropic_beta(headers) {
+        body["_vibe_anthropic_beta"] = Value::String(beta);
+    }
+}
+
+/// A beta value guardrails redacted is no longer a beta
+/// flag list: drop the marker rather than forwarding it
+/// (and keep it out of the cache key computed after).
+fn drop_redacted_anthropic_beta(body: &mut Value) {
+    if body
+        .get("_vibe_anthropic_beta")
+        .and_then(Value::as_str)
+        .is_some_and(|beta| !valid_anthropic_beta(beta))
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("_vibe_anthropic_beta");
+        }
+    }
+}
+
 fn apply_guardrails_config(
     state: &AppState,
     body: &mut Value,
@@ -3894,7 +3929,12 @@ pub async fn chat_completions(
     if healing.enabled && body.get("stream").and_then(Value::as_bool) == Some(true) {
         return error_response(&RouterError::BadRequest(healing_stream_message(&healing)));
     }
+    // anthropic-beta from the header (wave 80 batch C):
+    // before guardrails (scanned) and the cache key
+    // (identity), exactly as on /v1/messages.
+    inject_anthropic_beta(&mut body, &headers);
     let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
+    drop_redacted_anthropic_beta(&mut body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(
             &stats,
@@ -4164,12 +4204,11 @@ pub async fn chat_completions(
         obj.remove("_vibe_retry");
     }
     inject_affinity_marker(&mut routed_body, &affinity_marker);
-    // `_vibe_anthropic_beta` is set only by the Anthropic route from
-    // the client's header; an OpenAI-route body field must not
-    // inject beta flags into an Anthropic upstream.
-    if let Some(obj) = routed_body.as_object_mut() {
-        obj.remove("_vibe_anthropic_beta");
-    }
+    // `_vibe_anthropic_beta` was set from the client's
+    // header before guardrails/cache above (client body
+    // fields were stripped at ingress); the driver extracts
+    // it and the transport forwards it to Anthropic-format
+    // upstreams only.
 
     // Armed from here (cache hits above book their own row) to
     // the terminal booking below: a client disconnect cancelling
@@ -4843,12 +4882,7 @@ pub async fn anthropic_messages(
     // A value outside the beta token charset (comma-separated
     // `[A-Za-z0-9._-]` tokens) is not a beta flag list and
     // drops silently, as an overlong/non-printable value did.
-    if let Some(obj) = routed_body.as_object_mut() {
-        obj.remove("_vibe_anthropic_beta");
-    }
-    if let Some(beta) = merged_anthropic_beta(&headers) {
-        routed_body["_vibe_anthropic_beta"] = Value::String(beta);
-    }
+    inject_anthropic_beta(&mut routed_body, &headers);
     // Guardrails on the canonical body (verbatim blocks
     // dual-redacted), before the cache key. A block refuses
     // locally in the Anthropic envelope.
@@ -4866,17 +4900,7 @@ pub async fn anthropic_messages(
         attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
         return resp;
     }
-    // A beta value guardrails redacted is no longer a beta
-    // flag list: drop it rather than forwarding the marker.
-    if routed_body
-        .get("_vibe_anthropic_beta")
-        .and_then(Value::as_str)
-        .is_some_and(|beta| !valid_anthropic_beta(beta))
-    {
-        if let Some(obj) = routed_body.as_object_mut() {
-            obj.remove("_vibe_anthropic_beta");
-        }
-    }
+    drop_redacted_anthropic_beta(&mut routed_body);
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -5971,9 +5995,14 @@ pub async fn responses(
     // RTK compression, before the cache key, as on the other
     // surfaces.
     let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
+    // anthropic-beta from the header (wave 80 batch C):
+    // before guardrails (scanned) and the cache key
+    // (identity), exactly as on /v1/messages.
+    inject_anthropic_beta(&mut routed_body, &headers);
     // Guardrails, before the cache key, as on the other
     // surfaces. A block refuses locally.
     let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
+    drop_redacted_anthropic_beta(&mut routed_body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = responses_error(&vibe_router_translate::ResponsesError {
             message: guardrails_blocked_message(

@@ -177,7 +177,9 @@ auto_combos = true
 # max_connections = 512
 
 [storage]
-# SQLite database for usage metrics and runtime-authored state
+# SQLite database for usage metrics and runtime-authored state.
+# A leading ~/ expands against your home directory (HOME);
+# relative paths resolve against this config file's directory.
 # (providers, combos, aliases, proxies, rates, catalog_snapshot).
 # Usage lives here;
 # process logs go to stderr. An empty path "" uses an in-memory store

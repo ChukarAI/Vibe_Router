@@ -209,6 +209,29 @@ impl HardwareProfile {
     }
 }
 
+/// Whether a process with `pid` exists, via `sysinfo`'s
+/// native per-platform probe (already a core dependency
+/// for RAM detection; no unsafe code here, no new crates).
+/// Wave 80 batch C: the instance-lock liveness check read
+/// `/proc/{pid}`, which does not exist on macOS, so every
+/// macOS lockfile read as stale and was deleted even while
+/// its holder was serving. One code path on every platform
+/// keeps the behaviour identical and testable. Only called
+/// on lock contention at startup, never on a request path.
+pub fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let pid = sysinfo::Pid::from_u32(pid);
+    let mut sys = sysinfo::System::new();
+    sys.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[pid]),
+        true,
+        sysinfo::ProcessRefreshKind::new(),
+    );
+    sys.process(pid).is_some()
+}
+
 /// Detect effective system RAM in Megabytes without unsafe code.
 ///
 /// Host RAM comes from `sysinfo`, which calls the native API on each
@@ -431,6 +454,14 @@ pub fn setup_portable_temp(portable_root: Option<&str>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pid_is_alive_sees_self_and_not_a_huge_pid() {
+        // Wave 80 batch C: /proc does not exist on macOS.
+        assert!(pid_is_alive(std::process::id()));
+        assert!(!pid_is_alive(999_999_999));
+        assert!(!pid_is_alive(0));
+    }
 
     #[test]
     fn test_hardware_profiler_detection() {

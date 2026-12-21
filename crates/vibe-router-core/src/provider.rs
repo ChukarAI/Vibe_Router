@@ -216,6 +216,70 @@ pub fn parse_secret_reference(value: &str) -> Option<SecretRef> {
     None
 }
 
+/// Largest `file:` secret [`read_secret_file`] will read.
+/// Real keys are well under 1 KiB; the cap keeps a stray
+/// huge file at a secret path from being slurped whole on
+/// a request/startup path.
+pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Read a `file:` secret: regular files only, capped at
+/// [`MAX_SECRET_FILE_BYTES`], UTF-8, returned untrimmed
+/// (callers trim). The regular-file check runs on metadata
+/// BEFORE open (wave 80 batch C): a FIFO/device/socket at a
+/// secret path blocked validate, startup, and requests
+/// forever on open with no message. Symlinks to a regular
+/// file are fine (metadata follows them). Every secret-file
+/// reader shares this helper so no surface can reintroduce
+/// the hang. Errors name the path, never the contents.
+pub fn read_secret_file(path: &str) -> std::io::Result<String> {
+    use std::io::Read;
+    let metadata = std::fs::metadata(path).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
+    })?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "secret file `{path}` is not a regular file; a regular file is \
+                 required (a FIFO, device, or directory cannot be read as a secret)"
+            ),
+        ));
+    }
+    if metadata.len() > MAX_SECRET_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "secret file `{path}` is {} bytes, over the 64 KiB cap",
+                metadata.len()
+            ),
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| {
+        std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
+    })?;
+    // Re-check the opened handle: the path may have been
+    // swapped between metadata and open.
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("secret file `{path}` is not a regular file"),
+        ));
+    }
+    let mut raw = String::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| {
+            std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
+        })?;
+    if raw.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("secret file `{path}` is over the 64 KiB cap"),
+        ));
+    }
+    Ok(raw)
+}
+
 impl std::fmt::Debug for SecretRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

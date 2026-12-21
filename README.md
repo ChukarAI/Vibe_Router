@@ -92,16 +92,23 @@ docker run -d --name vibe-router -p 127.0.0.1:20128:20128 \
 
 The container starts the server itself — open the dashboard at
 <http://127.0.0.1:20128/> (no `vibe-router serve` step). With no
-config mounted it starts with zero providers and the dashboard
-shows the onboarding paths; mount your own config over
-`/data/vibe-router.toml` to configure providers. The container
-binds `0.0.0.0` internally, and serving open (no inference
-keys) on a non-loopback bind is refused: the mounted config
-must set `server.api_keys` (and `server.admin_keys`), or —
-only while the published port stays on loopback as above —
-opt in explicitly with `server.allow_open_non_loopback = true`.
-Keep the published port on loopback unless you set keys. The image `HEALTHCHECK` curls the
-unauthenticated readiness probe (`/health/ready`, see Health
+config mounted, the entrypoint creates `/data/vibe-router.toml`
+in the volume on first start (zero providers, and the dashboard
+shows the onboarding paths); it never overwrites an existing or
+mounted config, so mounting your own file over
+`/data/vibe-router.toml` replaces the default entirely. The
+created default binds `0.0.0.0` inside the container and opts in
+explicitly with `server.allow_open_non_loopback = true`, because
+serving open (no inference keys) on a non-loopback bind is
+otherwise refused. **Warning: until you set `server.api_keys`
+(and `server.admin_keys`) in that config, anyone who can reach
+the published port can use the server** — keep the published
+port on loopback exactly as above, and remove the
+`allow_open_non_loopback` opt-in when you set keys. A config you
+mount yourself gets no such default: it must set
+`server.api_keys`, or the same explicit opt-in while the
+published port stays on loopback. The image `HEALTHCHECK` curls
+the unauthenticated readiness probe (`/health/ready`, see Health
 Probes below), so it keeps working when keys are set.
 
 **One line (Linux/macOS, from 1.0.0)** — will download the prebuilt
@@ -154,7 +161,9 @@ Every command looks for `./vibe-router.toml` in the current working
 directory by default — pass `-c <path>` / `--config <path>` to use a
 config somewhere else. Relative paths inside the config (such as
 `storage.sqlite_path`) resolve against the config file's directory,
-not your working directory. The fully commented reference is
+not your working directory; a leading `~/` in
+`storage.sqlite_path` expands against your home directory
+(`HOME`). The fully commented reference is
 `vibe-router.toml.example`.
 
 Start with **one provider** — Groq here; swap in any

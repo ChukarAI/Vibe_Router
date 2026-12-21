@@ -130,23 +130,34 @@ pub(crate) fn normalize_host_value(host: &str) -> String {
     host.to_string()
 }
 
-/// True when a bind host is a valid IP or a valid DNS
-/// hostname: no surrounding whitespace, all-numeric dotted
-/// strings must be real IPv4, bracketed IPv6 must already be
-/// normalized to the bare form, and a hostname is dot-joined
-/// labels of 1..=63 ASCII alphanumerics/hyphens with no
-/// leading/trailing hyphen or dot, no empty label, and no
-/// underscore (wave 77 batch C: `-bad-.example_`, `a..b`,
-/// and `.localhost.` passed validation and only failed at
-/// listen time, if at all). Shared by config validation and
+/// True when a bind host is a valid IP or a hostname the
+/// resolver can be asked about: no surrounding whitespace,
+/// all-numeric dotted strings must be real IPv4, bracketed
+/// IPv6 must already be normalized to the bare form, and a
+/// hostname is dot-joined labels of 1..=63 ASCII
+/// alphanumerics/hyphens/underscores with no leading or
+/// trailing hyphen and no empty label (wave 77 batch C:
+/// `-bad-.example`, `a..b`, and `.localhost.` passed
+/// validation and only failed at listen time, if at all).
+/// One trailing root dot is allowed (`localhost.`, wave 80
+/// batch C), as are underscore labels (`my_host`,
+/// `_service.local`): hosts files and LAN DNS use both and
+/// the resolver accepts them, so rejecting them only
+/// blocked working binds. Shared by config validation and
 /// the CLI `--host` override, which used to bypass it
 /// entirely.
 pub fn valid_bind_host(host: &str) -> bool {
-    if host.is_empty() || host != host.trim() || host.len() > 253 {
+    if host.is_empty() || host != host.trim() || host.len() > 254 {
         return false;
     }
     if host.parse::<std::net::IpAddr>().is_ok() {
         return true;
+    }
+    // One trailing root dot: strip it for the label checks
+    // (a second dot leaves an empty final label and fails).
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
     }
     let numeric_dotted = host.chars().all(|c| c.is_ascii_digit() || c == '.');
     if numeric_dotted {
@@ -157,7 +168,9 @@ pub fn valid_bind_host(host: &str) -> bool {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     })
 }
 
@@ -423,6 +436,48 @@ fn config_dir(config_path: &str) -> Option<PathBuf> {
     }
 }
 
+/// The operator's home directory for `~` expansion: `HOME`
+/// (and `USERPROFILE` on Windows, where `HOME` is commonly
+/// unset). Empty counts as unset.
+fn home_dir() -> Option<String> {
+    let home = std::env::var("HOME").ok();
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var("USERPROFILE").ok());
+    home.filter(|h| !h.trim().is_empty())
+}
+
+/// Expand a leading `~` / `~/` / `~\` in `raw` against
+/// `home` (wave 80 batch C: `storage.sqlite_path =
+/// "~/data/router.db"` created a literal `~` directory).
+/// `~user/...` is not expanded (no passwd lookup) and any
+/// other value passes through unchanged. A tilde path with
+/// no home to expand against is a loud error naming the
+/// field, never a literal-`~` fallback.
+fn expand_tilde_path(raw: &str, home: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let rest = if trimmed == "~" {
+        Some("")
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        Some(rest)
+    } else {
+        trimmed.strip_prefix("~\\")
+    };
+    let Some(rest) = rest else {
+        return Ok(raw.to_string());
+    };
+    let Some(home) = home.filter(|h| !h.trim().is_empty()) else {
+        return Err(format!(
+            "storage.sqlite_path `{trimmed}` starts with `~` but HOME is not set, \
+             so it cannot be expanded; set HOME or state an absolute path"
+        ));
+    };
+    if rest.is_empty() {
+        Ok(home.to_string())
+    } else {
+        Ok(Path::new(home).join(rest).to_string_lossy().into_owned())
+    }
+}
+
 /// Rewrite one relative path value in place against `dir`; values
 /// that are not plain relative filesystem paths stay untouched.
 fn resolve_path_value(value: &mut String, dir: &Path) {
@@ -500,6 +555,7 @@ impl RouterConfig {
         cfg.normalize_host();
         cfg.normalize_cors_origins();
         cfg.normalize_data_policy();
+        cfg.expand_home_sqlite_path()?;
         cfg.resolve_relative_paths(path);
         cfg.validate()?;
         Ok(cfg)
@@ -514,8 +570,9 @@ impl RouterConfig {
     /// silent wrong-DB reads. The same applies to `file:` secret
     /// references. Absolute paths, `:memory:`/empty (ephemeral),
     /// `{{PORTABLE_ROOT}}` placeholders (expanded later against the
-    /// portable root), and `~/…` (never expanded anywhere) are left
-    /// exactly as written. With no config file (`parse_str` /
+    /// portable root) are left exactly as written; `~/…` was
+    /// already expanded against the home directory. With no
+    /// config file (`parse_str` /
     /// minimal defaults) nothing is rewritten and the CWD remains
     /// the anchor, as before.
     fn resolve_relative_paths(&mut self, config_path: &str) {
@@ -553,8 +610,20 @@ impl RouterConfig {
         cfg.normalize_host();
         cfg.normalize_cors_origins();
         cfg.normalize_data_policy();
+        cfg.expand_home_sqlite_path()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Expand `~` / `~/...` in `storage.sqlite_path`
+    /// against the home directory (see
+    /// [`expand_tilde_path`]); runs before relative-path
+    /// anchoring so the expanded absolute path is final.
+    fn expand_home_sqlite_path(&mut self) -> ConfigResult<()> {
+        self.storage.sqlite_path =
+            expand_tilde_path(&self.storage.sqlite_path, home_dir().as_deref())
+                .map_err(ConfigError::invalid)?;
+        Ok(())
     }
 
     /// `[::1]` is how an IPv6 literal is written in URLs, so accept
@@ -762,24 +831,15 @@ impl RouterConfig {
                     p.id, p.id
                 )));
             }
-            // base_url must be an absolute http(s) URL with a host: a
-            // typo here otherwise surfaces as a connect failure on every
-            // request instead of a config error at startup.
-            {
-                let url = p.base_url.trim();
-                let rest = url
-                    .strip_prefix("https://")
-                    .or_else(|| url.strip_prefix("http://"));
-                let host_ok = rest.is_some_and(|r| {
-                    let host = r.split(['/', '?', '#']).next().unwrap_or("");
-                    !host.is_empty() && !host.chars().any(char::is_whitespace)
-                });
-                if !host_ok || url.chars().any(char::is_whitespace) {
-                    return Err(ConfigError::invalid(format!(
-                        "provider `{}` base_url `{}` is not a valid http(s) URL",
-                        p.id, p.base_url
-                    )));
-                }
+            // base_url must be an absolute http(s) URL with a
+            // real authority: a typo here otherwise surfaces
+            // as a connect failure on every request instead of
+            // a config error at startup.
+            if !valid_http_url(&p.base_url) {
+                return Err(ConfigError::invalid(format!(
+                    "provider `{}` base_url `{}` is not a valid http(s) URL",
+                    p.id, p.base_url
+                )));
             }
             // Declared prices obey the same ceiling the
             // runtime-provider API enforces: over-ceiling
@@ -1720,18 +1780,43 @@ impl RouterConfig {
     }
 }
 
-/// Absolute http(s) URL with a non-empty, whitespace-free host —
-/// the same bar provider `base_url` validation applies.
+/// Absolute http(s) URL with a real authority, judged by
+/// the `url` parser already in this crate (wave 80 batch
+/// C): the old prefix check accepted impossible authorities
+/// (`https://api.example.com:99999/v1`, `https://[::1`)
+/// and rejected a valid uppercase scheme (`HTTPS://...`).
+/// Scheme is case-insensitive, host must be present, port
+/// must parse and be non-zero. Whitespace/control/backslash
+/// anywhere is refused first: the URL parser strips tabs
+/// and newlines and treats `\` as `/` in special schemes,
+/// which would let a stated authority differ from the one
+/// actually contacted. Shared by provider `base_url` and
+/// `server.remote_catalog_url` validation.
 fn valid_http_url(url: &str) -> bool {
     let url = url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    let host_ok = rest.is_some_and(|r| {
-        let host = r.split(['/', '?', '#']).next().unwrap_or("");
-        !host.is_empty() && !host.chars().any(char::is_whitespace)
-    });
-    host_ok && !url.chars().any(char::is_whitespace)
+    if url.is_empty()
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    // The parser collapses extra slashes in special
+    // schemes (`https:///v1` parses with host `v1`), so the
+    // stated authority must be present and non-empty first.
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|host| !host.is_empty())
+        && parsed.port() != Some(0)
 }
 
 /// RFC 9110 `token`: the only legal header-name characters.
@@ -2153,7 +2238,10 @@ impl Default for ServerConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StorageConfig {
-    /// SQLite path for usage rows and runtime state. Empty disables persistence.
+    /// SQLite path for usage rows and runtime state. Empty disables
+    /// persistence. A leading `~` / `~/` expands against the home
+    /// directory (`HOME`) at load; relative paths anchor to the
+    /// config file's directory.
     #[serde(default = "default_db_path")]
     pub sqlite_path: String,
     /// Raw usage-row retention in days. Rows older than this are
@@ -5146,6 +5234,93 @@ id = "gpt-x"
         // Valid spellings still parse.
         let toml = "[server]\nhost = \"0.0.0.0\"\n[[providers]]\nid = \"openai\"\nbase_url = \"https://api.openai.com/v1/chat/completions\"\nkey_strategy = \"least-loaded\"\n";
         RouterConfig::parse_str(toml).expect("valid config parses");
+
+        // Wave 80 batch C: impossible authorities passed the
+        // old prefix check (port past u16, unterminated IPv6
+        // bracket, port 0) while a valid uppercase scheme
+        // was rejected. A real URL parser judges all three.
+        for bad in [
+            "https://api.example.com:99999/v1",
+            "https://[::1",
+            "https://api.example.com:0/v1",
+            "https:///v1",
+            "ftp://api.example.com/v1",
+        ] {
+            let toml = format!("[[providers]]\nid = \"openai\"\nbase_url = \"{bad}\"\n");
+            let err = RouterConfig::parse_str(&toml).expect_err(&format!("must reject {bad}"));
+            assert!(
+                err.to_string().contains("not a valid http(s) URL"),
+                "{bad}: {err}"
+            );
+        }
+        for good in [
+            "HTTPS://api.example.com/v1",
+            "Http://127.0.0.1:11434/v1",
+            "https://[::1]:8443/v1",
+            "http://my_host.local:8080/v1",
+        ] {
+            let toml = format!("[[providers]]\nid = \"openai\"\nbase_url = \"{good}\"\n");
+            RouterConfig::parse_str(&toml)
+                .unwrap_or_else(|e| panic!("valid base_url parses: {good}: {e}"));
+        }
+    }
+
+    #[test]
+    fn bind_host_trailing_dot_and_underscore_labels_parse() {
+        // Wave 80 batch C: `localhost.` (FQDN root dot) and
+        // underscore LAN names from hosts files were rejected
+        // although the resolver accepts both.
+        for good in ["localhost.", "my_host", "nas_box.lan.", "_service.local"] {
+            let toml = format!("[server]\nhost = \"{good}\"\n");
+            RouterConfig::parse_str(&toml)
+                .unwrap_or_else(|e| panic!("valid bind host parses: {good}: {e}"));
+            assert!(valid_bind_host(good), "{good}");
+        }
+        for bad in [
+            "localhost..",
+            ".localhost",
+            "a..b",
+            "-bad.example",
+            "bad-.example",
+            "999.999.999.999.",
+        ] {
+            assert!(!valid_bind_host(bad), "{bad} must stay rejected");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sqlite_path_tilde_expands_to_home() {
+        // Wave 80 batch C: `~/...` created a literal `~`
+        // directory under the config dir.
+        let home = std::env::var("HOME").expect("HOME set in test environment");
+        for (raw, want) in [
+            ("~/data/router.db", format!("{home}/data/router.db")),
+            ("~", home.clone()),
+        ] {
+            let toml = format!("[storage]\nsqlite_path = \"{raw}\"\n");
+            let cfg = RouterConfig::parse_str(&toml).expect("tilde path parses");
+            assert_eq!(cfg.storage.sqlite_path, want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn tilde_path_without_home_is_loud() {
+        // Wave 80 batch C: no HOME means no expansion, and
+        // that must fail naming the field instead of
+        // creating a literal `~` directory.
+        let err = expand_tilde_path("~/data/router.db", None).expect_err("no home");
+        assert!(err.contains("HOME is not set"), "{err}");
+        assert!(err.contains("storage.sqlite_path"), "{err}");
+        assert_eq!(
+            expand_tilde_path("~user/data.db", None).unwrap(),
+            "~user/data.db",
+            "~user is not expanded"
+        );
+        assert_eq!(
+            expand_tilde_path("relative.db", None).unwrap(),
+            "relative.db"
+        );
     }
 
     #[test]
@@ -6238,15 +6413,16 @@ id = "gpt-x"
         assert!(err.to_string().contains("server.host"), "{err}");
         // Wave 77 batch C: invalid DNS labels reject at
         // validate time naming server.host; valid hostnames,
-        // IPs, and localhost are unchanged.
+        // IPs, and localhost are unchanged. Wave 80 batch C:
+        // one trailing root dot and underscore labels are
+        // valid (hosts-file/LAN reality), so they moved to
+        // the valid list below.
         for host in [
             "-bad.example.com",
             "bad-.example.com",
             ".example.com",
-            "example.com.",
+            "example.com..",
             "a..b",
-            "my_host",
-            "host_name.example.com",
             "-",
             ".",
         ] {
@@ -6256,7 +6432,11 @@ id = "gpt-x"
         }
         for host in [
             "localhost",
+            "localhost.",
             "example.com",
+            "example.com.",
+            "my_host",
+            "host_name.example.com",
             "a-b.c-d.example",
             "127.0.0.1",
             "0.0.0.0",

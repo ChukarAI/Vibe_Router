@@ -3835,35 +3835,15 @@ fn no_credential_configured(provider_id: &str) -> TransportError {
     )
 }
 
-/// Largest `file:` secret [`resolve_secret`] will read
-/// (wave 39 audit L3): gated on metadata, read capped, so a
-/// stray huge file at a secret path is never slurped whole
-/// on the request path. Real keys are well under 1 KiB.
-const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
-
+/// Read a `file:` secret through the shared core reader:
+/// regular files only (a FIFO/device is refused before
+/// open, wave 80 batch C, instead of blocking the request
+/// path forever), 64 KiB cap, trimmed. Errors name the
+/// path, never the contents.
 fn read_secret_file(path: &str) -> Result<String, TransportError> {
-    let no_credential = |message: String| transport(TransportErrorKind::NoCredential, message);
-    let len = std::fs::metadata(path)
-        .map_err(|e| no_credential(format!("cannot read secret file `{path}`: {e}")))?
-        .len();
-    if len > MAX_SECRET_FILE_BYTES {
-        return Err(no_credential(format!(
-            "secret file `{path}` is {len} bytes, over the 64 KiB cap"
-        )));
-    }
-    use std::io::Read;
-    let file = std::fs::File::open(path)
-        .map_err(|e| no_credential(format!("cannot read secret file `{path}`: {e}")))?;
-    let mut raw = String::new();
-    file.take(MAX_SECRET_FILE_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| no_credential(format!("cannot read secret file `{path}`: {e}")))?;
-    if raw.len() as u64 > MAX_SECRET_FILE_BYTES {
-        return Err(no_credential(format!(
-            "secret file `{path}` is over the 64 KiB cap"
-        )));
-    }
-    Ok(raw.trim().to_string())
+    vibe_router_core::read_secret_file(path)
+        .map(|raw| raw.trim().to_string())
+        .map_err(|e| transport(TransportErrorKind::NoCredential, e.to_string()))
 }
 
 fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
@@ -5236,6 +5216,28 @@ mod tests {
             resolve_secret(&SecretRef::File(path.to_string_lossy().into_owned())).unwrap(),
             "test-key-value"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_secret_file_is_refused_not_hung_on() {
+        // Wave 80 batch C: a FIFO file: secret blocked the
+        // request path forever on open.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-secret-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("key.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let err = resolve_secret(&SecretRef::File(fifo.to_string_lossy().into_owned()))
+            .expect_err("FIFO secret refused");
+        assert!(err.message.contains("regular file"), "{}", err.message);
+        assert!(err.message.contains("key.fifo"), "{}", err.message);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

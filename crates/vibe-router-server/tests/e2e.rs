@@ -23490,6 +23490,138 @@ async fn duplicate_cache_control_and_anthropic_beta_headers_merge() {
 }
 
 #[tokio::test]
+async fn anthropic_beta_forwards_on_chat_and_responses_and_keys_cache() {
+    // Wave 80 batch C: anthropic-beta was captured only on
+    // /v1/messages; chat and Responses silently dropped it,
+    // and a beta-shaped answer could replay from a cache
+    // entry keyed without the flags.
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let mut mock = MockUpstream::json(200, "OK", anthropic_body).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let chat = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi beta chat"}]
+    });
+    // No beta: forwards none, caches.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1);
+    assert!(
+        !mock
+            .request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-beta:"),
+        "no header stated, none forwarded"
+    );
+    // Same body with beta: cache identity differs (MISS,
+    // upstream contacted) and the flag forwards.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("anthropic-beta", "flag-chat-2025-01-01")
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "beta flags are part of cache identity on chat"
+    );
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 2);
+    assert!(
+        mock.request_text(1)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-beta: flag-chat-2025-01-01"),
+        "chat beta forwarded to Anthropic upstream"
+    );
+    // Same beta again: HIT, no third upstream contact.
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("anthropic-beta", "flag-chat-2025-01-01")
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "HIT");
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 2);
+
+    // Responses: same forwarding + cache identity.
+    let responses = serde_json::json!({
+        "model": "good/m", "input": "hi beta responses"
+    });
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .json(&responses)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 3);
+    let resp = client()
+        .post(format!("{base}/v1/responses"))
+        .header("anthropic-beta", "flag-responses-2025-02-02")
+        .json(&responses)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "beta flags are part of cache identity on Responses"
+    );
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 4);
+    assert!(
+        mock.request_text(3)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-beta: flag-responses-2025-02-02"),
+        "Responses beta forwarded to Anthropic upstream"
+    );
+
+    // A non-Anthropic upstream never receives the header.
+    let mut openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&openai.url(), &openai.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("anthropic-beta", "flag-chat-2025-01-01")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    assert!(
+        !openai
+            .request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-beta"),
+        "beta never leaks to a non-Anthropic upstream"
+    );
+}
+
+#[tokio::test]
 async fn upstream_408_fails_over_and_terminal_408_when_exhausted() {
     // Wave 79 batch B: a bare upstream 408 classified as a
     // client error and stopped the chain, while text rules

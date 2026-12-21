@@ -648,18 +648,35 @@ fn load_config_or_default_with_overrides(
     host: Option<&str>,
     port: Option<u16>,
 ) -> Result<AppConfig> {
-    if path.exists() {
-        AppConfig::load(config_path_str(path)?)
-            .with_context(|| format!("Failed to load config from {}", path.display()))
-    } else {
-        if path != Path::new(DEFAULT_CONFIG) {
-            anyhow::bail!("Config file not found: {}", path.display());
+    // Presence is judged by symlink_metadata, not exists()
+    // (wave 80 batch C): exists() follows the link, so a
+    // broken symlink at the default config path read as
+    // "no config" and silently started empty. A symlink
+    // present at the path is an intended config; a broken
+    // one is a loud error naming the path.
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() && !path.exists() {
+                anyhow::bail!(
+                    "config file {} is a broken symlink (its target does not exist); \
+                     fix the link or remove it to start with the empty configuration",
+                    path.display()
+                );
+            }
+            AppConfig::load(config_path_str(path)?)
+                .with_context(|| format!("Failed to load config from {}", path.display()))
         }
-        // warn_line, not tracing: non-serve commands never init
-        // tracing, so a tracing::warn here was invisible and the
-        // command fabricated an empty-config answer silently.
-        warn_line(&no_config_warning(path, host, port));
-        Ok(AppConfig::minimal())
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if path != Path::new(DEFAULT_CONFIG) {
+                anyhow::bail!("Config file not found: {}", path.display());
+            }
+            // warn_line, not tracing: non-serve commands never init
+            // tracing, so a tracing::warn here was invisible and the
+            // command fabricated an empty-config answer silently.
+            warn_line(&no_config_warning(path, host, port));
+            Ok(AppConfig::minimal())
+        }
+        Err(e) => anyhow::bail!("cannot stat config file {}: {e}", path.display()),
     }
 }
 
@@ -706,7 +723,7 @@ fn load_cli_config(path: &Path) -> Result<CliConfig> {
     // the load then differs from the stamp and is picked up on
     // the next MCP tool call instead of being silently absorbed.
     let config_stamp = ConfigStamp::read(path);
-    let config_existed = path.exists();
+    let config_existed = std::fs::symlink_metadata(path).is_ok();
     let mut cfg = load_config_or_default(path)?;
     let hardware = vibe_router_core::HardwareProfile::detect(None);
     cfg.storage.sqlite_path = expand_config_path(&hardware, path, &cfg.storage.sqlite_path);
@@ -1184,6 +1201,26 @@ impl ReloadWatcher {
     }
 }
 
+/// Loopback addresses for a `localhost` / `*.localhost`
+/// bind name (one trailing root dot allowed), resolved
+/// locally without DNS: the localhost TLD is reserved for
+/// loopback (RFC 6761), and a wildcard resolver answering
+/// `localhost.` with a public address must not turn a
+/// loopback bind into a network bind (wave 80 batch C).
+/// Both families are named; serve warns and continues if
+/// one family cannot bind.
+fn localhost_bind_addrs(host: &str, port: u16) -> Option<Vec<std::net::SocketAddr>> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        Some(vec![
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+        ])
+    } else {
+        None
+    }
+}
+
 /// Resolve the configured bind host to every address it
 /// names (wave 78 batch C): `localhost` is both `::1` and
 /// `127.0.0.1`, and binding only the first resolution
@@ -1193,6 +1230,9 @@ async fn resolve_bind_addrs(host: &str, port: u16) -> Result<Vec<std::net::Socke
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    if let Some(addrs) = localhost_bind_addrs(host, port) {
+        return Ok(addrs);
     }
     let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
     for addr in tokio::net::lookup_host((host, port))
@@ -1266,17 +1306,11 @@ impl Drop for InstanceLockGuard {
 }
 
 fn pid_is_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        // No std liveness probe off unix: assume the holder
-        // lives (warn-only consequence).
-        true
-    }
+    // Shared core probe via sysinfo (wave 80 batch C): the
+    // old /proc/{pid} check does not exist on macOS, so a
+    // live holder's lockfile read as stale there and was
+    // deleted. No unsafe code, no new dependency.
+    vibe_router_core::pid_is_alive(pid)
 }
 
 fn acquire_instance_lock(sqlite_path: &str) -> InstanceLock {
@@ -2430,43 +2464,27 @@ fn file_secret_refs(cfg: &AppConfig) -> Vec<(String, String)> {
     refs
 }
 
-/// Runtime secret-file read cap (transport + alert sink):
-/// past it resolution fails closed on every use.
-const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
-
 /// Check every `file:` secret reference is readable,
 /// non-empty after trim, and within the runtime read cap,
 /// without printing contents. `config validate` used to
 /// pass a missing key file and every request then failed
 /// locally at resolve time; wave 59 audit: it also passed
 /// an over-cap webhook secret file the runtime drops on
-/// every alert. The read itself is bounded one byte past
-/// the cap, never whole-file.
+/// every alert. Wave 80 batch C: the shared core reader
+/// refuses a FIFO/device before open, so validate fails
+/// loudly naming the path instead of hanging forever.
 fn file_secret_problems(cfg: &AppConfig) -> Vec<String> {
-    use std::io::Read;
     let refs = file_secret_refs(cfg);
     let mut problems = Vec::new();
     for (where_, path) in &refs {
         let where_ = sanitize_terminal(where_);
-        let path_shown = sanitize_terminal(path);
-        let read = std::fs::File::open(path).and_then(|file| {
-            let mut buf = Vec::new();
-            file.take(MAX_SECRET_FILE_BYTES + 1).read_to_end(&mut buf)?;
-            String::from_utf8(buf)
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))
-        });
-        match read {
-            Ok(contents) if contents.len() as u64 > MAX_SECRET_FILE_BYTES => {
-                problems.push(format!(
-                    "{where_} names `{path_shown}`, which exceeds the \
-                     {MAX_SECRET_FILE_BYTES}-byte secret-file cap the runtime enforces"
-                ));
-            }
+        match vibe_router_core::read_secret_file(path) {
             Ok(contents) if !contents.trim().is_empty() => {}
-            Ok(_) => problems.push(format!("{where_} names `{path_shown}`, which is empty")),
-            Err(_) => problems.push(format!(
-                "{where_} names `{path_shown}`, which cannot be read"
+            Ok(_) => problems.push(format!(
+                "{where_} names `{}`, which is empty",
+                sanitize_terminal(path)
             )),
+            Err(e) => problems.push(format!("{where_}: {}", sanitize_terminal(&e.to_string()))),
         }
     }
     problems
@@ -2621,45 +2639,112 @@ fn validate_sqlite_path(sqlite_path: &str) -> Result<()> {
     Ok(())
 }
 
-/// `config validate` warnings mirroring serve (wave 77
-/// batch C): states serve refuses or warns about at startup
-/// — open auth on a non-loopback bind (refused without the
-/// `allow_open_non_loopback` opt-in since wave 78 batch E),
-/// the opt-in itself, zero providers — plus key
-/// hygiene serve accepts silently (duplicate inference
-/// keys, an admin key identical to an inference key, a very
-/// short key) used to validate clean with no hint. Warning
-/// only: the caller prints them and still exits 0. Key
-/// values are never printed.
-fn config_validate_warnings(
-    cfg: &AppConfig,
-    env_lookup: impl Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    let inference_open = !cfg.server.api_keys.iter().any(|k| !k.trim().is_empty())
+/// True when no inference key is configured or resolvable
+/// from the environment (admin keys alone do not count).
+fn inference_open(cfg: &AppConfig, env_lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    !cfg.server.api_keys.iter().any(|k| !k.trim().is_empty())
         && !cfg
             .server
             .api_key_env
             .iter()
-            .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()));
-    let mut warnings = Vec::new();
-    if inference_open && !bind_host_is_loopback(&cfg.server.host) {
-        if cfg.server.allow_open_non_loopback {
-            warnings.push(format!(
-                "server.allow_open_non_loopback = true and the server is open \
-                 (no server.api_keys) on non-loopback host `{}`: anyone who \
-                 can reach the port can use it — set server.api_keys to \
-                 require auth",
-                sanitize_terminal(&cfg.server.host)
-            ));
-        } else {
-            warnings.push(format!(
-                "server is open (no server.api_keys) on non-loopback host `{}`: \
-                 serve will refuse to start — set server.api_keys, bind to \
-                 loopback, or opt in explicitly with \
+            .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// `config validate` startability gate (wave 80 batch C):
+/// validate exited 0 for configs serve cannot start — an
+/// open non-loopback bind serve refuses, and a bind host
+/// serve cannot resolve. Both now fail validate with the
+/// named reason, judged exactly as serve judges them: the
+/// host is resolved to every address it names (a hostname
+/// resolving only to loopback is loopback, whatever its
+/// spelling), and open serving is refused only when a
+/// resolved address is non-loopback without the explicit
+/// opt-in. Degraded provider secrets keep their existing
+/// validate behaviour; this gate is only about starting.
+fn validate_serve_startable(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    use std::net::ToSocketAddrs;
+    let host = cfg
+        .server
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    // `.invalid` is a reserved TLD (RFC 2606) that can
+    // never name a bind address; a wildcard resolver that
+    // answers for it anyway must not make validate pass a
+    // host serve cannot bind.
+    let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
+    if host_lc == "invalid" || host_lc.ends_with(".invalid") {
+        anyhow::bail!(
+            "cannot resolve bind host `{}`: `.invalid` is a reserved TLD that              never resolves; serve would fail to start — fix server.host",
+            sanitize_terminal(host)
+        );
+    }
+    let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, cfg.server.port)]
+    } else if let Some(addrs) = localhost_bind_addrs(host, cfg.server.port) {
+        addrs
+    } else {
+        (host, cfg.server.port)
+            .to_socket_addrs()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "cannot resolve bind host `{}`: {e}; serve would fail to start — \
+                     fix server.host",
+                    sanitize_terminal(host)
+                )
+            })?
+            .collect()
+    };
+    if addrs.is_empty() {
+        anyhow::bail!(
+            "bind host `{}` resolved to no addresses; serve would fail to start",
+            sanitize_terminal(host)
+        );
+    }
+    if inference_open(cfg, &env_lookup) && !cfg.server.allow_open_non_loopback {
+        if let Some(addr) = addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+            anyhow::bail!(
+                "server is open (no server.api_keys) on non-loopback address {addr} \
+                 (server.host `{}`): serve will refuse to start — set server.api_keys \
+                 (or server.api_key_env), bind to loopback, or opt in explicitly with \
                  server.allow_open_non_loopback = true",
                 sanitize_terminal(&cfg.server.host)
-            ));
+            );
         }
+    }
+    Ok(())
+}
+
+/// `config validate` warnings mirroring serve (wave 77
+/// batch C): the `allow_open_non_loopback` opt-in itself,
+/// zero providers, plus key hygiene serve accepts silently
+/// (duplicate inference keys, an admin key identical to an
+/// inference key, a very short key) used to validate clean
+/// with no hint. Warning only: the caller prints them and
+/// still exits 0. (Open non-loopback WITHOUT the opt-in is
+/// no longer a warning: `validate_serve_startable` fails
+/// validate for it, wave 80 batch C.) Key values are never
+/// printed.
+fn config_validate_warnings(
+    cfg: &AppConfig,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if inference_open(cfg, &env_lookup)
+        && !bind_host_is_loopback(&cfg.server.host)
+        && cfg.server.allow_open_non_loopback
+    {
+        warnings.push(format!(
+            "server.allow_open_non_loopback = true and the server is open \
+             (no server.api_keys) on non-loopback host `{}`: anyone who \
+             can reach the port can use it — set server.api_keys to \
+             require auth",
+            sanitize_terminal(&cfg.server.host)
+        ));
     } else if cfg.server.allow_open_non_loopback {
         // The opt-in is inert while keyed or loopback-bound,
         // but it is a standing decision to serve open if the
@@ -2689,6 +2774,8 @@ fn cmd_config_validate(args: CommonArgs) -> Result<()> {
     let hardware = vibe_router_core::HardwareProfile::detect(None);
     cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
     validate_sqlite_path(&cfg.storage.sqlite_path)
+        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+    validate_serve_startable(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     let env_resolved = validate_env_secrets(&cfg, |name| std::env::var(name).ok())
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
@@ -6681,6 +6768,14 @@ mod tests {
         let mut deduped = addrs.clone();
         deduped.dedup();
         assert_eq!(addrs.len(), deduped.len(), "no duplicates: {addrs:?}");
+        // Trailing-dot and subdomain spellings are loopback
+        // without DNS (a wildcard resolver must not answer
+        // them with a public address).
+        for name in ["localhost.", "app.localhost", "app.localhost."] {
+            let addrs = resolve_bind_addrs(name, 20128).await.unwrap();
+            assert_eq!(addrs.len(), 2, "{name}: {addrs:?}");
+            assert!(addrs.iter().all(|a| a.ip().is_loopback()), "{name}");
+        }
     }
 
     #[test]
@@ -6706,7 +6801,6 @@ mod tests {
         assert!(matches!(acquire_instance_lock(&db), InstanceLock::Held(_)));
         // A lockfile naming a dead pid is stale and reclaimed
         // (crash without cleanup must not warn forever).
-        #[cfg(unix)]
         {
             std::fs::write(format!("{db}.lock"), "999999999").unwrap();
             assert!(matches!(acquire_instance_lock(&db), InstanceLock::Held(_)));
@@ -7356,26 +7450,17 @@ id = "m"
         let cfg = AppConfig::parse_str("[server]\nhost = \"0.0.0.0\"\n").unwrap();
         let warnings = config_validate_warnings(&cfg, none);
         assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("open") && w.contains("0.0.0.0")),
-            "{warnings:?}"
-        );
-        assert!(
             warnings.iter().any(|w| w.contains("no providers")),
             "{warnings:?}"
         );
-        // Wave 78 batch E: open non-loopback without the
-        // opt-in warns that serve will refuse; with the
+        // Wave 78 batch E + wave 80 batch C: open
+        // non-loopback without the opt-in is a validate
+        // ERROR (serve refuses), not a warning; with the
         // opt-in it warns about the exposure instead; the
         // opt-in alone (keyed/loopback) still warns as a
         // standing decision.
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("refuse") && w.contains("allow_open_non_loopback")),
-            "{warnings:?}"
-        );
+        let err = validate_serve_startable(&cfg, none).expect_err("open non-loopback fails");
+        assert!(err.to_string().contains("allow_open_non_loopback"), "{err}");
         let cfg = AppConfig::parse_str(
             "[server]\nhost = \"0.0.0.0\"\nallow_open_non_loopback = true\n\
              [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
@@ -7494,8 +7579,150 @@ id = "m"
         assert_eq!(validate_file_secrets(&cfg_alerts).unwrap(), 2);
         std::fs::remove_file(&key).unwrap();
         let err = validate_file_secrets(&cfg).unwrap_err();
-        assert!(err.to_string().contains("cannot be read"), "{err}");
+        assert!(err.to_string().contains("cannot read secret file"), "{err}");
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn docker_fresh_start_entrypoint_creates_open_default_config() {
+        // Wave 80 batch C: the documented fresh Docker run
+        // exited — the image passed an explicit
+        // /data/vibe-router.toml that a fresh volume does not
+        // have, and even an empty config would refuse open
+        // serving on 0.0.0.0. Static check (no Docker in the
+        // test environment): the entrypoint creates that
+        // config only when missing, with the explicit
+        // open-non-loopback opt-in inside it, and the README
+        // warns the published port is open until keys are set.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dockerfile = std::fs::read_to_string(root.join("Dockerfile")).unwrap();
+        let entrypoint = std::fs::read_to_string(root.join("docker-entrypoint.sh"))
+            .expect("docker-entrypoint.sh exists");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(dockerfile.contains("docker-entrypoint.sh"), "{dockerfile}");
+        assert!(
+            dockerfile.contains("ENTRYPOINT [\"/usr/local/bin/docker-entrypoint.sh\"]"),
+            "{dockerfile}"
+        );
+        assert!(
+            dockerfile.contains("\"--config\", \"/data/vibe-router.toml\""),
+            "{dockerfile}"
+        );
+        // Never overwrite an operator-mounted config, and a
+        // broken symlink is left for the binary to refuse
+        // loudly instead of being replaced.
+        assert!(entrypoint.contains("! -e"), "{entrypoint}");
+        assert!(entrypoint.contains("! -L"), "{entrypoint}");
+        assert!(entrypoint.contains("exec vibe-router"), "{entrypoint}");
+        let config = entrypoint
+            .split("<<'EOF_CONFIG'")
+            .nth(1)
+            .and_then(|rest| rest.split("\nEOF_CONFIG").next())
+            .expect("entrypoint embeds a default config heredoc");
+        let cfg = AppConfig::parse_str(config).expect("docker default config parses");
+        assert!(cfg.providers.is_empty(), "zero providers on fresh start");
+        assert_eq!(cfg.server.host, "0.0.0.0");
+        assert!(
+            cfg.server.allow_open_non_loopback,
+            "explicit opt-in only inside the Docker default config"
+        );
+        assert!(
+            readme.contains("docker-entrypoint.sh") || readme.contains("entrypoint creates"),
+            "README names the fresh-start mechanism"
+        );
+        let readme_flat = readme.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            readme_flat.contains("anyone who can reach the published port"),
+            "README warns the published port is open until keys are set"
+        );
+    }
+
+    #[test]
+    fn config_validate_fails_for_configs_serve_cannot_start() {
+        // Wave 80 batch C: validate exited 0 for an open
+        // non-loopback bind serve refuses, and for a bind
+        // host serve cannot resolve.
+        let dir = temp_dir("validate-startable");
+        let write = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            CommonArgs {
+                config: path,
+                json: false,
+            }
+        };
+        let err = cmd_config_validate(write(
+            "open.toml",
+            "[server]\nhost = \"0.0.0.0\"\n[storage]\nsqlite_path = \"\"\n",
+        ))
+        .expect_err("open non-loopback without opt-in fails validate");
+        assert!(
+            format!("{err:#}").contains("allow_open_non_loopback"),
+            "{err:#}"
+        );
+        let err = cmd_config_validate(write(
+            "unresolvable.toml",
+            "[server]\nhost = \"nonexistent.invalid\"\napi_keys = [\"sk-test-key-123456\"]\n\
+             [storage]\nsqlite_path = \"\"\n",
+        ))
+        .expect_err("unresolvable bind host fails validate");
+        assert!(
+            format!("{err:#}").contains("nonexistent.invalid"),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("resolve"), "{err:#}");
+        // The opt-in and a loopback spelling serve accepts
+        // still validate.
+        cmd_config_validate(write(
+            "opted-in.toml",
+            "[server]\nhost = \"0.0.0.0\"\nallow_open_non_loopback = true\n\
+             [storage]\nsqlite_path = \"\"\n",
+        ))
+        .expect("explicit opt-in validates");
+        cmd_config_validate(write(
+            "loopback.toml",
+            "[server]\nhost = \"localhost.\"\n[storage]\nsqlite_path = \"\"\n",
+        ))
+        .expect("localhost. validates");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_symlink_config_is_loud_not_empty_start() {
+        // Wave 80 batch C: path.exists() follows the link,
+        // so a broken symlink at the config path read as
+        // "no config" and silently started empty.
+        let dir = temp_dir("broken-symlink-config");
+        let link = dir.join("vibe-router.toml");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(dir.join("missing-target.toml"), &link).unwrap();
+        let err = load_config_or_default(&link).expect_err("broken symlink refused");
+        assert!(err.to_string().contains("broken symlink"), "{err}");
+        assert!(err.to_string().contains("vibe-router.toml"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_secret_file_fails_validate_not_hangs() {
+        // Wave 80 batch C: a FIFO file: secret blocked
+        // validate forever on open.
+        let dir = temp_dir("fifo-secret-validate");
+        let fifo = dir.join("key.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\n",
+            fifo.display()
+        ))
+        .unwrap();
+        let err = validate_file_secrets(&cfg).expect_err("FIFO secret refused");
+        assert!(err.to_string().contains("regular file"), "{err}");
+        assert!(err.to_string().contains("key.fifo"), "{err}");
     }
 
     #[test]

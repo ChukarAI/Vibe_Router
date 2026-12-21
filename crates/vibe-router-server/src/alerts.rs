@@ -112,8 +112,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// stated window. A longer stated wait retries at the
 /// ceiling; attempts stay bounded either way.
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(60);
-/// Secret-file read cap, mirroring the transport's.
-const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
 /// One alert event, serialized once at enqueue: retries send
 /// byte-identical bodies (only the signing timestamp moves),
@@ -1015,17 +1013,13 @@ fn resolve_webhook_secret(raw: &str) -> Result<String, String> {
             std::env::var(&name).map_err(|_| format!("environment variable `{name}` is not set"))?
         }
         SecretRef::File(path) => {
-            use std::io::Read;
-            let file = std::fs::File::open(&path)
-                .map_err(|e| format!("cannot read secret file `{path}`: {e}"))?;
-            let mut text = String::new();
-            file.take(MAX_SECRET_FILE_BYTES + 1)
-                .read_to_string(&mut text)
-                .map_err(|e| format!("cannot read secret file `{path}`: {e}"))?;
-            if text.len() as u64 > MAX_SECRET_FILE_BYTES {
-                return Err(format!("secret file `{path}` is over the 64 KiB cap"));
-            }
-            text.trim().to_string()
+            // Shared core reader: regular files only, so a
+            // FIFO/device is refused before open (wave 80
+            // batch C) instead of blocking sink
+            // construction/reload forever; 64 KiB cap.
+            vibe_router_core::read_secret_file(&path)
+                .map(|text| text.trim().to_string())
+                .map_err(|e| e.to_string())?
         }
         SecretRef::Literal(value) => value,
         SecretRef::Empty => return Err("webhook secret is empty".to_string()),
@@ -1103,6 +1097,28 @@ mod tests {
         assert_eq!(sign(b"s3cret", 1_700_000_000, b"{\"a\":1}"), expected);
         assert_ne!(sign(b"s3cret", 1_700_000_001, b"{\"a\":1}"), expected);
         assert_ne!(sign(b"other", 1_700_000_000, b"{\"a\":1}"), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_webhook_secret_is_refused_not_hung_on() {
+        // Wave 80 batch C: a FIFO webhook secret blocked
+        // sink construction/reload forever on open.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-alert-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("webhook.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let err = resolve_webhook_secret(&format!("file:{}", fifo.display()))
+            .expect_err("FIFO secret refused");
+        assert!(err.contains("regular file"), "{err}");
+        assert!(err.contains("webhook.fifo"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

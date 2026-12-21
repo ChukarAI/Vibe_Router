@@ -114,23 +114,14 @@ pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 /// mirroring the transport's `resolve_secret` verdict
 /// (present and non-empty after trim; a secret file
 /// readable, non-empty, within the same 64 KiB cap)
-/// without returning or logging the value. The file read
-/// is bounded one byte past the cap, never whole-file.
+/// without returning or logging the value. The shared core
+/// reader refuses a FIFO/device before open (wave 80
+/// batch C), so the probe never blocks.
 fn secret_resolvable(secret: &SecretRef) -> bool {
     match secret {
         SecretRef::Env(name) => std::env::var(name).is_ok_and(|v| !v.trim().is_empty()),
-        SecretRef::File(path) => {
-            use std::io::Read;
-            let read = std::fs::File::open(path).and_then(|file| {
-                let mut buf = Vec::new();
-                file.take(64 * 1024 + 1).read_to_end(&mut buf)?;
-                String::from_utf8(buf)
-                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "not UTF-8"))
-            });
-            read.is_ok_and(|contents| {
-                contents.len() as u64 <= 64 * 1024 && !contents.trim().is_empty()
-            })
-        }
+        SecretRef::File(path) => vibe_router_core::read_secret_file(path)
+            .is_ok_and(|contents| !contents.trim().is_empty()),
         SecretRef::Literal(value) => !value.trim().is_empty(),
         SecretRef::Empty => false,
     }
@@ -933,5 +924,26 @@ mod tests {
             pool.release_in_flight(idx);
         }
         assert_eq!(counts, [2, 2], "new key shares load from parity");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_secret_is_not_resolvable_and_does_not_hang() {
+        // Wave 80 batch C: the resolvability probe opened a
+        // FIFO secret and blocked startup/requests forever.
+        let dir =
+            std::env::temp_dir().join(format!("vibe-router-pool-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("key.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(!secret_resolvable(&SecretRef::File(
+            fifo.to_string_lossy().into_owned()
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
