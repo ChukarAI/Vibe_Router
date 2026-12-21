@@ -47,12 +47,12 @@ use tokio::sync::mpsc;
 use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_detail,
-    in_stream_error_status, ollama_body_usable, openai_body_usable, openai_choice_error_finished,
-    openai_choice_usable, read_canonical_usage, token_field_unreadable, Auth, ContactSignal,
-    ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent,
-    ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
-    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
-    UpstreamResponse, Usage, WireFormat,
+    in_stream_error_status, ollama_body_usable, openai_body_usable, openai_choice_error,
+    openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
+    token_field_unreadable, Auth, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme,
+    MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink,
+    SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient,
+    UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -1450,6 +1450,17 @@ async fn gate_stream(
                         });
                         return Ok(rx);
                     }
+                    // Choice-level typed error before any
+                    // content (wave 84 batch B): classify
+                    // exactly like the non-streaming shape
+                    // gate (429 + stated wait, key rotation,
+                    // failover), never buffer it into a
+                    // generic 502 at [DONE]. A usable
+                    // sibling released the gate above, as a
+                    // mixed good+error body serves.
+                    if let Some(error) = error_finished_response(value, dropped_fields) {
+                        return Err(Box::new(error));
+                    }
                 }
                 buffered_bytes = buffered_bytes.saturating_add(data.len());
                 buffered.push(StreamEvent::Chunk(data));
@@ -1557,18 +1568,7 @@ fn error_finished_response(
     {
         return None;
     }
-    let error = choices
-        .iter()
-        .filter(|choice| openai_choice_error_finished(choice))
-        .find_map(|choice| match choice.get("error") {
-            Some(serde_json::Value::Object(error)) if !error.is_empty() => {
-                Some(serde_json::Value::Object(error.clone()))
-            }
-            Some(serde_json::Value::String(message)) if !message.trim().is_empty() => {
-                Some(serde_json::json!({"message": message}))
-            }
-            _ => None,
-        })?;
+    let error = openai_choice_error(body)?;
     let (status, retry_after) = in_stream_error_status(&error);
     let mut error = error;
     if error.get("code").is_none() {
@@ -2657,10 +2657,19 @@ impl UpstreamClient for HttpUpstream {
                 // Server-guided cooldown: when the 429 carries a valid
                 // Retry-After / reset hint, wait at least that long
                 // (capped) instead of under-waiting and hammering.
+                // The response's own stated wait counts too
+                // (wave 84 batch B: an in-stream typed error's
+                // `retry_after` rides the gate failure, with no
+                // header hint beside it); the longer stated
+                // wait wins.
                 let hint = observed
                     .as_ref()
                     .and_then(|o| o.cooldown_hint_ms())
-                    .map(Duration::from_millis);
+                    .map(Duration::from_millis)
+                    .max(match &resp {
+                        UpstreamResponse::Json { retry_after, .. } => *retry_after,
+                        _ => None,
+                    });
                 if record_key_state {
                     provider
                         .key_pool
@@ -3007,6 +3016,22 @@ impl StreamVerdict {
         true
     }
 
+    /// Record a choice-level typed error (wave 84 batch
+    /// B): the same classification as the top-level
+    /// spelling, so health/key accounting books a
+    /// mid-stream choice rate limit as 429 with its stated
+    /// wait instead of a generic 502. Returns whether one
+    /// was stated.
+    fn note_choice_error(&mut self, body: &serde_json::Value) -> bool {
+        match openai_choice_error(body) {
+            Some(error) => {
+                self.note_error(&error);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
         self.format = Some(format);
         match format {
@@ -3057,6 +3082,7 @@ impl StreamVerdict {
                                         }
                                     }
                                 }
+                                self.note_choice_error(&v);
                             }
                         }
                         Err(_) => self.malformed_chunks += 1,
@@ -3222,6 +3248,7 @@ impl StreamVerdict {
         if openai_body_usable(&value) {
             self.usable_chunks += 1;
         }
+        self.note_choice_error(&value);
     }
 
     /// EOF with usable content and zero terminal evidence:
@@ -3599,11 +3626,11 @@ async fn pump_stream_inner(
     // and unseen choices are preserved within the bound;
     // an unseen choice reopens the stream.
     let mut post_terminal = PostTerminalBound::new();
-    let mut seen_choices: std::collections::HashSet<(bool, u64)> = std::collections::HashSet::new();
-    let mut finished_choices: std::collections::HashSet<(bool, u64)> =
-        std::collections::HashSet::new();
+    // Shared core tracker (wave 84 batch B): the 4097th
+    // distinct choice is malformed and finishes from the
+    // evidence held, never an unseen reset forever.
+    let mut choices = ChoiceTracker::new();
     let mut terminal_usage_seen = false;
-    const MAX_TRACKED_STREAM_CHOICES: usize = 4096;
     // One processing loop for transport chunks and the decoder's
     // EOF flush alike, so a terminal frame in the trailing bytes
     // terminates exactly like one mid-stream.
@@ -3679,13 +3706,16 @@ async fn pump_stream_inner(
             // ignored frame's content/error must not move
             // the verdict it is being ignored under.
             let info = converted_frame_info(&converted);
-            let all_finished = !seen_choices.is_empty()
-                && seen_choices.iter().all(|id| finished_choices.contains(id));
+            if choices.would_overflow(&info.choices) {
+                // Malformed stream (wave 84 batch B):
+                // forward none of the overflow frame and
+                // finish from the existing evidence, the
+                // ignored-frame bound's verdict.
+                return bound_finish(&tx, deadline, format, &verdict, gated(&verdict)).await;
+            }
+            let all_finished = choices.all_finished();
             if terminal == FrameTerminal::None && all_finished {
-                let has_unseen = info
-                    .choices
-                    .iter()
-                    .any(|(identity, _)| !seen_choices.contains(identity));
+                let has_unseen = choices.has_unseen(&info.choices);
                 let preserved = info.is_error
                     || info.error_finish
                     || has_unseen
@@ -3749,17 +3779,10 @@ async fn pump_stream_inner(
                     }
                 }
             }
-            for (identity, finished) in &info.choices {
-                if seen_choices.len() < MAX_TRACKED_STREAM_CHOICES {
-                    seen_choices.insert(*identity);
-                }
-                if *finished && seen_choices.contains(identity) {
-                    finished_choices.insert(*identity);
-                }
-            }
-            if !seen_choices.is_empty()
-                && seen_choices.iter().all(|id| finished_choices.contains(id))
-            {
+            // Overflow was checked above, before the
+            // verdict or forwarding could move on the frame.
+            let _ = choices.observe(&info.choices);
+            if choices.all_finished() {
                 post_terminal.observe_terminal(Instant::now());
                 if info.has_stated_usage || info.pure_trailing_usage {
                     terminal_usage_seen = true;

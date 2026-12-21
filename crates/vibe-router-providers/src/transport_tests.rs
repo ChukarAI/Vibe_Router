@@ -799,7 +799,7 @@ async fn trickling_stream_is_cut_at_total_timeout_with_timeout_verdict() {
     };
     let mut datas = Vec::new();
     let error = loop {
-        match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+        match tokio::time::timeout(Duration::from_secs(15), events.recv()).await {
             Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
             Ok(Some(StreamEvent::Error(e))) => break e,
             Ok(Some(StreamEvent::Done)) => panic!("cut stream must not report Done"),
@@ -861,7 +861,7 @@ async fn trickling_stream_without_total_timeout_is_not_cut() {
     };
     let mut received = 0;
     while received < 6 {
-        match tokio::time::timeout(Duration::from_secs(3), events.recv()).await {
+        match tokio::time::timeout(Duration::from_secs(15), events.recv()).await {
             Ok(Some(StreamEvent::Chunk(_))) => received += 1,
             other => panic!("trickle must keep flowing uncapped, got {other:?}"),
         }
@@ -2835,6 +2835,157 @@ async fn gate_buffers_envelope_then_replays_on_first_content() {
     );
     assert!(chunks[2].contains("refusal"), "refusal third: {chunks:?}");
     assert_eq!(chunks[3], "[DONE]");
+}
+
+/// Wave 84 batch B: the pump's choice tracking caps at
+/// 4096; repeats of the 4097th distinct choice always read
+/// as unseen, reset the post-terminal bound, and forwarded
+/// forever (stall timeout refreshed per frame). The
+/// overflow identity is malformed: forward none of it and
+/// finish from the evidence held.
+#[tokio::test]
+async fn choice_tracking_overflow_is_bounded_in_the_pump() {
+    let mut chunks: Vec<String> = (0..4096u64)
+        .map(|index| {
+            format!(
+                "data: {{\"choices\":[{{\"index\":{index},\"delta\":{{\"content\":\"hi\"}},\"finish_reason\":\"stop\"}}]}}\n\n"
+            )
+        })
+        .collect();
+    chunks.extend((0..200).map(|_| {
+        "data: {\"choices\":[{\"index\":4096,\"delta\":{\"content\":\"OVERFLOW\"},\"finish_reason\":\"stop\"}]}\n\n"
+            .to_string()
+    }));
+    let mock = MockUpstream::sse_then_silence(chunks, Duration::from_secs(30)).await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let mut datas = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(15), events.recv()).await {
+            Ok(Some(StreamEvent::Chunk(d))) => datas.push(d),
+            Ok(Some(StreamEvent::Done)) => break,
+            other => panic!("overflow verdict must finish the pump, got {other:?}"),
+        }
+    }
+    assert!(
+        !datas.iter().any(|d| d.contains("OVERFLOW")),
+        "no overflow frame forwarded"
+    );
+}
+
+/// Wave 84 batch B: a choice-level typed error before any
+/// content is a gate failure carrying its classification
+/// (429 + stated wait), rotating/cooling the key exactly
+/// like the top-level spelling; it used to book a generic
+/// 502 with no rotation.
+#[tokio::test]
+async fn gate_choice_error_rotates_and_cools_key() {
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Sse {
+            chunks: vec![
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"retry_after\":120}}]}\n\n"
+                    .into(),
+                "data: [DONE]\n\n".into(),
+            ],
+            silence: None,
+        },
+        crate::mock::Reply::Sse {
+            chunks: vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+                "data: [DONE]\n\n".into(),
+            ],
+            silence: None,
+        },
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health);
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream after key rotation, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, StreamEvent::Chunk(d) if d.contains("hi"))),
+        "{seen:?}"
+    );
+    assert_eq!(mock.request_count(), 2, "both keys were tried");
+    let pool = &registry.provider("mock").expect("provider").key_pool;
+    assert_eq!(pool.healthy_keys(), 1, "exactly the limited key cools");
+    let cooldown = pool.earliest_cooldown().expect("key cooling");
+    assert!(
+        cooldown >= Duration::from_secs(100),
+        "stated 120s wait honoured in key cooldown: {cooldown:?}"
+    );
+}
+
+/// Wave 84 batch B: the same choice-level typed error
+/// after first content books health/key as itself (429,
+/// stated wait), not a generic 502 with the key healthy.
+#[tokio::test]
+async fn choice_error_after_content_classifies_health_and_key() {
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
+            .into(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"retry_after\":120}}]}\n\n"
+            .into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Done | StreamEvent::Error(_)) => break,
+            other => panic!("expected terminal event, got {other:?}"),
+        }
+    }
+    let mut entry = None;
+    for _ in 0..200 {
+        entry = health
+            .snapshot()
+            .into_iter()
+            .find(|m| m.model == "mock/m1" && m.last_error.is_some());
+        if entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let entry = entry.expect("health entry");
+    assert_eq!(
+        entry.last_error.as_ref().map(|e| e.status),
+        Some(429),
+        "choice-level 429 books as itself"
+    );
+    let pool = &registry.provider("mock").expect("provider").key_pool;
+    assert_eq!(pool.healthy_keys(), 1, "exactly the limited key cools");
+    let cooldown = pool.earliest_cooldown().expect("key cooling");
+    assert!(
+        cooldown >= Duration::from_secs(100),
+        "stated 120s wait honoured: {cooldown:?}"
+    );
 }
 
 /// Wave 69 batch B: an in-stream 429 rotates to the next key

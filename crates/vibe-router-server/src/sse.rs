@@ -30,14 +30,14 @@
 //! still recorded with whatever was streamed, and the stream simply ends
 //! without `[DONE]` so well-behaved clients notice truncation.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use vibe_router_core::{
-    body_has_top_level_error, in_stream_error_status, openai_body_usable, read_canonical_usage,
-    Candidate, PostTerminalBound, StreamEvent, UpstreamErrorFields, UpstreamResponse, Usage,
+    body_has_top_level_error, in_stream_error_status, openai_body_usable, openai_choice_error,
+    read_canonical_usage, Candidate, ChoiceTracker, PostTerminalBound, StreamEvent,
+    UpstreamErrorFields, UpstreamResponse, Usage,
 };
 use vibe_router_translate::{
     chunk_is_pure_trailing_usage, encode_frame, ToolFinishStreamNormalizer, UsageAccumulator,
@@ -94,6 +94,14 @@ pub struct StreamOutcome {
     /// never completes, never caches, and the client gets an
     /// error frame instead of a synthesized `[DONE]`.
     pub truncated: bool,
+    /// True when a terminal upstream verdict is known and
+    /// it is a failure (truncation, stall/error terminal,
+    /// error finish, shapeless stream; wave 84 batch B):
+    /// fixed before any terminal send, so a disconnect on
+    /// the error frame or held chunk cannot rewrite it as
+    /// 499. False when the client left before any verdict
+    /// (that disconnect is the 499) and on completion.
+    pub upstream_failed: bool,
     /// True when the terminal cost resolver already recorded the
     /// usage row (the held usage chunk carried the recorded
     /// cost): the caller must not record a second row. False
@@ -155,6 +163,9 @@ pub struct TerminalStreamInfo {
     /// Truncated stream (see `StreamOutcome::truncated`): the
     /// resolver books `stream_truncated` on the 502 row.
     pub truncated: bool,
+    /// Known terminal failure verdict (see
+    /// `StreamOutcome::upstream_failed`).
+    pub upstream_failed: bool,
     /// Typed in-stream error classification (see
     /// `StreamOutcome::error_status`).
     pub error_status: Option<u16>,
@@ -357,6 +368,7 @@ pub(crate) async fn relay_with_heartbeat(
             recording_truncated: false,
             terminal_marker_seen: false,
             truncated: false,
+            upstream_failed: false,
             usage_recorded: false,
             recorded_cost_micros: None,
             finish_reason_normalized: false,
@@ -376,6 +388,7 @@ pub(crate) async fn relay_with_heartbeat(
         recording_truncated: false,
         terminal_marker_seen: false,
         truncated: false,
+        upstream_failed: false,
         usage_recorded: false,
         recorded_cost_micros: None,
         finish_reason_normalized: false,
@@ -412,12 +425,12 @@ pub(crate) async fn relay_with_heartbeat(
     // terminal frame and the next choice's frames are
     // live content, not post-terminal junk. Booked
     // usage is then the terminal usage shown, on every
-    // surface. Tracked identities are capped; past the
-    // cap a new choice simply always reads as unseen
-    // (relayed), never dropped.
-    const MAX_TRACKED_STREAM_CHOICES: usize = 4096;
-    let mut seen_choices: HashSet<(bool, u64)> = HashSet::new();
-    let mut finished_choices: HashSet<(bool, u64)> = HashSet::new();
+    // surface. Tracked identities cap at 4096 in the
+    // shared core tracker (wave 84 batch B): the 4097th
+    // distinct identity is malformed, never relayed, and
+    // finishes from the evidence held instead of reading
+    // as unseen and resetting the bound forever.
+    let mut choices = ChoiceTracker::new();
     let mut terminal_seen = false;
     let mut terminal_usage_seen = false;
     // Post-terminal pin bound (wave 83 batch B): ignored
@@ -479,10 +492,15 @@ pub(crate) async fn relay_with_heartbeat(
                     break 'relay;
                 }
                 let inspected = inspect_chunk(&data);
-                let has_unseen_choice = inspected
-                    .choices
-                    .iter()
-                    .any(|(identity, _)| !seen_choices.contains(identity));
+                if choices.would_overflow(&inspected.choices) {
+                    // Malformed stream (wave 84 batch B):
+                    // relay none of the overflow frame and
+                    // finish from the existing evidence, the
+                    // ignored-frame bound's verdict.
+                    terminal = Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
+                    break 'relay;
+                }
+                let has_unseen_choice = choices.has_unseen(&inspected.choices);
                 if terminal_seen
                     && !inspected.is_error
                     && inspected.finish.as_deref() != Some("error")
@@ -521,16 +539,10 @@ pub(crate) async fn relay_with_heartbeat(
                     terminal = Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
                     break 'relay;
                 }
-                for (identity, finished) in &inspected.choices {
-                    if seen_choices.len() < MAX_TRACKED_STREAM_CHOICES {
-                        seen_choices.insert(*identity);
-                    }
-                    if *finished && seen_choices.contains(identity) {
-                        finished_choices.insert(*identity);
-                    }
-                }
-                terminal_seen = !seen_choices.is_empty()
-                    && seen_choices.iter().all(|id| finished_choices.contains(id));
+                // Overflow was checked above, before any
+                // classification could relay the frame.
+                let _ = choices.observe(&inspected.choices);
+                terminal_seen = choices.all_finished();
                 if terminal_seen {
                     post_terminal.observe_terminal(Instant::now());
                 }
@@ -542,12 +554,19 @@ pub(crate) async fn relay_with_heartbeat(
                 }
                 if inspected.is_error {
                     saw_error = true;
-                    // First typed classification stands,
-                    // upgraded only from the generic 502
-                    // (the pump's rule, wave 76 audit); the
-                    // stated code rides the same verdict so
-                    // status and code never come from
-                    // different payloads (wave 82 batch B).
+                }
+                if inspected.error_status.is_some() {
+                    // Typed classification, top-level or
+                    // choice-level (wave 84 batch B). First
+                    // typed stands, upgraded only from the
+                    // generic 502 (the pump's rule, wave 76
+                    // audit); the stated code rides the same
+                    // verdict so status and code never come
+                    // from different payloads (wave 82 batch
+                    // B). A choice-level error does not set
+                    // `saw_error`: its frame relays as stated
+                    // and the error finish still owes the
+                    // client the synthesized error frame.
                     match (outcome.error_status, inspected.error_status) {
                         (None, Some(status)) => {
                             outcome.error_status = Some(status);
@@ -711,19 +730,29 @@ pub(crate) async fn relay_with_heartbeat(
         && terminal_evidence;
     // Booking verdict, fixed before any terminal send can
     // fail: a disconnect on the held chunk, the error
-    // frame, or `[DONE]` cannot rewrite it.
+    // frame, or `[DONE]` cannot rewrite it. A known
+    // terminal failure (truncation/stall/error/shapeless)
+    // is fixed the same way (wave 84 batch B).
     outcome.upstream_completed = completed_upstream;
+    outcome.upstream_failed = !completed_upstream;
     let mut disconnected_during_hold = false;
     if let Some(mut value) = held.take() {
-        if out.is_closed() {
+        if out.is_closed() && !(outcome.upstream_failed && cost_resolver.is_some()) {
             // The client left while the usage chunk was held
             // (or before it): do not book the row here — the
             // caller books exactly one row from
-            // `upstream_completed` / `error_status`, so this
-            // disconnect books the same status as one during
-            // the resolver hold below.
+            // `upstream_completed` / `error_status` /
+            // `upstream_failed`, so this disconnect books
+            // the same status as one during the resolver
+            // hold below.
             outcome.client_disconnected = true;
             return outcome;
+        }
+        if out.is_closed() {
+            // Known failure verdict, client already gone:
+            // the resolver still books that verdict (wave
+            // 84 batch B); the held chunk is never sent.
+            disconnected_during_hold = true;
         }
         if let Some(resolver) = cost_resolver.take() {
             // Record first, inject the recorded figure, then
@@ -738,30 +767,37 @@ pub(crate) async fn relay_with_heartbeat(
             let info = TerminalStreamInfo {
                 usage: outcome.usage,
                 upstream_completed: completed_upstream,
-                client_disconnected: false,
+                client_disconnected: disconnected_during_hold,
                 terminal_marker_seen: outcome.terminal_marker_seen,
                 truncated: outcome.truncated,
+                upstream_failed: outcome.upstream_failed,
                 error_status: outcome.error_status,
                 stated_error_code: outcome.stated_error_code.clone(),
             };
             let mut record = resolver(info);
-            let cost = loop {
-                match tokio::time::timeout(heartbeat.max(Duration::from_millis(1)), &mut record)
-                    .await
-                {
-                    Ok(cost) => break cost,
-                    Err(_) => {
-                        if disconnected_during_hold {
-                            // Already known gone: just await the
-                            // record, no more keep-alives.
-                            break record.await;
-                        }
-                        if send_frame(&out, KEEPALIVE_FRAME.to_vec(), deadline)
-                            .await
-                            .is_err()
-                        {
-                            tracing::debug!(candidate = %candidate, "client disconnected during terminal cost hold");
-                            disconnected_during_hold = true;
+            let cost = if disconnected_during_hold {
+                // Already known gone: book without
+                // keep-alives.
+                record.await
+            } else {
+                loop {
+                    match tokio::time::timeout(heartbeat.max(Duration::from_millis(1)), &mut record)
+                        .await
+                    {
+                        Ok(cost) => break cost,
+                        Err(_) => {
+                            if disconnected_during_hold {
+                                // Already known gone: just await the
+                                // record, no more keep-alives.
+                                break record.await;
+                            }
+                            if send_frame(&out, KEEPALIVE_FRAME.to_vec(), deadline)
+                                .await
+                                .is_err()
+                            {
+                                tracing::debug!(candidate = %candidate, "client disconnected during terminal cost hold");
+                                disconnected_during_hold = true;
+                            }
                         }
                     }
                 }
@@ -925,12 +961,25 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         };
     };
     let is_error = body_has_top_level_error(&v);
+    // Typed classification from the top-level error, else
+    // a choice-level typed error (wave 84 batch B: booking
+    // read only the top level, so a choice rate limit
+    // booked a generic 502). `is_error` stays top-level
+    // only: a usable sibling beside the error choice is
+    // still usable payload.
+    let choice_error;
     let (error_status, stated_error_code) = if is_error {
         let generic = serde_json::json!({"type": "api_error"});
         let error = v.get("error").unwrap_or(&generic);
         (
             Some(in_stream_error_status(error).0),
             UpstreamErrorFields::from_error_value(error).stated_code(),
+        )
+    } else if let Some(error) = openai_choice_error(&v) {
+        choice_error = error;
+        (
+            Some(in_stream_error_status(&choice_error).0),
+            UpstreamErrorFields::from_error_value(&choice_error).stated_code(),
         )
     } else {
         (None, None)
@@ -1430,6 +1479,97 @@ mod tests {
         let (_frames, outcome) = run_open(events).await;
         assert!(!outcome.completed, "typed error after finish books failure");
         assert_eq!(outcome.error_status, Some(429));
+    }
+
+    #[tokio::test]
+    async fn choice_tracking_overflow_finishes_from_evidence() {
+        // Wave 84 batch B: tracked choices cap at 4096; the
+        // 4097th distinct identity always read as unseen,
+        // reset the post-terminal bound on every frame, and
+        // relayed forever. It is a malformed stream: stop
+        // relaying (zero overflow frames) and finish from
+        // the evidence held.
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(8192);
+        tokio::spawn(async move {
+            for index in 0..4096u64 {
+                let frame = format!(
+                    r#"{{"id":"c1","choices":[{{"index":{index},"delta":{{"content":"hi"}},"finish_reason":"stop"}}]}}"#
+                );
+                if etx.send(StreamEvent::Chunk(frame)).await.is_err() {
+                    return;
+                }
+            }
+            for _ in 0..200 {
+                let frame = r#"{"id":"c1","choices":[{"index":4096,"delta":{"content":"OVERFLOW"},"finish_reason":"stop"}]}"#;
+                if etx.send(StreamEvent::Chunk(frame.into())).await.is_err() {
+                    return;
+                }
+            }
+            // Sender stays open past the repeats: only the
+            // overflow verdict can end the relay.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+            dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8192);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).trim().to_string());
+            }
+            frames
+        });
+        // Generous bound: 4096 relayed frames under
+        // parallel test load on a small VM.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            relay(
+                &Candidate::direct("a/x"),
+                resp,
+                "m",
+                tx,
+                RelayOptions::new(None),
+            ),
+        )
+        .await
+        .expect("overflow verdict ends the relay");
+        let frames = collector.await.expect("collector ok");
+        assert!(outcome.completed, "clean evidence completes");
+        assert!(outcome.upstream_completed);
+        assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
+        assert!(
+            !frames.iter().any(|f| f.contains("OVERFLOW")),
+            "no overflow frame relayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn choice_level_typed_error_books_typed() {
+        // Wave 84 batch B: a choice-level typed error after
+        // content booked a generic 502; the relay booking
+        // classification read only the top-level error.
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("hi")),
+                StreamEvent::Chunk(
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","retry_after":120}}]}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(!outcome.completed);
+        assert_eq!(outcome.error_status, Some(429));
+        // No stated `code` field: top-level parity books
+        // `upstream_error`, never a fabricated stated code.
+        assert_eq!(outcome.stated_error_code, None);
     }
 
     #[tokio::test]

@@ -411,6 +411,13 @@ pub struct UsageAccumulator {
     completion: u32,
     cache_read: u32,
     cache_creation: u32,
+    /// Either spelling stated the prompt side in some
+    /// chunk (wave 84 batch B): aggregate one-sidedness
+    /// is judged on stated sides, not on the last
+    /// non-zero values, so split-chunk sides combine and
+    /// an explicit zero counts as stated.
+    prompt_stated: bool,
+    completion_stated: bool,
     /// A stated token field arrived in an unreadable
     /// spelling (wave 78 audit): the row books unpriced.
     unreadable: bool,
@@ -509,6 +516,8 @@ impl UsageAccumulator {
             if read.cache_creation_input_tokens > 0 {
                 self.cache_creation = sat(read.cache_creation_input_tokens);
             }
+            self.prompt_stated |= read.prompt_stated;
+            self.completion_stated |= read.completion_stated;
             self.unreadable |= read.unreadable;
             self.absurd |= read.absurd;
         }
@@ -529,27 +538,37 @@ impl UsageAccumulator {
         } else {
             est
         };
+        // One-sided aggregate bill (wave 84 batch B):
+        // exactly one side stated across every chunk, or
+        // cache tokens stated beside no prompt side at
+        // all, is the partial bill the non-streaming
+        // extractor books estimated + unreadable (unpriced)
+        // — never priced on the readable side beside a
+        // fabricated/estimated other side. No usage at
+        // all stays the plain estimate.
+        let partial = self.prompt_stated != self.completion_stated
+            || (!self.prompt_stated
+                && !self.completion_stated
+                && (self.cache_read > 0 || self.cache_creation > 0));
         let estimated = self.absurd
+            || partial
             || self.completion == 0 && est > 0
             || self.prompt == 0 && self.completion == 0;
         // Cache subsets clamp to the prompt total (wave
         // 83 batch D): prompt and cache can arrive in
         // different chunks, so the per-chunk clamp in the
-        // canonical reader is not enough at finish.
-        let (cache_read, cache_creation) = if self.prompt > 0 {
-            let read = self.cache_read.min(self.prompt);
-            let creation = self.cache_creation.min(self.prompt - read);
-            (read, creation)
-        } else {
-            (self.cache_read, self.cache_creation)
-        };
+        // canonical reader is not enough at finish. A
+        // prompt total of zero (stated or never stated)
+        // keeps no cache subset (wave 84 batch B).
+        let cache_read = self.cache_read.min(self.prompt);
+        let cache_creation = self.cache_creation.min(self.prompt - cache_read);
         vibe_router_core::Usage {
             prompt_tokens: self.prompt,
             completion_tokens: completion,
             estimated,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_creation,
-            unreadable: self.unreadable || self.absurd,
+            unreadable: self.unreadable || self.absurd || partial,
             ..Default::default()
         }
     }
@@ -905,7 +924,6 @@ mod tests {
             json!({"prompt_tokens": 0.0, "completion_tokens": 5}),
             json!({"prompt_tokens": "0", "completion_tokens": 5}),
             json!({"prompt_tokens": 40, "completion_tokens": 5}),
-            json!({"prompt_tokens": null, "completion_tokens": 5}),
         ] {
             let mut acc = UsageAccumulator::new();
             acc.observe(&json!({"choices": [], "usage": usage}).to_string());
@@ -939,6 +957,77 @@ mod tests {
             "completion estimated, not zeroed"
         );
         assert!(usage.estimated, "mixed reported/estimated is flagged");
+        assert!(usage.unreadable, "one-sided bill books unpriced");
+    }
+
+    #[test]
+    fn one_sided_streaming_usage_books_unpriced() {
+        // Wave 84 batch B: a one-sided streaming bill priced
+        // as complete (completion-only beside prompt 0;
+        // prompt-only beside an estimated completion);
+        // non-streaming books the same bill partial,
+        // estimated + unreadable. Sides arriving in
+        // different chunks still combine, and an explicit
+        // stated zero counts as stated.
+        for usage in [
+            json!({"completion_tokens": 5}),
+            json!({"output_tokens": 5}),
+            json!({"prompt_tokens": null, "completion_tokens": 5}),
+            json!({"prompt_tokens": 50}),
+            json!({"input_tokens": 50}),
+            // Cache tokens beside no prompt side at all:
+            // the subset cannot survive a prompt total
+            // that was never stated.
+            json!({"completion_tokens": 5, "cache_read_input_tokens": 40}),
+            json!({"cache_read_input_tokens": 40}),
+        ] {
+            let mut acc = UsageAccumulator::new();
+            acc.observe(&json!({"choices": [{"delta": {"content": "x".repeat(400)}}]}).to_string());
+            acc.observe(&json!({"choices": [], "usage": usage}).to_string());
+            let finished = acc.finish();
+            assert!(
+                finished.estimated && finished.unreadable,
+                "{usage}: {finished:?}"
+            );
+            if usage.get("prompt_tokens").is_none() && usage.get("input_tokens").is_none() {
+                assert_eq!(finished.cache_read_input_tokens, 0, "{usage}");
+            }
+        }
+        // Split chunks: prompt side first, completion side
+        // in a later chunk (and the input/output spelling)
+        // combine to a readable bill.
+        for (first, second) in [
+            (
+                json!({"prompt_tokens": 50}),
+                json!({"completion_tokens": 5}),
+            ),
+            (json!({"input_tokens": 50}), json!({"output_tokens": 5})),
+            (
+                json!({"completion_tokens": 5}),
+                json!({"prompt_tokens": 50}),
+            ),
+        ] {
+            let mut acc = UsageAccumulator::new();
+            acc.observe(&json!({"choices": [], "usage": first}).to_string());
+            acc.observe(&json!({"choices": [], "usage": second}).to_string());
+            let finished = acc.finish();
+            assert_eq!(
+                (finished.prompt_tokens, finished.completion_tokens),
+                (50, 5)
+            );
+            assert!(!finished.estimated && !finished.unreadable, "{finished:?}");
+        }
+        // Explicit stated zero on either side is stated.
+        for usage in [
+            json!({"prompt_tokens": 0, "completion_tokens": 5}),
+            json!({"input_tokens": 0, "output_tokens": 5}),
+            json!({"prompt_tokens": 50, "completion_tokens": 0}),
+        ] {
+            let mut acc = UsageAccumulator::new();
+            acc.observe(&json!({"choices": [], "usage": usage}).to_string());
+            let finished = acc.finish();
+            assert!(!finished.unreadable, "{usage}: {finished:?}");
+        }
     }
 
     #[test]

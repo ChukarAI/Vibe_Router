@@ -484,6 +484,122 @@ impl PostTerminalBound {
     }
 }
 
+/// The typed error one error-finished choice states
+/// (wave 84 batch B), normalized to an error object: a
+/// non-empty `choices[].error` object as stated, or a
+/// non-blank string spelling as `{"message": …}`. `None`
+/// when no error-finished choice states one. Shared by
+/// the non-streaming shape gate, the stream commit gate,
+/// the pump verdict, and every relay's booking, so a
+/// choice-level rate limit classifies exactly like the
+/// top-level spelling everywhere.
+pub fn openai_choice_error(body: &Value) -> Option<Value> {
+    body.get("choices")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|choice| openai_choice_error_finished(choice))
+        .find_map(|choice| match choice.get("error") {
+            Some(Value::Object(error)) if !error.is_empty() => Some(Value::Object(error.clone())),
+            Some(Value::String(message)) if !message.trim().is_empty() => {
+                Some(serde_json::json!({"message": message}))
+            }
+            _ => None,
+        })
+}
+
+/// Cap on distinct stream choice identities tracked for
+/// the post-terminal gate (wave 84 batch B).
+pub const MAX_TRACKED_STREAM_CHOICES: usize = 4096;
+
+/// Whether one frame's choices tracked or overflowed the
+/// cap (see [`ChoiceTracker`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceTrackOutcome {
+    Tracked,
+    Overflow,
+}
+
+/// The shared seen/finished choice tracker for the chat
+/// relay and the transport pump (wave 84 batch B: the two
+/// duplicated copies capped insertion at 4096, so the
+/// 4097th distinct choice always read as unseen, reset
+/// the post-terminal bound on every frame, and relayed
+/// forever with the heartbeat/stall timeout refreshed).
+/// The 4097th distinct identity is a malformed stream:
+/// [`ChoiceTracker::observe`] reports
+/// [`ChoiceTrackOutcome::Overflow`] and inserts nothing,
+/// and the caller stops relaying that frame and finishes
+/// from the evidence already held (the bound terminal),
+/// never an LRU/Bloom approximation that could drop a
+/// live choice's finish state.
+#[derive(Debug, Default)]
+pub struct ChoiceTracker {
+    seen: std::collections::HashSet<(bool, u64)>,
+    finished: std::collections::HashSet<(bool, u64)>,
+    /// Seen-but-unfinished count, maintained incrementally
+    /// so `all_finished` is O(1) per frame (a scan per
+    /// frame is quadratic over a 4096-choice stream).
+    unfinished: usize,
+}
+
+impl ChoiceTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when the frame names a choice never seen
+    /// before (a live interleaved choice reopens a
+    /// post-terminal stream).
+    pub fn has_unseen(&self, choices: &[((bool, u64), bool)]) -> bool {
+        choices
+            .iter()
+            .any(|(identity, _)| !self.seen.contains(identity))
+    }
+
+    /// True when tracking this frame would exceed the
+    /// distinct-identity cap (duplicates inside the frame
+    /// count once).
+    pub fn would_overflow(&self, choices: &[((bool, u64), bool)]) -> bool {
+        let mut fresh = 0usize;
+        for (index, (identity, _)) in choices.iter().enumerate() {
+            if !self.seen.contains(identity)
+                && !choices[..index].iter().any(|(prev, _)| prev == identity)
+            {
+                fresh += 1;
+                if self.seen.len() + fresh > MAX_TRACKED_STREAM_CHOICES {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Track one frame's choices atomically: on overflow
+    /// nothing is inserted, so the caller's evidence is
+    /// exactly the pre-frame state it finishes from.
+    pub fn observe(&mut self, choices: &[((bool, u64), bool)]) -> ChoiceTrackOutcome {
+        if self.would_overflow(choices) {
+            return ChoiceTrackOutcome::Overflow;
+        }
+        for (identity, finished) in choices {
+            if self.seen.insert(*identity) && !self.finished.contains(identity) {
+                self.unfinished += 1;
+            }
+            if *finished && self.finished.insert(*identity) && self.seen.contains(identity) {
+                self.unfinished -= 1;
+            }
+        }
+        ChoiceTrackOutcome::Tracked
+    }
+
+    /// Every seen choice has finished (and at least one
+    /// was seen): terminal evidence for the post-terminal
+    /// gate.
+    pub fn all_finished(&self) -> bool {
+        !self.seen.is_empty() && self.unfinished == 0
+    }
+}
+
 /// A stated token field in a spelling `as_u64` cannot read —
 /// float (`40.0`), string (`"40"`), negative, boolean — is a
 /// stated bill, not an absent one (wave 55/56 audit, moved to
@@ -526,6 +642,18 @@ pub struct CanonicalUsage {
     /// A prompt/completion field key was present at all (the
     /// translators' trailing-usage deferral test).
     pub stated: bool,
+    /// The prompt side was stated in either spelling
+    /// (`prompt_tokens` / `input_tokens`, present and
+    /// non-null — an explicit zero, provably-zero spelling
+    /// included, counts as stated; wave 84 batch B). The
+    /// stream accumulator aggregates these across chunks
+    /// so a one-sided bill books partial like the
+    /// non-streaming extractor, while sides arriving in
+    /// different chunks still combine.
+    pub prompt_stated: bool,
+    /// The completion side was stated in either spelling
+    /// (`completion_tokens` / `output_tokens`).
+    pub completion_stated: bool,
     /// Some stated token field was unreadable (see
     /// [`token_field_unreadable`]): the bill is stated but
     /// cannot be priced from what was read — book unpriced,
@@ -630,6 +758,13 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
     ]
     .iter()
     .any(|field| usage.get(field).is_some());
+    let side_stated = |fields: [&str; 2]| {
+        fields
+            .iter()
+            .any(|field| usage.get(field).is_some_and(|v| !v.is_null()))
+    };
+    let prompt_stated = side_stated(["prompt_tokens", "input_tokens"]);
+    let completion_stated = side_stated(["completion_tokens", "output_tokens"]);
     let unreadable = [
         "prompt_tokens",
         "input_tokens",
@@ -711,6 +846,8 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
         cache_creation_input_tokens: cache_creation,
         reasoning_tokens,
         stated,
+        prompt_stated,
+        completion_stated,
         unreadable,
         absurd,
     }
@@ -1073,6 +1210,57 @@ mod tests {
         assert!(!bound.elapsed_exceeded(late));
         bound.observe_terminal(late);
         assert!(!bound.note_ignored(late));
+    }
+
+    #[test]
+    fn choice_tracker_overflow_is_atomic_and_bounded() {
+        // Wave 84 batch B: the 4097th distinct identity
+        // overflows and inserts nothing; under-cap
+        // interleaved choices track and finish
+        // independently.
+        let mut tracker = ChoiceTracker::new();
+        assert!(!tracker.all_finished());
+        for index in 0..MAX_TRACKED_STREAM_CHOICES as u64 {
+            assert_eq!(
+                tracker.observe(&[((true, index), true)]),
+                ChoiceTrackOutcome::Tracked
+            );
+        }
+        assert!(tracker.all_finished());
+        assert!(tracker.has_unseen(&[((true, 4096), false)]));
+        assert!(tracker.would_overflow(&[((true, 4096), true)]));
+        for _ in 0..200 {
+            assert_eq!(
+                tracker.observe(&[((true, 4096), true)]),
+                ChoiceTrackOutcome::Overflow
+            );
+        }
+        // Known identities still track after the overflow.
+        assert_eq!(
+            tracker.observe(&[((true, 0), true)]),
+            ChoiceTrackOutcome::Tracked
+        );
+        assert!(tracker.all_finished());
+
+        // One frame carrying the cap plus one more
+        // distinct identity overflows whole (duplicates
+        // count once).
+        let mut tracker = ChoiceTracker::new();
+        let frame: Vec<((bool, u64), bool)> = (0..=MAX_TRACKED_STREAM_CHOICES as u64)
+            .map(|index| ((true, index), false))
+            .collect();
+        assert_eq!(tracker.observe(&frame), ChoiceTrackOutcome::Overflow);
+        assert!(!tracker.all_finished());
+        assert!(tracker.has_unseen(&[((true, 0), false)]));
+
+        // Under cap: interleaved finish state is per choice.
+        let mut tracker = ChoiceTracker::new();
+        tracker.observe(&[((true, 0), false), ((true, 1), false)]);
+        tracker.observe(&[((true, 0), true)]);
+        assert!(!tracker.all_finished());
+        assert!(!tracker.has_unseen(&[((true, 1), false)]));
+        tracker.observe(&[((true, 1), true)]);
+        assert!(tracker.all_finished());
     }
 
     #[test]

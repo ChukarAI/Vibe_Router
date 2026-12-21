@@ -5292,6 +5292,7 @@ pub async fn chat_completions(
                     recording_truncated: false,
                     terminal_marker_seen: false,
                     truncated: false,
+                    upstream_failed: false,
                     usage_recorded: false,
                     recorded_cost_micros: None,
                     finish_reason_normalized: false,
@@ -5332,6 +5333,8 @@ pub async fn chat_completions(
                         outcome.upstream_completed,
                         outcome.client_disconnected,
                         outcome.error_status,
+                        outcome.truncated,
+                        outcome.upstream_failed,
                     );
                     let mut rec = record_for(
                         &request_model,
@@ -6142,6 +6145,7 @@ pub async fn anthropic_messages(
                             truncated,
                             error_status,
                             stated_error_code,
+                            upstream_failed,
                         ) = anthropic_stream_task(
                             events,
                             &request_model,
@@ -6158,6 +6162,8 @@ pub async fn anthropic_messages(
                                 upstream_completed,
                                 client_disconnected,
                                 error_status,
+                                truncated,
+                                upstream_failed,
                             );
                             let mut rec = record_for(
                                 &request_model,
@@ -7218,6 +7224,7 @@ pub async fn responses(
                             truncated,
                             error_status,
                             stated_error_code,
+                            upstream_failed,
                         ) = responses_stream_task(
                             events,
                             ctx,
@@ -7233,6 +7240,8 @@ pub async fn responses(
                                 upstream_completed,
                                 client_disconnected,
                                 error_status,
+                                truncated,
+                                upstream_failed,
                             );
                             let mut rec = record_for(
                                 &request_model,
@@ -10369,6 +10378,8 @@ fn openai_committed_stream(
                                 outcome.upstream_completed,
                                 outcome.client_disconnected,
                                 outcome.error_status,
+                                outcome.truncated,
+                                outcome.upstream_failed,
                             );
                             let mut rec = record_for(
                                 &requested_model,
@@ -10617,6 +10628,7 @@ fn anthropic_committed_stream(
                             truncated,
                             error_status,
                             stated_error_code,
+                            upstream_failed,
                         ) = anthropic_stream_task(
                             events,
                             &requested_model,
@@ -10633,6 +10645,8 @@ fn anthropic_committed_stream(
                                 upstream_completed,
                                 client_disconnected,
                                 error_status,
+                                truncated,
+                                upstream_failed,
                             );
                             let mut rec = record_for(
                                 &requested_model,
@@ -10878,6 +10892,7 @@ fn responses_committed_stream(
                             truncated,
                             error_status,
                             stated_error_code,
+                            upstream_failed,
                         ) = responses_stream_task(
                             events,
                             ctx,
@@ -10893,6 +10908,8 @@ fn responses_committed_stream(
                                 upstream_completed,
                                 client_disconnected,
                                 error_status,
+                                truncated,
+                                upstream_failed,
                             );
                             let mut rec = record_for(
                                 &requested_model,
@@ -11278,19 +11295,27 @@ fn record_cache_hit(
 /// the typed in-stream error's own status when the
 /// upstream stated one (wave 76 audit: a mid-stream
 /// 429/401 booked a generic 502; a disconnect on the error
-/// frame must not mask it as 499); else 499 when the
-/// client hung up before any terminal verdict (excluded
-/// from failed counts — see storage aggregates); else 502
-/// for a genuine upstream mid-stream failure.
+/// frame must not mask it as 499); else 502 when a known
+/// terminal failure verdict stands — truncation or any
+/// upstream failure fixed before the terminal sends (wave
+/// 84 batch B: a disconnect on the truncation/stall error
+/// frame booked 499); else 499 when the client hung up
+/// before any terminal verdict (excluded from failed
+/// counts — see storage aggregates); else 502 for a
+/// genuine upstream mid-stream failure.
 fn stream_status(
     upstream_completed: bool,
     client_disconnected: bool,
     error_status: Option<u16>,
+    truncated: bool,
+    upstream_failed: bool,
 ) -> u16 {
     if upstream_completed {
         200
     } else if let Some(status) = error_status {
         status
+    } else if truncated || upstream_failed {
+        502
     } else if client_disconnected {
         499
     } else {
@@ -11989,10 +12014,12 @@ async fn send_stream_events(
 /// Resolve + flush held terminal events at stream end. Books the
 /// usage row through the resolver (caller then skips its own
 /// record) and injects the recorded cost into the terminal usage
-/// event. A client already known disconnected never resolves:
-/// the caller books exactly one row from the upstream
-/// verdict, the same status the resolver would have booked.
-/// Keep-alives
+/// event. A client already known disconnected resolves only
+/// on a known failure verdict (wave 84 batch B: truncation
+/// books through the resolver, never a caller 499);
+/// otherwise the caller books exactly one row from the
+/// upstream verdict, the same status the resolver would
+/// have booked. Keep-alives
 /// ride the hold exactly as on the OpenAI relay (wave 76
 /// audit: this await used to sit in silence, so a slow store
 /// could idle-timeout the client at the very end); a failed
@@ -12009,12 +12036,13 @@ async fn flush_held_terminal(
     usage: vibe_router_core::Usage,
     upstream_completed: bool,
     truncated: bool,
+    upstream_failed: bool,
     error_status: Option<u16>,
     stated_error_code: Option<&str>,
     client_disconnected: &mut bool,
     responses: bool,
 ) -> bool {
-    if held.is_empty() || *client_disconnected {
+    if held.is_empty() || (*client_disconnected && !truncated && !upstream_failed) {
         return false;
     }
     let Some(resolver) = cost_resolver.take() else {
@@ -12023,29 +12051,36 @@ async fn flush_held_terminal(
     let mut record = resolver(sse::TerminalStreamInfo {
         usage,
         upstream_completed,
-        client_disconnected: false,
+        client_disconnected: *client_disconnected,
         terminal_marker_seen: upstream_completed,
         truncated,
+        upstream_failed,
         error_status,
         stated_error_code: stated_error_code.map(str::to_string),
     });
-    let cost = loop {
-        match tokio::time::timeout(
-            heartbeat.max(std::time::Duration::from_millis(1)),
-            &mut record,
-        )
-        .await
-        {
-            Ok(cost) => break cost,
-            Err(_) => {
-                if *client_disconnected {
-                    break record.await;
-                }
-                if sse::send_frame(tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
-                    .await
-                    .is_err()
-                {
-                    *client_disconnected = true;
+    let cost = if *client_disconnected {
+        // Already known gone: book the failure verdict
+        // without keep-alives; held events never send.
+        record.await
+    } else {
+        loop {
+            match tokio::time::timeout(
+                heartbeat.max(std::time::Duration::from_millis(1)),
+                &mut record,
+            )
+            .await
+            {
+                Ok(cost) => break cost,
+                Err(_) => {
+                    if *client_disconnected {
+                        break record.await;
+                    }
+                    if sse::send_frame(tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
+                        .await
+                        .is_err()
+                    {
+                        *client_disconnected = true;
+                    }
                 }
             }
         }
@@ -12127,13 +12162,17 @@ fn typed_error_payload(
     // Shared top-level-error predicate (wave 78 audit): a
     // bare `type: "error"` chunk is the error it states;
     // empty/false/blank `error` beside usable content is a
-    // success envelope.
+    // success envelope. A choice-level typed error is the
+    // same verdict (wave 84 batch B).
     let parsed = parsed?;
-    if !vibe_router_core::body_has_top_level_error(parsed) {
-        return None;
-    }
+    let choice_error;
     let generic = json!({"type": "api_error"});
-    let error = parsed.get("error").unwrap_or(&generic);
+    let error = if vibe_router_core::body_has_top_level_error(parsed) {
+        parsed.get("error").unwrap_or(&generic)
+    } else {
+        choice_error = vibe_router_core::openai_choice_error(parsed)?;
+        &choice_error
+    };
     let status = vibe_router_core::in_stream_error_status(error).0;
     // Bounded stated fields (wave 81 batch A): a numeric
     // code stays numeric and the param rides along.
@@ -12185,7 +12224,8 @@ fn typed_error_payload(
 /// ([`sse::CLIENT_SEND_DEADLINE`] at the production heartbeat)
 /// so a client that stops reading cannot pin the task/permit.
 /// Returns `(upstream_completed, client_disconnected, usage, usage_recorded,
-/// truncated, error_status, stated_error_code)`; only termination via
+/// truncated, error_status, stated_error_code, upstream_failed)`;
+/// only termination via
 /// `StreamEvent::Done` without
 /// an in-stream error, with at least one usable payload chunk
 /// *and* terminal evidence (`[DONE]` or a finish_reason)
@@ -12210,6 +12250,7 @@ pub(crate) async fn anthropic_stream_task(
     bool,
     Option<u16>,
     Option<String>,
+    bool,
 ) {
     // Requested stops ride the stream state so a tail-matched
     // stop reports `stop_sequence`, parity with the JSON path.
@@ -12220,6 +12261,11 @@ pub(crate) async fn anthropic_stream_task(
     let mut client_disconnected = false;
     let mut saw_usable = false;
     let mut truncated = false;
+    // A terminal upstream verdict is known (Done/Truncated/
+    // Error/channel close/post-terminal bound): fixed before
+    // terminal sends, so a disconnect there cannot book 499
+    // over it (wave 84 batch B).
+    let mut terminal_known = false;
     // Terminal evidence on the converted chunks: `[DONE]` or a
     // non-null, non-error finish_reason. An error finish is
     // tracked separately (wave 72 audit): content then an
@@ -12250,7 +12296,10 @@ pub(crate) async fn anthropic_stream_task(
         let event = tokio::select! {
             event = events.recv() => match event {
                 Some(event) => event,
-                None => break 'stream,
+                None => {
+                    terminal_known = true;
+                    break 'stream;
+                }
             },
             _ = ticker.tick() => {
                 if sse::send_frame(&tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
@@ -12311,6 +12360,7 @@ pub(crate) async fn anthropic_stream_task(
                             && !saw_error_payload
                             && saw_terminal_evidence
                             && !saw_error_finish;
+                        terminal_known = true;
                         break 'stream;
                     }
                     continue 'stream;
@@ -12327,6 +12377,7 @@ pub(crate) async fn anthropic_stream_task(
                         && !saw_error_payload
                         && saw_terminal_evidence
                         && !saw_error_finish;
+                    terminal_known = true;
                     break 'stream;
                 }
                 acc.observe(&chunk_data);
@@ -12415,6 +12466,7 @@ pub(crate) async fn anthropic_stream_task(
                 ticker.reset();
             }
             vibe_router_core::StreamEvent::Done => {
+                terminal_known = true;
                 // No usable payload ever arrived: an error event,
                 // not the clean empty message `[DONE]` would
                 // synthesize. Content with no terminal evidence
@@ -12480,6 +12532,7 @@ pub(crate) async fn anthropic_stream_task(
             }
             vibe_router_core::StreamEvent::Truncated(err) => {
                 tracing::warn!("anthropic stream truncated: {err}");
+                terminal_known = true;
                 truncated = true;
                 if send_stream_events(
                     &tx,
@@ -12498,6 +12551,7 @@ pub(crate) async fn anthropic_stream_task(
             }
             vibe_router_core::StreamEvent::Error(err) => {
                 tracing::warn!("anthropic stream error: {err}");
+                terminal_known = true;
                 // The client must learn the stream died: an `error`
                 // event followed by `message_stop`, instead of a
                 // silent hang with no terminal event.
@@ -12570,6 +12624,8 @@ pub(crate) async fn anthropic_stream_task(
         }
     }
     let usage = acc.finish();
+    let upstream_failed = !upstream_completed
+        && (terminal_known || truncated || saw_error_finish || saw_error_payload);
     let usage_recorded = flush_held_terminal(
         &tx,
         held_terminal,
@@ -12579,6 +12635,7 @@ pub(crate) async fn anthropic_stream_task(
         usage,
         upstream_completed,
         truncated,
+        upstream_failed,
         error_status,
         stated_error_code.as_deref(),
         &mut client_disconnected,
@@ -12593,6 +12650,7 @@ pub(crate) async fn anthropic_stream_task(
         truncated,
         error_status,
         stated_error_code,
+        upstream_failed,
     )
 }
 
@@ -12620,6 +12678,7 @@ pub(crate) async fn responses_stream_task(
     bool,
     Option<u16>,
     Option<String>,
+    bool,
 ) {
     let mut stream_state = vibe_router_translate::ResponsesStreamState::new(ctx);
     let mut acc = vibe_router_translate::UsageAccumulator::new();
@@ -12627,6 +12686,11 @@ pub(crate) async fn responses_stream_task(
     let mut client_disconnected = false;
     let mut saw_usable = false;
     let mut truncated = false;
+    // A terminal upstream verdict is known (Done/Truncated/
+    // Error/channel close/post-terminal bound): fixed before
+    // terminal sends, so a disconnect there cannot book 499
+    // over it (wave 84 batch B).
+    let mut terminal_known = false;
     // Terminal evidence on the converted chunks: `[DONE]` or a
     // non-null, non-error finish_reason; an error finish is
     // tracked separately (wave 72 audit, as on the Anthropic
@@ -12654,7 +12718,10 @@ pub(crate) async fn responses_stream_task(
         let event = tokio::select! {
             event = events.recv() => match event {
                 Some(event) => event,
-                None => break 'stream,
+                None => {
+                    terminal_known = true;
+                    break 'stream;
+                }
             },
             _ = ticker.tick() => {
                 if sse::send_frame(&tx, sse::KEEPALIVE_FRAME.to_vec(), deadline)
@@ -12710,6 +12777,7 @@ pub(crate) async fn responses_stream_task(
                             && !saw_error_payload
                             && saw_terminal_evidence
                             && !saw_error_finish;
+                        terminal_known = true;
                         break 'stream;
                     }
                     continue 'stream;
@@ -12726,6 +12794,7 @@ pub(crate) async fn responses_stream_task(
                         && !saw_error_payload
                         && saw_terminal_evidence
                         && !saw_error_finish;
+                    terminal_known = true;
                     break 'stream;
                 }
                 acc.observe(&chunk_data);
@@ -12804,6 +12873,7 @@ pub(crate) async fn responses_stream_task(
                 ticker.reset();
             }
             vibe_router_core::StreamEvent::Done => {
+                terminal_known = true;
                 if saw_usable
                     && !stream_state.errored
                     && !saw_terminal_evidence
@@ -12863,6 +12933,7 @@ pub(crate) async fn responses_stream_task(
             }
             vibe_router_core::StreamEvent::Truncated(err) => {
                 tracing::warn!("responses stream truncated: {err}");
+                terminal_known = true;
                 truncated = true;
                 if send_stream_events(
                     &tx,
@@ -12881,6 +12952,7 @@ pub(crate) async fn responses_stream_task(
             }
             vibe_router_core::StreamEvent::Error(err) => {
                 tracing::warn!("responses stream error: {err}");
+                terminal_known = true;
                 if send_stream_events(
                     &tx,
                     vibe_router_translate::responses_stream_error_events(&mut stream_state, &err),
@@ -12943,6 +13015,8 @@ pub(crate) async fn responses_stream_task(
         }
     }
     let usage = acc.finish();
+    let upstream_failed = !upstream_completed
+        && (terminal_known || truncated || saw_error_finish || saw_error_payload);
     let usage_recorded = flush_held_terminal(
         &tx,
         held_terminal,
@@ -12952,6 +13026,7 @@ pub(crate) async fn responses_stream_task(
         usage,
         upstream_completed,
         truncated,
+        upstream_failed,
         error_status,
         stated_error_code.as_deref(),
         &mut client_disconnected,
@@ -12966,6 +13041,7 @@ pub(crate) async fn responses_stream_task(
         truncated,
         error_status,
         stated_error_code,
+        upstream_failed,
     )
 }
 
@@ -13023,6 +13099,8 @@ fn stream_cost_resolver(
                 info.upstream_completed,
                 info.client_disconnected,
                 info.error_status,
+                info.truncated,
+                info.upstream_failed,
             );
             let mut rec = record_for(
                 &requested_model,
@@ -22505,15 +22583,20 @@ mod batch3_tests {
     fn stream_status_distinguishes_client_disconnect() {
         // Wave 81 batch B precedence: upstream completion,
         // then typed terminal error, then disconnect.
-        assert_eq!(stream_status(true, false, None), 200);
-        assert_eq!(stream_status(true, true, None), 200);
-        assert_eq!(stream_status(false, true, Some(429)), 429);
-        assert_eq!(stream_status(false, true, None), 499);
-        assert_eq!(stream_status(false, false, None), 502);
+        assert_eq!(stream_status(true, false, None, false, false), 200);
+        assert_eq!(stream_status(true, true, None, false, false), 200);
+        assert_eq!(stream_status(false, true, Some(429), false, true), 429);
+        assert_eq!(stream_status(false, true, None, false, false), 499);
+        assert_eq!(stream_status(false, false, None, false, false), 502);
         // Wave 76 audit: a typed mid-stream error books its
         // own status, not the generic 502.
-        assert_eq!(stream_status(false, false, Some(429)), 429);
-        assert_eq!(stream_status(false, false, Some(401)), 401);
+        assert_eq!(stream_status(false, false, Some(429), false, true), 429);
+        assert_eq!(stream_status(false, false, Some(401), false, true), 401);
+        // Wave 84 batch B: a known truncation / upstream
+        // failure verdict beats a disconnect on its error
+        // frame.
+        assert_eq!(stream_status(false, true, None, true, true), 502);
+        assert_eq!(stream_status(false, true, None, false, true), 502);
         assert_eq!(
             stream_error_code(499, false, None, None).as_deref(),
             Some("client_disconnected")
@@ -22580,6 +22663,8 @@ mod batch3_tests {
                 outcome.upstream_completed,
                 outcome.client_disconnected,
                 outcome.error_status,
+                outcome.truncated,
+                outcome.upstream_failed,
             )
         };
 
@@ -22667,6 +22752,55 @@ mod batch3_tests {
             Some("upstream_error"),
             "typed row with no stated code books upstream_error, not NULL"
         );
+
+        // 5. Wave 84 batch B: content then EOF with no
+        // terminal marker is truncation; a disconnect on
+        // the truncation error frame must not rewrite the
+        // known verdict as 499.
+        let (etx, mut rx, relay) = spawn_relay(sse::RelayOptions::new(None));
+        etx.send(StreamEvent::Chunk(content.into())).await.unwrap();
+        let _ = rx.recv().await.expect("content frame");
+        drop(rx);
+        etx.send(StreamEvent::Done).await.unwrap();
+        let outcome = relay.await.expect("relay ok");
+        assert!(outcome.truncated && outcome.client_disconnected);
+        assert_eq!(booked(&outcome), 502, "truncation books 502, not 499");
+        assert_eq!(
+            stream_error_code(
+                booked(&outcome),
+                outcome.truncated,
+                outcome.error_status,
+                outcome.stated_error_code.as_deref(),
+            )
+            .as_deref(),
+            Some("stream_truncated")
+        );
+
+        // 6. Held usage chunk, client gone, then EOF with
+        // no terminal marker: the resolver still books the
+        // truncation verdict exactly once.
+        let records = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let records2 = records.clone();
+        let options = sse::RelayOptions {
+            record_cap: None,
+            hold_usage_chunk: true,
+            cost_resolver: Some(Box::new(move |info| {
+                assert!(info.truncated, "resolver sees the truncation verdict");
+                records2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { Some(1) })
+            })),
+        };
+        let (etx, mut rx, relay) = spawn_relay(options);
+        etx.send(StreamEvent::Chunk(content.into())).await.unwrap();
+        let _ = rx.recv().await.expect("content frame");
+        drop(rx);
+        etx.send(StreamEvent::Chunk(usage.into())).await.unwrap();
+        etx.send(StreamEvent::Done).await.unwrap();
+        let outcome = relay.await.expect("relay ok");
+        assert!(outcome.truncated && outcome.client_disconnected);
+        assert!(outcome.usage_recorded, "resolver books the held row");
+        assert_eq!(records.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(booked(&outcome), 502);
     }
 
     #[tokio::test]
@@ -22749,7 +22883,10 @@ mod batch3_tests {
                 upstream && disconnected && recorded,
                 "responses={responses}"
             );
-            assert_eq!(stream_status(upstream, disconnected, error_status), 200);
+            assert_eq!(
+                stream_status(upstream, disconnected, error_status, false, false),
+                200
+            );
             assert_eq!(
                 records.load(std::sync::atomic::Ordering::SeqCst) + usize::from(!recorded),
                 1,
@@ -22794,8 +22931,130 @@ mod batch3_tests {
                 "responses={responses}"
             );
             assert_eq!(error_status, Some(429), "responses={responses}");
-            assert_eq!(stream_status(upstream, disconnected, error_status), 429);
+            assert_eq!(
+                stream_status(upstream, disconnected, error_status, false, true),
+                429
+            );
+
+            // Wave 84 batch B: content then EOF with no
+            // terminal marker, client gone before the
+            // truncation error events: 502/stream_truncated,
+            // never 499. And a choice-level typed error
+            // after content books typed on these surfaces
+            // too, not only the top-level spelling.
+            let spawn_surface = |resolver: Option<sse::CostResolver>| {
+                let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+                let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                let task = tokio::spawn(async move {
+                    if responses {
+                        let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+                            &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+                        )
+                        .expect("responses request translates");
+                        responses_stream_task(
+                            erx,
+                            ctx,
+                            tx,
+                            std::time::Duration::from_millis(20),
+                            resolver,
+                        )
+                        .await
+                    } else {
+                        anthropic_stream_task(
+                            erx,
+                            "claude-test",
+                            Vec::new(),
+                            tx,
+                            std::time::Duration::from_millis(20),
+                            resolver,
+                        )
+                        .await
+                    }
+                });
+                (etx, rx, task)
+            };
+
+            let (etx, mut rx, task) = spawn_surface(None);
+            etx.send(StreamEvent::Chunk(content.into())).await.unwrap();
+            let _ = rx.recv().await.expect("first frame");
+            drop(rx);
+            etx.send(StreamEvent::Done).await.unwrap();
+            let (upstream, disconnected, _usage, recorded, truncated, error_status, ..) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                    .await
+                    .expect("task finishes")
+                    .expect("task ok");
+            assert!(
+                !upstream && disconnected && !recorded && truncated,
+                "responses={responses}"
+            );
+            let status = stream_status(upstream, disconnected, error_status, truncated, true);
+            assert_eq!(status, 502, "truncation books 502, responses={responses}");
+            assert_eq!(
+                stream_error_code(status, truncated, error_status, None).as_deref(),
+                Some("stream_truncated"),
+                "responses={responses}"
+            );
+
+            let (etx, mut rx, task) = spawn_surface(None);
+            etx.send(StreamEvent::Chunk(content.into())).await.unwrap();
+            let _ = rx.recv().await.expect("first frame");
+            etx.send(StreamEvent::Chunk(
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","retry_after":120}}]}"#
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            etx.send(StreamEvent::Done).await.unwrap();
+            let (upstream, disconnected, _usage, _recorded, _truncated, error_status, ..) =
+                tokio::time::timeout(std::time::Duration::from_secs(2), task)
+                    .await
+                    .expect("task finishes")
+                    .expect("task ok");
+            assert!(!upstream && !disconnected, "responses={responses}");
+            assert_eq!(
+                error_status,
+                Some(429),
+                "choice-level typed error books typed, responses={responses}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn flush_held_terminal_books_truncation_when_client_gone() {
+        // Wave 84 batch B: a known truncation verdict with
+        // held terminal events and a client already gone
+        // still resolves (books 502/stream_truncated via
+        // the resolver), instead of skipping the resolver
+        // and leaving a 499 to the caller.
+        let records = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let records2 = records.clone();
+        let mut resolver: Option<sse::CostResolver> = Some(Box::new(move |info| {
+            assert!(info.truncated, "resolver sees the truncation verdict");
+            records2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Some(1) })
+        }));
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        drop(rx);
+        let mut disconnected = true;
+        let recorded = flush_held_terminal(
+            &tx,
+            vec!["event: error\ndata: {}\n\n".to_string()],
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(20),
+            &mut resolver,
+            vibe_router_core::Usage::default(),
+            false,
+            true,
+            true,
+            None,
+            None,
+            &mut disconnected,
+            false,
+        )
+        .await;
+        assert!(recorded, "resolver books the held truncation row");
+        assert_eq!(records.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
