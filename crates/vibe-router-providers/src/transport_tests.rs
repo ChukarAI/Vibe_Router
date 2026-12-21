@@ -114,6 +114,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         data_policy_requirement: Default::default(),
         price_ceiling: Default::default(),
         anthropic_beta: None,
+        anthropic_version: None,
         traceparent: None,
         tracestate: None,
         require_anthropic_format: false,
@@ -3733,6 +3734,68 @@ async fn anthropic_beta_header_forwarded_only_to_anthropic_upstreams() {
     assert!(
         !text.to_ascii_lowercase().contains("anthropic-beta"),
         "beta header must not leak to OpenAI upstreams: {text}"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_version_forwarded_config_pin_wins() {
+    // Wave 83 batch A: the client's anthropic-version
+    // reaches Anthropic upstreams (Claude Code states it
+    // per request), never OpenAI-shaped ones, and a
+    // provider-config pin wins over the client's value.
+    let anthropic_ok = r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
+    let mut mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_version = Some("2023-06-01".into());
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        text.to_ascii_lowercase()
+            .contains("anthropic-version: 2023-06-01"),
+        "{text}"
+    );
+
+    // Config pin wins: the operator's deliberate header
+    // is the one sent, the client's value is not.
+    let mut mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut pinned = anthropic_provider(&mock.url());
+    pinned.headers = vec![("Anthropic-Version".into(), "2024-10-22".into())];
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_version = Some("2023-06-01".into());
+    let resp = HttpUpstream::new(registry_for(pinned)).execute(r).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(text.contains("anthropic-version: 2024-10-22"), "{text}");
+    assert!(
+        !text.contains("2023-06-01"),
+        "client version leaked: {text}"
+    );
+
+    // Never to OpenAI-shaped upstreams.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_version = Some("2023-06-01".into());
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(r)
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        !text.to_ascii_lowercase().contains("anthropic-version"),
+        "version header must not leak to OpenAI upstreams: {text}"
     );
 }
 

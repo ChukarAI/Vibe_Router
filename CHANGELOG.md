@@ -6,6 +6,27 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 83 audit fixes** (batch A). Claude Code gateway:
+  `POST /v1/messages?beta=true` and
+  `count_tokens?beta=true` are accepted (any other query
+  parameter/value stays a loud `400`), `GET /v1/models`
+  honours `limit`/`after_id`/`before_id` pagination over
+  the filtered listing (`has_more`/`first_id`/`last_id`
+  added only when paginating), and the client's
+  `anthropic-version` forwards to Anthropic-format
+  candidates (provider-config pin wins; the version is
+  part of the prompt-cache identity). Guardrails: a
+  base64 document stated `text/*` is bounded-decoded
+  and scanned/redacted/blocked like plain text on every
+  carrier (Anthropic document source, chat
+  `file.file_data`, Responses `input_file.file_data`;
+  redact re-encodes), PDF/image stays opaque, and an
+  undecodable text document blocks under `redact`/`block`
+  (`unscannable_text` in the kinds) instead of forwarding
+  unscanned. Disagreeing `max_tokens` /
+  `max_completion_tokens` is a loud `400` naming both
+  (chat and Anthropic; equal/`null` passes).
+
 - **Wave 82 audit fixes + external VM deploy** (batches A-D).
   Proof-and-launch focus continues: no marginal features.
   Batch A: `config validate` mirrors serve secret handling

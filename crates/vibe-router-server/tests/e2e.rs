@@ -14864,6 +14864,247 @@ async fn guardrails_anthropic_beta_header_scans_and_allowlist_drops() {
 }
 
 #[tokio::test]
+async fn claude_code_gateway_beta_query_and_version_header() {
+    // Wave 83 batch A: Claude Code appends `?beta=true`
+    // to /v1/messages and count_tokens and states
+    // `anthropic-version` per request. Both used to fail
+    // (400 unknown query / version dropped); now the
+    // query passes and version+beta reach the
+    // Anthropic-format upstream.
+    let message_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
+    let mut mock = MockUpstream::sequence(vec![
+        Reply::Json(200, message_body.to_string()),
+        Reply::Json(200, r#"{"input_tokens":7}"#.to_string()),
+    ])
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m", "max_tokens": 64,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let resp = client()
+        .post(format!("{base}/v1/messages?beta=true"))
+        .header("anthropic-version", "2023-06-01")
+        .header("anthropic-beta", "interleaved-thinking-2025-05-14")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(sent.contains("anthropic-version: 2023-06-01"), "{sent}");
+    assert!(
+        sent.contains("anthropic-beta: interleaved-thinking-2025-05-14"),
+        "{sent}"
+    );
+    assert!(!sent.contains("_vibe_anthropic_version"), "{sent}");
+
+    let resp = client()
+        .post(format!("{base}/v1/messages/count_tokens?beta=true"))
+        .header("anthropic-version", "2023-06-01")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["input_tokens"], 7);
+    let sent = mock.request_text(1).await.to_ascii_lowercase();
+    assert!(sent.contains("anthropic-version: 2023-06-01"), "{sent}");
+
+    // Other query parameters/values stay loud 400s in
+    // the Anthropic envelope, zero upstream contact.
+    for path in [
+        "/v1/messages?beta=false",
+        "/v1/messages?bogus=1",
+        "/v1/messages/count_tokens?beta=true&bogus=1",
+    ] {
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["type"], "error", "{path}: {v}");
+    }
+    assert_eq!(mock.request_count(), 2);
+}
+
+#[tokio::test]
+async fn models_pagination_limit_and_cursors() {
+    // Wave 83 batch A: `GET /v1/models?limit=` was a
+    // loud unknown parameter; Anthropic-shaped clients
+    // page with limit/after_id/before_id. The walk must
+    // reproduce the full listing exactly, in order.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let full: serde_json::Value = client()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // No pagination parameter: the unchanged shape.
+    assert!(full.get("has_more").is_none(), "{full}");
+    let full_ids: Vec<String> = full["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(full_ids.len() >= 3, "{full_ids:?}");
+
+    let mut walked: Vec<String> = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let url = match &after {
+            Some(cursor) => format!(
+                "{base}/v1/models?limit=2&after_id={}",
+                cursor.replace('/', "%2F")
+            ),
+            None => format!("{base}/v1/models?limit=2"),
+        };
+        let page: serde_json::Value = client()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(page["object"], "list");
+        let ids: Vec<String> = page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(ids.len() <= 2, "{page}");
+        assert_eq!(
+            page["first_id"],
+            ids.first()
+                .map_or(serde_json::Value::Null, |id| serde_json::json!(id))
+        );
+        assert_eq!(
+            page["last_id"],
+            ids.last()
+                .map_or(serde_json::Value::Null, |id| serde_json::json!(id))
+        );
+        walked.extend(ids);
+        if page["has_more"] == false {
+            break;
+        }
+        after = Some(page["last_id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(walked, full_ids);
+
+    // before_id bounds the window from the other side.
+    let page: serde_json::Value = client()
+        .get(format!(
+            "{base}/v1/models?before_id={}",
+            full_ids[2].replace('/', "%2F")
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ids: Vec<&str> = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [&full_ids[0], &full_ids[1]]);
+    assert_eq!(page["has_more"], false);
+
+    // Filters compose: a filter matching nothing pages
+    // to an honest empty page.
+    let page: serde_json::Value = client()
+        .get(format!("{base}/v1/models?limit=2&tools=true"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page["data"].as_array().unwrap().len(), 0, "{page}");
+    assert_eq!(page["has_more"], false);
+    assert!(page["first_id"].is_null() && page["last_id"].is_null());
+
+    // Garbage is loud, naming the parameter.
+    for (query, needle) in [
+        ("limit=0", "limit"),
+        ("limit=abc", "limit"),
+        ("after_id=nope%2Fm", "after_id"),
+        ("before_id=nope", "before_id"),
+    ] {
+        let resp = client()
+            .get(format!("{base}/v1/models?{query}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{query}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(needle),
+            "{query}: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn guardrails_base64_text_document_redacts_before_upstream() {
+    // Wave 83 batch A: a `text/plain` base64 file part
+    // rode opaque past guardrails. Under redact the
+    // decoded text is rewritten and re-encoded before
+    // any upstream contact; under block it refuses.
+    let encoded = "bWFpbCBqYW5lLmRvZUBjb21wYW55LmNvLnVrIHBsZWFzZQ==";
+    let redacted = "bWFpbCBbUkVEQUNURUQ6ZW1haWxdIHBsZWFzZQ==";
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Redact,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "see attached"},
+            {"type": "file", "file": {"filename": "a.txt",
+                "file_data": format!("data:text/plain;base64,{encoded}")}}
+        ]}]
+    });
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-guardrails-action"], "redact");
+    let sent = mock.request_text(0).await;
+    assert!(sent.contains(redacted), "{sent}");
+    assert!(!sent.contains(encoded), "{sent}");
+    assert!(!sent.contains("jane.doe@company.co.uk"), "{sent}");
+}
+
+#[tokio::test]
 async fn side_binary_content_type_allowlist_and_nosniff() {
     // Speech: audio/* passes, anything else becomes
     // octet-stream, except explicit text/html, which is

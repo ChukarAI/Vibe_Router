@@ -716,15 +716,22 @@ impl HttpUpstream {
         // Anthropic-shaped upstreams (beta features are opt-in per
         // request through it), unless the provider config already
         // pins its own value. Never sent to other formats.
+        // `anthropic-version` follows the same rule (wave 83
+        // batch A): the operator's config pin is deliberate and
+        // wins; the client's stated version fills only when the
+        // config states none.
         match format {
             WireFormat::Anthropic => {
-                if let Some(beta) = &req.anthropic_beta {
-                    let configured = t
-                        .headers
-                        .iter()
-                        .any(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"));
-                    if !configured {
-                        builder = set_header(builder, "anthropic-beta", beta)?;
+                for (name, value) in [
+                    ("anthropic-beta", &req.anthropic_beta),
+                    ("anthropic-version", &req.anthropic_version),
+                ] {
+                    if let Some(value) = value {
+                        let configured =
+                            t.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
+                        if !configured {
+                            builder = set_header(builder, name, value)?;
+                        }
                     }
                 }
             }

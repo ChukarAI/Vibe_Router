@@ -1102,8 +1102,9 @@ where
     ///
     /// An Anthropic-dialect selected candidate counts
     /// natively: the body forwards verbatim (model id
-    /// rewritten to the upstream id, `anthropic-beta`
-    /// carried) and its `input_tokens` returns as-is. Any
+    /// rewritten to the upstream id, `anthropic-beta` and
+    /// `anthropic-version` carried) and its `input_tokens`
+    /// returns as-is. Any
     /// other dialect — or a native count that fails for a
     /// non-client reason (endpoint unsupported, rate limit,
     /// upstream/transport failure) — answers the local
@@ -1169,6 +1170,7 @@ where
         self.count_tokens_traced(
             body,
             anthropic_beta,
+            None,
             data_policy_requirement,
             allow_native,
             provider_pref,
@@ -1195,6 +1197,7 @@ where
         &self,
         body: serde_json::Value,
         anthropic_beta: Option<String>,
+        anthropic_version: Option<String>,
         data_policy_requirement: vibe_router_core::DataPolicyRequirement,
         allow_native: bool,
         provider_pref: Option<vibe_router_core::ProviderPreference>,
@@ -1575,6 +1578,7 @@ where
                 data_policy_requirement: requirement,
                 price_ceiling: vibe_router_core::PriceCeiling::default(),
                 anthropic_beta,
+                anthropic_version,
                 traceparent: trace.as_ref().map(|t| t.outbound_traceparent()),
                 tracestate: trace
                     .as_ref()
@@ -4132,6 +4136,14 @@ where
             .get("_vibe_anthropic_beta")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // The client's `anthropic-version` rides the same
+        // marker channel (wave 83 batch A): extract and
+        // strip, transport forwards it to Anthropic-shaped
+        // upstreams unless the provider config pins its own.
+        let anthropic_version = upstream_body
+            .get("_vibe_anthropic_version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         // Anthropic-only features marker, set only by the Anthropic
         // translator (the OpenAI route strips client-supplied
         // `_vibe_*` fields at ingress): extract it into the request
@@ -4172,6 +4184,7 @@ where
             obj.remove("_vibe_provider_pref");
             obj.remove("_vibe_models");
             obj.remove("_vibe_anthropic_beta");
+            obj.remove("_vibe_anthropic_version");
             obj.remove("_vibe_require_anthropic_format");
             obj.remove("_vibe_require_anthropic_reason");
         }
@@ -4212,6 +4225,7 @@ where
             data_policy_requirement: gate.data_policy_requirement.clone(),
             price_ceiling: gate.price_ceiling,
             anthropic_beta,
+            anthropic_version,
             // W3C trace context: the same outbound value on
             // every attempt of this client request.
             traceparent: trace.map(|t| t.outbound_traceparent()),

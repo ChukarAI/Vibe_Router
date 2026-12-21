@@ -1885,6 +1885,9 @@ pub struct GuardrailsCounters {
     pub api_key: u64,
     pub iban: u64,
     pub injection: u64,
+    /// Base64 `text/*` documents that could not be
+    /// bounded-decoded for scanning (wave 83 batch A).
+    pub unscannable_text_total: u64,
 }
 
 #[derive(Default)]
@@ -1899,6 +1902,7 @@ struct GuardrailsCounterAtomics {
     api_key: AtomicU64,
     iban: AtomicU64,
     injection: AtomicU64,
+    unscannable_text_total: AtomicU64,
 }
 
 impl GuardrailsCounterAtomics {
@@ -1922,6 +1926,7 @@ impl GuardrailsCounterAtomics {
         add(&self.api_key, stats.api_key);
         add(&self.iban, stats.iban);
         add(&self.injection, stats.injection);
+        add(&self.unscannable_text_total, stats.unscannable_text);
     }
 
     fn snapshot(&self) -> GuardrailsCounters {
@@ -1937,6 +1942,7 @@ impl GuardrailsCounterAtomics {
             api_key: load(&self.api_key),
             iban: load(&self.iban),
             injection: load(&self.injection),
+            unscannable_text_total: load(&self.unscannable_text_total),
         }
     }
 }

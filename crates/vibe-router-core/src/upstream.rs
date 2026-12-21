@@ -410,6 +410,17 @@ pub struct UpstreamRequest {
     /// disables the feature the client asked for. `None` when the
     /// client sent none. Never forwarded to OpenAI-shaped upstreams.
     pub anthropic_beta: Option<String>,
+    /// The Anthropic client's `anthropic-version` header
+    /// value, to forward to Anthropic-shaped upstreams
+    /// only (wave 83 batch A: Claude Code states its API
+    /// version per request and the gateway dropped it).
+    /// Precedence: a provider-config `anthropic-version`
+    /// header is the operator's deliberate pin and wins;
+    /// this client value fills only when the config
+    /// states none. `None` when the client sent none (or
+    /// no unambiguous one). Never forwarded to
+    /// OpenAI-shaped upstreams.
+    pub anthropic_version: Option<String>,
     /// W3C trace-context propagation (wave 71 batch B): the
     /// outbound `traceparent` for this attempt
     /// (`00-<trace-id>-<gateway-span-id>-<01|00>`), present

@@ -269,6 +269,12 @@ async fn render(state: &Arc<AppState>) -> String {
         &[(&[], guardrails.redacted_total)],
     );
     enc.counter(
+        "vibe_router_guardrails_unscannable_text_total",
+        "Base64 text documents guardrails could not bounded-decode for scanning \
+         since process start.",
+        &[(&[], guardrails.unscannable_text_total)],
+    );
+    enc.counter(
         "vibe_router_guardrails_matches_total",
         "Guardrails matches since process start, by kind. Counts and kinds only; \
          a matched value is never recorded.",

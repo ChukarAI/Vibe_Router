@@ -57,7 +57,13 @@ use vibe_router_core::{body_has_top_level_error, openai_choice_usable, FinishLoc
 /// `models[]` fallback list, wave 48) is likewise NOT
 /// excluded: a different fallback list is a different
 /// routing request, and its answer must not replay for
-/// another list (or a plain `model` request). `stream_options` stays IN the key: `include_usage: false`
+/// another list (or a plain `model` request).
+/// `_vibe_anthropic_beta` / `_vibe_anthropic_version`
+/// likewise stay IN: beta flags and the stated API
+/// version can shape an Anthropic upstream's answer
+/// (wave 83 batch A; a config pin overriding the client
+/// version merely costs a miss, never a wrong replay).
+/// `stream_options` stays IN the key: `include_usage: false`
 /// vs `true` produce different streams, and absent vs explicit
 /// `true` merely miss against each other (the transport injects
 /// `true` when absent), which is acceptable.
@@ -1984,6 +1990,11 @@ mod tests {
             serde_json::json!({"include_reasoning": true}),
             serde_json::json!({"stream_options": {"include_usage": false}}),
             serde_json::json!({"stream_options": {"include_usage": true}}),
+            // The client's anthropic-version marker (wave 83
+            // batch A): the version can shape the upstream's
+            // answer, so it keys like the beta marker.
+            serde_json::json!({"_vibe_anthropic_version": "2023-06-01"}),
+            serde_json::json!({"_vibe_anthropic_beta": "interleaved-thinking-2025-05-14"}),
             // A field nobody has invented yet must still key.
             serde_json::json!({"some_future_shaping_field": {"x": 1}}),
         ];

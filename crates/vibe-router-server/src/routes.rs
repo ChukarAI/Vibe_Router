@@ -142,13 +142,50 @@ pub(crate) fn reject_unknown_query(uri: &Uri, admin_surface: bool) -> Option<Res
 /// `/v1/messages/count_tokens` (wave 77 batch B: the POST
 /// inference surfaces take no query parameters either,
 /// and a garbage one routed as if it meant something).
+///
+/// Wave 83 batch A: Claude Code's gateway traffic appends
+/// exactly `?beta=true` to both endpoints, so that one
+/// parameter — that spelling, that value — is accepted
+/// (repeated identically, percent-decoded like every
+/// other query name here). The beta features themselves
+/// still arrive via the `anthropic-beta` header, which
+/// forwards as before; the query flag carries no extra
+/// meaning to honour. Anything else — another parameter,
+/// `beta=false`, a bare `beta`, an empty value — stays
+/// the loud 400 naming it, never a silently ignored flag
+/// the client believes took effect.
 fn reject_unknown_query_anthropic(uri: &Uri) -> Option<Response> {
-    let message = unknown_query_message(uri)?;
-    Some(anthropic_error(
-        StatusCode::BAD_REQUEST,
-        "invalid_request_error",
-        &message,
-    ))
+    let query = uri.query()?;
+    for segment in query.split('&') {
+        if segment.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_value) = segment.split_once('=').unwrap_or((segment, ""));
+        let key = String::from_utf8_lossy(&percent_decode_segment(raw_key)).into_owned();
+        let value = String::from_utf8_lossy(&percent_decode_segment(raw_value)).into_owned();
+        if key == "beta" && value == "true" {
+            continue;
+        }
+        let message = if key == "beta" {
+            format!(
+                "invalid query parameter: `beta` must be `true` on this endpoint, \
+                 got `{}`",
+                capped_echo(&value)
+            )
+        } else {
+            format!(
+                "unknown query parameter: `{}` (this endpoint takes no query \
+                 parameters except `beta=true`)",
+                capped_echo(&key)
+            )
+        };
+        return Some(anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &message,
+        ));
+    }
+    None
 }
 
 /// Anthropic-shaped error body: Claude Code parses `error.type` /
@@ -1511,7 +1548,7 @@ fn guardrails_params(
 /// Book + log one guardrails scan (counts/kinds only).
 fn record_guardrails_stats(state: &AppState, stats: &vibe_router_translate::GuardrailsStats) {
     state.record_guardrails(stats);
-    if stats.total() > 0 {
+    if stats.total() > 0 || stats.unscannable_text > 0 {
         tracing::info!(
             guardrails_action = stats.outcome(),
             guardrails_matches = stats.total(),
@@ -1605,6 +1642,84 @@ fn drop_redacted_anthropic_beta(body: &mut Value) {
             obj.remove("_vibe_anthropic_beta");
         }
     }
+    // Same rule for the version marker below.
+    if body
+        .get("_vibe_anthropic_version")
+        .and_then(Value::as_str)
+        .is_some_and(|version| !valid_anthropic_version(version))
+    {
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("_vibe_anthropic_version");
+        }
+    }
+}
+
+/// Whether an `anthropic-version` header value is a
+/// version token (`2023-06-01` and its successors): one
+/// `[A-Za-z0-9._-]` token starting alphanumeric, 64
+/// bytes at most (wave 83 batch A). Anything else — an
+/// email, a phrase, a list — is not a version and never
+/// forwards, the beta-flag rule in single-token form.
+fn valid_anthropic_version(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The client's `anthropic-version`, when it states one
+/// unambiguously: identical duplicate lines collapse to
+/// the one value, conflicting lines state no single
+/// version and forward none (never first-wins silently),
+/// and an invalid line drops exactly as an invalid beta
+/// value does.
+fn client_anthropic_version(headers: &axum::http::HeaderMap) -> Option<String> {
+    let mut stated: Option<&str> = None;
+    for value in headers.get_all("anthropic-version") {
+        let Ok(raw) = value.to_str() else { continue };
+        let raw = raw.trim();
+        if !valid_anthropic_version(raw) {
+            continue;
+        }
+        match stated {
+            None => stated = Some(raw),
+            Some(previous) if previous == raw => {}
+            Some(_) => return None,
+        }
+    }
+    stated.map(str::to_string)
+}
+
+/// Park the client's `anthropic-version` header on the
+/// canonical body as the internal marker the driver
+/// extracts into the upstream request (transport
+/// forwards it to Anthropic-format upstreams only, wave
+/// 83 batch A: Claude Code states its API version on
+/// every request and the gateway dropped it, so an
+/// Anthropic upstream without an operator-pinned version
+/// header received none). Precedence is the beta rule:
+/// a provider-config `anthropic-version` header is the
+/// operator's deliberate pin and wins; the client's
+/// value fills only when the config states none. Set
+/// only from the header, never a client body field, and
+/// set BEFORE guardrails (scanned) and BEFORE the cache
+/// key: the version can shape the upstream's answer, so
+/// it is part of the cached answer's identity — when a
+/// config pin overrides it the marker merely costs a
+/// cache miss between client versions, never a wrong
+/// replay.
+fn inject_anthropic_version(body: &mut Value, headers: &axum::http::HeaderMap) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_vibe_anthropic_version");
+    }
+    if let Some(version) = client_anthropic_version(headers) {
+        body["_vibe_anthropic_version"] = Value::String(version);
+    }
 }
 
 fn apply_guardrails_config(
@@ -1631,6 +1746,7 @@ fn merge_guardrails_stats(
     into.injection += part.injection;
     into.redacted += part.redacted;
     into.blocked |= part.blocked;
+    into.unscannable_text += part.unscannable_text;
 }
 
 /// Side-endpoint guardrails (wave 32 audit M1, widened waves
@@ -2839,6 +2955,24 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
             return Some(format!("`{field}` must be a non-negative integer"));
         }
     }
+    // Conflicting output-cap spellings (wave 83 batch A):
+    // `max_tokens` silently won toward Anthropic/Gemini/
+    // Ollama upstreams while an OpenAI upstream picked its
+    // own, so the same request capped differently by
+    // candidate. Disagreement is a loud 400 naming both;
+    // equal values and a null (unset) side pass.
+    if let (Some(max_tokens), Some(max_completion_tokens)) = (
+        present("max_tokens").and_then(Value::as_u64),
+        present("max_completion_tokens").and_then(Value::as_u64),
+    ) {
+        if max_tokens != max_completion_tokens {
+            return Some(
+                "`max_tokens` and `max_completion_tokens` disagree; \
+                 state one output-token cap"
+                    .into(),
+            );
+        }
+    }
     // Source-dialect ranges (wave 78 batch B): OpenAI
     // chat temperature 0..=2, top_p 0..=1, penalties
     // -2..=2. `repetition_penalty` has no single
@@ -3485,6 +3619,34 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
                 }
             }
             Some(_) => {}
+        }
+    }
+    // The OpenAI output-cap spelling on this surface
+    // (wave 83 batch A): preserved verbatim toward an
+    // Anthropic upstream and dropped toward the others,
+    // so a disagreeing pair capped by candidate. Same
+    // rule as chat: equal/null pass, disagreement (and a
+    // wrong type, which no candidate could read) is a
+    // loud 400 naming the field. `count_tokens` shares
+    // this validator, so the count describes a sendable
+    // request here too.
+    if let Some(max_completion_tokens) = body.get("max_completion_tokens").filter(|v| !v.is_null())
+    {
+        let Some(max_completion_tokens) = max_completion_tokens.as_u64() else {
+            return Some("`max_completion_tokens` must be a non-negative integer".into());
+        };
+        if let Some(max_tokens) = body
+            .get("max_tokens")
+            .filter(|v| !v.is_null())
+            .and_then(Value::as_u64)
+        {
+            if max_tokens != max_completion_tokens {
+                return Some(
+                    "`max_tokens` and `max_completion_tokens` disagree; \
+                     state one output-token cap"
+                        .into(),
+                );
+            }
         }
     }
     // `system: null` spells unset, like `tools: null`
@@ -4172,6 +4334,7 @@ pub async fn chat_completions(
     // before guardrails (scanned) and the cache key
     // (identity), exactly as on /v1/messages.
     inject_anthropic_beta(&mut body, &headers);
+    inject_anthropic_version(&mut body, &headers);
     let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
     drop_redacted_anthropic_beta(&mut body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
@@ -5128,6 +5291,7 @@ pub async fn anthropic_messages(
     // `[A-Za-z0-9._-]` tokens) is not a beta flag list and
     // drops silently, as an overlong/non-printable value did.
     inject_anthropic_beta(&mut routed_body, &headers);
+    inject_anthropic_version(&mut routed_body, &headers);
     // Guardrails on the canonical body (verbatim blocks
     // dual-redacted), before the cache key. A block refuses
     // locally in the Anthropic envelope.
@@ -5886,6 +6050,7 @@ pub async fn anthropic_count_tokens(
             "system",
             "stream",
             "max_tokens",
+            "max_completion_tokens",
             "temperature",
             "top_p",
             "top_k",
@@ -5999,6 +6164,10 @@ pub async fn anthropic_count_tokens(
         .and_then(vibe_router_core::DataPolicyRequirement::parse_canonical)
         .unwrap_or_default();
     let anthropic_beta = merged_anthropic_beta(&headers);
+    // The client's API version rides a native count
+    // forward exactly as on a generating request
+    // (wave 83 batch A; config pin wins in transport).
+    let anthropic_version = client_anthropic_version(&headers);
     // Combo strategy header (wave 53 audit): a direct
     // round-robin combo count follows the rotation cursor,
     // so it states the strategy like a routed serve / cache
@@ -6012,6 +6181,7 @@ pub async fn anthropic_count_tokens(
         .count_tokens_traced(
             body,
             anthropic_beta,
+            anthropic_version,
             data_policy_requirement,
             guardrails.is_none(),
             provider_pref,
@@ -6251,6 +6421,7 @@ pub async fn responses(
     // before guardrails (scanned) and the cache key
     // (identity), exactly as on /v1/messages.
     inject_anthropic_beta(&mut routed_body, &headers);
+    inject_anthropic_version(&mut routed_body, &headers);
     // Guardrails, before the cache key, as on the other
     // surfaces. A block refuses locally.
     let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
@@ -12417,6 +12588,20 @@ fn tokio_stream_from_receiver(
 /// * `free=true|false`, `tools=true|false`,
 ///   `vision=true|false` — the stated tri-state field equals
 ///   the given value exactly.
+/// * `limit=<n>`, `after_id=<id>`, `before_id=<id>` —
+///   pagination over the filtered listing in listing order
+///   (wave 83 batch A: Anthropic-shaped clients, Claude
+///   Code included, page `GET /v1/models` this way and
+///   `limit` was a loud unknown parameter). `limit` is a
+///   positive integer; the cursors name entries of the
+///   filtered listing and bound the window exclusively
+///   (both may state one window). A cursor the filtered
+///   listing does not contain is a loud 400, never a
+///   silently empty or full page. When any pagination
+///   parameter states, the response keeps the
+///   `{object, data}` shape and adds Anthropic's
+///   `has_more` / `first_id` / `last_id` beside it;
+///   without one the shape is byte-identical to before.
 ///
 /// Anything else — an unknown parameter, a duplicate
 /// single-value parameter, an empty value, a non-`true`/`false`
@@ -12433,6 +12618,9 @@ struct ModelFilters {
     free: Option<bool>,
     tools: Option<bool>,
     vision: Option<bool>,
+    limit: Option<u64>,
+    after_id: Option<String>,
+    before_id: Option<String>,
 }
 
 impl ModelFilters {
@@ -12507,6 +12695,17 @@ impl ModelFilters {
                 "free" => filters.free = Some(Self::parse_bool(&key, &value)?),
                 "tools" => filters.tools = Some(Self::parse_bool(&key, &value)?),
                 "vision" => filters.vision = Some(Self::parse_bool(&key, &value)?),
+                "limit" => {
+                    let parsed = Self::parse_u64(&key, &value)?;
+                    if parsed == 0 {
+                        return Err(
+                            "query parameter `limit` must be a positive integer".to_string()
+                        );
+                    }
+                    filters.limit = Some(parsed);
+                }
+                "after_id" => filters.after_id = Some(value),
+                "before_id" => filters.before_id = Some(value),
                 _ => {
                     return Err(format!(
                         "unknown query parameter `{key}`; supported: {}",
@@ -12519,7 +12718,8 @@ impl ModelFilters {
     }
 
     const SUPPORTED: &'static str = "capability, min_context, max_price_micros, \
-        max_prompt_price_micros, max_completion_price_micros, free, tools, vision";
+        max_prompt_price_micros, max_completion_price_micros, free, tools, vision, \
+        limit, after_id, before_id";
 
     fn parse_bool(key: &str, value: &str) -> Result<bool, String> {
         match value {
@@ -12598,6 +12798,57 @@ impl ModelFilters {
             return false;
         }
         true
+    }
+
+    /// Whether any pagination parameter stated (the
+    /// response then carries `has_more`/`first_id`/
+    /// `last_id` beside the unchanged `{object, data}`).
+    fn paginated(&self) -> bool {
+        self.limit.is_some() || self.after_id.is_some() || self.before_id.is_some()
+    }
+
+    /// Apply `limit`/`after_id`/`before_id` to the
+    /// filtered listing entries, in listing order
+    /// (wave 83 batch A). Cursors bound the window
+    /// exclusively and must name an entry of the
+    /// *filtered* listing — an unknown cursor is a loud
+    /// error naming the parameter, never a silently
+    /// empty or full page. Returns the page and whether
+    /// entries remain after it inside the window.
+    fn paginate(&self, data: Vec<Value>) -> Result<(Vec<Value>, bool), String> {
+        let position = |param: &str, cursor: &str| -> Result<usize, String> {
+            data.iter()
+                .position(|entry| entry["id"].as_str() == Some(cursor))
+                .ok_or_else(|| {
+                    format!(
+                        "query parameter `{param}` names no entry in the \
+                         filtered model listing: `{}`",
+                        capped_echo(cursor)
+                    )
+                })
+        };
+        let start = match &self.after_id {
+            Some(cursor) => position("after_id", cursor)? + 1,
+            None => 0,
+        };
+        let end = match &self.before_id {
+            Some(cursor) => position("before_id", cursor)?,
+            None => data.len(),
+        };
+        // A window whose bounds cross is empty, honestly:
+        // both cursors exist, nothing sits between them.
+        let window_end = end.max(start).min(data.len());
+        let take = self.limit.map_or(usize::MAX, |limit| {
+            usize::try_from(limit).unwrap_or(usize::MAX)
+        });
+        let page_end = start.saturating_add(take).min(window_end);
+        let has_more = page_end < window_end;
+        let page = data
+            .into_iter()
+            .skip(start)
+            .take(page_end - start)
+            .collect();
+        Ok((page, has_more))
     }
 }
 
@@ -12756,6 +13007,100 @@ mod model_filter_tests {
     }
 
     #[test]
+    fn pagination_windows_the_filtered_listing() {
+        // Wave 83 batch A: Anthropic-shaped clients page
+        // with limit/after_id/before_id; the window is
+        // exclusive, cursors must exist in the filtered
+        // listing, and garbage values are loud.
+        let data: Vec<Value> = ["a/m", "b/m", "c/m", "d/m"]
+            .iter()
+            .map(|id| json!({"id": id}))
+            .collect();
+        let page_ids = |query: &str| {
+            let filters = ModelFilters::parse(Some(query)).unwrap();
+            assert!(filters.paginated(), "{query}");
+            let (page, has_more) = filters.paginate(data.clone()).unwrap();
+            (
+                page.iter()
+                    .map(|entry| entry["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>(),
+                has_more,
+            )
+        };
+        assert_eq!(
+            page_ids("limit=2"),
+            (vec!["a/m".to_string(), "b/m".to_string()], true)
+        );
+        assert_eq!(
+            page_ids("limit=10"),
+            (
+                vec![
+                    "a/m".to_string(),
+                    "b/m".to_string(),
+                    "c/m".to_string(),
+                    "d/m".to_string()
+                ],
+                false
+            )
+        );
+        assert_eq!(
+            page_ids("after_id=b/m"),
+            (vec!["c/m".to_string(), "d/m".to_string()], false)
+        );
+        assert_eq!(
+            page_ids("after_id=b/m&limit=1"),
+            (vec!["c/m".to_string()], true)
+        );
+        assert_eq!(
+            page_ids("before_id=c/m"),
+            (vec!["a/m".to_string(), "b/m".to_string()], false)
+        );
+        assert_eq!(
+            page_ids("after_id=a/m&before_id=d/m&limit=1"),
+            (vec!["b/m".to_string()], true)
+        );
+        // Crossed bounds: both cursors exist, the window
+        // between them is honestly empty.
+        assert_eq!(page_ids("after_id=c/m&before_id=b/m"), (vec![], false));
+        assert_eq!(page_ids("after_id=d/m"), (vec![], false));
+        // Percent-encoded cursor ids name the same entry.
+        assert_eq!(
+            page_ids("after_id=b%2Fm&limit=1"),
+            (vec!["c/m".to_string()], true)
+        );
+        // Pagination composes with filters (parse-level).
+        let filters = ModelFilters::parse(Some("tools=true&limit=5")).unwrap();
+        assert_eq!(filters.tools, Some(true));
+        assert_eq!(filters.limit, Some(5));
+        // Unknown cursors are loud, naming the parameter.
+        for query in ["after_id=nope", "before_id=nope", "limit=1&after_id=x/y"] {
+            let filters = ModelFilters::parse(Some(query)).unwrap();
+            let err = filters.paginate(data.clone()).unwrap_err();
+            assert!(
+                err.contains("after_id") || err.contains("before_id"),
+                "{query}: {err}"
+            );
+        }
+        // Garbage pagination values never parse.
+        for query in [
+            "limit=0",
+            "limit=-1",
+            "limit=1.5",
+            "limit=abc",
+            "limit=",
+            "limit=1&limit=2",
+            "after_id=",
+            "before_id=a/m&before_id=b/m",
+        ] {
+            assert!(ModelFilters::parse(Some(query)).is_err(), "{query}");
+        }
+        // No pagination parameter: not paginated, shape
+        // unchanged.
+        assert!(!ModelFilters::parse(Some("tools=true")).unwrap().paginated());
+        assert!(!ModelFilters::parse(None).unwrap().paginated());
+    }
+
+    #[test]
     fn hold_usage_chunk_opt_out_is_exact() {
         assert!(hold_usage_chunk_for_cost(&json!({"stream": true})));
         assert!(hold_usage_chunk_for_cost(
@@ -12897,7 +13242,31 @@ pub async fn models(
         Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
     };
     match models_data(&state, &filters).await {
-        Ok(data) => Json(json!({"object": "list", "data": data})).into_response(),
+        Ok(data) => {
+            if !filters.paginated() {
+                return Json(json!({"object": "list", "data": data})).into_response();
+            }
+            // Pagination over the filtered listing (wave 83
+            // batch A): same `{object, data}` shape, plus
+            // Anthropic's `has_more` / `first_id` /
+            // `last_id` (null on an empty page) so a paging
+            // client can walk the list honestly.
+            match filters.paginate(data) {
+                Ok((page, has_more)) => {
+                    let first_id = page.first().map(|entry| entry["id"].clone());
+                    let last_id = page.last().map(|entry| entry["id"].clone());
+                    Json(json!({
+                        "object": "list",
+                        "data": page,
+                        "has_more": has_more,
+                        "first_id": first_id,
+                        "last_id": last_id,
+                    }))
+                    .into_response()
+                }
+                Err(message) => openai_error(StatusCode::BAD_REQUEST, &message),
+            }
+        }
         Err(resp) => *resp,
     }
 }
@@ -13510,6 +13879,33 @@ pub async fn api_status(
         "suppressed_total": alerts_counters.suppressed_total,
     });
 
+    // Guardrails (`[guardrails]`): config state plus
+    // cumulative counters since process start. Counts
+    // and kinds only — a matched value is never reported.
+    // Built beside `alerts_status`: the status macro is
+    // at its recursion limit (wave 83 batch A).
+    let guardrails_status = json!({
+        "enabled": state.guardrails_snapshot().enabled,
+        "scan_pii": state.guardrails_snapshot().scan_pii,
+        "pii_action": state.guardrails_snapshot().pii_action.as_str(),
+        "scan_injection": state.guardrails_snapshot().scan_injection,
+        "injection_action": state.guardrails_snapshot().injection_action.as_str(),
+        "allow_header_override": state.guardrails_snapshot().allow_header_override,
+        "counters": {
+            "requests_scanned": state.guardrails_counters().requests_scanned,
+            "requests_with_matches": state.guardrails_counters().requests_with_matches,
+            "blocked_requests": state.guardrails_counters().blocked_requests,
+            "redacted_total": state.guardrails_counters().redacted_total,
+            "email": state.guardrails_counters().email,
+            "phone": state.guardrails_counters().phone,
+            "credit_card": state.guardrails_counters().credit_card,
+            "api_key": state.guardrails_counters().api_key,
+            "iban": state.guardrails_counters().iban,
+            "injection": state.guardrails_counters().injection,
+            "unscannable_text_total": state.guardrails_counters().unscannable_text_total,
+        },
+    });
+
     let mut status = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "endpoint": state.endpoint_url,
@@ -13652,29 +14048,7 @@ pub async fn api_status(
         // subscription candidates always pass.
         "price_ceiling": (!state.router().policy().price_ceiling.is_empty())
             .then(|| state.router().policy().price_ceiling.to_json()),
-        // Guardrails (`[guardrails]`): config state plus
-        // cumulative counters since process start. Counts
-        // and kinds only — a matched value is never reported.
-        "guardrails": {
-            "enabled": state.guardrails_snapshot().enabled,
-            "scan_pii": state.guardrails_snapshot().scan_pii,
-            "pii_action": state.guardrails_snapshot().pii_action.as_str(),
-            "scan_injection": state.guardrails_snapshot().scan_injection,
-            "injection_action": state.guardrails_snapshot().injection_action.as_str(),
-            "allow_header_override": state.guardrails_snapshot().allow_header_override,
-            "counters": {
-                "requests_scanned": state.guardrails_counters().requests_scanned,
-                "requests_with_matches": state.guardrails_counters().requests_with_matches,
-                "blocked_requests": state.guardrails_counters().blocked_requests,
-                "redacted_total": state.guardrails_counters().redacted_total,
-                "email": state.guardrails_counters().email,
-                "phone": state.guardrails_counters().phone,
-                "credit_card": state.guardrails_counters().credit_card,
-                "api_key": state.guardrails_counters().api_key,
-                "iban": state.guardrails_counters().iban,
-                "injection": state.guardrails_counters().injection,
-            },
-        },
+        "guardrails": guardrails_status,
         // Response healing (`[response_healing]`): config
         // state plus cumulative counters since process start
         // (per eligible string; attempted == healed +
@@ -18598,6 +18972,133 @@ mod panic_guard_tests {
         body["tools"] = json!([]);
         body["parallel_tool_calls"] = json!(false);
         assert_eq!(validate_chat_shape(&body), None, "{body}");
+    }
+
+    #[test]
+    fn conflicting_output_cap_spellings_are_loud() {
+        // Wave 83 batch A: `max_tokens` silently won toward
+        // native upstreams while an OpenAI upstream picked
+        // its own spelling, so one request capped by
+        // candidate. Disagreement is a loud 400 naming both
+        // on chat and Anthropic (count_tokens shares the
+        // Anthropic validator); equal and null-unset pass.
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "a/m",
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_chat_shape(&body)
+        };
+        let message = chat(json!({"max_tokens": 10, "max_completion_tokens": 20}))
+            .expect("conflicting caps accepted on chat");
+        assert!(
+            message.contains("max_tokens") && message.contains("max_completion_tokens"),
+            "{message}"
+        );
+        assert_eq!(
+            chat(json!({"max_tokens": 10, "max_completion_tokens": 10})),
+            None
+        );
+        assert_eq!(
+            chat(json!({"max_tokens": 10, "max_completion_tokens": null})),
+            None
+        );
+        assert_eq!(
+            chat(json!({"max_tokens": null, "max_completion_tokens": 10})),
+            None
+        );
+        assert_eq!(chat(json!({"max_completion_tokens": 10})), None);
+
+        let anthropic = |extra: Value| {
+            let mut body = json!({"model": "a/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_anthropic_shape(&body)
+        };
+        let message = anthropic(json!({"max_completion_tokens": 20}))
+            .expect("conflicting caps accepted on Anthropic");
+        assert!(
+            message.contains("max_tokens") && message.contains("max_completion_tokens"),
+            "{message}"
+        );
+        assert_eq!(anthropic(json!({"max_completion_tokens": 16})), None);
+        assert_eq!(anthropic(json!({"max_completion_tokens": null})), None);
+        let message = anthropic(json!({"max_completion_tokens": "20"}))
+            .expect("wrong-typed cap accepted on Anthropic");
+        assert!(message.contains("max_completion_tokens"), "{message}");
+    }
+
+    #[test]
+    fn anthropic_beta_query_flag_is_the_one_accepted_parameter() {
+        // Wave 83 batch A: Claude Code appends `?beta=true`
+        // to /v1/messages and count_tokens; that spelling
+        // and value pass, everything else stays loud.
+        for uri in [
+            "/v1/messages",
+            "/v1/messages?",
+            "/v1/messages?beta=true",
+            "/v1/messages/count_tokens?beta=true",
+            "/v1/messages?beta=true&beta=true",
+            "/v1/messages?beta=%74rue",
+        ] {
+            let uri: Uri = uri.parse().unwrap();
+            assert!(reject_unknown_query_anthropic(&uri).is_none(), "{uri}");
+        }
+        for uri in [
+            "/v1/messages?beta=false",
+            "/v1/messages?beta=1",
+            "/v1/messages?beta",
+            "/v1/messages?beta=",
+            "/v1/messages?beta=true&bogus=1",
+            "/v1/messages?bogus=1&beta=true",
+            "/v1/messages/count_tokens?beta=TRUE",
+        ] {
+            let uri: Uri = uri.parse().unwrap();
+            let resp =
+                reject_unknown_query_anthropic(&uri).unwrap_or_else(|| panic!("{uri} accepted"));
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+        }
+    }
+
+    #[test]
+    fn anthropic_version_header_parsing_is_unambiguous_only() {
+        // Wave 83 batch A: one stated version forwards;
+        // identical duplicates collapse, conflicting or
+        // malformed values state nothing forwardable.
+        let headers = |values: &[&str]| {
+            let mut headers = axum::http::HeaderMap::new();
+            for value in values {
+                headers.append("anthropic-version", HeaderValue::from_str(value).unwrap());
+            }
+            headers
+        };
+        assert_eq!(
+            client_anthropic_version(&headers(&["2023-06-01"])).as_deref(),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            client_anthropic_version(&headers(&["2023-06-01", "2023-06-01"])).as_deref(),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            client_anthropic_version(&headers(&["2023-06-01", "2024-01-01"])),
+            None,
+            "conflicting duplicates never first-win"
+        );
+        for bad in ["", "jane@company.com", "2023 06 01", "a,b", "-2023"] {
+            assert_eq!(client_anthropic_version(&headers(&[bad])), None, "{bad:?}");
+        }
+        assert_eq!(client_anthropic_version(&headers(&[])), None);
+        // The marker is set only from the header: a forged
+        // body field is replaced, never honoured.
+        let mut body = json!({"_vibe_anthropic_version": "1999-01-01"});
+        inject_anthropic_version(&mut body, &headers(&[]));
+        assert!(body.get("_vibe_anthropic_version").is_none(), "{body}");
+        inject_anthropic_version(&mut body, &headers(&["2023-06-01"]));
+        assert_eq!(body["_vibe_anthropic_version"], "2023-06-01");
     }
 
     #[test]
