@@ -6,7 +6,7 @@ such change is called out below.
 
 ## Unreleased
 
-- **Wave 79 audit fixes** (batches A-C). Codex namespace tools and
+- **Wave 79 audit fixes + live Codex/Responses proof** (batches A-D). Codex namespace tools and
   `client_metadata`, native usage honesty, post-terminal stream
   gate, cache-hit dropped-fields, named Anthropic-only refusal,
   side cardinality/index gate, HTML side answers unusable,
@@ -28,7 +28,26 @@ such change is called out below.
   reload warns on unresolvable provider secrets like startup;
   `config validate` rejects a `sqlite_path` that is a directory
   or whose parent is a file; dashboard unlock reloads the
-  current view, not only status.
+  current view, not only status. Live proof
+  (2026-12-21): Codex returned exact `OK` through the
+  Router via `gemini/gemini-3.5-flash-lite` with
+  `web_search` disabled (a Groq attempt hit an upstream
+  `429`); direct live `POST /v1/responses` returned
+  `200` with exact `OK` in 0.95 s via Groq
+  `gpt-oss-120b`. External VM `vibe-router1`:
+  `server.api_keys` set inside the VM on 2026-12-21
+  (key in a root-only file on the VM, never in chat or
+  repo), unauthenticated requests answer `401`,
+  authenticated assignment answers `200`; its binary
+  is still pre-wave-78 (no tier in the role view,
+  `never_observed` readiness) until the new build is
+  deployed there. Numbers (wave 79): binary
+  14,330,040 bytes (14.33 MB / 13.67 MiB), 2257 tests
+  (2256 pass / 1 sandbox UDP fail), 79 waves, sampler
+  3514 one-minute samples (3483 assignment 200, 31
+  non-200 rows), RSS mean 14.46 MiB, live catalog 61
+  entries (23 stated tier strong 8/standard 11/weak 4,
+  49 latency), zero-key demo 12 beats exit 0.
 
 - **Wave 78 audit fixes + assignment proof** (batches A-F).
   Proof-and-launch focus continues: no marginal features.

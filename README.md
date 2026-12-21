@@ -326,8 +326,8 @@ environment and is never printed.
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 14.26 MB (13.60 MiB; 14,262,392 bytes) stripped on x86_64 Linux as measured on the current release build (wave 78, 2026-12-21) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 14.29 MiB, median 13.84 MiB, range 3.6–22.5 MiB across 3275 live one-minute sampler samples with `GET /v1/assignment` answering 200, 2026-12-18T15:05Z–2026-12-21T00:41Z, spanning redeploys (29 further rows sampled a redeploy/VM-restart moment, assignment not 200; 3304 samples in total); measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
+- **Single Lightweight Binary**: One executable, 14.33 MB (13.67 MiB; 14,330,040 bytes) stripped on x86_64 Linux as measured on the current release build (wave 79, 2026-12-21) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 14.46 MiB across 3483 live one-minute sampler samples with `GET /v1/assignment` answering 200, spanning redeploys (31 further rows sampled a redeploy/VM-restart moment, assignment not 200; 3514 samples in total); measure on your own workload — cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
@@ -521,7 +521,7 @@ loudly with a `400` + `param`: stored-response state
 `background: true`, `item_reference`) and built-in server tools
 (`web_search`, `file_search`, …). `store` is accepted and echoes
 `false` — nothing is stored, so clients must send full history,
-as Codex does.
+as Codex does. Live proof (2026-12-21): Codex returned the exact expected `OK` through the Router via `gemini/gemini-3.5-flash-lite` with `web_search` disabled (a Groq attempt in the same proof hit an upstream `429`); a direct live `POST /v1/responses` returned `200` with exact `OK` in 0.95 s via Groq `gpt-oss-120b`.
 
 ```bash
 ./target/release/vibe-router env codex
