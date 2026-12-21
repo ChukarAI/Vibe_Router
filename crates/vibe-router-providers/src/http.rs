@@ -259,6 +259,15 @@ impl HttpUpstream {
         self
     }
 
+    /// The operator cooldown ceiling
+    /// (`limits.cooldown.max_ms`, carried by the health
+    /// bounds) for observed/hinted key cooldowns, when
+    /// health is wired (wave 80 audit). Standalone
+    /// transport use keeps the fixed observed ceiling.
+    fn operator_cooldown_max(&self) -> Option<Duration> {
+        self.health.as_ref().map(|h| h.cooldown_bounds().1)
+    }
+
     /// Wire the provider-event sink (the server's alert
     /// sink): key-pool transition marks are reported to it
     /// inline, non-blocking, exactly where they happen.
@@ -1662,9 +1671,15 @@ fn is_success(resp: &UpstreamResponse) -> bool {
 /// exhausted (`remaining_requests == 0`) and the provider named a positive
 /// reset/retry delay. The delay is clamped to
 /// `[100ms, MAX_OBSERVED_COOLDOWN_MS]` — long enough to matter, never long
-/// enough to brick a key. Anything else (no headers, remaining > 0, no or
+/// enough to brick a key — and to the operator max when
+/// stated (`limits.cooldown.max_ms`, "never longer";
+/// wave 80 audit), which also overrides the 100ms floor.
+/// Anything else (no headers, remaining > 0, no or
 /// zero hint) yields `None`: zero behavioral impact.
-fn proactive_cooldown(observed: Option<&ObservedLimit>) -> Option<Duration> {
+fn proactive_cooldown(
+    observed: Option<&ObservedLimit>,
+    operator_max: Option<Duration>,
+) -> Option<Duration> {
     let observed = observed?;
     if observed.remaining_requests != Some(0) {
         return None;
@@ -1673,8 +1688,15 @@ fn proactive_cooldown(observed: Option<&ObservedLimit>) -> Option<Duration> {
     if hint_ms == 0 {
         return None;
     }
+    let upper_ms = operator_max
+        .map(|max| u64::try_from(max.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(MAX_OBSERVED_COOLDOWN_MS)
+        .min(MAX_OBSERVED_COOLDOWN_MS);
+    if upper_ms == 0 {
+        return None;
+    }
     Some(Duration::from_millis(
-        hint_ms.clamp(100, MAX_OBSERVED_COOLDOWN_MS),
+        hint_ms.clamp(100.min(upper_ms), upper_ms),
     ))
 }
 
@@ -1796,6 +1818,15 @@ fn secret_identifier(secret: &SecretRef) -> String {
 #[async_trait]
 impl UpstreamClient for HttpUpstream {
     async fn execute(&self, mut req: UpstreamRequest) -> UpstreamResponse {
+        // A zero send budget refuses locally, pre-contact
+        // (wave 80 audit): the driver's attempt caps are
+        // already exhausted, so no key may be tried.
+        if req.send_budget == Some(0) {
+            return UpstreamResponse::Transport(transport(
+                TransportErrorKind::NotContacted,
+                "send budget exhausted before key attempt",
+            ));
+        }
         // One snapshot for the whole request — format, effort
         // clamping, base URL, key pool, headers, auth, and the SSRF
         // trust flag all come from this generation, however the
@@ -2275,7 +2306,9 @@ impl UpstreamClient for HttpUpstream {
             // the router's wait-and-retry then honors the reset without
             // changing single-key retry semantics.
             if is_success(&resp) {
-                if let Some(cooldown) = proactive_cooldown(observed.as_ref()) {
+                if let Some(cooldown) =
+                    proactive_cooldown(observed.as_ref(), self.operator_cooldown_max())
+                {
                     self.pace_model(&req, cooldown);
                 }
             }
@@ -2298,6 +2331,13 @@ impl UpstreamClient for HttpUpstream {
         // health (standalone transport) there is no accounting
         // to charge — the server always wires it.
         let mut contacted = false;
+        // Contacted sends dispatched by this execute, for
+        // the driver's send budget (wave 80 audit): key
+        // rotation stops at the cap instead of rotating
+        // through every key past it. Local no-contact
+        // rotations (unusable secret) dispatch nothing
+        // and do not consume the budget.
+        let mut contacted_sends = 0u32;
         // Last error from a send that actually contacted the
         // upstream. Terminal returns prefer it over a later
         // no-contact key fault: returning the local fault would
@@ -2315,6 +2355,21 @@ impl UpstreamClient for HttpUpstream {
         };
 
         loop {
+            if req
+                .send_budget
+                .is_some_and(|budget| contacted_sends >= budget)
+            {
+                return last_contacted_error
+                    .or_else(|| {
+                        last_key_error.map(|e| attach_cooling_reopen(e, &provider.key_pool))
+                    })
+                    .unwrap_or_else(|| {
+                        UpstreamResponse::Transport(transport(
+                            TransportErrorKind::NotContacted,
+                            "send budget exhausted before key attempt",
+                        ))
+                    });
+            }
             // The rotation loop itself is deadline-bound: without
             // this, N keys each slow-dripping an error body spent
             // N × timeouts inside one driver attempt and failover
@@ -2488,6 +2543,7 @@ impl UpstreamClient for HttpUpstream {
             if !is_no_credential(&resp) {
                 contacted = true;
             }
+            contacted_sends = contacted_sends.saturating_add(contact.contacted_sends());
 
             // count_tokens records no key cooldown/success
             // either; rotation within the request still happens
@@ -2502,7 +2558,9 @@ impl UpstreamClient for HttpUpstream {
                     .and_then(|o| o.cooldown_hint_ms())
                     .map(Duration::from_millis);
                 if record_key_state {
-                    provider.key_pool.mark_cooldown_hinted(idx, hint);
+                    provider
+                        .key_pool
+                        .mark_cooldown_hinted(idx, hint, self.operator_cooldown_max());
                     self.emit_after_mark(&provider, Some(429), false);
                 }
                 tracing::warn!(
@@ -2569,10 +2627,16 @@ impl UpstreamClient for HttpUpstream {
                 // immediately instead of colliding with a guaranteed 429.
                 // With no healthy alternative key, pace the model through
                 // health instead of stranding the only key.
-                if let Some(cooldown) = proactive_cooldown(observed.as_ref()) {
+                if let Some(cooldown) =
+                    proactive_cooldown(observed.as_ref(), self.operator_cooldown_max())
+                {
                     if provider.key_pool.has_healthy_except(&[idx]) {
                         if record_key_state {
-                            provider.key_pool.mark_proactive_cooldown(idx, cooldown);
+                            provider.key_pool.mark_proactive_cooldown(
+                                idx,
+                                cooldown,
+                                self.operator_cooldown_max(),
+                            );
                             self.emit_after_mark(&provider, response_status(&resp), false);
                         }
                         tracing::info!(
@@ -4377,7 +4441,11 @@ impl StreamCompletion {
                 KeyAction::RateLimited(hint) => {
                     // The 429 key path, stated wait honoured,
                     // exactly as a pre-stream 429 rotation.
-                    guard.pool().mark_cooldown_hinted(guard.idx(), hint);
+                    guard.pool().mark_cooldown_hinted(
+                        guard.idx(),
+                        hint,
+                        self.health.as_ref().map(|h| h.cooldown_bounds().1),
+                    );
                 }
                 KeyAction::None => {}
             }

@@ -358,9 +358,17 @@ impl ProviderKeyPool {
     /// `max(default_cooldown, hint)`, repeated 429s still back off
     /// exponentially, and the total is capped at
     /// [`vibe_router_health::MAX_OBSERVED_COOLDOWN_MS`] so a hostile hint
-    /// cannot brick the key. A missing or shorter hint preserves the
-    /// existing behavior exactly.
-    pub fn mark_cooldown_hinted(&self, idx: usize, hint: Option<Duration>) {
+    /// cannot brick the key, and at `operator_max` when stated
+    /// (`limits.cooldown.max_ms`, "never longer" — wave 80
+    /// audit: the fixed ceiling alone exceeded a smaller
+    /// operator max). A missing or shorter hint preserves the
+    /// existing behavior exactly, subject to that cap.
+    pub fn mark_cooldown_hinted(
+        &self,
+        idx: usize,
+        hint: Option<Duration>,
+        operator_max: Option<Duration>,
+    ) {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = match hint {
@@ -370,7 +378,8 @@ impl ProviderKeyPool {
             slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
             let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
-            let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS);
+            let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS)
+                .min(operator_max.unwrap_or(Duration::MAX));
             let exp_dur = base.saturating_mul(factor).min(cap);
             extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
@@ -382,7 +391,15 @@ impl ProviderKeyPool {
     /// stated reset. This is pacing, not punishment: it does not count as a
     /// 429 and does not touch the exponential-backoff state, so the key
     /// returns at full standing when the window resets.
-    pub fn mark_proactive_cooldown(&self, idx: usize, duration: Duration) {
+    pub fn mark_proactive_cooldown(
+        &self,
+        idx: usize,
+        duration: Duration,
+        operator_max: Option<Duration>,
+    ) {
+        // The operator max bounds pacing too (wave 80
+        // audit), like the hinted 429 cooldown above.
+        let duration = duration.min(operator_max.unwrap_or(Duration::MAX));
         if duration.is_zero() {
             return;
         }
@@ -658,7 +675,7 @@ mod tests {
         let keys = vec![SecretRef::Literal("k".into())];
         let pool = ProviderKeyPool::new(keys, KeySelectionStrategy::RoundRobin);
         // Default base is 60s; a 300s server hint must win.
-        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(300)));
+        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(300)), None);
         let cd = pool.earliest_cooldown().unwrap().as_secs();
         assert!((295..=300).contains(&cd), "hint respected, got {cd}");
     }
@@ -668,7 +685,7 @@ mod tests {
         let keys = vec![SecretRef::Literal("k".into())];
         let pool = ProviderKeyPool::new(keys, KeySelectionStrategy::RoundRobin);
         // A 1s hint must not shrink the default 60s backoff.
-        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(1)));
+        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(1)), None);
         let cd = pool.earliest_cooldown().unwrap().as_secs();
         assert!((55..=60).contains(&cd), "default floor kept, got {cd}");
 
@@ -677,9 +694,41 @@ mod tests {
             vec![SecretRef::Literal("k".into())],
             KeySelectionStrategy::RoundRobin,
         );
-        pool2.mark_cooldown_hinted(0, Some(Duration::from_secs(3600)));
+        pool2.mark_cooldown_hinted(0, Some(Duration::from_secs(3600)), None);
         let cd = pool2.earliest_cooldown().unwrap().as_secs();
         assert!((595..=600).contains(&cd), "hint capped at 600s, got {cd}");
+    }
+
+    #[test]
+    fn operator_max_caps_hinted_and_proactive_cooldowns() {
+        // Wave 80 audit: the fixed 10-minute ceiling let
+        // hinted/proactive key cooldowns exceed a smaller
+        // operator max (`limits.cooldown.max_ms`).
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        );
+        pool.mark_cooldown_hinted(
+            0,
+            Some(Duration::from_secs(600)),
+            Some(Duration::from_secs(2)),
+        );
+        let cd = pool.earliest_cooldown().unwrap();
+        assert!(
+            cd <= Duration::from_secs(2),
+            "hinted {cd:?} over operator max"
+        );
+
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        );
+        pool.mark_proactive_cooldown(0, Duration::from_secs(300), Some(Duration::from_secs(2)));
+        let cd = pool.earliest_cooldown().unwrap();
+        assert!(
+            cd <= Duration::from_secs(2),
+            "proactive {cd:?} over operator max"
+        );
     }
 
     #[test]
@@ -689,7 +738,7 @@ mod tests {
             SecretRef::Literal("k2".into()),
         ];
         let pool = ProviderKeyPool::new(keys, KeySelectionStrategy::RoundRobin);
-        pool.mark_proactive_cooldown(0, Duration::from_secs(30));
+        pool.mark_proactive_cooldown(0, Duration::from_secs(30), None);
         assert_eq!(pool.healthy_keys(), 1);
         let slot0 = pool.slots.lock()[0].clone();
         assert_eq!(slot0.total_429s, 0, "pacing must not count as a 429");
@@ -709,7 +758,7 @@ mod tests {
             SecretRef::Literal("k2".into()),
         ];
         let pool = ProviderKeyPool::new(keys, KeySelectionStrategy::RoundRobin);
-        pool.mark_proactive_cooldown(0, Duration::from_secs(30));
+        pool.mark_proactive_cooldown(0, Duration::from_secs(30), None);
         pool.mark_success(0);
         assert_eq!(pool.healthy_keys(), 1, "pacing must survive success");
         let (idx, _) = pool.select_healthy_except(&[]).unwrap();
@@ -751,7 +800,7 @@ mod tests {
             auth_cd > Duration::from_secs(1700),
             "auth retirement: {auth_cd:?}"
         );
-        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(300)));
+        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(300)), None);
         pool.mark_cooldown(0, Some(Duration::from_secs(60)));
         let after = pool.earliest_cooldown().unwrap();
         assert!(
@@ -764,7 +813,7 @@ mod tests {
             KeySelectionStrategy::RoundRobin,
         )
         .with_auth_cooldown(Duration::from_secs(10));
-        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(600)));
+        pool.mark_cooldown_hinted(0, Some(Duration::from_secs(600)), None);
         pool.mark_auth_fault(0);
         let after = pool.earliest_cooldown().unwrap();
         assert!(
@@ -843,7 +892,7 @@ mod tests {
             KeySelectionStrategy::LeastLoaded,
         );
         pool.mark_cooldown(0, Some(Duration::from_secs(60)));
-        pool.mark_proactive_cooldown(1, Duration::from_secs(60));
+        pool.mark_proactive_cooldown(1, Duration::from_secs(60), None);
         pool.mark_auth_fault(2);
         {
             let mut slots = pool.slots.lock();

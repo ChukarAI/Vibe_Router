@@ -1575,6 +1575,9 @@ where
                 prewarm: false,
                 contact: ContactSignal::new(),
                 ttft: vibe_router_core::TtftSignal::new(),
+                // count_tokens records nothing and is not
+                // charged against the attempt caps.
+                send_budget: None,
             })
             .await;
         match response {
@@ -4142,6 +4145,8 @@ where
             // guard holds the same signal to decide refunds.
             contact: ContactSignal::new(),
             ttft: vibe_router_core::TtftSignal::new(),
+            // Set per execute below from the remaining caps.
+            send_budget: None,
         };
 
         let mut failures = 0u32;
@@ -4327,11 +4332,25 @@ where
             // candidate's attempt.
             let ttft = TtftSignal::new();
             req.ttft = ttft.clone();
+            // Remaining contacted-send budget for this
+            // execute (wave 80 audit): key rotation inside
+            // the transport must stop at the same global
+            // and per-member caps enforced between
+            // executes, not rotate through every key.
+            let global_remaining = self.policy.max_attempts.saturating_sub(*attempts_used);
+            req.send_budget = Some(match self.policy.max_member_attempts {
+                Some(cap) => global_remaining.min(cap.saturating_sub(sends)),
+                None => global_remaining,
+            });
             let response = self.upstream.execute(req.clone()).await;
+            // Contacted sends this execute actually
+            // dispatched (rotation included), as marked
+            // on the dispatch signal.
+            let sends_made = req.contact.contacted_sends();
             match classify_response(&response) {
                 ResponseClass::Ok => {
-                    *attempts_used = attempts_used.saturating_add(1);
-                    sends = sends.saturating_add(1);
+                    *attempts_used = attempts_used.saturating_add(sends_made.max(1));
+                    sends = sends.saturating_add(sends_made.max(1));
                     guard.contacted();
                     // Verdict recorded below (JSON) or owned by
                     // the stream pump from here (Stream): the
@@ -4408,8 +4427,8 @@ where
                     body: m,
                     retry_after,
                 } => {
-                    *attempts_used = attempts_used.saturating_add(1);
-                    sends = sends.saturating_add(1);
+                    *attempts_used = attempts_used.saturating_add(sends_made.max(1));
+                    sends = sends.saturating_add(sends_made.max(1));
                     guard.contacted();
                     status = s;
                     detail = m;
@@ -4418,8 +4437,8 @@ where
                     upstream_retry_after = retry_after;
                 }
                 ResponseClass::Transport { timeout, message } => {
-                    *attempts_used = attempts_used.saturating_add(1);
-                    sends = sends.saturating_add(1);
+                    *attempts_used = attempts_used.saturating_add(sends_made.max(1));
+                    sends = sends.saturating_add(sends_made.max(1));
                     // Connect/DNS/timeout: the send happened (or
                     // was attempted against the network) — its
                     // slot is spent, unlike a local refusal.
@@ -4446,7 +4465,14 @@ where
                     // The guard refunds this send's slot (and
                     // releases the claim when nothing was ever
                     // contacted): a request never sent is never
-                    // charged.
+                    // charged. A local verdict after rotation
+                    // already dispatched sends still counts
+                    // those sends (wave 80 audit).
+                    *attempts_used = attempts_used.saturating_add(sends_made);
+                    sends = sends.saturating_add(sends_made);
+                    if sends_made > 0 {
+                        guard.contacted();
+                    }
                     if failures == 0 {
                         // A format refusal is a 400-class verdict
                         // for this candidate (the chain may still
@@ -4476,11 +4502,11 @@ where
                             entry(
                                 AttemptOutcomeCode::FormatMismatch,
                                 Some(400),
-                                false,
+                                sends_made > 0,
                                 None,
                                 None,
                                 None,
-                                0,
+                                sends_made,
                             )
                         } else if let Some(d) = retry_after {
                             // A known reopen (all keys cooling):
@@ -4489,28 +4515,28 @@ where
                             entry(
                                 AttemptOutcomeCode::BlockedCooldown,
                                 None,
-                                false,
+                                sends_made > 0,
                                 None,
                                 None,
                                 Some(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-                                0,
+                                sends_made,
                             )
                         } else {
                             entry(
                                 AttemptOutcomeCode::Failed,
                                 Some(status),
-                                false,
+                                sends_made > 0,
                                 None,
                                 None,
                                 None,
-                                0,
+                                sends_made,
                             )
                         };
                         return Err(AttemptFailure {
                             status,
                             err,
                             budget: false,
-                            contacted: false,
+                            contacted: sends_made > 0,
                             blocked_until: retry_after.map(|d| instant_plus(Instant::now(), d)),
                             retry_after: None,
                             format_mismatch,

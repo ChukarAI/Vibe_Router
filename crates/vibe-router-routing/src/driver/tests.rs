@@ -224,6 +224,12 @@ pub struct ScriptedUpstream {
 #[derive(Clone, Debug)]
 pub enum Script {
     Json(u16, serde_json::Value),
+    /// A JSON answer after key rotation inside one
+    /// execute: the transport dispatched `sends`
+    /// contacted sends (one per rotated key) before this
+    /// final answer, marking a dispatch child per send
+    /// like the real transport.
+    RotatedJson(u16, serde_json::Value, u32),
     /// A JSON error carrying an upstream-stated `Retry-After`.
     JsonRetryAfter(u16, serde_json::Value, Duration),
     /// A slow JSON answer: sleeps the delay, but is cut at
@@ -288,6 +294,18 @@ impl UpstreamClient for ScriptedUpstream {
             req.contact.mark_contacted();
         }
         match script {
+            Script::RotatedJson(status, body, sends) => {
+                for _ in 1..sends {
+                    req.contact.child().mark_contacted();
+                }
+                UpstreamResponse::Json {
+                    status,
+                    body,
+                    usage: Some(Usage::reported(1, 2)),
+                    retry_after: None,
+                    dropped_fields: Vec::new(),
+                }
+            }
             Script::Json(status, body) => UpstreamResponse::Json {
                 status,
                 body,
@@ -633,6 +651,43 @@ async fn attempt_cap_counts_same_candidate_retries() {
     let err = r.route(body).await.unwrap_err();
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
     assert!(err.message().contains("attempt cap 1"), "{}", err.message());
+}
+
+#[tokio::test]
+async fn key_rotation_sends_count_against_attempt_caps() {
+    // Wave 80 audit: one execute() rotating through keys
+    // dispatched many contacted sends while the driver
+    // counted one, so `max_attempts` (and the explanation
+    // sends count) understated the real sends and the
+    // chain walked past the cap.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::RotatedJson(429, err_body("limited"), 3)],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 3,
+            ..quick_policy()
+        },
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    let err = routed.expect_err("rotation sends exhaust the cap; b/y not tried");
+    assert!(err.message().contains("attempt cap 3"), "{}", err.message());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(e.attempts[0].sends, 3, "sends count is truthful");
 }
 
 #[tokio::test]

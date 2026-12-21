@@ -692,6 +692,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         prewarm: false,
         contact: vibe_router_core::ContactSignal::new(),
         ttft: vibe_router_core::TtftSignal::new(),
+        send_budget: None,
     }
 }
 

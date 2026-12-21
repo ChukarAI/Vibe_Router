@@ -18573,10 +18573,12 @@ async fn runtime_combo_explicit_fallback_drops_preserved_sticky_and_file_preserv
 }
 
 #[tokio::test]
-async fn cache_hit_on_round_robin_combo_carries_strategy_header() {
-    // Wave 52 audit: a prompt-cache hit on a round-robin
-    // combo states the combo strategy like a routed serve
-    // does, instead of dropping it because no walk ran.
+async fn round_robin_combo_skips_cache_and_carries_strategy_header() {
+    // Wave 52 audit: a serve on a round-robin combo
+    // states the combo strategy. Wave 80 audit: it is
+    // never a prompt-cache hit — rotation reorders
+    // members per request, so a cached answer would pin
+    // the first member; both repeats route (MISS).
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut cfg = cached_cfg(&mock.url(), &mock.url());
     cfg.combos = vec![ComboConfig {
@@ -18615,7 +18617,8 @@ async fn cache_hit_on_round_robin_combo_carries_strategy_header() {
                 .to_string(),
         );
     }
-    assert_eq!(cache_headers, ["MISS", "HIT"]);
+    assert_eq!(cache_headers, ["MISS", "MISS"]);
+    assert_eq!(mock.request_count(), 2, "rotation not pinned by cache");
 }
 
 #[tokio::test]
@@ -18624,9 +18627,10 @@ async fn cache_hit_models_list_no_strategy_header_and_row_stores_combo() {
     // list must not carry the combo-strategy header — the
     // list never rotates (list order is the client's
     // ranking), exactly as on a routed serve. And the
-    // cache-hit usage row stores the combo (plus strategy
-    // on a direct combo hit) so the export can state it,
-    // instead of a null combo/strategy on every hit.
+    // cache-hit usage row stores the combo so the export
+    // can state it, instead of a null combo on every hit.
+    // Wave 80 audit: the direct round-robin request
+    // itself never hits (rotation), only the list does.
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut cfg = cached_cfg(&mock.url(), &mock.url());
     cfg.strategy.allow_client_model_lists = true;
@@ -18641,8 +18645,9 @@ async fn cache_hit_models_list_no_strategy_header_and_row_stores_combo() {
     cfg.router.combos = cfg.combos.clone();
     let (base, state) = spawn_server(&cfg).await;
     let c = client();
-    // Direct combo: MISS then HIT, both state the strategy.
-    for want_cache in ["MISS", "HIT"] {
+    // Direct combo: MISS then MISS (rotation skips the
+    // cache), both state the strategy.
+    for want_cache in ["MISS", "MISS"] {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
             .json(&serde_json::json!({
@@ -18683,10 +18688,10 @@ async fn cache_hit_models_list_no_strategy_header_and_row_stores_combo() {
         assert!(resp.headers().get("x-vr-combo-strategy").is_none());
         let _ = resp.text().await.unwrap();
     }
-    // Export: the direct hit row states combo + strategy +
-    // sticky limit; the list hit row states the combo with
-    // no strategy. Cache-hit recording is deferred, so poll
-    // the export until both hit rows land.
+    // Export: only the list hit row exists (the direct
+    // combo never hits); it states the combo with no
+    // strategy. Cache-hit recording is deferred, so poll
+    // the export until the hit row lands.
     let mut hit_rows: Vec<serde_json::Value> = Vec::new();
     for _ in 0..100 {
         state.sqlite.flush().await.unwrap();
@@ -18702,31 +18707,22 @@ async fn cache_hit_models_list_no_strategy_header_and_row_stores_combo() {
             .map(|line| serde_json::from_str(line).unwrap())
             .filter(|row: &serde_json::Value| row["cached"] == true)
             .collect();
-        if hit_rows.len() >= 2 {
+        if !hit_rows.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(hit_rows.len(), 2, "both hit rows recorded: {hit_rows:?}");
-    assert!(
-        hit_rows.iter().all(|row| row["combo"] == "spread"),
-        "hit rows store the combo: {hit_rows:?}"
+    assert_eq!(
+        hit_rows.len(),
+        1,
+        "only the list hit recorded: {hit_rows:?}"
     );
-    let strategies: Vec<&serde_json::Value> =
-        hit_rows.iter().map(|row| &row["combo_strategy"]).collect();
-    assert!(
-        strategies.contains(&&serde_json::json!("round_robin")),
-        "direct hit stores the strategy: {hit_rows:?}"
-    );
-    assert!(
-        strategies.contains(&&serde_json::Value::Null),
+    assert_eq!(hit_rows[0]["combo"], "spread", "hit row stores the combo");
+    assert_eq!(
+        hit_rows[0]["combo_strategy"],
+        serde_json::Value::Null,
         "list hit stores no strategy: {hit_rows:?}"
     );
-    let direct = hit_rows
-        .iter()
-        .find(|row| row["combo_strategy"] == "round_robin")
-        .unwrap();
-    assert_eq!(direct["sticky_limit"], 1);
 }
 
 #[tokio::test]
@@ -18738,8 +18734,9 @@ async fn affinity_exempt_on_direct_round_robin_combo() {
     // 400ing on invalid affinity headers for a request
     // affinity could never engage on. Directly requesting
     // the combo (no client `models[]` list) is exempt
-    // server-side too: no affinity header, cache get+put
-    // as usual, stray affinity headers inert. With a
+    // server-side too: no affinity header, stray
+    // affinity headers inert (the cache skip is the
+    // rotation's, wave 80 audit, not affinity's). With a
     // client list the exemption does not apply (affinity
     // promotion inside a list entry is real), so an
     // invalid value is a 400 again.
@@ -18764,8 +18761,8 @@ async fn affinity_exempt_on_direct_round_robin_combo() {
         "temperature": 0
     });
     // Invalid affinity value + oversize session id: inert
-    // on the exempt direct combo, and the identical repeat
-    // is a cache HIT (no affinity cache skip).
+    // on the exempt direct combo; the identical repeat
+    // routes again (round-robin cache skip, wave 80).
     let long_session = "s".repeat(129);
     let mut cache_headers = Vec::new();
     for _ in 0..2 {
@@ -18793,8 +18790,8 @@ async fn affinity_exempt_on_direct_round_robin_combo() {
         );
         let _ = resp.text().await.unwrap();
     }
-    assert_eq!(cache_headers, ["MISS", "HIT"]);
-    assert_eq!(mock.request_count(), 1, "second answer replayed");
+    assert_eq!(cache_headers, ["MISS", "MISS"]);
+    assert_eq!(mock.request_count(), 2, "rotation routes both repeats");
     // The same invalid header with a client `models[]`
     // list naming the combo: affinity can engage inside
     // the list entry, so the value is a loud 400.
@@ -18810,7 +18807,7 @@ async fn affinity_exempt_on_direct_round_robin_combo() {
         .unwrap();
     assert_eq!(resp.status(), 400);
     let _ = resp.text().await.unwrap();
-    assert_eq!(mock.request_count(), 1, "400 never contacts upstream");
+    assert_eq!(mock.request_count(), 2, "400 never contacts upstream");
 }
 
 #[tokio::test]

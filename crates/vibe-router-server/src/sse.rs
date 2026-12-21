@@ -30,6 +30,7 @@
 //! still recorded with whatever was streamed, and the stream simply ends
 //! without `[DONE]` so well-behaved clients notice truncation.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -365,14 +366,26 @@ pub(crate) async fn relay_with_heartbeat(
     // Garbage may forward to the client, but a stream of only
     // garbage/envelope must not complete or cache.
     let mut saw_usable = false;
-    // Post-terminal gate (wave 79 audit): once every
-    // choice in a frame finished, later frames are
+    // Post-terminal gate (wave 79 audit, choice-scoped
+    // wave 80): once every choice *seen so far* has
+    // finished, later frames for those choices are
     // ignored whole (content, second finish, usage
     // riding either) except a pure trailing usage chunk
-    // completing a terminal usage not yet stated, and
-    // error payloads (wave 76: an error after finish is
-    // still the failure it states). Booked usage is
-    // then the terminal usage shown, on every surface.
+    // completing a terminal usage not yet stated, error
+    // payloads (wave 76: an error after finish is still
+    // the failure it states), an error finish on any
+    // choice, and a frame naming a choice never seen
+    // before: interleaved n>1 streams finish one choice
+    // per frame, so a solo finish is not the stream's
+    // terminal frame and the next choice's frames are
+    // live content, not post-terminal junk. Booked
+    // usage is then the terminal usage shown, on every
+    // surface. Tracked identities are capped; past the
+    // cap a new choice simply always reads as unseen
+    // (relayed), never dropped.
+    const MAX_TRACKED_STREAM_CHOICES: usize = 4096;
+    let mut seen_choices: HashSet<(bool, u64)> = HashSet::new();
+    let mut finished_choices: HashSet<(bool, u64)> = HashSet::new();
     let mut terminal_seen = false;
     let mut terminal_usage_seen = false;
     let record_cap = record_cap.map(|cap| cap.min(MAX_RECORDED_BYTES));
@@ -428,19 +441,36 @@ pub(crate) async fn relay_with_heartbeat(
                     break 'relay;
                 }
                 let inspected = inspect_chunk(&data);
+                let has_unseen_choice = inspected
+                    .choices
+                    .iter()
+                    .any(|(identity, _)| !seen_choices.contains(identity));
                 if terminal_seen
                     && !inspected.is_error
+                    && inspected.finish.as_deref() != Some("error")
+                    && !has_unseen_choice
                     && !(inspected.pure_trailing_usage && !terminal_usage_seen)
                 {
                     ticker.reset();
                     continue 'relay;
                 }
-                if inspected.all_finished {
-                    terminal_seen = true;
-                    if inspected.has_stated_usage {
-                        terminal_usage_seen = true;
+                if terminal_seen && has_unseen_choice {
+                    // A new choice reopens the stream: any
+                    // usage stated for the earlier choices
+                    // is not the terminal usage yet.
+                    terminal_usage_seen = false;
+                }
+                for (identity, finished) in &inspected.choices {
+                    if seen_choices.len() < MAX_TRACKED_STREAM_CHOICES {
+                        seen_choices.insert(*identity);
                     }
-                } else if terminal_seen && inspected.pure_trailing_usage {
+                    if *finished && seen_choices.contains(identity) {
+                        finished_choices.insert(*identity);
+                    }
+                }
+                terminal_seen = !seen_choices.is_empty()
+                    && seen_choices.iter().all(|id| finished_choices.contains(id));
+                if terminal_seen && (inspected.has_stated_usage || inspected.pure_trailing_usage) {
                     terminal_usage_seen = true;
                 }
                 if inspected.usable {
@@ -760,11 +790,16 @@ struct InspectedChunk {
     /// cost-hold candidate test; `usage: null` on non-final
     /// `include_usage` chunks is not usage-bearing).
     has_usage_object: bool,
-    /// Every choice in the chunk carries a non-blank
-    /// finish_reason (wave 79 audit): the stream's
-    /// terminal frame. A multi-choice frame with one
-    /// finished and one live choice is not terminal.
-    all_finished: bool,
+    /// Each choice in the chunk as `(identity,
+    /// finished)`: identity is the explicit `index`
+    /// when stated, else the array position, tagged so
+    /// the two never alias (the finish normalizer's
+    /// identity rule); finished is a non-blank
+    /// finish_reason on that choice. The relay tracks
+    /// these across frames (wave 80 audit): terminal
+    /// is every *seen* choice finished, not every
+    /// choice in one frame.
+    choices: Vec<((bool, u64), bool)>,
     /// The pure trailing usage chunk (see
     /// `chunk_is_pure_trailing_usage`).
     pure_trailing_usage: bool,
@@ -780,7 +815,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
             finish: None,
             usable: false,
             has_usage_object: false,
-            all_finished: false,
+            choices: Vec::new(),
             pure_trailing_usage: false,
             has_stated_usage: false,
         };
@@ -819,18 +854,27 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
     }
     let usable = !is_error && openai_body_usable(&v);
     let has_usage_object = v.get("usage").is_some_and(|u| u.is_object());
-    let all_finished = v
+    let choices = v
         .get("choices")
         .and_then(|c| c.as_array())
-        .is_some_and(|choices| {
-            !choices.is_empty()
-                && choices.iter().all(|choice| {
-                    choice
+        .map(|choices| {
+            choices
+                .iter()
+                .enumerate()
+                .map(|(position, choice)| {
+                    let identity = match choice.get("index").and_then(|i| i.as_u64()) {
+                        Some(index) => (true, index),
+                        None => (false, position as u64),
+                    };
+                    let finished = choice
                         .get("finish_reason")
                         .and_then(|f| f.as_str())
-                        .is_some_and(|f| !f.trim().is_empty())
+                        .is_some_and(|f| !f.trim().is_empty());
+                    (identity, finished)
                 })
-        });
+                .collect()
+        })
+        .unwrap_or_default();
     let pure_trailing_usage = chunk_is_pure_trailing_usage(&v);
     let has_stated_usage = v
         .get("usage")
@@ -842,7 +886,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         finish,
         usable,
         has_usage_object,
-        all_finished,
+        choices,
         pure_trailing_usage,
         has_stated_usage,
     }
@@ -1183,6 +1227,65 @@ mod tests {
         assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
         assert_ne!(outcome.usage.prompt_tokens, 999, "{:?}", outcome.usage);
         assert_ne!(outcome.usage.completion_tokens, 999, "{:?}", outcome.usage);
+    }
+
+    #[tokio::test]
+    async fn interleaved_choices_finish_independently_not_post_terminal() {
+        // Wave 80 audit: n>1 choices interleaved one per
+        // frame. Choice 0 finishing must not make choice
+        // 1's later frames "post-terminal": they were
+        // dropped whole and the truncated stream cached;
+        // a later error finish on choice 1 was likewise
+        // ignored and booked clean.
+        let frame = |index: u64, content: &str, finish: &str| {
+            StreamEvent::Chunk(format!(
+                r#"{{"id":"c1","choices":[{{"index":{index},"delta":{{"content":"{content}"}},"finish_reason":{finish}}}]}}"#
+            ))
+        };
+        let (frames, outcome) = run(
+            vec![
+                frame(0, "first", "null"),
+                frame(0, "", r#""stop""#),
+                frame(1, "SECOND", "null"),
+                frame(1, "", r#""stop""#),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(outcome.completed, "{frames:?}");
+        assert!(
+            frames.iter().any(|f| f.contains("SECOND")),
+            "choice 1 content dropped: {frames:?}"
+        );
+        assert!(
+            outcome
+                .recorded_frames
+                .iter()
+                .any(|f| String::from_utf8_lossy(f).contains("SECOND")),
+            "choice 1 missing from cache recording"
+        );
+        assert!(outcome.terminal_marker_seen);
+
+        // Same shape, choice 1 ends in error: surfaced and
+        // booked as failure, never clean/cacheable.
+        let (frames, outcome) = run(
+            vec![
+                frame(0, "first", "null"),
+                frame(0, "", r#""stop""#),
+                frame(1, "SECOND", "null"),
+                frame(1, "", r#""error""#),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(
+            frames.iter().any(|f| f.contains("SECOND")),
+            "choice 1 content dropped: {frames:?}"
+        );
+        assert!(!outcome.completed, "error finish booked clean: {frames:?}");
+        assert!(!outcome.terminal_marker_seen);
     }
 
     #[tokio::test]

@@ -1610,6 +1610,12 @@ impl HealthState {
     /// `Outcome::Success` — which clears failure cooldowns — does not
     /// erase the pacing window.
     pub fn apply_observed_cooldown(&self, model: &str, duration: Duration) {
+        // The operator max (`limits.cooldown.max_ms`,
+        // "never longer") bounds observed pacing too
+        // (wave 80 audit): the fixed observed ceiling
+        // alone let a hint exceed a smaller operator max.
+        let (_, max_cooldown) = self.cooldown_bounds.get();
+        let duration = capped(duration, max_cooldown);
         if duration.is_zero() {
             return;
         }
@@ -2758,6 +2764,27 @@ mod tests {
         // Zero duration is a no-op.
         h.apply_observed_cooldown("p/m", Duration::ZERO);
         assert!(h.reserve("p/m").is_ready());
+    }
+
+    #[test]
+    fn observed_cooldown_never_exceeds_operator_max() {
+        // Wave 80 audit: `limits.cooldown.max_ms` states
+        // "never longer", but an observed pacing hint was
+        // clamped only to the fixed 10-minute ceiling, so
+        // a small operator max was exceeded.
+        let h = HealthState::new(Duration::from_secs(1), Duration::from_secs(2));
+        h.apply_observed_cooldown("p/m", Duration::from_secs(600));
+        match h.peek("p/m") {
+            Usability::Cooldown(until) => {
+                let remaining = until.saturating_duration_since(Instant::now());
+                assert!(
+                    remaining <= Duration::from_secs(2),
+                    "observed cooldown {remaining:?} exceeds operator max 2s"
+                );
+                assert!(remaining > Duration::from_secs(1), "{remaining:?}");
+            }
+            other => panic!("expected Cooldown, got {other:?}"),
+        }
     }
 
     #[test]

@@ -14,9 +14,13 @@
 //! Wave 74 audit: padded canonical labels (`" length "`) are
 //! trimmed on egress — every judging consumer already trims,
 //! so the untrimmed spelling only disagreed with them — and
-//! a blank label beside a complete call promotes like
-//! `stop` (blank is absent, the wave-73 rule), while blank
-//! without a call stays blank: no stop is invented.
+//! a blank label beside a complete call in a complete body
+//! promotes like `stop` (blank is absent, the wave-73 rule),
+//! while blank without a call stays blank: no stop is
+//! invented. In a stream blank is non-terminal (wave 80
+//! audit): providers state `finish_reason: ""` on
+//! tool-call delta chunks before the argument fragments
+//! arrive, so only an actual terminal `stop` promotes.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -419,8 +423,8 @@ impl ToolFinishStreamNormalizer {
                         .get(field)
                         .is_some_and(message_has_complete_tool_call)
                 });
-                let (canonical, blank) = finish_label_state(choice);
-                if complete_in_chunk && (canonical == Some("stop") || blank) {
+                let (canonical, _) = finish_label_state(choice);
+                if complete_in_chunk && canonical == Some("stop") {
                     choice["finish_reason"] = Value::String("tool_calls".to_string());
                     promoted = true;
                 } else {
@@ -437,8 +441,11 @@ impl ToolFinishStreamNormalizer {
                     state.note_message(message);
                 }
             }
-            let (canonical, blank) = finish_label_state(choice);
-            if state.complete && (canonical == Some("stop") || blank) {
+            // Blank is absent/non-terminal in a stream
+            // (wave 80 audit): only a stated terminal
+            // `stop` promotes, never a blank delta label.
+            let (canonical, _) = finish_label_state(choice);
+            if state.complete && canonical == Some("stop") {
                 choice["finish_reason"] = Value::String("tool_calls".to_string());
                 promoted = true;
             } else {
@@ -478,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn padded_canonical_labels_trim_and_blank_promotes_only_beside_call() {
+    fn padded_canonical_labels_trim_blank_promotes_in_body_only() {
         // Wave 74 audit: the promoter rewrote only on
         // promotion, so padded canonical labels reached
         // OpenAI clients untrimmed while every judging
@@ -521,7 +528,9 @@ mod tests {
             ]
         );
 
-        // Streaming: same rules per chunk.
+        // Streaming: padded labels trim, but a blank
+        // label is non-terminal and never promotes
+        // (wave 80 audit), even beside a complete call.
         let mut normalizer = ToolFinishStreamNormalizer::new();
         let mut call = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
             {"index": 0, "id": "c1", "function": {"name": "f", "arguments": "{}"}}]},
@@ -532,8 +541,8 @@ mod tests {
             {"index": 1, "delta": {}, "finish_reason": " length "},
             {"index": 2, "delta": {}, "finish_reason": " stop "}
         ]});
-        assert!(normalizer.observe_chunk(&mut fin));
-        assert_eq!(fin["choices"][0]["finish_reason"], "tool_calls");
+        assert!(!normalizer.observe_chunk(&mut fin));
+        assert_eq!(fin["choices"][0]["finish_reason"], " ");
         assert_eq!(fin["choices"][1]["finish_reason"], "length");
         assert_eq!(fin["choices"][2]["finish_reason"], "stop");
         // Blank without a call in the stream stays blank.
@@ -541,6 +550,31 @@ mod tests {
             "finish_reason": "  "}]});
         assert!(!normalizer.observe_chunk(&mut blank));
         assert_eq!(blank["choices"][0]["finish_reason"], "  ");
+    }
+
+    #[test]
+    fn blank_finish_mid_stream_never_promotes_tool_call() {
+        // Wave 80 audit: a provider stating
+        // `finish_reason: ""` on non-terminal tool-call
+        // chunks had the call promoted to `tool_calls`
+        // mid-stream, before its argument fragments
+        // arrived. Blank is absent/non-terminal; only an
+        // actual terminal `stop` promotes.
+        let mut normalizer = ToolFinishStreamNormalizer::new();
+        let mut call = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "c1", "function": {"name": "f", "arguments": ""}}]},
+            "finish_reason": ""}]});
+        assert!(!normalizer.observe_chunk(&mut call), "{call}");
+        assert_eq!(call["choices"][0]["finish_reason"], "");
+        let mut args = json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": "{}"}}]},
+            "finish_reason": "  "}]});
+        assert!(!normalizer.observe_chunk(&mut args), "{args}");
+        assert_eq!(args["choices"][0]["finish_reason"], "  ");
+        let mut fin = json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": "stop"}]});
+        assert!(normalizer.observe_chunk(&mut fin));
+        assert_eq!(fin["choices"][0]["finish_reason"], "tool_calls");
     }
 
     #[test]

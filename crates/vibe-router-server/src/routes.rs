@@ -1197,10 +1197,15 @@ fn retry_ordinal(headers: &axum::http::HeaderMap) -> Result<Option<usize>, Strin
 /// any key's reach, so combo answers skip get AND put entirely;
 /// concrete models cache as usual. The latency-exempt ladders
 /// (`auto/cheap`, `auto/tiered`) keep their generated order
-/// under latency ordering, so they cache like any combo.
+/// under latency ordering, so they cache like any combo. A
+/// multi-member round-robin combo likewise reorders per
+/// request (wave 80 audit), so it never keys either; the
+/// surfaces also bypass explicitly for the direct-request
+/// case, where rotation actually applies.
 fn request_cache_key(
     state: &AppState,
     combo_latency_ordering: bool,
+    has_model_list: bool,
     effective_model: &str,
     requested_model: &str,
     body: &Value,
@@ -1213,7 +1218,11 @@ fn request_cache_key(
     };
     match state.registry.combo(effective_model) {
         Some(combo) => {
-            if combo_latency_ordering && !matches!(effective_model, "auto/cheap" | "auto/tiered") {
+            if (combo_latency_ordering && !matches!(effective_model, "auto/cheap" | "auto/tiered"))
+                || (!has_model_list
+                    && combo.strategy.sticky_limit().is_some()
+                    && combo.models.len() > 1)
+            {
                 None
             } else {
                 Some(vibe_router_cache::compute_combo_request_cache_key(
@@ -2089,7 +2098,8 @@ fn resolve_affinity_marker(
 /// Whether this request must skip the combo prompt cache for
 /// affinity: affinity active on a multi-member combo (a
 /// directly requested round-robin combo never carries a
-/// marker, so it caches as usual). The
+/// marker; it skips the cache for rotation instead, see
+/// `round_robin_skips_cache`). The
 /// serving member is part of the answer's identity and
 /// affinity reorders members per session, beyond any cache
 /// key's reach — the same reason latency-ordered combos skip
@@ -2122,6 +2132,24 @@ fn affinity_exempt_round_robin(
             .registry
             .combo(effective_model)
             .is_some_and(|combo| combo.strategy.sticky_limit().is_some())
+}
+
+/// Whether this request must skip the prompt cache
+/// because a directly requested round-robin combo
+/// reorders its members per request (wave 80 audit):
+/// the serving member is part of the answer's identity
+/// and rotation is beyond any cache key's reach, like
+/// latency ordering and measured sort, so a cached
+/// answer would pin the first member and rotation
+/// would never happen. A client `models[]` list never
+/// rotates (list order is the client's ranking), and a
+/// single-member combo has no order to lose.
+fn round_robin_skips_cache(state: &AppState, effective_model: &str, has_model_list: bool) -> bool {
+    !has_model_list
+        && state
+            .registry
+            .combo(effective_model)
+            .is_some_and(|combo| combo.strategy.sticky_limit().is_some() && combo.models.len() > 1)
 }
 
 /// Whether a `models[]` list must skip the prompt cache
@@ -3890,6 +3918,7 @@ pub async fn chat_completions(
         || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
+        || round_robin_skips_cache(&state, &effective_model, model_list.is_some())
         // Affinity promotion inside a later list entry's
         // chain reorders candidates beyond the cache key's
         // reach, like a multi-member combo: skip get+put.
@@ -3936,6 +3965,7 @@ pub async fn chat_completions(
         request_cache_key(
             &state,
             router.combo_latency_ordering(),
+            model_list.is_some(),
             &effective_model,
             &requested_model,
             &body,
@@ -3950,6 +3980,7 @@ pub async fn chat_completions(
             request_cache_key(
                 &state,
                 router.combo_latency_ordering(),
+                model_list.is_some(),
                 &effective_model,
                 &requested_model,
                 &body,
@@ -4837,6 +4868,7 @@ pub async fn anthropic_messages(
         || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
+        || round_robin_skips_cache(&state, &effective_model, model_list.is_some())
         || (model_list
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
@@ -4908,6 +4940,7 @@ pub async fn anthropic_messages(
         request_cache_key(
             &state,
             router.combo_latency_ordering(),
+            model_list.is_some(),
             &effective_model,
             &requested_model,
             &routed_body,
@@ -5930,6 +5963,7 @@ pub async fn responses(
         || retry_ordinal.is_some()
         || cache_bypass_requested(&headers)
         || affinity_skips_combo_cache(&state, &effective_model, &affinity_marker)
+        || round_robin_skips_cache(&state, &effective_model, model_list.is_some())
         || (model_list
             .as_ref()
             .is_some_and(|list| list.entries().len() > 1)
@@ -5988,6 +6022,7 @@ pub async fn responses(
         request_cache_key(
             &state,
             router.combo_latency_ordering(),
+            model_list.is_some(),
             &effective_model,
             &requested_model,
             &routed_body,
@@ -11085,6 +11120,11 @@ pub(crate) async fn anthropic_stream_task(
                     .is_some_and(vibe_router_core::body_has_top_level_error);
                 if chunk_data.trim() != "[DONE]"
                     && !is_error_gate
+                    // An error finish on any choice books
+                    // as error even after a clean finish
+                    // (wave 80 audit, chat-relay parity):
+                    // never dropped into a clean booking.
+                    && !chunk_terminal_evidence(&chunk_data, parsed_gate.as_ref()).1
                     && (stream_state.finished
                         || (stream_state.finish_pending()
                             && !parsed_gate
@@ -11420,6 +11460,11 @@ pub(crate) async fn responses_stream_task(
                     .is_some_and(vibe_router_core::body_has_top_level_error);
                 if chunk_data.trim() != "[DONE]"
                     && !is_error_gate
+                    // An error finish on any choice books
+                    // as error even after a clean finish
+                    // (wave 80 audit, chat-relay parity):
+                    // never dropped into a clean booking.
+                    && !chunk_terminal_evidence(&chunk_data, parsed_gate.as_ref()).1
                     && (stream_state.finished
                         || (stream_state.finish_pending()
                             && !parsed_gate
@@ -17697,6 +17742,54 @@ mod panic_guard_tests {
         });
         strip_provider_max_price(&mut original);
         assert!(original.get("provider").is_none(), "{original}");
+    }
+
+    #[tokio::test]
+    async fn round_robin_combo_skips_prompt_cache() {
+        // Wave 80 audit: round-robin reorders members per
+        // request, beyond the cache key's reach, but was
+        // missing from the cache bypasses (latency ordering
+        // and measured sort skip): a cached answer pinned
+        // the first member and rotation never happened.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        let mut rr = vibe_router_core::Combo::new("spread", vec!["a/x".into(), "b/y".into()]);
+        rr.strategy = vibe_router_core::ComboStrategy::RoundRobin { sticky_limit: 1 };
+        state.registry.set_runtime_combo(rr);
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "ladder",
+                vec!["a/x".into(), "b/y".into()],
+            ));
+        let identity = crate::state::InferenceIdentity {
+            slot: None,
+            affinity_salt: None,
+        };
+        let body = json!({"model": "spread", "messages": []});
+        assert!(
+            request_cache_key(&state, false, false, "spread", "spread", &body, &identity).is_none(),
+            "round-robin combo must skip cache get and put"
+        );
+        assert!(
+            round_robin_skips_cache(&state, "spread", false),
+            "direct round-robin request bypasses the cache"
+        );
+        assert!(
+            !round_robin_skips_cache(&state, "spread", true),
+            "a client models[] list never rotates"
+        );
+        assert!(
+            request_cache_key(&state, false, true, "spread", "spread", &body, &identity).is_some(),
+            "a client models[] list naming the combo still caches"
+        );
+        let body = json!({"model": "ladder", "messages": []});
+        assert!(
+            request_cache_key(&state, false, false, "ladder", "ladder", &body, &identity).is_some(),
+            "fallback combo caches as usual"
+        );
+        assert!(!round_robin_skips_cache(&state, "ladder", false));
     }
 
     #[tokio::test]

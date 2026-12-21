@@ -7,7 +7,7 @@
 //! second implementation registered by provider id — the extension point
 //! stays open without the core knowing about it.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,13 @@ use crate::Capability;
 pub struct ContactSignal {
     own: Arc<AtomicBool>,
     parents: Vec<Arc<AtomicBool>>,
+    /// Contacted sends dispatched under this signal
+    /// (wave 80 audit): a child marks once per actual
+    /// send, so key rotation inside one `execute`
+    /// counts every send on the parent the driver
+    /// holds, not one per execute.
+    own_sends: Arc<AtomicU32>,
+    parent_sends: Vec<Arc<AtomicU32>>,
     /// A stream pump owns this send's health bookkeeping
     /// (in-flight count + canary claim) while set: the pump's
     /// terminal/neutral path releases them, so the driver's
@@ -66,20 +73,40 @@ impl ContactSignal {
         let mut pump_parents = Vec::with_capacity(self.pump_parents.len() + 1);
         pump_parents.push(Arc::clone(&self.pump_own));
         pump_parents.extend(self.pump_parents.iter().cloned());
+        let mut parent_sends = Vec::with_capacity(self.parent_sends.len() + 1);
+        parent_sends.push(Arc::clone(&self.own_sends));
+        parent_sends.extend(self.parent_sends.iter().cloned());
         Self {
             own: Arc::new(AtomicBool::new(false)),
             parents,
+            own_sends: Arc::new(AtomicU32::new(0)),
+            parent_sends,
             pump_own: Arc::new(AtomicBool::new(false)),
             pump_parents,
         }
     }
 
     /// Record that this send was dispatched to the upstream.
+    /// Idempotent per signal: a repeat mark is the same
+    /// send, never a second one; each rotated key marks
+    /// its own child.
     pub fn mark_contacted(&self) {
-        self.own.store(true, Ordering::SeqCst);
+        if !self.own.swap(true, Ordering::SeqCst) {
+            self.own_sends.fetch_add(1, Ordering::SeqCst);
+            for parent in &self.parent_sends {
+                parent.fetch_add(1, Ordering::SeqCst);
+            }
+        }
         for parent in &self.parents {
             parent.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// Contacted sends dispatched under this signal: for
+    /// a parent, every child's send (key rotation inside
+    /// one execute included); for a child, its own.
+    pub fn contacted_sends(&self) -> u32 {
+        self.own_sends.load(Ordering::SeqCst)
     }
 
     /// Whether this signal's own send (or, for a parent, any of
@@ -433,6 +460,18 @@ pub struct UpstreamRequest {
     /// fresh one per `execute` and consults it when deciding
     /// whether a cancelled/refused attempt may refund its slot.
     pub contact: ContactSignal,
+    /// Remaining contacted-send budget for this execute
+    /// (wave 80 audit): the driver passes
+    /// `min(max_attempts remaining, max_member_attempts
+    /// remaining)` so key rotation inside the transport
+    /// stops at the same caps the driver enforces
+    /// between executes, instead of one execute rotating
+    /// through every key past them. `None` = no cap
+    /// stated (count_tokens, standalone transport use);
+    /// local no-contact rotations (unusable secret) do
+    /// not consume it. Dispatched sends report back on
+    /// [`Self::contact`]'s count.
+    pub send_budget: Option<u32>,
     /// Measured-TTFT cell for this send (see [`TtftSignal`]):
     /// the transport stamps it at the first content-bearing
     /// streamed chunk, timed from this send's dispatch (key
@@ -722,6 +761,15 @@ mod tests {
             !second.is_contacted(),
             "a sibling send that never dispatched stays refundable"
         );
+        // Send counting (wave 80 audit): each child marks
+        // once per dispatched send and the parent counts
+        // them all; a repeat mark is the same send.
+        assert_eq!(parent.contacted_sends(), 1);
+        first.mark_contacted();
+        assert_eq!(parent.contacted_sends(), 1, "repeat mark is one send");
+        second.mark_contacted();
+        assert_eq!(parent.contacted_sends(), 2);
+        assert_eq!(second.contacted_sends(), 1);
     }
 
     #[test]

@@ -121,6 +121,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         prewarm: false,
         contact: ContactSignal::new(),
         ttft: TtftSignal::new(),
+        send_budget: None,
     }
 }
 
@@ -1808,9 +1809,12 @@ async fn typed_mid_stream_error_classifies_health_and_key() {
             true,
         ),
     ] {
+        // Operator max above the stated 120s wait: the
+        // hint is honoured within it (wave 80 audit caps
+        // hinted key cooldowns at the operator max).
         let health = Arc::new(HealthState::new(
             Duration::from_secs(30),
-            Duration::from_secs(60),
+            Duration::from_secs(30 * 60),
         ));
         let mock = MockUpstream::sse(vec![
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
@@ -2997,6 +3001,112 @@ async fn stream_remaining_zero_pacing_survives_completion() {
     assert!(
         mock.request_text(1).await.contains("Bearer sk-two"),
         "next request must rotate to the unpaced key"
+    );
+}
+
+#[tokio::test]
+async fn key_rotation_stops_at_send_budget() {
+    // Wave 80 audit: one execute rotating through a
+    // 5-key pool dispatched 5 contacted sends past a
+    // driver attempt cap of 2, because the cap never
+    // reached the transport.
+    let mock = MockUpstream::json(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"limited"}}"#,
+    )
+    .await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-1", "sk-2", "sk-3", "sk-4", "sk-5"],
+    ));
+    let upstream = HttpUpstream::new(registry);
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.send_budget = Some(2);
+    let contact = request.contact.clone();
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 429, .. }),
+        "last contacted verdict stands: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+    assert_eq!(mock.request_count(), 2, "rotation past the send budget");
+    assert_eq!(contact.contacted_sends(), 2);
+}
+
+#[tokio::test]
+async fn hinted_and_proactive_key_cooldowns_respect_operator_max() {
+    // Wave 80 audit: 429 hints and proactive pacing
+    // were clamped only to the fixed 10-minute ceiling,
+    // exceeding a smaller `limits.cooldown.max_ms`
+    // ("never longer") carried by the health bounds.
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    ));
+    // 429 with a 600s Retry-After hint, then the next
+    // key serves.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::JsonWithHeaders(
+            429,
+            r#"{"error":{"message":"limited"}}"#.into(),
+            vec![("retry-after".into(), "600".into())],
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-one", "sk-two"],
+    ));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let remaining = registry
+        .provider("mock")
+        .unwrap()
+        .key_pool
+        .earliest_cooldown()
+        .expect("hinted key cooled");
+    assert!(
+        remaining <= Duration::from_secs(2),
+        "429 hint cooldown {remaining:?} exceeds operator max 2s"
+    );
+
+    // Proactive pacing: success with an exhausted
+    // window resetting in 300s.
+    let mock = MockUpstream::json_with_headers(
+        200,
+        OK_JSON,
+        vec![
+            ("x-ratelimit-remaining-requests".into(), "0".into()),
+            ("x-ratelimit-reset-requests".into(), "300s".into()),
+        ],
+    )
+    .await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-one", "sk-two"],
+    ));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health);
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let remaining = registry
+        .provider("mock")
+        .unwrap()
+        .key_pool
+        .earliest_cooldown()
+        .expect("exhausted key paced");
+    assert!(
+        remaining <= Duration::from_secs(2),
+        "proactive cooldown {remaining:?} exceeds operator max 2s"
     );
 }
 
