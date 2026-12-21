@@ -4000,6 +4000,7 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -4040,6 +4041,7 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -4274,6 +4276,7 @@ pub async fn chat_completions(
                             Some(usage),
                             finish_normalized,
                             finish_report.locked_choices.clone(),
+                            dropped_fields.clone(),
                         );
                     }
                 }
@@ -4399,6 +4402,7 @@ pub async fn chat_completions(
             } else {
                 None
             };
+            let dropped_fields_cache = dropped_fields.clone();
             tokio::spawn(async move {
                 // Hold the concurrency slot until the stream
                 // outcome lands (stream end), not just until
@@ -4437,6 +4441,7 @@ pub async fn chat_completions(
                             Some(outcome.usage),
                             outcome.finish_reason_normalized,
                             outcome.finish_locked_choices,
+                            dropped_fields_cache,
                         );
                     }
                 }
@@ -4937,6 +4942,7 @@ pub async fn anthropic_messages(
             inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -5117,6 +5123,7 @@ pub async fn anthropic_messages(
                                 Some(usage),
                                 finish_normalized,
                                 finish_report.locked_choices.clone(),
+                                dropped_fields.clone(),
                             );
                         }
                     }
@@ -6005,6 +6012,7 @@ pub async fn responses(
             inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
+            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -6180,6 +6188,7 @@ pub async fn responses(
                                 Some(usage),
                                 finish_normalized,
                                 finish_report.locked_choices.clone(),
+                                dropped_fields.clone(),
                             );
                         }
                     }
@@ -9211,6 +9220,7 @@ fn openai_committed_stream(
             Ok(routed) => {
                 let candidate = routed.candidate;
                 let provider = routed.provider;
+                let dropped_fields = routed.dropped_fields;
                 let failovers = routed.fell_back_past as u32;
                 let ttft = routed.ttft.clone();
                 match routed.response {
@@ -9268,6 +9278,7 @@ fn openai_committed_stream(
                                         Some(outcome.usage),
                                         outcome.finish_reason_normalized,
                                         outcome.finish_locked_choices,
+                                        dropped_fields.clone(),
                                     );
                                 }
                             }
@@ -10599,10 +10610,11 @@ fn attach_route_headers(
 /// only, comma-separated, capped/sanitized by the translator).
 /// Absent when nothing was dropped. Present on non-streaming
 /// and normally-committed streaming successes on chat,
-/// Anthropic, Responses, and side surfaces; absent on
-/// early-committed streams (headers precede routing), cache
-/// hits (no conversion runs), and routed errors (no serving
-/// conversion to report).
+/// Anthropic, Responses, and side surfaces, cache hits
+/// included (the dropped set stored with the entry,
+/// wave 79 audit); absent on early-committed streams
+/// (headers precede routing) and routed errors (no
+/// serving conversion to report).
 fn attach_dropped_fields_header(resp: &mut Response, dropped_fields: &[String]) {
     if dropped_fields.is_empty() {
         return;
@@ -11010,6 +11022,28 @@ pub(crate) async fn anthropic_stream_task(
         };
         match event {
             vibe_router_core::StreamEvent::Chunk(chunk_data) => {
+                // Post-terminal gate (wave 79 audit): once
+                // the translator finished, or awaits only
+                // the pure trailing usage chunk, other
+                // frames are ignored whole — booking
+                // included — so booked usage equals the
+                // terminal usage shown. Error payloads
+                // still surface (wave 76), as does [DONE].
+                let parsed_gate = serde_json::from_str::<Value>(&chunk_data).ok();
+                let is_error_gate = parsed_gate
+                    .as_ref()
+                    .is_some_and(vibe_router_core::body_has_top_level_error);
+                if chunk_data.trim() != "[DONE]"
+                    && !is_error_gate
+                    && (stream_state.finished
+                        || (stream_state.finish_pending()
+                            && !parsed_gate
+                                .as_ref()
+                                .is_some_and(vibe_router_translate::chunk_is_pure_trailing_usage)))
+                {
+                    ticker.reset();
+                    continue 'stream;
+                }
                 acc.observe(&chunk_data);
                 // Usable-payload gate (core predicate): envelope-only
                 // chunks are not handed to the translator until real
@@ -11328,6 +11362,23 @@ pub(crate) async fn responses_stream_task(
         };
         match event {
             vibe_router_core::StreamEvent::Chunk(chunk_data) => {
+                // Post-terminal gate, as on the Anthropic
+                // relay (wave 79 audit).
+                let parsed_gate = serde_json::from_str::<Value>(&chunk_data).ok();
+                let is_error_gate = parsed_gate
+                    .as_ref()
+                    .is_some_and(vibe_router_core::body_has_top_level_error);
+                if chunk_data.trim() != "[DONE]"
+                    && !is_error_gate
+                    && (stream_state.finished
+                        || (stream_state.finish_pending()
+                            && !parsed_gate
+                                .as_ref()
+                                .is_some_and(vibe_router_translate::chunk_is_pure_trailing_usage)))
+                {
+                    ticker.reset();
+                    continue 'stream;
+                }
                 acc.observe(&chunk_data);
                 // Usable-payload gate, as on the Anthropic relay:
                 // error payloads always pass (they terminate the
@@ -17990,6 +18041,7 @@ mod panic_guard_tests {
                 body,
                 None,
                 false,
+                Vec::new(),
                 Vec::new()
             ),
             "put from before the purge must be discarded"
@@ -20105,6 +20157,95 @@ mod batch3_tests {
             assert!(
                 frames.iter().any(|f| f.contains("\"cost_micros\":42")),
                 "held response.completed carries recorded cost: {frames:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn post_finish_frames_ignored_booked_usage_is_terminal_shown() {
+        // Wave 79 audit: content+finish stop+usage, then
+        // more content, finish length+usage 999, Done.
+        // Anthropic/Responses dropped the content and
+        // showed the first usage but booked (and priced)
+        // the last. Post-terminal frames are ignored
+        // whole; booked usage equals terminal usage shown.
+        let chunks = [
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"POST"},"finish_reason":null}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":999,"completion_tokens":999}}"#,
+        ];
+        // Anthropic surface.
+        {
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+            tokio::spawn(async move {
+                for chunk in chunks {
+                    let _ = etx
+                        .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                        .await;
+                }
+                let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                frames
+            });
+            let (completed, disconnected, usage, ..) = anthropic_stream_task(
+                erx,
+                "claude-test",
+                Vec::new(),
+                tx,
+                std::time::Duration::from_millis(20),
+                None,
+            )
+            .await;
+            let frames = collector.await.expect("collector ok");
+            assert!(completed && !disconnected, "{frames:?}");
+            assert_eq!(usage, vibe_router_core::Usage::reported(3, 1));
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| f.contains("POST") || f.contains("999")),
+                "{frames:?}"
+            );
+        }
+        // Responses surface.
+        {
+            let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+                &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+            )
+            .expect("responses request translates");
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+            tokio::spawn(async move {
+                for chunk in chunks {
+                    let _ = etx
+                        .send(vibe_router_core::StreamEvent::Chunk(chunk.into()))
+                        .await;
+                }
+                let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut frames = Vec::new();
+                while let Some(bytes) = rx.recv().await {
+                    frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                }
+                frames
+            });
+            let (completed, disconnected, usage, ..) =
+                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None)
+                    .await;
+            let frames = collector.await.expect("collector ok");
+            assert!(completed && !disconnected, "{frames:?}");
+            assert_eq!(usage, vibe_router_core::Usage::reported(3, 1));
+            assert!(
+                !frames
+                    .iter()
+                    .any(|f| f.contains("POST") || f.contains("999")),
+                "{frames:?}"
             );
         }
     }

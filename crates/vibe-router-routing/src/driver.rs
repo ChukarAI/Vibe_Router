@@ -1571,6 +1571,7 @@ where
                     .as_ref()
                     .and_then(|t| t.tracestate().map(str::to_string)),
                 require_anthropic_format: true,
+                anthropic_only_reason: None,
                 prewarm: false,
                 contact: ContactSignal::new(),
                 ttft: vibe_router_core::TtftSignal::new(),
@@ -4059,6 +4060,14 @@ where
             .get("_vibe_require_anthropic_format")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // The actual offending field(s), for the refusal
+        // message (wave 79 audit): set only by the
+        // Anthropic translator beside the require marker.
+        let anthropic_only_reason = upstream_body
+            .get("_vibe_require_anthropic_reason")
+            .and_then(|v| v.as_str())
+            .filter(|reason| !reason.trim().is_empty())
+            .map(str::to_string);
         // Cache pre-warm marker, set only by the Anthropic
         // translator for `max_tokens: 0` (client-supplied
         // `_vibe_*` fields are stripped at ingress on the
@@ -4083,6 +4092,7 @@ where
             obj.remove("_vibe_models");
             obj.remove("_vibe_anthropic_beta");
             obj.remove("_vibe_require_anthropic_format");
+            obj.remove("_vibe_require_anthropic_reason");
         }
 
         // The request carries the absolute deadline; the transport
@@ -4126,6 +4136,7 @@ where
             traceparent: trace.map(|t| t.outbound_traceparent()),
             tracestate: trace.and_then(|t| t.tracestate().map(str::to_string)),
             require_anthropic_format: require_anthropic_format || prewarm,
+            anthropic_only_reason,
             prewarm,
             // Replaced with a fresh signal per send below; the
             // guard holds the same signal to decide refunds.

@@ -25,8 +25,8 @@ use crate::anthropic::{
 use crate::common::{
     allowed_tools_parts, base64_decode, copy_cache_control, effort_to_budget,
     explicit_reasoning_effort, history_tool_input, is_server_tool_block,
-    openai_error_payload_typed, reject_inexpressible, server_tool_placeholder,
-    tool_choice_entry_name, validate_canonical_tool_choice,
+    openai_error_payload_typed, reject_inexpressible, server_tool_placeholder, stated_token,
+    tool_choice_entry_name, validate_canonical_tool_choice, StatedToken,
 };
 
 /// Total retained block-start tool input across a stream
@@ -1102,6 +1102,82 @@ fn openai_tool_choice_to_anthropic(choice: &Value) -> Option<Value> {
 /// `pause_turn` have no OpenAI finish reason; the exact value rides
 /// the choice as `stop_sequence` / `stop_reason` so an Anthropic
 /// client round trip restores it.
+/// Canonical usage from Anthropic token fields (wave 79
+/// audit): absent states nothing (no usage object, so
+/// extraction books estimated/unpriced like an OpenAI
+/// upstream that reported none), partial states only
+/// the stated side, and an unreadable spelling rides
+/// its canonical field verbatim for the canonical
+/// unreadable verdict. Anthropic `input_tokens`
+/// excludes cache reads/creations; OpenAI
+/// `prompt_tokens` includes them, so a readable input
+/// adds the readable cache counts back. `extras` are
+/// the Anthropic usage extras (breakdown, server tool
+/// use, tier, geo) riding canonical usage for an
+/// Anthropic client round trip.
+fn anthropic_usage_value(
+    input: &StatedToken,
+    output: &StatedToken,
+    cache_read: &StatedToken,
+    cache_creation: &StatedToken,
+    extras: &[(&str, Option<&Value>)],
+) -> Option<Value> {
+    let readable = |token: &StatedToken| match token {
+        StatedToken::Readable(count) => Some(*count),
+        _ => None,
+    };
+    let mut usage = json!({});
+    let prompt = match input {
+        StatedToken::Readable(count) => Some(json!(count
+            .saturating_add(readable(cache_read).unwrap_or(0))
+            .saturating_add(readable(cache_creation).unwrap_or(0)))),
+        StatedToken::Unreadable(value) => Some(value.clone()),
+        StatedToken::Absent => None,
+    };
+    if let Some(prompt) = &prompt {
+        usage["prompt_tokens"] = prompt.clone();
+    }
+    match output {
+        StatedToken::Readable(count) => usage["completion_tokens"] = json!(count),
+        StatedToken::Unreadable(value) => usage["completion_tokens"] = value.clone(),
+        StatedToken::Absent => {}
+    }
+    if let (Some(prompt), Some(completion)) =
+        (prompt.as_ref().and_then(Value::as_u64), readable(output))
+    {
+        usage["total_tokens"] = json!(prompt.saturating_add(completion));
+    }
+    match cache_read {
+        StatedToken::Readable(count) if *count > 0 => {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": count});
+            usage["cache_read_input_tokens"] = json!(count);
+        }
+        StatedToken::Unreadable(value) => {
+            usage["cache_read_input_tokens"] = value.clone();
+        }
+        _ => {}
+    }
+    match cache_creation {
+        StatedToken::Readable(count) if *count > 0 => {
+            usage["cache_creation_input_tokens"] = json!(count);
+        }
+        StatedToken::Unreadable(value) => {
+            usage["cache_creation_input_tokens"] = value.clone();
+        }
+        _ => {}
+    }
+    for (field, value) in extras {
+        if let Some(value) = value {
+            usage[field] = (*value).clone();
+        }
+    }
+    if usage.as_object().is_some_and(|obj| obj.is_empty()) {
+        None
+    } else {
+        Some(usage)
+    }
+}
+
 pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
     let id = anthropic
         .get("id")
@@ -1238,56 +1314,25 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         message["_vibe_text_blocks"] = json!(cited_text_blocks);
     }
 
-    // Usage semantics: Anthropic `input_tokens` excludes cache reads
-    // and creations; OpenAI `prompt_tokens` includes cached tokens.
-    // Add them, or the prompt total understates cached input.
     let usage_src = anthropic.get("usage");
-    let input_tokens = usage_src
-        .and_then(|u| u.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output_tokens = usage_src
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_read = usage_src
-        .and_then(|u| u.get("cache_read_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let cache_creation = usage_src
-        .and_then(|u| u.get("cache_creation_input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let prompt_tokens = input_tokens
-        .saturating_add(cache_read)
-        .saturating_add(cache_creation);
-    let mut usage = json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": output_tokens,
-        "total_tokens": prompt_tokens.saturating_add(output_tokens)
-    });
-    if cache_read > 0 {
-        usage["prompt_tokens_details"] = json!({"cached_tokens": cache_read});
-        usage["cache_read_input_tokens"] = json!(cache_read);
-    }
-    if cache_creation > 0 {
-        usage["cache_creation_input_tokens"] = json!(cache_creation);
-    }
-    if let Some(breakdown) = usage_src.and_then(|u| u.get("cache_creation")) {
-        usage["cache_creation"] = breakdown.clone();
-    }
-    if let Some(server_tool_use) = usage_src.and_then(|u| u.get("server_tool_use")) {
-        usage["server_tool_use"] = server_tool_use.clone();
-    }
-    // Anthropic usage extras ride canonical usage so an
-    // Anthropic client gets them back (JSON and stream).
-    for field in ["service_tier", "inference_geo"] {
-        if let Some(value) = usage_src.and_then(|u| u.get(field)) {
-            if !value.is_null() {
-                usage[field] = value.clone();
-            }
-        }
-    }
+    let usage_field = |field: &str| stated_token(usage_src.and_then(|u| u.get(field)));
+    let extra = |field: &str| {
+        usage_src
+            .and_then(|u| u.get(field))
+            .filter(|value| !value.is_null())
+    };
+    let usage = anthropic_usage_value(
+        &usage_field("input_tokens"),
+        &usage_field("output_tokens"),
+        &usage_field("cache_read_input_tokens"),
+        &usage_field("cache_creation_input_tokens"),
+        &[
+            ("cache_creation", extra("cache_creation")),
+            ("server_tool_use", extra("server_tool_use")),
+            ("service_tier", extra("service_tier")),
+            ("inference_geo", extra("inference_geo")),
+        ],
+    );
 
     let mut choice = json!({"index": 0, "message": message, "finish_reason": finish_reason});
     // Wave 59 audit: lock a non-allowlisted `stop` against
@@ -1312,9 +1357,11 @@ pub fn anthropic_to_openai_response(anthropic: &Value, model: &str) -> Value {
         "object": "chat.completion",
         "model": model,
         "created": now_unix_seconds(),
-        "choices": [choice],
-        "usage": usage
+        "choices": [choice]
     });
+    if let Some(usage) = usage {
+        response["usage"] = usage;
+    }
     if let Some(container) = anthropic.get("container") {
         response["_vibe_container"] = container.clone();
     }
@@ -1352,10 +1399,10 @@ pub struct AnthropicToOpenAiStream {
     stop_sequence: Option<String>,
     pause_turn: bool,
     context_window_exceeded: bool,
-    input_tokens: u64,
-    output_tokens: u64,
-    cache_read: u64,
-    cache_creation: u64,
+    input_tokens: StatedToken,
+    output_tokens: StatedToken,
+    cache_read: StatedToken,
+    cache_creation: StatedToken,
     container: Option<Value>,
     server_tool_use: Option<Value>,
     cache_creation_breakdown: Option<Value>,
@@ -1429,37 +1476,23 @@ impl AnthropicToOpenAiStream {
         }
     }
 
-    /// The terminal usage chunk. Anthropic `input_tokens` excludes
-    /// cache tokens; OpenAI `prompt_tokens` includes them.
+    /// The terminal usage chunk (see
+    /// [`anthropic_usage_value`]): only stated sides,
+    /// unreadable spellings verbatim.
     fn usage_chunk(&self) -> String {
-        let prompt_tokens = self
-            .input_tokens
-            .saturating_add(self.cache_read)
-            .saturating_add(self.cache_creation);
-        let mut usage = json!({
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": self.output_tokens,
-            "total_tokens": prompt_tokens.saturating_add(self.output_tokens)
-        });
-        if self.cache_read > 0 {
-            usage["prompt_tokens_details"] = json!({"cached_tokens": self.cache_read});
-            usage["cache_read_input_tokens"] = json!(self.cache_read);
-        }
-        if self.cache_creation > 0 {
-            usage["cache_creation_input_tokens"] = json!(self.cache_creation);
-        }
-        if let Some(breakdown) = &self.cache_creation_breakdown {
-            usage["cache_creation"] = breakdown.clone();
-        }
-        if let Some(server_tool_use) = &self.server_tool_use {
-            usage["server_tool_use"] = server_tool_use.clone();
-        }
-        if let Some(service_tier) = &self.usage_service_tier {
-            usage["service_tier"] = service_tier.clone();
-        }
-        if let Some(inference_geo) = &self.usage_inference_geo {
-            usage["inference_geo"] = inference_geo.clone();
-        }
+        let usage = anthropic_usage_value(
+            &self.input_tokens,
+            &self.output_tokens,
+            &self.cache_read,
+            &self.cache_creation,
+            &[
+                ("cache_creation", self.cache_creation_breakdown.as_ref()),
+                ("server_tool_use", self.server_tool_use.as_ref()),
+                ("service_tier", self.usage_service_tier.as_ref()),
+                ("inference_geo", self.usage_inference_geo.as_ref()),
+            ],
+        )
+        .unwrap_or_else(|| json!({}));
         let mut chunk = json!({
             "id": self.id,
             "object": "chat.completion.chunk",
@@ -1475,10 +1508,17 @@ impl AnthropicToOpenAiStream {
     }
 
     fn has_usage(&self) -> bool {
-        self.input_tokens > 0
-            || self.output_tokens > 0
-            || self.cache_read > 0
-            || self.cache_creation > 0
+        // Any stated token field, stated zero and
+        // unreadable spellings included (wave 79 audit):
+        // absence alone states nothing.
+        [
+            &self.input_tokens,
+            &self.output_tokens,
+            &self.cache_read,
+            &self.cache_creation,
+        ]
+        .iter()
+        .any(|token| !matches!(token, StatedToken::Absent))
     }
 
     /// Usage chunk first, then the error payload (wave 78
@@ -1509,25 +1549,24 @@ impl AnthropicToOpenAiStream {
     }
 
     fn capture_usage(&mut self, usage: &Value) {
-        if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
-            self.input_tokens = v;
+        // Cumulative: a stated field replaces, an absent
+        // one keeps the earlier statement (message_delta
+        // states output only).
+        for (field, slot) in [
+            ("input_tokens", &mut self.input_tokens),
+            ("output_tokens", &mut self.output_tokens),
+            ("cache_read_input_tokens", &mut self.cache_read),
+            ("cache_creation_input_tokens", &mut self.cache_creation),
+        ] {
+            match stated_token(usage.get(field)) {
+                StatedToken::Absent => {}
+                stated => *slot = stated,
+            }
         }
-        if let Some(v) = usage.get("output_tokens").and_then(Value::as_u64) {
-            self.output_tokens = v;
-        }
-        if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.cache_read = v;
-        }
-        if let Some(v) = usage
-            .get("cache_creation_input_tokens")
-            .and_then(Value::as_u64)
-        {
-            self.cache_creation = v;
-        }
-        if let Some(v) = usage.get("server_tool_use") {
+        if let Some(v) = usage.get("server_tool_use").filter(|v| !v.is_null()) {
             self.server_tool_use = Some(v.clone());
         }
-        if let Some(v) = usage.get("cache_creation") {
+        if let Some(v) = usage.get("cache_creation").filter(|v| !v.is_null()) {
             self.cache_creation_breakdown = Some(v.clone());
         }
         if let Some(v) = usage.get("service_tier").filter(|v| !v.is_null()) {
@@ -1975,6 +2014,79 @@ mod tests {
         );
         assert_eq!(oa["usage"]["prompt_tokens"], 3);
         assert_eq!(oa["usage"]["completion_tokens"], 4);
+    }
+
+    #[test]
+    fn absent_partial_unreadable_usage_never_books_reported_zero() {
+        // Wave 79 audit: absent/unreadable native usage
+        // synthesized a reported 0/0 canonical usage and
+        // priced $0; partial usage booked the missing side
+        // as reported 0. Absent states nothing (no usage
+        // object: extraction books estimated/unpriced),
+        // partial states only the stated side, and an
+        // unreadable spelling rides canonical usage as
+        // stated so the canonical reader flags it
+        // unreadable (unpriced), exactly like an OpenAI
+        // upstream's same spelling.
+        let body = |usage: Value| {
+            let mut anth = json!({
+                "id": "msg_1",
+                "content": [{"type": "text", "text": "hi"}],
+                "stop_reason": "end_turn"
+            });
+            if !usage.is_null() {
+                anth["usage"] = usage;
+            }
+            anthropic_to_openai_response(&anth, "m")
+        };
+        assert!(body(Value::Null).get("usage").is_none());
+        assert!(body(json!({})).get("usage").is_none());
+        assert!(body(json!({"input_tokens": null, "output_tokens": null}))
+            .get("usage")
+            .is_none());
+        let partial = body(json!({"input_tokens": 7}));
+        assert_eq!(partial["usage"]["prompt_tokens"], 7, "{partial}");
+        assert!(
+            partial["usage"].get("completion_tokens").is_none(),
+            "{partial}"
+        );
+        let partial = body(json!({"output_tokens": 2}));
+        assert_eq!(partial["usage"]["completion_tokens"], 2, "{partial}");
+        assert!(partial["usage"].get("prompt_tokens").is_none(), "{partial}");
+        let unreadable = body(json!({"input_tokens": 7, "output_tokens": "2"}));
+        assert_eq!(
+            unreadable["usage"]["completion_tokens"], "2",
+            "{unreadable}"
+        );
+        assert!(
+            vibe_router_core::read_canonical_usage(&unreadable["usage"]).unreadable,
+            "{unreadable}"
+        );
+        // Stated zeros are reported zeros and stay.
+        let zero = body(json!({"input_tokens": 0, "output_tokens": 0}));
+        assert_eq!(zero["usage"]["prompt_tokens"], 0, "{zero}");
+        assert_eq!(zero["usage"]["completion_tokens"], 0, "{zero}");
+        // Stream twin: input-only usage emits no fabricated
+        // completion side; unreadable output rides stated.
+        let mut s = AnthropicToOpenAiStream::new("m");
+        s.push(
+            &json!({"type": "message_start", "message": {"id": "msg_1",
+                "usage": {"input_tokens": 7}}})
+            .to_string(),
+        );
+        s.push(
+            &json!({"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "hi"}})
+            .to_string(),
+        );
+        let out = s.push(&json!({"type": "message_stop"}).to_string());
+        let usage: Value = out
+            .iter()
+            .filter_map(|c| serde_json::from_str::<Value>(c).ok())
+            .find(|c| c.get("usage").is_some())
+            .expect("usage chunk");
+        assert_eq!(usage["usage"]["prompt_tokens"], 7, "{usage}");
+        assert!(usage["usage"].get("completion_tokens").is_none(), "{usage}");
     }
 
     #[test]

@@ -364,6 +364,40 @@ pub fn encode_frame(data: &str) -> Vec<u8> {
     out
 }
 
+/// Whether one canonical chunk is the pure trailing
+/// usage chunk of the `include_usage` shape: a stated
+/// usage object, no usable payload, no finish_reason,
+/// no error (wave 79 audit). After a finish frame this
+/// is the only frame that may still complete the
+/// terminal usage; every other post-terminal frame
+/// (content, a second finish, usage riding either) is
+/// ignored whole on every surface, so booked usage is
+/// the terminal usage shown.
+pub fn chunk_is_pure_trailing_usage(value: &Value) -> bool {
+    if vibe_router_core::body_has_top_level_error(value)
+        || vibe_router_core::openai_body_usable(value)
+    {
+        return false;
+    }
+    let Some(usage) = value.get("usage").filter(|u| u.is_object()) else {
+        return false;
+    };
+    if !vibe_router_core::read_canonical_usage(usage).stated {
+        return false;
+    }
+    !value
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices.iter().any(|choice| {
+                choice
+                    .get("finish_reason")
+                    .and_then(Value::as_str)
+                    .is_some_and(|finish| !finish.trim().is_empty())
+            })
+        })
+}
+
 /// Accumulate token usage out of streamed chunks.
 ///
 /// Providers disagree about where usage appears: some put `usage` on the

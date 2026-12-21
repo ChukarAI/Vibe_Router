@@ -3733,6 +3733,7 @@ mod tests {
                 body.clone(),
                 None,
                 false,
+                Vec::new(),
                 Vec::new()
             ),
             "mid-publish capture must not put past the second purge"
@@ -3744,6 +3745,7 @@ mod tests {
                 body,
                 None,
                 false,
+                Vec::new(),
                 Vec::new()
             ),
             "post-publish capture puts normally"

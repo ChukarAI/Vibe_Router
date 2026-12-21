@@ -409,6 +409,12 @@ pub struct UpstreamRequest {
     /// degrading the features (a server tool sent as a plain
     /// function tool, verbatim fields stripped, history dropped).
     pub require_anthropic_format: bool,
+    /// The actual Anthropic-only field(s)/feature(s) the
+    /// request carries (wave 79 audit), named in the
+    /// refusal message instead of every feature family.
+    /// `None` when the requirement has no client-stated
+    /// cause to name (count_tokens, a bare pre-warm).
+    pub anthropic_only_reason: Option<String>,
     /// Anthropic cache pre-warm (`max_tokens: 0` on
     /// `/v1/messages` only): the canonical body carries the
     /// internal `_vibe_prewarm` marker and

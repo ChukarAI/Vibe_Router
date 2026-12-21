@@ -688,6 +688,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         traceparent: None,
         tracestate: None,
         require_anthropic_format: false,
+        anthropic_only_reason: None,
         prewarm: false,
         contact: vibe_router_core::ContactSignal::new(),
         ttft: vibe_router_core::TtftSignal::new(),

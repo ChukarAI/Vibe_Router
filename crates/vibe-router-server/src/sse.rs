@@ -35,11 +35,12 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use vibe_router_core::{
-    body_has_top_level_error, in_stream_error_status, openai_body_usable, Candidate, StreamEvent,
-    UpstreamResponse, Usage,
+    body_has_top_level_error, in_stream_error_status, openai_body_usable, read_canonical_usage,
+    Candidate, StreamEvent, UpstreamResponse, Usage,
 };
 use vibe_router_translate::{
-    encode_frame, ToolFinishStreamNormalizer, UsageAccumulator, DONE_TOKEN,
+    chunk_is_pure_trailing_usage, encode_frame, ToolFinishStreamNormalizer, UsageAccumulator,
+    DONE_TOKEN,
 };
 
 /// What happened when the stream finished.
@@ -364,6 +365,16 @@ pub(crate) async fn relay_with_heartbeat(
     // Garbage may forward to the client, but a stream of only
     // garbage/envelope must not complete or cache.
     let mut saw_usable = false;
+    // Post-terminal gate (wave 79 audit): once every
+    // choice in a frame finished, later frames are
+    // ignored whole (content, second finish, usage
+    // riding either) except a pure trailing usage chunk
+    // completing a terminal usage not yet stated, and
+    // error payloads (wave 76: an error after finish is
+    // still the failure it states). Booked usage is
+    // then the terminal usage shown, on every surface.
+    let mut terminal_seen = false;
+    let mut terminal_usage_seen = false;
     let record_cap = record_cap.map(|cap| cap.min(MAX_RECORDED_BYTES));
     // Frame-count bound derived from the byte cap: each frame
     // costs at least RECORDED_FRAME_OVERHEAD of recorded memory,
@@ -417,6 +428,21 @@ pub(crate) async fn relay_with_heartbeat(
                     break 'relay;
                 }
                 let inspected = inspect_chunk(&data);
+                if terminal_seen
+                    && !inspected.is_error
+                    && !(inspected.pure_trailing_usage && !terminal_usage_seen)
+                {
+                    ticker.reset();
+                    continue 'relay;
+                }
+                if inspected.all_finished {
+                    terminal_seen = true;
+                    if inspected.has_stated_usage {
+                        terminal_usage_seen = true;
+                    }
+                } else if terminal_seen && inspected.pure_trailing_usage {
+                    terminal_usage_seen = true;
+                }
                 if inspected.usable {
                     saw_usable = true;
                 }
@@ -734,6 +760,16 @@ struct InspectedChunk {
     /// cost-hold candidate test; `usage: null` on non-final
     /// `include_usage` chunks is not usage-bearing).
     has_usage_object: bool,
+    /// Every choice in the chunk carries a non-blank
+    /// finish_reason (wave 79 audit): the stream's
+    /// terminal frame. A multi-choice frame with one
+    /// finished and one live choice is not terminal.
+    all_finished: bool,
+    /// The pure trailing usage chunk (see
+    /// `chunk_is_pure_trailing_usage`).
+    pure_trailing_usage: bool,
+    /// The usage object states a token field.
+    has_stated_usage: bool,
 }
 
 fn inspect_chunk(data: &str) -> InspectedChunk {
@@ -744,6 +780,9 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
             finish: None,
             usable: false,
             has_usage_object: false,
+            all_finished: false,
+            pure_trailing_usage: false,
+            has_stated_usage: false,
         };
     };
     let is_error = body_has_top_level_error(&v);
@@ -780,12 +819,32 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
     }
     let usable = !is_error && openai_body_usable(&v);
     let has_usage_object = v.get("usage").is_some_and(|u| u.is_object());
+    let all_finished = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .is_some_and(|choices| {
+            !choices.is_empty()
+                && choices.iter().all(|choice| {
+                    choice
+                        .get("finish_reason")
+                        .and_then(|f| f.as_str())
+                        .is_some_and(|f| !f.trim().is_empty())
+                })
+        });
+    let pure_trailing_usage = chunk_is_pure_trailing_usage(&v);
+    let has_stated_usage = v
+        .get("usage")
+        .filter(|u| u.is_object())
+        .is_some_and(|u| read_canonical_usage(u).stated);
     InspectedChunk {
         is_error,
         error_status,
         finish,
         usable,
         has_usage_object,
+        all_finished,
+        pure_trailing_usage,
+        has_stated_usage,
     }
 }
 
@@ -1037,6 +1096,93 @@ mod tests {
         )
         .await;
         assert!(outcome.completed, "error:false beside content completes");
+    }
+
+    #[tokio::test]
+    async fn post_finish_frames_ignored_whole_booked_usage_is_terminal() {
+        // Wave 79 audit: content+finish stop+usage, then
+        // more content, finish length+usage 999, [DONE].
+        // Chat relayed the post-finish content and booked
+        // the last usage while Anthropic/Responses dropped
+        // the content and showed the first usage priced
+        // from the last. Post-terminal frames are ignored
+        // whole on every surface; booked usage is the
+        // terminal usage shown.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(chunk("POST")),
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":999,"completion_tokens":999}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(outcome.completed, "{frames:?}");
+        assert!(
+            !frames.iter().any(|f| f.contains("POST")),
+            "post-finish content relayed: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f.contains("999") || f.contains("length")),
+            "post-finish finish/usage relayed: {frames:?}"
+        );
+        assert_eq!(outcome.usage, Usage::reported(3, 1));
+        assert!(
+            !outcome
+                .recorded_frames
+                .iter()
+                .any(|f| String::from_utf8_lossy(f).contains("POST")),
+            "post-finish content recorded for cache replay"
+        );
+        // Finish without usage, then the canonical trailing
+        // pure-usage chunk: still the terminal usage.
+        let (_frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(outcome.completed);
+        assert_eq!(outcome.usage, Usage::reported(3, 1));
+        // Finish without usage, then content carrying the
+        // 999 usage: ignored whole, terminal usage is the
+        // best-known (estimated), never the post-finish 999.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"POST"},"finish_reason":"length"}],"usage":{"prompt_tokens":999,"completion_tokens":999}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
+        assert_ne!(outcome.usage.prompt_tokens, 999, "{:?}", outcome.usage);
+        assert_ne!(outcome.usage.completion_tokens, 999, "{:?}", outcome.usage);
     }
 
     #[tokio::test]

@@ -5334,6 +5334,47 @@ async fn terminal_error_fidelity_and_dropped_fields_e2e() {
 }
 
 #[tokio::test]
+async fn cache_hit_carries_dropped_fields_header() {
+    // Wave 79 audit: the MISS carried
+    // x-vibe-dropped-fields, the cache HIT dropped it
+    // (no conversion runs on a hit). The dropped set is
+    // stored with the entry and signalled on replay,
+    // JSON and stream-cache alike.
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let anthropic = MockUpstream::json(200, "OK", anthropic_body).await;
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&anthropic.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _s) = spawn_server(&cfg).await;
+    let c = client();
+    let payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}],
+        "store": true,
+        "custom_ext": {"secret": "never-signalled"}
+    });
+    for round in 0..2 {
+        let r = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(
+            r.headers().get("x-vibe-dropped-fields").unwrap(),
+            "custom_ext,store",
+            "round {round} (0=MISS, 1=HIT)"
+        );
+        if round == 1 {
+            assert_eq!(r.headers().get("x-vibe-router-cache").unwrap(), "HIT");
+        }
+        let _ = r.text().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn canonical_cache_key_differentiates_max_tokens() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;

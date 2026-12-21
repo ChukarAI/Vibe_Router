@@ -606,6 +606,12 @@ pub struct CachedResponse {
     /// normalizing/converting — otherwise the replay
     /// re-promoted a blocked/failed turn to callable.
     pub finish_locked_choices: Vec<FinishLockedChoice>,
+    /// Fields translation dropped toward the serving
+    /// candidate on the miss (wave 79 audit): stored so
+    /// a hit signals `x-vibe-dropped-fields` exactly
+    /// like the miss did, though no conversion runs on
+    /// replay.
+    pub dropped_fields: Vec<String>,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -621,6 +627,8 @@ pub struct CachedStream {
     /// recorded frames carry no lock marker, so a replay
     /// seeds its normalizer from this metadata.
     pub finish_locked_choices: Vec<FinishLockedChoice>,
+    /// See [`CachedResponse::dropped_fields`].
+    pub dropped_fields: Vec<String>,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -1033,6 +1041,18 @@ impl Default for PromptCache {
     }
 }
 
+/// Accounted bytes for stored dropped-field names:
+/// string capacities plus per-entry overhead.
+fn dropped_fields_bytes(dropped_fields: &[String]) -> usize {
+    dropped_fields
+        .iter()
+        .map(|field| field.capacity().saturating_add(32))
+        .fold(
+            dropped_fields.len().saturating_mul(size_of::<String>()),
+            usize::saturating_add,
+        )
+}
+
 impl PromptCache {
     pub fn new(max_memory_bytes: usize, ttl: Duration) -> Self {
         // Split capacity 75% for JSON responses, 25% for streams.
@@ -1106,6 +1126,7 @@ impl PromptCache {
         usage: Option<Usage>,
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
+        dropped_fields: Vec<String>,
     ) -> (CachedResponse, usize) {
         let body_str = serde_json::to_string(&body).unwrap_or_default();
         // Key + serialized body (capacity: spare heap is retained
@@ -1118,12 +1139,14 @@ impl PromptCache {
                     .capacity()
                     .saturating_mul(size_of::<FinishLockedChoice>()),
             )
+            .saturating_add(dropped_fields_bytes(&dropped_fields))
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedResponse {
             body: body_str,
             usage,
             finish_reason_normalized,
             finish_locked_choices,
+            dropped_fields,
             created_at: Instant::now(),
             approx_bytes,
         };
@@ -1143,7 +1166,8 @@ impl PromptCache {
             drop(graveyard);
             return false;
         }
-        let (item, approx_bytes) = Self::response_item(&key, body, usage, false, Vec::new());
+        let (item, approx_bytes) =
+            Self::response_item(&key, body, usage, false, Vec::new(), Vec::new());
         let mut graveyard = Vec::new();
         let stored =
             self.inner
@@ -1157,6 +1181,7 @@ impl PromptCache {
     /// Insert only if no purge has landed since `generation`
     /// was captured. Returns whether the entry was stored —
     /// false on a purge race and on an oversized body alike.
+    #[allow(clippy::too_many_arguments)]
     pub fn put_if_generation(
         &self,
         generation: u64,
@@ -1165,6 +1190,7 @@ impl PromptCache {
         usage: Option<Usage>,
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
+        dropped_fields: Vec<String>,
     ) -> bool {
         if !body_is_cacheable(&body) {
             let mut graveyard = Vec::new();
@@ -1183,6 +1209,7 @@ impl PromptCache {
             usage,
             finish_reason_normalized,
             finish_locked_choices,
+            dropped_fields,
         );
         let mut graveyard = Vec::new();
         let stored = {
@@ -1222,6 +1249,7 @@ impl PromptCache {
         usage: Option<Usage>,
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
+        dropped_fields: Vec<String>,
     ) -> (CachedStream, usize) {
         // Capacity, not length: a frame Vec's spare capacity is
         // heap the cache retains, and counting only len let one
@@ -1244,12 +1272,14 @@ impl PromptCache {
                     .capacity()
                     .saturating_mul(size_of::<FinishLockedChoice>()),
             )
+            .saturating_add(dropped_fields_bytes(&dropped_fields))
             .saturating_add(ENTRY_OVERHEAD_BYTES);
         let item = CachedStream {
             frames,
             usage,
             finish_reason_normalized,
             finish_locked_choices,
+            dropped_fields,
             created_at: Instant::now(),
             approx_bytes,
         };
@@ -1259,7 +1289,8 @@ impl PromptCache {
     /// Cache a clean, completed SSE stream, unconditionally
     /// (see [`Self::put`]). Returns whether it was stored.
     pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> bool {
-        let (item, approx_bytes) = Self::stream_item(&key, frames, usage, false, Vec::new());
+        let (item, approx_bytes) =
+            Self::stream_item(&key, frames, usage, false, Vec::new(), Vec::new());
         let mut graveyard = Vec::new();
         let stored =
             self.inner
@@ -1271,6 +1302,7 @@ impl PromptCache {
     }
 
     /// Stream twin of [`Self::put_if_generation`].
+    #[allow(clippy::too_many_arguments)]
     pub fn put_stream_if_generation(
         &self,
         generation: u64,
@@ -1279,6 +1311,7 @@ impl PromptCache {
         usage: Option<Usage>,
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
+        dropped_fields: Vec<String>,
     ) -> bool {
         let (item, approx_bytes) = Self::stream_item(
             &key,
@@ -1286,6 +1319,7 @@ impl PromptCache {
             usage,
             finish_reason_normalized,
             finish_locked_choices,
+            dropped_fields,
         );
         let mut graveyard = Vec::new();
         let stored = {
@@ -1864,6 +1898,7 @@ mod tests {
             test_body("old identity"),
             None,
             false,
+            Vec::new(),
             Vec::new()
         ));
         assert!(cache.get("k").is_none());
@@ -1873,6 +1908,7 @@ mod tests {
             vec![b"frame".to_vec()],
             None,
             false,
+            Vec::new(),
             Vec::new()
         ));
         assert!(cache.get_stream("s").is_none());
@@ -1884,6 +1920,7 @@ mod tests {
             test_body("new"),
             None,
             false,
+            Vec::new(),
             Vec::new()
         ));
         assert!(cache.get("k").is_some());
@@ -2063,6 +2100,7 @@ mod tests {
             test_body(&"x".repeat(1000)),
             None,
             false,
+            Vec::new(),
             Vec::new()
         ));
         assert!(cache.get("k").is_none());
@@ -2073,6 +2111,7 @@ mod tests {
             vec![vec![b'x'; 1000]],
             None,
             false,
+            Vec::new(),
             Vec::new()
         ));
         assert!(cache.get_stream("s").is_none());
@@ -2099,9 +2138,11 @@ mod tests {
             vec![
                 FinishLockedChoice::BodyPosition(0),
                 FinishLockedChoice::BodyPosition(2),
-            ]
+            ],
+            vec!["store".to_string()]
         ));
         let hit = cache.get("k").unwrap();
+        assert_eq!(hit.dropped_fields, vec!["store".to_string()]);
         assert!(hit.finish_reason_normalized);
         assert_eq!(
             hit.finish_locked_choices,
@@ -2119,9 +2160,11 @@ mod tests {
             vec![FinishLockedChoice::StreamChoice {
                 explicit_index: true,
                 value: 1,
-            }]
+            }],
+            vec!["custom_ext".to_string()]
         ));
         let hit = cache.get_stream("s").unwrap();
+        assert_eq!(hit.dropped_fields, vec!["custom_ext".to_string()]);
         assert!(hit.finish_reason_normalized);
         assert_eq!(
             hit.finish_locked_choices,

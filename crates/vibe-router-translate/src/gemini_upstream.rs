@@ -31,8 +31,8 @@ use crate::common::{
     allowed_tools_parts, content_text, declared_tool_names, effort_to_budget,
     explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
     openai_chunk_finish_locked, openai_error_payload, openai_error_payload_typed,
-    openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences, synthesized_id,
-    tool_choice_entry_name, validate_canonical_tool_choice,
+    openai_usage_chunk, parse_data_uri, reject_inexpressible, stated_token, stop_sequences,
+    synthesized_id, tool_choice_entry_name, validate_canonical_tool_choice, StatedToken,
 };
 
 /// Convert an OpenAI chat-completions request to a Gemini
@@ -875,38 +875,82 @@ fn map_finish_reason(reason: Option<&str>, saw_tool_call: bool) -> &'static str 
     }
 }
 
-/// OpenAI usage from Gemini `usageMetadata`: completion tokens
-/// are candidate + thought tokens (thoughts are billed output
-/// the candidate count excludes); cached tokens ride the
-/// prompt total and are broken out in the details.
-fn usage_from_metadata(metadata: Option<&Value>) -> Value {
-    let get = |key: &str| {
-        metadata
-            .and_then(|m| m.get(key))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
+/// OpenAI usage from Gemini `usageMetadata` (wave 79
+/// audit): absent/empty metadata states nothing (no
+/// usage object), partial states only its side, and an
+/// unreadable spelling rides its canonical field
+/// verbatim. Completion tokens are candidate + thought
+/// tokens (thoughts are billed output the candidate
+/// count excludes; an absent thought count beside a
+/// stated candidate count is none, a stated thought
+/// count without candidates leaves completion partial);
+/// cached tokens ride the prompt total and are broken
+/// out in the details.
+fn usage_from_metadata(metadata: Option<&Value>) -> Option<Value> {
+    let field = |key: &str| stated_token(metadata.and_then(|m| m.get(key)));
+    let prompt = field("promptTokenCount");
+    let candidates = field("candidatesTokenCount");
+    let thoughts = field("thoughtsTokenCount");
+    let cached = field("cachedContentTokenCount");
+    let total = field("totalTokenCount");
+    let readable = |token: &StatedToken| match token {
+        StatedToken::Readable(count) => Some(*count),
+        _ => None,
     };
-    let prompt = get("promptTokenCount");
-    let thoughts = get("thoughtsTokenCount");
-    let completion = get("candidatesTokenCount").saturating_add(thoughts);
-    let total = metadata
-        .and_then(|m| m.get("totalTokenCount"))
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| prompt.saturating_add(completion));
-    let cached = get("cachedContentTokenCount");
-    let mut usage = json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": total
-    });
-    if cached > 0 {
-        usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
-        usage["cache_read_input_tokens"] = json!(cached);
+    let mut usage = json!({});
+    match &prompt {
+        StatedToken::Readable(count) => usage["prompt_tokens"] = json!(count),
+        StatedToken::Unreadable(value) => usage["prompt_tokens"] = value.clone(),
+        StatedToken::Absent => {}
     }
-    if thoughts > 0 {
-        usage["completion_tokens_details"] = json!({"reasoning_tokens": thoughts});
+    // Completion: candidates stated readable plus
+    // readable/absent thoughts; either side unreadable
+    // rides verbatim (the canonical unreadable verdict
+    // prices nothing from the readable side alone).
+    match (&candidates, &thoughts) {
+        (StatedToken::Readable(count), StatedToken::Readable(thought)) => {
+            usage["completion_tokens"] = json!(count.saturating_add(*thought));
+        }
+        (StatedToken::Readable(count), StatedToken::Absent) => {
+            usage["completion_tokens"] = json!(count);
+        }
+        (StatedToken::Unreadable(value), _) | (_, StatedToken::Unreadable(value)) => {
+            usage["completion_tokens"] = value.clone();
+        }
+        _ => {}
     }
-    usage
+    match &total {
+        StatedToken::Readable(count) => usage["total_tokens"] = json!(count),
+        StatedToken::Unreadable(value) => usage["total_tokens"] = value.clone(),
+        StatedToken::Absent => {
+            if let (Some(prompt), Some(completion)) = (
+                readable(&prompt),
+                usage.get("completion_tokens").and_then(Value::as_u64),
+            ) {
+                usage["total_tokens"] = json!(prompt.saturating_add(completion));
+            }
+        }
+    }
+    match &cached {
+        StatedToken::Readable(count) if *count > 0 => {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": count});
+            usage["cache_read_input_tokens"] = json!(count);
+        }
+        StatedToken::Unreadable(value) => {
+            usage["cache_read_input_tokens"] = value.clone();
+        }
+        _ => {}
+    }
+    if let StatedToken::Readable(thought) = &thoughts {
+        if *thought > 0 {
+            usage["completion_tokens_details"] = json!({"reasoning_tokens": thought});
+        }
+    }
+    if usage.as_object().is_some_and(|obj| obj.is_empty()) {
+        None
+    } else {
+        Some(usage)
+    }
 }
 
 fn tool_call_value(call: &Value, signature: Option<&str>, index: usize) -> Value {
@@ -1075,7 +1119,7 @@ pub fn gemini_to_openai_response(gemini: &Value, model: &str) -> Value {
             choice["stop_reason"] = json!(raw);
         }
     }
-    json!({
+    let mut response = json!({
         "id": gemini.get("responseId").and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
@@ -1083,9 +1127,12 @@ pub fn gemini_to_openai_response(gemini: &Value, model: &str) -> Value {
         "object": "chat.completion",
         "model": model,
         "created": now_unix_seconds(),
-        "choices": [choice],
-        "usage": usage_from_metadata(gemini.get("usageMetadata"))
-    })
+        "choices": [choice]
+    });
+    if let Some(usage) = usage_from_metadata(gemini.get("usageMetadata")) {
+        response["usage"] = usage;
+    }
+    response
 }
 
 /// State for converting a Gemini SSE stream (`alt=sse` chunks,
@@ -1147,7 +1194,12 @@ impl GeminiToOpenAiStream {
     fn capture_usage(&mut self, chunk: &Value) {
         if let Some(metadata) = chunk.get("usageMetadata") {
             // Cumulative: take the last report wholesale.
-            self.usage = Some(usage_from_metadata(Some(metadata)));
+            // Cumulative last report wins, but an empty
+            // metadata object states nothing and must not
+            // erase an earlier stated bill (wave 79).
+            if let Some(usage) = usage_from_metadata(Some(metadata)) {
+                self.usage = Some(usage);
+            }
         }
     }
 
@@ -1675,6 +1727,61 @@ mod tests {
             out["generationConfig"]["thinkingConfig"]["thinkingBudget"], 24576,
             "{out}"
         );
+    }
+
+    #[test]
+    fn absent_partial_unreadable_usage_never_books_reported_zero() {
+        // Wave 79 audit, Gemini twin of the Anthropic
+        // rule: no usageMetadata (or an empty one) states
+        // nothing, partial states only its side, and an
+        // unreadable spelling rides canonical usage as
+        // stated for the canonical unreadable verdict.
+        let body = |metadata: Value| {
+            let mut gemini = json!({
+                "candidates": [{
+                    "content": {"role": "model", "parts": [{"text": "hi"}]},
+                    "finishReason": "STOP"
+                }]
+            });
+            if !metadata.is_null() {
+                gemini["usageMetadata"] = metadata;
+            }
+            gemini_to_openai_response(&gemini, "m")
+        };
+        assert!(body(Value::Null).get("usage").is_none());
+        assert!(body(json!({})).get("usage").is_none());
+        let partial = body(json!({"promptTokenCount": 7}));
+        assert_eq!(partial["usage"]["prompt_tokens"], 7, "{partial}");
+        assert!(
+            partial["usage"].get("completion_tokens").is_none(),
+            "{partial}"
+        );
+        let partial = body(json!({"candidatesTokenCount": 2}));
+        assert_eq!(partial["usage"]["completion_tokens"], 2, "{partial}");
+        assert!(partial["usage"].get("prompt_tokens").is_none(), "{partial}");
+        let unreadable = body(json!({"promptTokenCount": 7, "candidatesTokenCount": "2"}));
+        assert_eq!(
+            unreadable["usage"]["completion_tokens"], "2",
+            "{unreadable}"
+        );
+        assert!(
+            vibe_router_core::read_canonical_usage(&unreadable["usage"]).unreadable,
+            "{unreadable}"
+        );
+        let zero = body(json!({"promptTokenCount": 0, "candidatesTokenCount": 0}));
+        assert_eq!(zero["usage"]["prompt_tokens"], 0, "{zero}");
+        assert_eq!(zero["usage"]["completion_tokens"], 0, "{zero}");
+        // Stream twin: an empty usageMetadata chunk states
+        // nothing and mints no zero usage chunk.
+        let mut s = GeminiToOpenAiStream::new("m");
+        let out = s.push(
+            &json!({"candidates": [{
+                "content": {"role": "model", "parts": [{"text": "hi"}]},
+                "finishReason": "STOP"}],
+                "usageMetadata": {}})
+            .to_string(),
+        );
+        assert!(!out.iter().any(|c| c.contains("\"usage\"")), "{out:?}");
     }
 
     #[test]

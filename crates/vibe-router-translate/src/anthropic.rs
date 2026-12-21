@@ -176,6 +176,14 @@ impl Default for AnthropicStreamState {
 }
 
 impl AnthropicStreamState {
+    /// A finish frame arrived and the terminal events
+    /// await the pure trailing usage chunk (wave 79):
+    /// the server relay ignores every other
+    /// post-terminal frame whole, booking included.
+    pub fn finish_pending(&self) -> bool {
+        self.finish_pending
+    }
+
     pub fn new(model: impl Into<String>) -> Self {
         Self {
             message_id: format!(
@@ -340,11 +348,17 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
 
     let mut openai_messages = Vec::new();
     let mut system_verbatim: Option<Value> = None;
-    let mut require_anthropic_format = false;
+    // Actual offending fields/features (wave 79 audit):
+    // the refusal message names these, not every
+    // Anthropic-only family. Non-empty = require
+    // Anthropic format.
+    let mut anthropic_only_reasons: Vec<String> = Vec::new();
 
     if let Some(system) = anthropic.get("system") {
         if let Some(blocks) = system.as_array() {
-            require_anthropic_format |= blocks_require_anthropic_format(blocks, false);
+            if let Some(reason) = blocks_require_anthropic_format(blocks, false) {
+                push_anthropic_only_reason(&mut anthropic_only_reasons, reason.to_string());
+            }
         }
         if let Some(msg) = translate_system(system, &mut system_verbatim) {
             openai_messages.push(msg);
@@ -377,8 +391,9 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let content = msg.get("content").unwrap_or(&Value::Null);
         if let Some(blocks) = content.as_array() {
-            require_anthropic_format |=
-                blocks_require_anthropic_format(blocks, role == "assistant");
+            if let Some(reason) = blocks_require_anthropic_format(blocks, role == "assistant") {
+                push_anthropic_only_reason(&mut anthropic_only_reasons, reason.to_string());
+            }
         }
         translate_message(role, content, turn, &mut openai_messages);
     }
@@ -479,8 +494,13 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         }
     }
     if !anthropic_fields.is_empty() {
+        for field in anthropic_fields.keys() {
+            push_anthropic_only_reason(
+                &mut anthropic_only_reasons,
+                format!("`{}`", vibe_router_core::capped_echo(field)),
+            );
+        }
         openai_req["_vibe_anthropic_fields"] = Value::Object(anthropic_fields);
-        require_anthropic_format = true;
     }
     // A pre-warm only means anything to an Anthropic-shaped
     // upstream: require that format so non-Anthropic
@@ -489,7 +509,10 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     // marker itself is set below, beside the
     // require-anthropic marker.
     if prewarm {
-        require_anthropic_format = true;
+        push_anthropic_only_reason(
+            &mut anthropic_only_reasons,
+            "`max_tokens: 0` cache pre-warm".to_string(),
+        );
     }
 
     // Anthropic-only request fields with no OpenAI shape ride the
@@ -514,7 +537,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                 openai_req[format!("_vibe_{field}")] = value.clone();
                 // An empty array carries no feature to degrade.
                 if !value.as_array().is_some_and(|items| items.is_empty()) {
-                    require_anthropic_format = true;
+                    push_anthropic_only_reason(&mut anthropic_only_reasons, format!("`{field}`"));
                 }
             }
         }
@@ -539,7 +562,14 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                 thinking.get("type").and_then(Value::as_str),
                 Some("enabled" | "disabled" | "adaptive")
             ) {
-                require_anthropic_format = true;
+                let kind = thinking
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>");
+                push_anthropic_only_reason(
+                    &mut anthropic_only_reasons,
+                    format!("`thinking.type` `{}`", vibe_router_core::capped_echo(kind)),
+                );
             }
             // Anthropic requires `budget_tokens` for enabled
             // thinking; without it the request used to route
@@ -641,7 +671,10 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                 }
             }
             if unmapped {
-                require_anthropic_format = true;
+                push_anthropic_only_reason(
+                    &mut anthropic_only_reasons,
+                    "`output_config`".to_string(),
+                );
             }
         }
     }
@@ -687,11 +720,15 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             // locally with an empty schema. Custom tools carrying
             // Anthropic-only fields degrade less (the function
             // shape still works), so only server tools mark.
-            if t.get("type")
+            if let Some(kind) = t
+                .get("type")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| kind != "custom")
+                .filter(|kind| *kind != "custom")
             {
-                require_anthropic_format = true;
+                push_anthropic_only_reason(
+                    &mut anthropic_only_reasons,
+                    format!("server tool `{}`", vibe_router_core::capped_echo(kind)),
+                );
             }
             // Custom-tool `allowed_callers` / `defer_loading`
             // (wave 77 batch C): preserved verbatim above, but
@@ -702,7 +739,10 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
             // wrong types are loud, never dropped.
             if let Some(defer) = t.get("defer_loading").filter(|v| !v.is_null()) {
                 match defer.as_bool() {
-                    Some(true) => require_anthropic_format = true,
+                    Some(true) => push_anthropic_only_reason(
+                        &mut anthropic_only_reasons,
+                        "`defer_loading`".to_string(),
+                    ),
                     Some(false) => {}
                     None => {
                         return Err(format!("tool `{name}`: `defer_loading` must be a boolean"))
@@ -713,7 +753,10 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                 match callers.as_array() {
                     Some(items) if items.iter().all(Value::is_string) => {
                         if !items.is_empty() {
-                            require_anthropic_format = true;
+                            push_anthropic_only_reason(
+                                &mut anthropic_only_reasons,
+                                "`allowed_callers`".to_string(),
+                            );
                         }
                     }
                     _ => {
@@ -730,8 +773,12 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         }
     }
 
-    if require_anthropic_format {
+    if !anthropic_only_reasons.is_empty() {
         openai_req["_vibe_require_anthropic_format"] = json!(true);
+        // The driver extracts and strips this beside the
+        // require marker; execution's refusal names the
+        // actual offending field(s) (wave 79 audit).
+        openai_req["_vibe_require_anthropic_reason"] = json!(anthropic_only_reasons.join(", "));
     }
     if prewarm {
         // Set only here, only for the exact Anthropic
@@ -879,40 +926,58 @@ pub(crate) fn ensure_object_schema(schema: &mut Value) -> Result<(), String> {
 /// nested blocks. Self-contained sources (base64/text/content
 /// documents, base64/url images) translate faithfully and do not
 /// mark.
-fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> bool {
-    blocks.iter().any(|block| {
+fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Option<&'static str> {
+    blocks.iter().find_map(|block| {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             "image" | "document" => {
                 if assistant_turn {
-                    return true;
+                    return Some("assistant-turn image/document block");
                 }
                 let source = block.get("source");
                 let source_type = source
                     .and_then(|src| src.get("type"))
                     .and_then(Value::as_str);
-                if source_type == Some("file") || (kind == "document" && source_type == Some("url"))
-                {
-                    return true;
+                if source_type == Some("file") {
+                    return Some("Files-API `file_id` block");
+                }
+                if kind == "document" && source_type == Some("url") {
+                    return Some("url-sourced document block");
                 }
                 // Media nested in a content-source document is
                 // extracted canonically, but a nested Files-API
                 // or url-document block degrades exactly like a
                 // top-level one: gate it too.
-                kind == "document"
-                    && source_type == Some("content")
-                    && source
+                if kind == "document" && source_type == Some("content") {
+                    return source
                         .and_then(|src| src.get("content"))
                         .and_then(Value::as_array)
-                        .is_some_and(|parts| blocks_require_anthropic_format(parts, false))
+                        .and_then(|parts| blocks_require_anthropic_format(parts, false));
+                }
+                None
             }
             "tool_result" => block
                 .get("content")
                 .and_then(Value::as_array)
-                .is_some_and(|parts| blocks_require_anthropic_format(parts, false)),
-            _ => assistant_turn && is_server_tool_block(kind),
+                .and_then(|parts| blocks_require_anthropic_format(parts, false)),
+            _ if assistant_turn && is_server_tool_block(kind) => {
+                Some("assistant server-tool history")
+            }
+            _ => None,
         }
     })
+}
+
+/// Record one Anthropic-only reason, deduplicated and
+/// capped: the refusal message names the actual
+/// offending fields, and a hostile request minting
+/// thousands of unknown fields must not mint a
+/// thousands-long message.
+fn push_anthropic_only_reason(reasons: &mut Vec<String>, reason: String) {
+    const MAX_REASONS: usize = 8;
+    if reasons.len() < MAX_REASONS && !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
 }
 
 /// Anthropic `system` (string or block array) → canonical system
@@ -2032,6 +2097,17 @@ pub fn openai_chunk_to_anthropic_events(
         out.extend(anthropic_stream_error_events_typed(
             state, message, err_type,
         ));
+        return out;
+    }
+
+    if state.finish_pending && !crate::sse::chunk_is_pure_trailing_usage(&parsed) {
+        // Post-terminal frame (wave 79 audit): content, a
+        // second finish, and any usage riding them are
+        // ignored whole — capturing that usage showed a
+        // terminal bill the message never stated. Only
+        // the pure trailing usage chunk (or an error,
+        // handled above) may still arrive; [DONE]/stream
+        // end flush with the best-known usage.
         return out;
     }
 
@@ -4040,6 +4116,58 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_only_reason_names_actual_offending_field() {
+        // Wave 79 audit: the refusal message listed every
+        // Anthropic-only feature family, misnaming the
+        // cause (a `service_tier`-only request was told
+        // about server tools/mcp_servers/...). The marker
+        // carries the actual offending field/feature.
+        for (extra, needle) in [
+            (
+                json!({"mcp_servers": [{"type": "url", "url": "https://mcp.example.com", "name": "x"}]}),
+                "mcp_servers",
+            ),
+            (json!({"service_tier": "priority"}), "service_tier"),
+            (json!({"container": {"id": "cont_1"}}), "container"),
+            (
+                json!({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}),
+                "web_search_20250305",
+            ),
+            (json!({"inference_geo": "us"}), "inference_geo"),
+        ] {
+            let mut req = json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let out = anthropic_to_openai_request(&req).unwrap();
+            let reason = out["_vibe_require_anthropic_reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                reason.contains(needle),
+                "{extra}: reason {reason:?} must name {needle}"
+            );
+            assert!(
+                !reason.contains("server-tool history"),
+                "{extra}: reason must not list unrelated families: {reason:?}"
+            );
+        }
+        // Plain request: no reason marker.
+        let plain = anthropic_to_openai_request(&json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert!(
+            plain.get("_vibe_require_anthropic_reason").is_none(),
+            "{plain}"
+        );
+    }
+
+    #[test]
     fn adaptive_thinking_defaults_to_high_effort() {
         // Anthropic's adaptive default effort is high; omitting
         // reasoning_effort would substitute the upstream's default.
@@ -4364,6 +4492,35 @@ mod tests {
             .position(|e| e.contains("message_delta"))
             .unwrap();
         assert!(block_stop < delta_pos, "{all:?}");
+    }
+
+    #[test]
+    fn post_finish_content_frame_ignored_whole_usage_not_captured() {
+        // Wave 79 audit: after the finish chunk, a content
+        // frame carrying finish length + usage 999 was
+        // dropped as content but its usage captured and
+        // shown as the terminal usage. Post-terminal
+        // frames are ignored whole; only a pure trailing
+        // usage chunk completes the terminal usage.
+        let mut state = AnthropicStreamState::new("m");
+        let mut all = Vec::new();
+        for chunk in [
+            json!({"choices": [{"delta": {"content": "hi"}, "finish_reason": "stop"}]}),
+            json!({"choices": [{"delta": {"content": "POST"},
+                                 "finish_reason": "length"}],
+                   "usage": {"prompt_tokens": 999, "completion_tokens": 999}}),
+        ] {
+            all.extend(openai_chunk_to_anthropic_events(
+                &chunk.to_string(),
+                &mut state,
+            ));
+        }
+        all.extend(openai_chunk_to_anthropic_events("[DONE]", &mut state));
+        let joined = all.join("\n");
+        assert!(!joined.contains("POST"), "{joined}");
+        assert!(!joined.contains("999"), "{joined}");
+        assert!(!joined.contains("max_tokens"), "{joined}");
+        assert!(joined.contains("end_turn"), "{joined}");
     }
 
     #[test]

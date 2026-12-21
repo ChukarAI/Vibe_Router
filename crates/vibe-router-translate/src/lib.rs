@@ -72,6 +72,9 @@
 //!   OpenAI-shaped upstream; the driver extracts it into
 //!   `UpstreamRequest::require_anthropic_format` and execution
 //!   refuses non-Anthropic candidates.
+//!   `_vibe_require_anthropic_reason` rides beside it naming
+//!   the actual offending field(s) for that refusal (wave
+//!   79); the driver extracts and strips both.
 //!
 //! `_vibe_*` fields are stripped before an OpenAI-shaped upstream
 //! sees the body (see `chat::translate_request`); the OpenAI-shaped
@@ -146,4 +149,7 @@ pub use responses::{
     responses_to_openai_request, ResponsesContext, ResponsesError, ResponsesStreamState,
 };
 pub use rtk::{apply_rtk, apply_rtk_anthropic, RtkConfig, RtkStats};
-pub use sse::{encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator, DONE_TOKEN};
+pub use sse::{
+    chunk_is_pure_trailing_usage, encode_frame, SseDecoder, SseEvent, SseFailure, UsageAccumulator,
+    DONE_TOKEN,
+};

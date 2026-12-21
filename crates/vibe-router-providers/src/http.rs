@@ -1018,12 +1018,11 @@ impl HttpUpstream {
         // OpenAI shape so the router's usage extraction and
         // classification stay format-agnostic.
         if is_success {
-            let mut converted = if req.operation == UpstreamOperation::Chat {
+            let converted = if req.operation == UpstreamOperation::Chat {
                 convert_json_response(format, &body, &req.model)
             } else {
                 body.clone()
             };
-            strip_absent_prewarm_usage(req.prewarm, format, &body, &mut converted);
             let usage = extract_usage_for(req.operation, &converted);
             return (
                 UpstreamResponse::Json {
@@ -1184,12 +1183,11 @@ impl HttpUpstream {
             } else if !usable_side_json(req.operation, &body) {
                 return (unusable_side_response(req.operation), observed);
             }
-            let mut converted = if req.operation == UpstreamOperation::Chat {
+            let converted = if req.operation == UpstreamOperation::Chat {
                 convert_json_response(format, &body, &req.model)
             } else {
                 body.clone()
             };
-            strip_absent_prewarm_usage(req.prewarm, format, &body, &mut converted);
             let usage = extract_usage_for(req.operation, &converted);
             return (
                 UpstreamResponse::Json {
@@ -1559,45 +1557,6 @@ fn prewarm_empty_success(prewarm: bool, format: WireFormat, body: &serde_json::V
             == Some("max_tokens")
 }
 
-/// Whether an Anthropic body states any usage token count.
-/// A pre-warm answer without one has unknown usage: the
-/// canonical conversion synthesizes a zero usage object, and
-/// extraction would book it as reported zeros — a free
-/// pre-warm that actually wrote cache tokens. Stripping the
-/// synthesized object keeps absence unknown (`None`, booked
-/// estimated) instead of zero. Stated counts, cache reads/
-/// creations included, are preserved untouched.
-fn strip_absent_prewarm_usage(
-    prewarm: bool,
-    format: WireFormat,
-    original: &serde_json::Value,
-    converted: &mut serde_json::Value,
-) {
-    if !prewarm || format != WireFormat::Anthropic {
-        return;
-    }
-    let stated = original.get("usage").is_some_and(|usage| {
-        [
-            "input_tokens",
-            "output_tokens",
-            "cache_read_input_tokens",
-            "cache_creation_input_tokens",
-        ]
-        .iter()
-        .any(|field| {
-            usage
-                .get(field)
-                .and_then(serde_json::Value::as_u64)
-                .is_some()
-        })
-    });
-    if !stated {
-        if let Some(obj) = converted.as_object_mut() {
-            obj.remove("usage");
-        }
-    }
-}
-
 /// Convert a successful native-format JSON body to OpenAI shape
 /// (identity for OpenAI upstreams).
 fn convert_json_response(
@@ -1852,15 +1811,21 @@ impl UpstreamClient for HttpUpstream {
         // Checked against this generation's format, like the
         // re-validation below.
         if req.require_anthropic_format && format != WireFormat::Anthropic {
+            // Name the actual offending field(s) (wave 79
+            // audit): the old message listed every
+            // Anthropic-only family, misnaming the cause
+            // for e.g. a `service_tier`-only request.
+            let reason = req
+                .anthropic_only_reason
+                .as_deref()
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or("Anthropic-only features");
             return UpstreamResponse::Transport(transport(
                 TransportErrorKind::FormatMismatch,
                 format!(
-                    "execution refused for `{}/{}`: request carries Anthropic-only \
-                     features (server tools, mcp_servers, container, \
-                     context_management, server-tool history, Files-API \
-                     file_id blocks, url-sourced documents, or \
-                     assistant-turn image/document blocks) and this \
-                     candidate is not Anthropic-format",
+                    "execution refused for `{}/{}`: request carries {reason}, \
+                     which only an Anthropic-format candidate can serve, \
+                     and this candidate is {format}-format",
                     req.provider_id, req.model
                 ),
             ));
@@ -4138,12 +4103,28 @@ fn extract_token_usage_for(
         return extract_rerank_meta_usage(body);
     }
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    Ok(Some(Usage::reported_with_cache(
+    let mut usage = Usage::reported_with_cache(
         sat(p.unwrap_or(0)),
         sat(c.unwrap_or(0)),
         sat(creation),
         sat(read),
-    )))
+    );
+    // Partial chat bill (wave 79 audit): one stated side
+    // booked the missing side as reported 0 and priced
+    // the readable side alone (native Anthropic/Gemini/
+    // Ollama converters synthesized the zero; an OpenAI
+    // upstream stating one side did the same). Keep the
+    // stated side for display, but flag estimated +
+    // unreadable so storage books the row unpriced,
+    // never a priced partial. Side operations keep
+    // their one-sided vocabulary: an embeddings prompt
+    // bill is whole, and their total derivation above
+    // already states a missing side when a total does.
+    if operation == UpstreamOperation::Chat && p.is_none() != c.is_none() {
+        usage.estimated = true;
+        usage.unreadable = true;
+    }
+    Ok(Some(usage))
 }
 
 /// A typed in-stream error payload's classification: the
@@ -5463,6 +5444,43 @@ mod tests {
             let usage = extract_usage_for(op, &body).unwrap();
             assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
         }
+    }
+
+    #[test]
+    fn partial_chat_usage_books_unpriced_not_reported_zero() {
+        // Wave 79 audit: a chat bill stating only one side
+        // booked the missing side as reported 0 and priced
+        // the readable side alone. The stated side is kept
+        // for display, but the row is estimated/unreadable
+        // so storage books it unpriced, never a priced
+        // partial. Side operations keep their one-sided
+        // vocabulary (an embeddings prompt bill is whole).
+        for usage in [
+            serde_json::json!({"prompt_tokens": 40}),
+            serde_json::json!({"completion_tokens": 2}),
+            serde_json::json!({"prompt_tokens": null, "completion_tokens": 2}),
+            serde_json::json!({"input_tokens": 40}),
+        ] {
+            let booked = extract_usage_for(
+                UpstreamOperation::Chat,
+                &serde_json::json!({"usage": usage}),
+            )
+            .expect("stated side kept");
+            assert!(booked.estimated, "{usage}: {booked:?}");
+            assert!(booked.unreadable, "{usage}: {booked:?}");
+        }
+        let whole = extract_usage_for(
+            UpstreamOperation::Chat,
+            &serde_json::json!({"usage": {"prompt_tokens": 40, "completion_tokens": 0}}),
+        )
+        .unwrap();
+        assert!(!whole.estimated && !whole.unreadable, "{whole:?}");
+        let side = extract_usage_for(
+            UpstreamOperation::Embeddings,
+            &serde_json::json!({"usage": {"prompt_tokens": 40}}),
+        )
+        .unwrap();
+        assert!(!side.estimated && !side.unreadable, "{side:?}");
     }
 
     #[test]

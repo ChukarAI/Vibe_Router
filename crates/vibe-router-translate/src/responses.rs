@@ -21,7 +21,10 @@
 //! server input item types, and Files-API `file_id`-only image/file
 //! parts (the id is meaningless outside OpenAI's namespace).
 //! `store` is accepted and echoes `false` (nothing is
-//! stored), `truncation: "auto"` is accepted and echoes
+//! stored), `client_metadata` (Codex bookkeeping, wave
+//! 79) is accepted as an object of strings and stripped
+//! (never forwarded, never echoed),
+//! `truncation: "auto"` is accepted and echoes
 //! `"disabled"` (the Router never truncates input). Unknown
 //! top-level fields are a loud `400` naming the field — never
 //! a silent drop (wave 31 M4); `include` accepts only
@@ -207,6 +210,7 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
     // client believes it took effect. Loud 400 naming it.
     const KNOWN_FIELDS: &[&str] = &[
         "background",
+        "client_metadata",
         "conversation",
         "include",
         "input",
@@ -280,6 +284,25 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         .is_some_and(|v| !v.is_boolean() && !v.is_null())
     {
         return Err(ResponsesError::new("`store` must be a boolean", "store"));
+    }
+    // `client_metadata` (wave 79 audit): Codex sends it on
+    // every request as client bookkeeping (session/turn
+    // ids). It is not a model knob and takes no effect
+    // here, but rejecting it made Codex unusable at all.
+    // Accept an object of strings (or null), validate the
+    // shape loudly, and strip it: never forwarded
+    // upstream (strict upstreams reject unknown fields)
+    // and never echoed (it is not in the context).
+    if let Some(client_metadata) = obj.get("client_metadata").filter(|v| !v.is_null()) {
+        let valid = client_metadata
+            .as_object()
+            .is_some_and(|map| map.values().all(Value::is_string));
+        if !valid {
+            return Err(ResponsesError::new(
+                "`client_metadata` must be an object of strings",
+                "client_metadata",
+            ));
+        }
     }
     // `include`: only `reasoning.encrypted_content` is
     // handled (reasoning items then carry
@@ -2096,6 +2119,11 @@ pub struct ResponsesStreamState {
 }
 
 impl ResponsesStreamState {
+    /// See `AnthropicStreamState::finish_pending`.
+    pub fn finish_pending(&self) -> bool {
+        self.finish_pending
+    }
+
     pub fn new(ctx: ResponsesContext) -> Self {
         Self {
             ctx,
@@ -2961,6 +2989,14 @@ pub fn openai_chunk_to_responses_events(
             .or_else(|| err.get("type").and_then(Value::as_str))
             .unwrap_or("server_error");
         out.extend(responses_stream_error_events_typed(state, message, code));
+        return out;
+    }
+
+    if state.finish_pending && !crate::sse::chunk_is_pure_trailing_usage(&parsed) {
+        // Post-terminal frame ignored whole (wave 79
+        // audit, Anthropic parity): only the pure
+        // trailing usage chunk (or an error, handled
+        // above) may complete the terminal usage.
         return out;
     }
 
@@ -4441,6 +4477,28 @@ mod tests {
     }
 
     #[test]
+    fn stream_post_finish_content_frame_ignored_whole() {
+        // Wave 79 audit, Responses twin of the Anthropic
+        // rule: a post-finish content frame's usage/finish
+        // must not become the terminal usage/status.
+        let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
+        let mut state = ResponsesStreamState::new(ctx);
+        let mut frames = Vec::new();
+        for chunk in [
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}"#,
+            r#"{"choices":[{"delta":{"content":"POST"},"finish_reason":"length"}],"usage":{"prompt_tokens":999,"completion_tokens":999}}"#,
+            "[DONE]",
+        ] {
+            frames.extend(openai_chunk_to_responses_events(chunk, &mut state));
+        }
+        let joined = frames.join("\n");
+        assert!(!joined.contains("POST"), "{joined}");
+        assert!(!joined.contains("999"), "{joined}");
+        let events = parse_events(&frames);
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+    }
+
+    #[test]
     fn stream_error_and_finish_events() {
         let (_, ctx) = translate(json!({"model": "m", "input": "hi", "stream": true}));
         let mut state = ResponsesStreamState::new(ctx.clone());
@@ -4526,6 +4584,41 @@ mod tests {
                 .is_some_and(Value::is_null),
             "requested encrypted_content surfaces as null, not dropped: {resp}"
         );
+    }
+
+    #[test]
+    fn codex_client_metadata_accepted_stripped_not_echoed() {
+        // Wave 79 audit: Codex sends top-level
+        // `client_metadata` (client bookkeeping) on every
+        // /v1/responses request; the allowlist rejected it
+        // 400, so Codex could not work at all. Accept an
+        // object of strings (or null), strip it (never
+        // forwarded upstream, never echoed), and keep a
+        // loud param-named 400 for a wrong shape.
+        let (canonical, ctx) = translate(json!({
+            "model": "m", "input": "hi",
+            "client_metadata": {"session_id": "s-1", "turn_id": "t-1"}
+        }));
+        assert!(canonical.get("client_metadata").is_none(), "{canonical}");
+        assert!(!canonical.to_string().contains("s-1"), "{canonical}");
+        let resp = openai_to_responses_response(
+            &json!({"choices": [{"message": {"role": "assistant", "content": "go"},
+                                  "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}}),
+            &ctx,
+        );
+        assert!(resp.get("client_metadata").is_none(), "{resp}");
+        assert!(!resp.to_string().contains("s-1"), "{resp}");
+        // Null and empty object state nothing and pass.
+        translate(json!({"model": "m", "input": "hi", "client_metadata": null}));
+        translate(json!({"model": "m", "input": "hi", "client_metadata": {}}));
+        for bad in [json!("s-1"), json!(["s-1"]), json!(42), json!({"n": 42})] {
+            let err = reject(json!({
+                "model": "m", "input": "hi", "client_metadata": bad
+            }));
+            assert_eq!(err.param.as_deref(), Some("client_metadata"), "{err}");
+            assert!(err.message.contains("client_metadata"), "{err}");
+        }
     }
 
     #[test]

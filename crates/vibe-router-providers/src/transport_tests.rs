@@ -117,6 +117,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         traceparent: None,
         tracestate: None,
         require_anthropic_format: false,
+        anthropic_only_reason: None,
         prewarm: false,
         contact: ContactSignal::new(),
         ttft: TtftSignal::new(),
@@ -1526,7 +1527,13 @@ async fn partial_usage_is_kept_and_cache_tokens_pass_through() {
         .await;
     match resp {
         UpstreamResponse::Json { usage, .. } => {
-            assert_eq!(usage, Some(Usage::reported_with_cache(7, 0, 0, 5)));
+            // Counts and cache pass through; the missing
+            // completion side books unpriced, never as a
+            // reported 0 (wave 79 audit).
+            let mut expected = Usage::reported_with_cache(7, 0, 0, 5);
+            expected.estimated = true;
+            expected.unreadable = true;
+            assert_eq!(usage, Some(expected));
         }
         other => panic!("expected Json, got {other:?}"),
     }
@@ -4249,6 +4256,29 @@ async fn require_anthropic_refuses_gemini_and_ollama_uncontacted() {
         }
         assert_eq!(mock.request_count(), 0, "{format} never contacted");
     }
+}
+
+#[tokio::test]
+async fn require_anthropic_refusal_names_actual_offending_field() {
+    // Wave 79 audit: the refusal listed every
+    // Anthropic-only family, misnaming the cause. It
+    // names the actual field the translator recorded.
+    let mock = MockUpstream::json(200, "OK", "{}").await;
+    let p = gemini_provider(&format!("{}/v1beta", mock_origin(&mock)));
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.require_anthropic_format = true;
+    r.anthropic_only_reason = Some("`service_tier`".to_string());
+    let resp = HttpUpstream::new(registry_for(p)).execute(r).await;
+    match resp {
+        UpstreamResponse::Transport(e) => {
+            assert_eq!(e.kind, TransportErrorKind::FormatMismatch);
+            assert!(e.message.contains("`service_tier`"), "{}", e.message);
+            assert!(!e.message.contains("mcp_servers"), "{}", e.message);
+            assert!(!e.message.contains("server-tool"), "{}", e.message);
+        }
+        other => panic!("must refuse, got {other:?}"),
+    }
+    assert_eq!(mock.request_count(), 0, "never contacted");
 }
 
 #[tokio::test]

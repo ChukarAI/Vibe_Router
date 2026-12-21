@@ -71,6 +71,37 @@ pub(crate) fn copy_cache_control(from: &Value, to: &mut Value) {
     }
 }
 
+/// One native usage token field as stated (wave 79
+/// audit): absent/`null` states nothing, a readable
+/// count (provably-zero spellings included) states
+/// itself, and any other stated spelling is unreadable
+/// and rides canonical usage verbatim so the canonical
+/// reader flags the bill unreadable (unpriced) exactly
+/// like an OpenAI upstream's same spelling. Native
+/// converters used to `unwrap_or(0)` all three alike,
+/// booking absent/unreadable usage as a priced reported
+/// $0 and partial usage's missing side as reported 0.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum StatedToken {
+    #[default]
+    Absent,
+    Readable(u64),
+    Unreadable(Value),
+}
+
+pub(crate) fn stated_token(field: Option<&Value>) -> StatedToken {
+    match field {
+        None | Some(Value::Null) => StatedToken::Absent,
+        Some(value) => match value.as_u64() {
+            Some(count) => StatedToken::Readable(count),
+            None if !vibe_router_core::token_field_unreadable(Some(value)) => {
+                StatedToken::Readable(0)
+            }
+            None => StatedToken::Unreadable(value.clone()),
+        },
+    }
+}
+
 /// Anthropic thinking `budget_tokens` → OpenAI `reasoning_effort`
 /// ladder level. Coarse by design: the exact budget is preserved in
 /// `_vibe_thinking` for Anthropic upstreams; this only shapes what an

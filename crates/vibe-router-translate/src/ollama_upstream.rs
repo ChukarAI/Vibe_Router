@@ -25,8 +25,8 @@ use crate::anthropic::{
 use crate::common::{
     content_text, explicit_reasoning_effort, history_tool_input, now_unix_seconds, openai_chunk,
     openai_chunk_finish_locked, openai_error_payload, openai_error_payload_typed,
-    openai_usage_chunk, parse_data_uri, reject_inexpressible, stop_sequences, synthesized_id,
-    validate_canonical_tool_choice,
+    openai_usage_chunk, parse_data_uri, reject_inexpressible, stated_token, stop_sequences,
+    synthesized_id, validate_canonical_tool_choice, StatedToken,
 };
 
 /// Convert an OpenAI chat-completions request to an Ollama
@@ -613,20 +613,34 @@ fn tool_call_value(call: &Value, index: usize) -> Value {
     })
 }
 
-/// OpenAI usage from Ollama's counts, when reported at all.
+/// OpenAI usage from Ollama's counts, when reported at
+/// all (wave 79 audit): absent states nothing, partial
+/// states only its side, an unreadable spelling rides
+/// its canonical field verbatim.
 fn usage_from_counts(body: &Value) -> Option<Value> {
-    let prompt = body.get("prompt_eval_count").and_then(Value::as_u64);
-    let completion = body.get("eval_count").and_then(Value::as_u64);
-    if prompt.is_none() && completion.is_none() {
-        return None;
+    let prompt = stated_token(body.get("prompt_eval_count"));
+    let completion = stated_token(body.get("eval_count"));
+    let mut usage = json!({});
+    match &prompt {
+        StatedToken::Readable(count) => usage["prompt_tokens"] = json!(count),
+        StatedToken::Unreadable(value) => usage["prompt_tokens"] = value.clone(),
+        StatedToken::Absent => {}
     }
-    let prompt = prompt.unwrap_or(0);
-    let completion = completion.unwrap_or(0);
-    Some(json!({
-        "prompt_tokens": prompt,
-        "completion_tokens": completion,
-        "total_tokens": prompt.saturating_add(completion)
-    }))
+    match &completion {
+        StatedToken::Readable(count) => usage["completion_tokens"] = json!(count),
+        StatedToken::Unreadable(value) => usage["completion_tokens"] = value.clone(),
+        StatedToken::Absent => {}
+    }
+    if let (StatedToken::Readable(prompt), StatedToken::Readable(completion)) =
+        (&prompt, &completion)
+    {
+        usage["total_tokens"] = json!(prompt.saturating_add(*completion));
+    }
+    if usage.as_object().is_some_and(|obj| obj.is_empty()) {
+        None
+    } else {
+        Some(usage)
+    }
 }
 
 /// Convert an Ollama `/api/chat` JSON response to OpenAI
@@ -1107,6 +1121,43 @@ mod tests {
             out.iter()
                 .any(|c| c.contains("\"finish_reason\":\"length\"")),
             "{out:?}"
+        );
+    }
+
+    #[test]
+    fn partial_unreadable_usage_never_books_reported_zero() {
+        // Wave 79 audit, Ollama twin: one stated count
+        // states only its side (the missing side was
+        // booked reported 0), and an unreadable spelling
+        // rides canonical usage as stated.
+        let body = |extra: Value| {
+            let mut ollama = json!({
+                "message": {"role": "assistant", "content": "hi"},
+                "done": true, "done_reason": "stop"
+            });
+            for (key, value) in extra.as_object().unwrap() {
+                ollama[key] = value.clone();
+            }
+            ollama_to_openai_response(&ollama, "m")
+        };
+        assert!(body(json!({})).get("usage").is_none());
+        let partial = body(json!({"prompt_eval_count": 7}));
+        assert_eq!(partial["usage"]["prompt_tokens"], 7, "{partial}");
+        assert!(
+            partial["usage"].get("completion_tokens").is_none(),
+            "{partial}"
+        );
+        let partial = body(json!({"eval_count": 2}));
+        assert_eq!(partial["usage"]["completion_tokens"], 2, "{partial}");
+        assert!(partial["usage"].get("prompt_tokens").is_none(), "{partial}");
+        let unreadable = body(json!({"prompt_eval_count": 7, "eval_count": "2"}));
+        assert_eq!(
+            unreadable["usage"]["completion_tokens"], "2",
+            "{unreadable}"
+        );
+        assert!(
+            vibe_router_core::read_canonical_usage(&unreadable["usage"]).unreadable,
+            "{unreadable}"
         );
     }
 
