@@ -1426,6 +1426,34 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 "could not bind {error}; serving on the remaining resolved addresses"
             );
         }
+        // No public exposure without auth (wave 78 batch E):
+        // refuse open serving on a non-loopback listener here,
+        // before the instance lock and before AppState::build
+        // opens/migrates the database, so the refused start
+        // leaves no side effects. `serve_many` re-checks
+        // authoritatively. Only the no-key-sources-at-all case
+        // is judged here: a configured `api_key_env` name is
+        // resolved (or loudly errored) by the auth build, and
+        // admin keys alone do not count as inference auth.
+        if !cfg.server.allow_open_non_loopback
+            && !cfg.server.api_keys.iter().any(|k| !k.trim().is_empty())
+            && cfg.server.api_key_env.is_empty()
+        {
+            if let Some(addr) = listeners
+                .iter()
+                .filter_map(|l| l.local_addr().ok())
+                .find(|addr| !addr.ip().is_loopback())
+            {
+                anyhow::bail!(
+                    "refusing to serve open (no inference API keys configured) \
+                     on non-loopback address {addr}: anyone on the network \
+                     could use it. Set server.api_keys (or server.api_key_env) \
+                     to require auth, bind to loopback, or opt in explicitly \
+                     with server.allow_open_non_loopback = true if something \
+                     else bounds who can reach the port"
+                );
+            }
+        }
         // Instance lock after the bind (a failed bind leaves
         // no side effects), before the DB opens.
         let _instance_lock = match acquire_instance_lock(&cfg.storage.sqlite_path) {
@@ -2494,8 +2522,10 @@ fn bind_host_is_loopback(host: &str) -> bool {
 }
 
 /// `config validate` warnings mirroring serve (wave 77
-/// batch C): states serve warns about at startup — open
-/// auth on a non-loopback bind, zero providers — plus key
+/// batch C): states serve refuses or warns about at startup
+/// — open auth on a non-loopback bind (refused without the
+/// `allow_open_non_loopback` opt-in since wave 78 batch E),
+/// the opt-in itself, zero providers — plus key
 /// hygiene serve accepts silently (duplicate inference
 /// keys, an admin key identical to an inference key, a very
 /// short key) used to validate clean with no hint. Warning
@@ -2513,11 +2543,33 @@ fn config_validate_warnings(
             .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()));
     let mut warnings = Vec::new();
     if inference_open && !bind_host_is_loopback(&cfg.server.host) {
-        warnings.push(format!(
-            "server is open (no server.api_keys) on non-loopback host `{}`: \
-             anyone on the network can use it — set server.api_keys",
-            sanitize_terminal(&cfg.server.host)
-        ));
+        if cfg.server.allow_open_non_loopback {
+            warnings.push(format!(
+                "server.allow_open_non_loopback = true and the server is open \
+                 (no server.api_keys) on non-loopback host `{}`: anyone who \
+                 can reach the port can use it — set server.api_keys to \
+                 require auth",
+                sanitize_terminal(&cfg.server.host)
+            ));
+        } else {
+            warnings.push(format!(
+                "server is open (no server.api_keys) on non-loopback host `{}`: \
+                 serve will refuse to start — set server.api_keys, bind to \
+                 loopback, or opt in explicitly with \
+                 server.allow_open_non_loopback = true",
+                sanitize_terminal(&cfg.server.host)
+            ));
+        }
+    } else if cfg.server.allow_open_non_loopback {
+        // The opt-in is inert while keyed or loopback-bound,
+        // but it is a standing decision to serve open if the
+        // keys or bind change: name it whenever it is set.
+        warnings.push(
+            "server.allow_open_non_loopback = true: if inference keys are \
+             removed on a non-loopback bind the server will serve open to \
+             anyone who can reach the port"
+                .to_string(),
+        );
     }
     if cfg.providers.is_empty() {
         warnings.push("no providers configured — every model request will fail".to_string());
@@ -7210,6 +7262,41 @@ id = "m"
         assert!(
             warnings.iter().any(|w| w.contains("no providers")),
             "{warnings:?}"
+        );
+        // Wave 78 batch E: open non-loopback without the
+        // opt-in warns that serve will refuse; with the
+        // opt-in it warns about the exposure instead; the
+        // opt-in alone (keyed/loopback) still warns as a
+        // standing decision.
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("refuse") && w.contains("allow_open_non_loopback")),
+            "{warnings:?}"
+        );
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"0.0.0.0\"\nallow_open_non_loopback = true\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| { w.contains("allow_open_non_loopback") && w.contains("anyone who") }),
+            "{warnings:?}"
+        );
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"127.0.0.1\"\nallow_open_non_loopback = true\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("allow_open_non_loopback = true")),
+            "opt-in warns even while inert: {warnings:?}"
         );
         // Loopback open with a provider: no open warning.
         let cfg = AppConfig::parse_str(

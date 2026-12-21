@@ -81,6 +81,14 @@ pub struct AppState {
     declared_rates_refresh: Mutex<()>,
     /// `host:port` the server is (or will be) bound to, for display.
     pub bind_addr: String,
+    /// Actual listener addresses recorded by `serve_many`
+    /// (wave 78 batch E). The reload auth guard judges these
+    /// when present: the configured host string alone cannot
+    /// say where a hostname resolved, and a direct `serve`
+    /// caller may bind somewhere other than the configured
+    /// host. Empty until serving starts; the guard then falls
+    /// back to `bind_addr`.
+    bound_addrs: RwLock<Vec<std::net::SocketAddr>>,
     /// Client-facing endpoint URL (`http://host:port/v1`) derived
     /// from the built config, for `GET /api/status`. Stored beside
     /// `bind_addr` because the bare bind form is not a URL for
@@ -1543,6 +1551,11 @@ struct AuthPair {
     /// generation, sized to the inference key count and
     /// swapped atomically with the keys it indexes.
     per_key: Arc<PerKeyGate>,
+    /// `server.allow_open_non_loopback` for this config
+    /// generation (wave 78 batch E): rides in the pair so a
+    /// reload can never pair new keys with the previous
+    /// config's opt-in, or vice versa.
+    allow_open_non_loopback: bool,
 }
 
 /// First valid `server.api_key_env` name (the snippet reference).
@@ -2074,7 +2087,7 @@ fn admin_keys_removed_warning(inference_keyed: bool) -> &'static str {
          fall back to the inference keys"
     } else {
         "config reload removed all admin keys and no inference keys \
-         remain: /api/* admin routes are now OPEN (loopback bind only)"
+         remain: /api/* admin routes are now OPEN"
     }
 }
 
@@ -2185,10 +2198,12 @@ impl AppState {
                 admin: admin_auth,
                 connect_key_env: connect_key_env_name(cfg),
                 per_key,
+                allow_open_non_loopback: cfg.server.allow_open_non_loopback,
             }),
             declared_rates_refresh: Mutex::new(()),
             refused_downgrade_logged: Mutex::new(None),
             bind_addr: cfg.bind_addr(),
+            bound_addrs: RwLock::new(Vec::new()),
             endpoint_url: cfg.endpoint_url(),
             config_path: None,
             roles: RwLock::new(cfg.roles.clone()),
@@ -2360,6 +2375,32 @@ impl AppState {
     /// another config's admin keys.
     pub fn inference_auth_enabled(&self) -> bool {
         self.auth_pair.lock().inference.enabled()
+    }
+
+    /// Whether this config generation opted in to serving
+    /// open on a non-loopback bind
+    /// (`server.allow_open_non_loopback`).
+    pub fn allow_open_non_loopback(&self) -> bool {
+        self.auth_pair.lock().allow_open_non_loopback
+    }
+
+    /// Record the actual listener addresses `serve_many`
+    /// bound, for the reload auth guard (see `bound_addrs`).
+    pub(crate) fn record_bound_addrs(&self, addrs: &[std::net::SocketAddr]) {
+        *self.bound_addrs.write() = addrs.to_vec();
+    }
+
+    /// True when serving is (or, before `serve_many` records
+    /// the listeners, would be) reachable beyond loopback:
+    /// any recorded listener is non-loopback, else the
+    /// configured bind host is judged.
+    fn bound_beyond_loopback(&self) -> bool {
+        let addrs = self.bound_addrs.read();
+        if addrs.is_empty() {
+            !bind_is_loopback(&self.bind_addr)
+        } else {
+            addrs.iter().any(|addr| !addr.ip().is_loopback())
+        }
     }
 
     /// `(inference keys configured, admin keys configured)` from
@@ -3135,22 +3176,24 @@ impl AppState {
     pub fn swap_config(&self, cfg: &AppConfig) -> Result<(), String> {
         let auth = Auth::from_config(cfg)?;
         let admin_auth = Auth::from_admin_config(cfg)?;
-        // Auth-downgrade guard: deleting keys from the TOML must not
-        // silently turn a keyed server open (or drop admin keys into
-        // the inference-key fallback) — the startup warnings for
-        // those states never fire on reload. On a non-loopback bind
-        // a transition that leaves inference or admin access open
-        // is refused outright and the old config keeps serving;
-        // opening a keyed server exposed to the network is a
-        // deliberate restart-time decision, not a hot-reload side
-        // effect. Lesser downgrades (loopback open, admin fallback
-        // onto still-keyed inference) apply with a loud warning.
+        // Auth-downgrade guard (wave 78 batch E): the guard
+        // judges the *resulting* state, not just the
+        // transition. A reload that would leave inference open
+        // on a non-loopback bind without the explicit
+        // `server.allow_open_non_loopback` opt-in in the same
+        // file is refused outright and the old config keeps
+        // serving — whether it removed the keys, removed the
+        // opt-in while open, or both. With the opt-in the
+        // deliberate decision applies with a loud warning, as
+        // do lesser downgrades (loopback open, admin fallback
+        // onto still-keyed inference). Admin keys alone never
+        // count as inference auth.
         {
             let (old_auth_enabled, old_admin_keyed) = self.auth_flags();
             let inference_opens = old_auth_enabled && !auth.enabled();
             let admin_falls_back = old_admin_keyed && admin_auth.is_none();
-            let admin_opens = admin_falls_back && !auth.enabled();
-            if (inference_opens || admin_opens) && !bind_is_loopback(&self.bind_addr) {
+            let beyond_loopback = self.bound_beyond_loopback();
+            if !auth.enabled() && !cfg.server.allow_open_non_loopback && beyond_loopback {
                 // Once per file content: the watcher retries
                 // this stamp every poll, and an ERROR every 2s
                 // forever buries every other log line.
@@ -3160,25 +3203,35 @@ impl AppState {
                     *logged = Some(fingerprint);
                     tracing::error!(
                         bind = %self.bind_addr,
-                        "config reload refused: it would remove all {} keys and leave the \
-                         server open on a non-loopback bind; keeping the previous config \
-                         (restart to open the server deliberately)",
-                        if inference_opens { "inference" } else { "admin" }
+                        "config reload refused: it would leave the server open \
+                         (no inference keys) on a non-loopback bind without \
+                         server.allow_open_non_loopback = true; keeping the \
+                         previous config (set server.api_keys, or opt in \
+                         explicitly with server.allow_open_non_loopback = true)"
                     );
                 }
                 drop(logged);
-                return Err(
-                    "config reload refused: removing all keys would leave the server \
-                     open on a non-loopback bind; previous config kept"
-                        .to_string(),
-                );
+                return Err("config reload refused: it would leave the server open \
+                     (no inference keys) on a non-loopback bind without \
+                     server.allow_open_non_loopback = true; previous config \
+                     kept (set server.api_keys, or opt in explicitly)"
+                    .to_string());
             }
             if inference_opens {
-                tracing::warn!(
-                    bind = %self.bind_addr,
-                    "config reload removed all inference keys: server is now OPEN \
-                     (loopback bind only)"
-                );
+                if beyond_loopback {
+                    tracing::warn!(
+                        bind = %self.bind_addr,
+                        "config reload removed all inference keys: server is now \
+                         OPEN on a non-loopback bind (server.allow_open_non_loopback \
+                         opt-in); anyone who can reach the port can use it"
+                    );
+                } else {
+                    tracing::warn!(
+                        bind = %self.bind_addr,
+                        "config reload removed all inference keys: server is now OPEN \
+                         (loopback bind only)"
+                    );
+                }
             }
             if admin_falls_back {
                 tracing::warn!("{}", admin_keys_removed_warning(auth.enabled()));
@@ -3216,6 +3269,7 @@ impl AppState {
                 admin: admin_auth,
                 connect_key_env: connect_key_env_name(cfg),
                 per_key,
+                allow_open_non_loopback: cfg.server.allow_open_non_loopback,
             };
         }
         apply_rate_limits(&self.health, cfg);
@@ -5967,6 +6021,49 @@ mod tests {
         assert!(admin_keys_removed_warning(true).contains("fall back"));
         assert!(admin_keys_removed_warning(false).contains("OPEN"));
         assert!(!admin_keys_removed_warning(false).contains("fall back"));
+    }
+
+    #[tokio::test]
+    async fn hot_reload_open_non_loopback_needs_opt_in() {
+        // Wave 78 batch E: the reload guard judges the
+        // *resulting* state, not just the transition. Removing
+        // inference keys on a non-loopback bind applies only
+        // with the explicit opt-in in the same file; removing
+        // the opt-in while open is refused like removing keys.
+        let parse = |extra: &str| {
+            AppConfig::parse_str(&format!(
+                "[storage]\nsqlite_path = \"\"\n[server]\nhost = \"0.0.0.0\"\n\
+                 auto_discover_proxies = false\nauto_discover_local = false\n{extra}"
+            ))
+            .expect("fixture")
+        };
+        let state = AppState::build(&parse("api_keys = [\"sk-live\"]\n"), None)
+            .await
+            .unwrap();
+        // Keys removed, no opt-in: refused (existing guard).
+        let err = state
+            .swap_config(&parse(""))
+            .expect_err("open non-loopback without opt-in refused");
+        assert!(err.contains("allow_open_non_loopback"), "{err}");
+        assert!(state.inference_auth_enabled(), "old keys still live");
+        // Keys removed with opt-in in the same reload: the
+        // deliberate decision applies.
+        state
+            .swap_config(&parse("allow_open_non_loopback = true\n"))
+            .expect("opt-in open reload applies");
+        assert!(!state.inference_auth_enabled());
+        // Opt-in removed while still open: refused, previous
+        // (opt-in) config keeps serving.
+        let err = state
+            .swap_config(&parse(""))
+            .expect_err("dropping the opt-in while open refused");
+        assert!(err.contains("allow_open_non_loopback"), "{err}");
+        assert!(!state.inference_auth_enabled(), "still open under opt-in");
+        // Re-keying always applies, opt-in or not.
+        state
+            .swap_config(&parse("api_keys = [\"sk-live\"]\n"))
+            .expect("re-keyed reload applies");
+        assert!(state.inference_auth_enabled());
     }
 
     #[tokio::test]

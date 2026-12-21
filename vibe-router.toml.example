@@ -25,11 +25,20 @@
 host = "127.0.0.1"
 port = 20128
 # Inference API keys required from clients on `Authorization: Bearer <key>`
-# (chat/messages). Leave empty for open access on loopback / a trusted
-# private network.
+# (chat/messages). Leave empty for open access on loopback. Serving
+# open on a non-loopback bind is REFUSED unless allow_open_non_loopback
+# below opts in explicitly (admin keys alone do not count as
+# inference auth).
 api_keys = []
 # Or read acceptable inference keys from environment variable names:
 # api_key_env = ["VIBE_ROUTER_API_KEY"]
+# Explicit opt-in to serving with no inference keys on a non-loopback
+# bind (default false). Set true only when something else bounds who
+# can reach the port: a container port published on loopback only, a
+# trusted private network, an authenticating reverse proxy. A hot
+# reload that would land open on a non-loopback bind without this
+# opt-in (keys removed, or the opt-in removed while open) is refused.
+# allow_open_non_loopback = false
 # Distinct admin keys for the `/api/*` dashboard surface. When set, the
 # dashboard key cannot spend inference quota (playground chat still
 # needs an inference key); it is accepted on the read-only

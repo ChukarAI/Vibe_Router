@@ -867,6 +867,125 @@ async fn single_invalid_model_400_surfaces_honestly() {
 }
 
 #[tokio::test]
+async fn combo_429_retry_after_fails_over_and_cools_candidate() {
+    // Wave 78 batch E proof gap: candidate A answers a real
+    // HTTP 429 with Retry-After. The chain must fail over to
+    // B, record A's cooldown honoring the stated wait, and
+    // not retry A on the next request inside that wait.
+    // (Existing coverage proved this for key-pool rotation
+    // and for the all-fail terminal 429, not for a combo
+    // candidate failing over to a success.)
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad = MockUpstream::json_with_headers(
+        429,
+        r#"{"error":{"message":"rate limit exceeded"}}"#,
+        vec![("retry-after".into(), "120".into())],
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let c = client();
+    for i in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "resilient", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "request {i} served by backup");
+        assert_eq!(resp.headers()["x-vibe-router-provider"], "good");
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(
+        bad.request_count(),
+        1,
+        "cooling candidate not retried inside its Retry-After wait"
+    );
+    assert_eq!(good.wait_for_requests(2).await, 2);
+    let evidence = state.health.evidence("bad/m");
+    assert_eq!(
+        evidence.last_error.map(|(status, _)| status),
+        Some(429),
+        "429 verdict recorded"
+    );
+    let remaining = evidence
+        .cooldown_remaining
+        .expect("candidate cooling after 429");
+    assert!(
+        remaining > Duration::from_secs(100) && remaining <= Duration::from_secs(120),
+        "cooldown honors the stated 120s wait: {remaining:?}"
+    );
+}
+
+#[tokio::test]
+async fn combo_404_model_not_found_fails_over_and_surfaces_when_all_fail() {
+    // Wave 78 batch E proof gap: a JSON 404 model_not_found
+    // from candidate A (the non-JSON 404 and invalid-model
+    // 400 shapes were covered) must fail over to B, book a
+    // candidate-scoped cooling verdict (not terminal for the
+    // chain), skip A while it cools, and surface honestly
+    // when every candidate is gone.
+    let good = MockUpstream::json(200, "OK", OK_BODY).await;
+    let bad = MockUpstream::json(
+        404,
+        "Not Found",
+        r#"{"error":{"message":"model_not_found: gone-model","code":"model_not_found"}}"#,
+    )
+    .await;
+    let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+    let c = client();
+    for i in 0..2 {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "resilient", "messages": []}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "request {i} served past the 404");
+        assert_eq!(resp.headers()["x-vibe-router-provider"], "good");
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(bad.request_count(), 1, "gone candidate cools, not retried");
+    assert_eq!(good.wait_for_requests(2).await, 2);
+    let evidence = state.health.evidence("bad/m");
+    assert_eq!(evidence.last_error.map(|(status, _)| status), Some(404));
+    assert!(
+        evidence.cooldown_remaining.is_some(),
+        "404 books a cooling verdict"
+    );
+
+    // All candidates gone: the honest 404 with the upstream
+    // wording, never a masked 503.
+    let gone_a = MockUpstream::json(
+        404,
+        "Not Found",
+        r#"{"error":{"message":"model_not_found: gone-model","code":"model_not_found"}}"#,
+    )
+    .await;
+    let gone_b = MockUpstream::json(
+        404,
+        "Not Found",
+        r#"{"error":{"message":"model_not_found: gone-model","code":"model_not_found"}}"#,
+    )
+    .await;
+    let (base, _state) = spawn_server(&combo_cfg(&gone_b.url(), &gone_a.url())).await;
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404, "all-gone chain surfaces 404");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("gone-model"),
+        "upstream wording preserved: {v}"
+    );
+}
+
+#[tokio::test]
 async fn same_candidate_retry_then_failover() {
     // Retry row for 503 is absent by default, so this exercises the plain
     // failover path twice; a retry-config test below covers attempts.

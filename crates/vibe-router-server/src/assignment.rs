@@ -5,12 +5,19 @@
 //! context window, ticket size, and real-time availability/health status.
 //!
 //! Each role also carries an additive `readiness` evidence object:
-//! what this process has actually observed about the assigned
+//! what this router has actually observed about the assigned
 //! route (last success / last error ages, retry-after), with
 //! `basis` naming how the `status` is grounded. `never_observed`
-//! means no successful outcome has been observed *by this
-//! process* — the route is not known to be down, but it is not
-//! proven either (a `last_error` may still be reported). There is
+//! means no successful outcome is on record at all — neither
+//! in this process's health evidence nor in the persisted
+//! usage aggregates (trailing 24h) — so the route is not known
+//! to be down, but it is not proven either (a `last_error` may
+//! still be reported). Persisted success alone (the restart
+//! case: aggregates survive, health does not) grounds
+//! `observed_success` with `last_success_age_secs: null` —
+//! aggregates carry no timestamp, so the age stays unknown
+//! rather than invented; a health-observed success keeps its
+//! real age and wins over the aggregate. There is
 //! no active probing behind it: evidence accrues from real
 //! traffic only, and `status` / `offline_fallback_recommended`
 //! semantics are unchanged by its presence. The operator
@@ -276,7 +283,12 @@ pub fn get_model_status(
 /// rules: the last-success age is the freshest among *ready*
 /// members (the route that would actually serve); `never_observed`
 /// requires at least one ready member and no observed success on
-/// any resolvable member; a cooling / rate-limited combo reports
+/// any eligible member — health evidence or persisted usage
+/// aggregates (`success_samples >= 1`, the same expansion
+/// `is_proven_model` uses: any floor-eligible member, or
+/// aggregates booked under the model's own name). Aggregate-only
+/// success grounds `observed_success` with a null age. A
+/// cooling / rate-limited combo reports
 /// the soonest member reopening as `retry_after_secs`. The last
 /// error is the freshest across resolvable members. Unknowns are
 /// null, never zero. An unresolvable model/combo is
@@ -287,6 +299,7 @@ pub fn get_model_readiness(
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
     policies: &HashMap<String, Option<Arc<DataPolicy>>>,
+    aggregates: &HashMap<String, ModelUsageAggregate>,
 ) -> serde_json::Value {
     let (members, eligible, policy_any) = floor_members(model_str, state, floor, ceiling, policies);
     if members.is_empty() {
@@ -326,12 +339,26 @@ pub fn get_model_readiness(
         // basis distinguishes a proven route from an untested one.
         let ready_success = freshest_success(&ready);
         let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
+        // Persisted success (wave 78 batch E): after a restart
+        // health has observed nothing, but the usage aggregates
+        // remember successes — basis must not read
+        // never_observed for a route that demonstrably served.
+        // Same expansion as `is_proven_model`: aggregates under
+        // the model's own name, or any floor-eligible member.
+        let persisted_success = aggregates
+            .get(model_str)
+            .is_some_and(|a| a.success_samples >= 1)
+            || members
+                .iter()
+                .any(|m| aggregates.get(m).is_some_and(|a| a.success_samples >= 1));
         let (basis, age) = match (ready_success, any_success) {
             (Some(age), _) => ("observed_success", Some(age)),
             // No ready member has succeeded, but a non-ready one
             // has: the combo has observed success, just not on a
             // currently-ready route — that is not `never_observed`.
             (None, Some(age)) => ("observed_success", Some(age)),
+            // Aggregate-only success: observed, age unknown.
+            (None, None) if persisted_success => ("observed_success", None),
             (None, None) => ("never_observed", None),
         };
         return readiness_json(basis, age, last_error, None);
@@ -497,43 +524,44 @@ pub async fn get_assignment(
     };
     let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
 
-    // Measured aggregates feed the ranked picks below. Fetched only
-    // when some role is unconfigured — a fully configured assignment
-    // keeps its exact previous behaviour and cost.
-    let any_unconfigured = roles_cfg.as_ref().is_none_or(|r| {
-        r.boss.is_none() || r.code.is_none() || r.debug.is_none() || r.chat.is_none()
-    });
+    // Measured aggregates feed the ranked picks below AND the
+    // readiness basis (wave 78 batch E): a configured role
+    // whose route succeeded before a restart must not read
+    // never_observed just because in-process health is fresh,
+    // so aggregates are fetched even when every role is
+    // configured. Cost stays sane: TTL-cached + single-flight
+    // in AppState (one O(24h rows) scan per TTL window however
+    // often orchestrators poll), the same cache /v1/models
+    // already pays.
     let mut fetched_aggregates: Option<Arc<HashMap<String, ModelUsageAggregate>>> = None;
     // Borrow the cached aggregates through their Arc: ranking
-    // only reads them, so cloning the whole map per poll (the
-    // old `(*aggregates).clone()`) was pure waste.
-    let aggregates: Arc<HashMap<String, ModelUsageAggregate>> = if any_unconfigured {
-        // TTL-cached + single-flight in AppState: this scan is
-        // O(24h rows) and assignment is polled by orchestrators.
+    // and readiness only read them, so cloning the whole map
+    // per poll was pure waste.
+    let aggregates: Arc<HashMap<String, ModelUsageAggregate>> =
         match state.model_aggregates_cached().await {
             Ok(aggregates) => {
                 fetched_aggregates = Some(aggregates.clone());
                 aggregates
             }
-            // Ranking falls back to the heuristic, but the empty
-            // map must not be fed to the registry below: an
-            // error-shaped empty feed would wipe measured stats.
+            // Ranking falls back to the heuristic and readiness
+            // to health evidence alone, but the empty map must
+            // not be fed to the registry below: an error-shaped
+            // empty feed would wipe measured stats.
             Err(e) => {
-                tracing::warn!("assignment aggregates unavailable, using heuristic picks: {e}");
+                tracing::warn!(
+                    "assignment aggregates unavailable, using heuristic picks \
+                     and health-only readiness: {e}"
+                );
                 Arc::new(HashMap::new())
             }
-        }
-    } else {
-        Arc::new(HashMap::new())
-    };
+        };
     // The aggregates just fetched are also the registry's measured
     // stats feed (auto-combo member ordering + combo latency
     // ordering): an assignment read must not leave ordering
     // starved until someone lists /v1/models. Throttled inside
     // the registry, so this is cheap on repeat reads. Only fed
-    // when actually fetched — a fully configured assignment did
-    // not query storage and must not clear the stats with an
-    // empty map.
+    // when actually fetched — a storage error must not clear
+    // the stats with an empty map.
     if let Some(aggregates) = fetched_aggregates {
         // Off the request path: the remerge is O(models) CPU.
         state.feed_measured_stats_deferred(aggregates);
@@ -585,7 +613,8 @@ pub async fn get_assignment(
         if let Some(cached) = readiness_snapshot.borrow().get(model) {
             return cached.clone();
         }
-        let readiness = get_model_readiness(model, &state, &floor, &ceiling, &policies);
+        let readiness =
+            get_model_readiness(model, &state, &floor, &ceiling, &policies, &aggregates);
         readiness_snapshot
             .borrow_mut()
             .insert(model.to_string(), readiness.clone());
@@ -863,10 +892,15 @@ enum Role {
 /// that can serve now beats a proven stronger route that is
 /// cooling), with Code's tool-support class still first:
 /// * Boss/Debug: proven, ready, tier, quality score, measured
-///   success rate (unproven: tier, ready, then as proven).
+///   success rate, measured latency p50 (unproven: tier, ready,
+///   then as proven).
 /// * Code: proven, tool support class (stated-true, unknown,
 ///   stated-false), ready, tier, quality score, measured
-///   success rate (unproven: tools, tier, ready, then as proven).
+///   success rate, measured latency p50 (unproven: tools, tier,
+///   ready, then as proven). Latency is a tiebreak only —
+///   after success rate, ascending, unknown last, and only
+///   with the success-sample floor (wave 78 batch E); Chat's
+///   speed ordering is unchanged.
 /// * Chat: proven, ready, standard tier first (then weak,
 ///   strong, unknown), decent measured success, then measured
 ///   speed by class (the wave-63 `auto/fast` tiering): TTFT p50
@@ -1012,6 +1046,13 @@ fn ranked_pick(
             Some(a) => -((a.success_rate.clamp(0.0, 1.0) * 1000.0).round() as i64),
             None => 1,
         };
+        // Measured latency tiebreak (boss/code/debug, after
+        // success rate): p50 ascending, unknown last. The
+        // success-sample floor applies via `latency_evidence`.
+        let latency_key = match latency_evidence(m) {
+            Some(p50) => p50 as i64,
+            None => i64::MAX / 2,
+        };
         let heuristic_key = i64::from(m.id != heuristic);
         // Proven class first. Within it, ready moves ahead of
         // tier; within the unproven class the historical
@@ -1027,6 +1068,7 @@ fn ranked_pick(
                         tier_desc,
                         score_desc,
                         success_desc,
+                        latency_key,
                         heuristic_key,
                     ]
                 } else {
@@ -1036,6 +1078,7 @@ fn ranked_pick(
                         ready_key,
                         score_desc,
                         success_desc,
+                        latency_key,
                         heuristic_key,
                     ]
                 }
@@ -1054,6 +1097,7 @@ fn ranked_pick(
                         tier_desc,
                         score_desc,
                         success_desc,
+                        latency_key,
                         heuristic_key,
                     ]
                 } else {
@@ -1064,6 +1108,7 @@ fn ranked_pick(
                         ready_key,
                         score_desc,
                         success_desc,
+                        latency_key,
                         heuristic_key,
                     ]
                 }
@@ -2333,6 +2378,150 @@ mod tests {
             .health
             .record("q/m", vibe_router_core::Outcome::Success);
         assert!(proven("chain", &aggregates), "combo via member health");
+    }
+
+    #[test]
+    fn ranked_boss_code_debug_latency_tiebreak_after_success_rate() {
+        // Wave 78 batch E: within the proven class at equal
+        // tier/score/success-rate, boss/code/debug must prefer
+        // the measured-faster model (latency p50, >=5 success
+        // samples); unknown latency ranks last, and a p50
+        // resting on <5 successes is anecdote, not evidence.
+        let mut slow = info("vendor/slow");
+        slow.tier = Some(QualityTier::Strong);
+        slow.supports_tools = Some(true);
+        let mut fast = info("vendor/fast");
+        fast.tier = Some(QualityTier::Strong);
+        fast.supports_tools = Some(true);
+        let mut unknown = info("vendor/unknown");
+        unknown.tier = Some(QualityTier::Strong);
+        unknown.supports_tools = Some(true);
+        let infos = vec![slow, fast, unknown];
+        let mut aggregates = HashMap::new();
+        aggregates.insert("vendor/slow".to_string(), agg(Some(900), 1.0));
+        aggregates.insert("vendor/fast".to_string(), agg(Some(100), 1.0));
+        // Unknown-latency candidate is proven via the predicate
+        // only; the other two via aggregates.
+        for role in [Role::Boss, Role::Code, Role::Debug] {
+            assert_eq!(
+                ranked_pick(
+                    role,
+                    &infos,
+                    &aggregates,
+                    &|_| true,
+                    &|id| id == "vendor/unknown",
+                    "vendor/slow"
+                )
+                .as_deref(),
+                Some("vendor/fast"),
+                "{role:?}: measured latency breaks the tie"
+            );
+        }
+        // Success rate still outranks latency: a slower model
+        // with a measured perfect rate beats a faster model
+        // whose measured rate is worse.
+        aggregates.insert("vendor/fast".to_string(), agg(Some(100), 0.5));
+        assert_eq!(
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &aggregates,
+                &|_| true,
+                &|id| id == "vendor/unknown",
+                "vendor/fast"
+            )
+            .as_deref(),
+            Some("vendor/slow"),
+            "success rate before latency"
+        );
+        // Below the success-sample floor the p50 is ignored:
+        // fast's 10ms on 4 successes must not beat slow's
+        // measured 900ms at equal rate.
+        let mut anecdote = agg(Some(10), 1.0);
+        anecdote.samples = 4;
+        anecdote.success_samples = 4;
+        aggregates.insert("vendor/fast".to_string(), anecdote);
+        // Rate evidence also drops below its floor, so give
+        // slow an unknown rate too via the predicate-only path:
+        // remove slow's aggregate and prove it by predicate.
+        aggregates.remove("vendor/slow");
+        assert_eq!(
+            ranked_pick(
+                Role::Boss,
+                &infos,
+                &aggregates,
+                &|_| true,
+                &|id| id != "vendor/fast",
+                "vendor/slow"
+            )
+            .as_deref(),
+            Some("vendor/slow"),
+            "sub-floor latency is unknown, heuristic decides"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_persisted_success_is_observed_success_with_null_age() {
+        // Wave 78 batch E (external-server proof): after a
+        // restart, in-process health has observed nothing but
+        // persisted usage aggregates show successes. Configured
+        // roles must not read never_observed; the basis is
+        // observed_success with a null age (aggregates carry
+        // no timestamp — unknown stays null, never invented).
+        // A combo is grounded through any eligible member, and
+        // through aggregates booked under the combo's own name.
+        let state = readiness_state().await;
+        let record = |requested: &str, served: &str, provider: &str| {
+            let state = state.clone();
+            let (requested, served, provider) = (
+                requested.to_string(),
+                served.to_string(),
+                provider.to_string(),
+            );
+            async move {
+                state
+                    .record_usage(vibe_router_storage::UsageRecord {
+                        requested_model: requested,
+                        served_model: served,
+                        provider,
+                        status: 200,
+                        ..Default::default()
+                    })
+                    .await;
+            }
+        };
+        record("p/m", "p/m", "p").await;
+        let v = assignment_json(&state).await;
+        for role in ["boss", "chat"] {
+            let r = &v["roles"][role]["readiness"];
+            assert_eq!(r["basis"], "observed_success", "{role}: {r}");
+            assert!(r["last_success_age_secs"].is_null(), "{role}: {r}");
+        }
+        // Combo debug grounded through member p/m's aggregate.
+        let r = &v["roles"]["debug"]["readiness"];
+        assert_eq!(r["basis"], "observed_success", "combo member: {r}");
+        assert!(r["last_success_age_secs"].is_null(), "{r}");
+        // q/m has no evidence yet.
+        assert_eq!(v["roles"]["code"]["readiness"]["basis"], "never_observed");
+
+        // Success booked under the combo's own name (served by
+        // q/m) grounds q/m and the combo alike.
+        record("chain", "q/m", "q").await;
+        state.invalidate_aggregates_cache().await;
+        let v = assignment_json(&state).await;
+        let r = &v["roles"]["code"]["readiness"];
+        assert_eq!(r["basis"], "observed_success", "q/m: {r}");
+        assert!(r["last_success_age_secs"].is_null(), "{r}");
+
+        // Health-observed success keeps its real age: it wins
+        // over the aggregate's unknown age.
+        state
+            .health
+            .record("q/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        let r = &v["roles"]["code"]["readiness"];
+        assert_eq!(r["basis"], "observed_success", "{r}");
+        assert_eq!(r["last_success_age_secs"], 0, "{r}");
     }
 
     #[tokio::test]

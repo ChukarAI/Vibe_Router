@@ -8,6 +8,13 @@ Deployment notes:
 
 - Bind to loopback or a trusted private network unless you terminate TLS
   in front of it; the router itself serves plain HTTP.
+- Serving open (no inference keys) on a non-loopback bind is refused
+  at startup, and a hot reload that would land in that state is
+  refused too. The only override is the explicit
+  `server.allow_open_non_loopback = true` opt-in, for deployments
+  where something else bounds who can reach the port (a container
+  port published on loopback only, an authenticating reverse
+  proxy). Admin keys alone do not count as inference auth.
 - Set `server.api_keys` (inference) and distinct `server.admin_keys`
   (dashboard/`/api/*`) before exposing it beyond loopback. Without
   distinct `admin_keys`, the inference keys are also full admin keys:

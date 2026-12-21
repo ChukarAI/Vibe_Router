@@ -321,6 +321,7 @@ impl std::fmt::Debug for ServerConfig {
                 &format_args!("<redacted: {}>", self.api_keys.len()),
             )
             .field("api_key_env", &self.api_key_env)
+            .field("allow_open_non_loopback", &self.allow_open_non_loopback)
             .field(
                 "admin_keys",
                 &format_args!("<redacted: {}>", self.admin_keys.len()),
@@ -1863,10 +1864,25 @@ pub struct ServerConfig {
     #[serde(default = "default_port")]
     pub port: u16,
     /// Optional API keys accepted on `Authorization: Bearer`. When empty the
-    /// server is open on loopback — fine for a single-user VPS, not for
-    /// exposure.
+    /// server is open: fine on loopback, refused on a non-loopback
+    /// bind unless `allow_open_non_loopback` opts in (admin keys
+    /// alone do not count as inference auth).
     #[serde(default)]
     pub api_keys: Vec<String>,
+    /// Explicit opt-in to serving with no inference keys on a
+    /// non-loopback bind. Default `false`: `serve` refuses to
+    /// start open on a network-exposed address (anyone who can
+    /// reach the port could spend inference quota and, without
+    /// distinct admin keys, use the whole admin surface), and a
+    /// hot reload that would land in that state — keys removed,
+    /// or this opt-in removed while open — is refused the same
+    /// way. Set `true` only when something else bounds who can
+    /// reach the port (a container port published on loopback
+    /// only, a trusted private network, an authenticating
+    /// reverse proxy). Loopback binds never need it. Applies on
+    /// config reload.
+    #[serde(default)]
+    pub allow_open_non_loopback: bool,
     /// Where to look for keys if not listed above (env var names).
     #[serde(default)]
     pub api_key_env: Vec<String>,
@@ -2113,6 +2129,7 @@ impl Default for ServerConfig {
             port: default_port(),
             api_keys: Vec::new(),
             api_key_env: Vec::new(),
+            allow_open_non_loopback: false,
             admin_keys: Vec::new(),
             admin_key_env: Vec::new(),
             log_dir: default_log_dir(),

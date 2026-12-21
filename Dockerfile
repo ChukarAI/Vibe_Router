@@ -6,7 +6,11 @@
 # Config: mount your own vibe-router.toml over /data/vibe-router.toml,
 # or pass provider keys via -e and edit the config in the volume.
 # Keep the published port on loopback unless you set server.api_keys
-# (and admin_keys) — see the open-auth warning in README.md.
+# (and admin_keys). The container binds 0.0.0.0 internally and
+# serving open on a non-loopback bind is refused, so the mounted
+# config must set server.api_keys or — only while the published
+# port stays on loopback — server.allow_open_non_loopback = true.
+# See the open-auth warning in README.md.
 
 FROM rust:1-slim AS build
 WORKDIR /src

@@ -121,17 +121,48 @@ pub async fn serve_many(
         addrs.push(listener.local_addr()?);
     }
     if !state.inference_auth_enabled() {
-        // Open mode on anything but loopback is a live footgun: anyone on
-        // the network can spend inference quota. Say so loudly at startup.
-        for addr in &addrs {
-            if !addr.ip().is_loopback() {
-                tracing::warn!(
-                    "server is open (no API keys configured) on non-loopback address {addr}: \
-                     anyone on the network can use it — set server.api_keys"
-                );
+        // No public exposure without auth (wave 78 batch E,
+        // owner directive): open mode on anything but loopback
+        // lets anyone on the network spend inference quota
+        // (and, without distinct admin keys, use the admin
+        // surface), so starting serve that way is refused —
+        // not warned — unless the operator explicitly opted in
+        // with server.allow_open_non_loopback. Admin keys
+        // alone do not count as inference auth. Loopback open
+        // is unchanged.
+        let exposed: Vec<std::net::SocketAddr> = addrs
+            .iter()
+            .copied()
+            .filter(|addr| !addr.ip().is_loopback())
+            .collect();
+        if !exposed.is_empty() {
+            if state.allow_open_non_loopback() {
+                for addr in &exposed {
+                    tracing::warn!(
+                        "server is open (no inference API keys configured) on \
+                         non-loopback address {addr} by explicit \
+                         server.allow_open_non_loopback opt-in: anyone who can \
+                         reach the port can use it — set server.api_keys to \
+                         require auth"
+                    );
+                }
+            } else {
+                let addr = exposed[0];
+                return Err(format!(
+                    "refusing to serve open (no inference API keys configured) \
+                     on non-loopback address {addr}: anyone on the network \
+                     could use it. Set server.api_keys (or server.api_key_env) \
+                     to require auth, bind to loopback, or opt in explicitly \
+                     with server.allow_open_non_loopback = true if something \
+                     else bounds who can reach the port"
+                )
+                .into());
             }
         }
     }
+    // The reload auth guard judges the actual listeners, not
+    // just the configured host string.
+    state.record_bound_addrs(&addrs);
     let app = routes::router(state.clone());
 
     // Readiness flips to `503 draining` the moment the
@@ -430,6 +461,70 @@ mod tests {
             let resp = read_response(&mut stream).await;
             assert!(resp.contains("200"), "{addr}: {resp}");
         }
+        handle.abort();
+    }
+
+    /// Wave 78 batch E (owner directive: no public exposure
+    /// without auth): serving open (no inference keys) on a
+    /// non-loopback listener is refused, naming the address
+    /// and the fix. Admin keys alone do not count as
+    /// inference auth. The explicit opt-in serves; loopback
+    /// open is unchanged.
+    #[tokio::test]
+    async fn serve_refuses_open_non_loopback_without_opt_in() {
+        // Admin-keyed but inference-open: still refused.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n[server]\nadmin_keys = [\"sk-admin-only\"]\n",
+        )
+        .unwrap();
+        let state = Arc::new(AppState::build(&cfg, None).await.unwrap());
+        assert!(!state.inference_auth_enabled());
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        match serve_many(state, vec![listener]).await {
+            Ok((_, handle)) => {
+                handle.abort();
+                panic!("open non-loopback serve must be refused");
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains(&addr.to_string()), "{msg}");
+                assert!(msg.contains("server.api_keys"), "{msg}");
+                assert!(msg.contains("allow_open_non_loopback"), "{msg}");
+            }
+        }
+
+        // Explicit opt-in: serves open on non-loopback.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n[server]\nallow_open_non_loopback = true\n",
+        )
+        .unwrap();
+        let state = Arc::new(AppState::build(&cfg, None).await.unwrap());
+        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (addrs, handle) = serve_many(state, vec![listener])
+            .await
+            .expect("opt-in open non-loopback serves");
+        assert_eq!(addrs.len(), 1);
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let resp = read_response(&mut stream).await;
+        assert!(resp.contains("200"), "{resp}");
+        handle.abort();
+
+        // Loopback open: unchanged, no opt-in needed.
+        let cfg =
+            vibe_router_config::AppConfig::parse_str("[storage]\nsqlite_path = \"\"\n").unwrap();
+        let state = Arc::new(AppState::build(&cfg, None).await.unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_addrs, handle) = serve_many(state, vec![listener])
+            .await
+            .expect("loopback open serves");
         handle.abort();
     }
 

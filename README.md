@@ -94,9 +94,13 @@ The container starts the server itself — open the dashboard at
 <http://127.0.0.1:20128/> (no `vibe-router serve` step). With no
 config mounted it starts with zero providers and the dashboard
 shows the onboarding paths; mount your own config over
-`/data/vibe-router.toml` to configure providers. Keep the
-published port on loopback unless you set `server.api_keys`
-(and `server.admin_keys`). The image `HEALTHCHECK` curls the
+`/data/vibe-router.toml` to configure providers. The container
+binds `0.0.0.0` internally, and serving open (no inference
+keys) on a non-loopback bind is refused: the mounted config
+must set `server.api_keys` (and `server.admin_keys`), or —
+only while the published port stays on loopback as above —
+opt in explicitly with `server.allow_open_non_loopback = true`.
+Keep the published port on loopback unless you set keys. The image `HEALTHCHECK` curls the
 unauthenticated readiness probe (`/health/ready`, see Health
 Probes below), so it keeps working when keys are set.
 
@@ -186,9 +190,14 @@ models = ["groq/llama-3.3-70b-versatile"]
 > all** — `api_keys = []` and no admin keys means anyone who can
 > reach the port can call the inference endpoints *and* the admin
 > API/dashboard. That is only acceptable because `host` is
-> `127.0.0.1` (loopback). Keep it on loopback or a trusted network,
-> and set `server.api_keys` (plus `server.admin_keys` for a distinct
-> dashboard key) before binding to any other interface.
+> `127.0.0.1` (loopback). Serving open on a non-loopback bind is
+> refused at startup (and a hot reload that would land there is
+> refused too): set `server.api_keys` (plus `server.admin_keys`
+> for a distinct dashboard key) before binding to any other
+> interface, or — only when something else bounds who can reach
+> the port, such as a container port published on loopback only
+> or an authenticating reverse proxy — opt in explicitly with
+> `server.allow_open_non_loopback = true`.
 
 **Add a local backup (optional).** Insert this second provider block
 before the `[[combos]]` section and add `"ollama/llama3.2"` as the
