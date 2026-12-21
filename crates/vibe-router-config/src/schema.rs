@@ -1244,7 +1244,19 @@ impl RouterConfig {
         // which is why 0 is already rejected for each of them.
         for (name, v) in [
             ("strategy.request_budget_ms", s.request_budget_ms),
+            ("strategy.connect_timeout_ms", s.connect_timeout_ms),
+            ("strategy.first_chunk_timeout_ms", s.first_chunk_timeout_ms),
             ("strategy.stall_timeout_ms", s.stall_timeout_ms),
+            // Opt-in caps: the ceiling binds only when set /
+            // nonzero (`max_blocked_wait_ms = 0` is the stated
+            // never-wait spelling, absent early-commit is off),
+            // but a set value past a week disables the bound it
+            // names exactly like the always-on durations above.
+            ("strategy.max_blocked_wait_ms", s.max_blocked_wait_ms),
+            (
+                "strategy.stream_early_commit_ms",
+                s.stream_early_commit_ms.unwrap_or(0),
+            ),
             (
                 "server.body_read_timeout_ms",
                 self.server.body_read_timeout_ms,
@@ -2017,8 +2029,12 @@ pub struct ServerConfig {
     /// Deprecated and unused: accepted so existing config files keep
     /// loading, but nothing writes request logs to a directory
     /// (usage lives in SQLite; process logs go to stderr via tracing).
-    #[serde(default = "default_log_dir")]
-    pub log_dir: String,
+    /// `None` = absent (the common case, silent); `Some(_)` = the
+    /// operator explicitly set it, which `config validate` and
+    /// `serve` warn is ignored — the old `String` default made an
+    /// explicit `log_dir = "logs"` indistinguishable from absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_dir: Option<String>,
     /// When true, runtime-authored providers and proxies may target loopback,
     /// link-local, and private (RFC1918) networks. Default false blocks SSRF
     /// via the admin API; enable only for trusted local upstreams (Ollama,
@@ -2231,9 +2247,6 @@ fn default_host() -> String {
 fn default_port() -> u16 {
     20128
 }
-fn default_log_dir() -> String {
-    "logs".to_string()
-}
 fn default_remote_catalog_interval() -> u64 {
     900
 }
@@ -2251,7 +2264,7 @@ impl Default for ServerConfig {
             allow_open_non_loopback: false,
             admin_keys: Vec::new(),
             admin_key_env: Vec::new(),
-            log_dir: default_log_dir(),
+            log_dir: None,
             allow_local_upstreams: false,
             auto_discover_proxies: true,
             auto_discover_local: true,
@@ -3403,9 +3416,10 @@ pub struct StrategyConfig {
     /// it fails fast with the terminal 429/503 and an honest
     /// `Retry-After` instead of holding the request (and a
     /// connection) for the whole cooldown — under load that
-    /// queueing collapsed throughput. `0` = never wait. Large
-    /// explicit values are allowed (the request budget still
-    /// bounds the actual sleep).
+    /// queueing collapsed throughput. `0` = never wait. Like
+    /// every other duration, a nonzero value past 7 days is a
+    /// config error (the request budget bounds the actual
+    /// sleep, so a larger cap could only be a typo).
     #[serde(default = "default_max_blocked_wait_ms")]
     pub max_blocked_wait_ms: u64,
     /// Opt-in pre-header stream early-commit grace period (ms).
@@ -6226,6 +6240,53 @@ id = "gpt-x"
         // The bound itself is still accepted.
         let toml = "[limits.cooldown]\nmax_ms = 604800000\n";
         RouterConfig::parse_str(toml).expect("7 days is within the bound");
+    }
+
+    #[test]
+    fn absurd_strategy_durations_are_rejected_wave83() {
+        // Wave 83 batch C: connect / first-chunk timeouts and
+        // the opt-in blocked-wait / early-commit caps sat
+        // outside the 7-day ceiling every other duration
+        // obeys, so an i64-max value validated and disabled
+        // the bound it named.
+        const HUGE: u64 = 9_223_372_036_854_775_807; // i64::MAX
+        for (key, toml) in [
+            (
+                "strategy.connect_timeout_ms",
+                format!("[strategy]\nconnect_timeout_ms = {HUGE}\n"),
+            ),
+            (
+                "strategy.first_chunk_timeout_ms",
+                format!("[strategy]\nfirst_chunk_timeout_ms = {HUGE}\n"),
+            ),
+            (
+                "strategy.max_blocked_wait_ms",
+                format!("[strategy]\nmax_blocked_wait_ms = {HUGE}\n"),
+            ),
+            (
+                "strategy.stream_early_commit_ms",
+                format!("[strategy]\nstream_early_commit_ms = {HUGE}\n"),
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("must reject {key}");
+            assert!(
+                err.to_string().contains(key) && err.to_string().contains("maximum"),
+                "{key}: {err}"
+            );
+        }
+        // The ceiling itself, the opt-out spellings, and the
+        // defaults all still parse: 0 blocked-wait is
+        // never-wait, absent early-commit is off.
+        RouterConfig::parse_str(
+            "[strategy]\nconnect_timeout_ms = 604800000\n\
+             first_chunk_timeout_ms = 604800000\n\
+             max_blocked_wait_ms = 604800000\n\
+             stream_early_commit_ms = 604800000\n",
+        )
+        .expect("7 days is within the bound");
+        RouterConfig::parse_str("[strategy]\nmax_blocked_wait_ms = 0\n")
+            .expect("0 = never wait stays valid");
+        RouterConfig::parse_str("[strategy]\n").expect("absent early-commit stays valid");
     }
 
     #[test]

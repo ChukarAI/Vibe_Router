@@ -270,6 +270,26 @@ pub fn key_hygiene_warnings(
     warnings
 }
 
+/// The `server.log_dir` dead-field warning (wave 83 batch C):
+/// the field is accepted for compatibility and ignored —
+/// nothing writes log files (usage lives in SQLite, process
+/// logs go to the process stream, stderr via tracing) — but
+/// it used to be silently swallowed, so an operator who set
+/// it believed logs were landing in that directory. Warns
+/// only when explicitly set (`Some`, including the old
+/// default spelling `log_dir = "logs"`); absent stays
+/// silent. The value is never echoed (config-supplied text
+/// headed for a terminal). Shared by `config validate` and
+/// `serve` startup so both name it identically.
+pub fn log_dir_warning(cfg: &AppConfig) -> Option<String> {
+    cfg.server.log_dir.as_ref().map(|_| {
+        "server.log_dir is set but ignored: no log files are written there \
+         (usage lives in SQLite; process logs go to stderr) — remove it \
+         from the config"
+            .to_string()
+    })
+}
+
 impl std::fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppConfig")
@@ -317,6 +337,31 @@ mod tests {
             assert!(!dbg.contains(sentinel), "{sentinel} leaked in {dbg}");
         }
     }
+    #[test]
+    fn log_dir_warning_only_when_explicitly_set_wave83() {
+        // Absent: silent (every existing config without the
+        // field must not start warning).
+        let cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        assert_eq!(cfg.server.log_dir, None);
+        assert!(log_dir_warning(&cfg).is_none());
+        // Explicit, including the old default value: warned,
+        // value never echoed.
+        for value in ["logs", "/var/log/SENTINEL_DIR", ""] {
+            let cfg = AppConfig::parse_str(&format!(
+                "[server]\nhost = \"127.0.0.1\"\nlog_dir = \"{value}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(cfg.server.log_dir.as_deref(), Some(value));
+            let warning = log_dir_warning(&cfg).expect("explicit log_dir warns");
+            assert!(
+                warning.contains("server.log_dir is set but ignored"),
+                "{warning}"
+            );
+            assert!(warning.contains("stderr"), "{warning}");
+            assert!(!warning.contains("SENTINEL_DIR"), "value echoed: {warning}");
+        }
+    }
+
     #[test]
     fn key_hygiene_warnings_cover_short_duplicate_and_identical() {
         // Wave 78 batch C: serve/reload share these with

@@ -63,6 +63,7 @@ pub enum Commands {
     /// catalog, and alias entries are live-only)
     Models {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -75,6 +76,7 @@ pub enum Commands {
     /// config-only view (file + auto combos)
     Combos {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -137,6 +139,9 @@ pub enum Commands {
         /// Only check and report; this is currently the only mode
         #[arg(long)]
         check: bool,
+        /// Rejected by name: update has no JSON form
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -145,6 +150,7 @@ pub enum EnvCommands {
     /// Print environment export commands for Claude Code integration
     ClaudeCode {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -154,6 +160,7 @@ pub enum EnvCommands {
     /// Print a Codex config.toml snippet (Responses API, /v1/responses)
     Codex {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         #[arg(long)]
         endpoint: Option<String>,
         #[command(flatten)]
@@ -162,6 +169,7 @@ pub enum EnvCommands {
     /// Print Cursor GUI setup steps (needs a public HTTPS endpoint)
     Cursor {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         #[arg(long)]
         endpoint: Option<String>,
         #[command(flatten)]
@@ -170,6 +178,7 @@ pub enum EnvCommands {
     /// Print Cline OpenAI Compatible provider fields
     Cline {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         #[arg(long)]
         endpoint: Option<String>,
         #[command(flatten)]
@@ -178,6 +187,7 @@ pub enum EnvCommands {
     /// Print an OpenCode provider config snippet (v2, v1 fallback)
     Opencode {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         #[arg(long)]
         endpoint: Option<String>,
         #[command(flatten)]
@@ -186,6 +196,7 @@ pub enum EnvCommands {
     /// Print OpenAI-compatible environment exports
     Openai {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         #[arg(long)]
         endpoint: Option<String>,
         #[command(flatten)]
@@ -250,7 +261,11 @@ pub enum ProxyCommands {
 #[derive(Subcommand)]
 pub enum RelayCommands {
     /// Print the ready-to-deploy Cloudflare Worker JavaScript relay script
-    WorkerScript,
+    WorkerScript {
+        /// Rejected by name: the relay script has no JSON form
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Args, Clone, Default)]
@@ -311,16 +326,21 @@ pub enum CacheCommands {
     /// Drop every cached prompt and response
     Purge {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
         /// Path to configuration file (for admin-key resolution)
         #[arg(short, long, default_value = DEFAULT_CONFIG)]
         config: PathBuf,
+        /// Rejected by name: cache purge has no JSON form
+        #[arg(long)]
+        json: bool,
     },
     /// Show cache hit/miss/eviction metrics
     Stats {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -339,6 +359,7 @@ pub enum RateCommands {
     /// declared / ~frontier-estimate / unpriced)
     List {
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -376,6 +397,7 @@ pub enum RateCommands {
         #[arg(long)]
         search_unit_micros: Option<u64>,
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -388,6 +410,7 @@ pub enum RateCommands {
         /// Stored rate key (`provider/model` or bare id)
         model: String,
         /// Base URL of the running Vibe Router server
+        /// (a path prefix is kept; a trailing /v1 is stripped)
         /// (default: http://<server.host>:<server.port> from the config)
         #[arg(long)]
         endpoint: Option<String>,
@@ -430,6 +453,10 @@ pub struct ServeArgs {
     /// state stops persisting until it restarts and re-hydrates.
     #[arg(long)]
     pub profile: Option<String>,
+
+    /// Rejected by name: serve has no JSON form
+    #[arg(long)]
+    pub json: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -504,7 +531,96 @@ fn reject_json(args: &CommonArgs, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// The named `--json` rejection for every subcommand without
+/// a JSON form (wave 83 batch C). Commands carrying
+/// [`CommonArgs`] already rejected it by name (exit 1 via
+/// `main`), but `serve` / `cache purge` / `relay
+/// worker-script` / `update` defined no `--json` at all, so
+/// clap answered exit 2 with a usage dump — scripts could
+/// not tell "no JSON form" from a typo. Those four now
+/// parse `--json` only to refuse it here, by name, like the
+/// rest; the per-handler [`reject_json`] calls stay as
+/// defence in depth. A top-level `--json` (the implicit
+/// serve form's flag) before a subcommand is named too:
+/// refused for the subcommand when it has no JSON form, and
+/// pointed after the subcommand when it has one, never
+/// silently dropped.
+fn reject_unsupported_json(cli: &Cli) -> Result<()> {
+    // (command name, has a JSON form, --json was given to it)
+    let (what, supported, given): (String, bool, bool) = match &cli.command {
+        None => ("serve".into(), false, cli.serve_opts.json),
+        Some(Commands::Serve(args)) => ("serve".into(), false, args.json),
+        Some(Commands::Config {
+            command: ConfigCommands::Validate(args),
+        }) => ("config validate".into(), false, args.args.json),
+        Some(Commands::Providers { command }) => match command {
+            ProviderCommands::List(args) => ("providers list".into(), true, args.json),
+            ProviderCommands::Keys { command } => match command {
+                KeyCommands::Add { args, .. } => ("providers keys add".into(), false, args.json),
+                KeyCommands::List { args, .. } => ("providers keys list".into(), true, args.json),
+            },
+        },
+        Some(Commands::Models { args, .. }) => ("models".into(), true, args.json),
+        Some(Commands::Combos { args, .. }) => ("combos".into(), true, args.json),
+        Some(Commands::Rates { command }) => match command {
+            RateCommands::List { args, .. } => ("rates list".into(), true, args.json),
+            RateCommands::Set { args, .. } => ("rates set".into(), true, args.json),
+            RateCommands::Unset { args, .. } => ("rates unset".into(), true, args.json),
+        },
+        Some(Commands::Status(args)) => ("status".into(), true, args.json),
+        Some(Commands::Costs(args)) => ("costs".into(), true, args.json),
+        Some(Commands::Alias { command }) => match command {
+            AliasCommands::Set { args, .. } => ("alias set".into(), false, args.json),
+            AliasCommands::List(args) => ("alias list".into(), true, args.json),
+        },
+        Some(Commands::Proxy { command }) => match command {
+            ProxyCommands::Add { args, .. } => ("proxy add".into(), false, args.json),
+            ProxyCommands::List(args) => ("proxy list".into(), true, args.json),
+            ProxyCommands::Remove { args, .. } => ("proxy remove".into(), false, args.json),
+        },
+        Some(Commands::Relay { command }) => match command {
+            RelayCommands::WorkerScript { json } => ("relay worker-script".into(), false, *json),
+        },
+        Some(Commands::Env { command }) => {
+            let (tool, args) = match command {
+                EnvCommands::ClaudeCode { args, .. } => (ConnectTool::ClaudeCode, args),
+                EnvCommands::Codex { args, .. } => (ConnectTool::Codex, args),
+                EnvCommands::Cursor { args, .. } => (ConnectTool::Cursor, args),
+                EnvCommands::Cline { args, .. } => (ConnectTool::Cline, args),
+                EnvCommands::Opencode { args, .. } => (ConnectTool::OpenCode, args),
+                EnvCommands::Openai { args, .. } => (ConnectTool::OpenAi, args),
+            };
+            (format!("env {}", tool.id()), false, args.json)
+        }
+        Some(Commands::Tui(args)) => ("tui".into(), true, args.args.json),
+        Some(Commands::Mcp(args)) => ("mcp".into(), false, args.json),
+        Some(Commands::Cache { command }) => match command {
+            CacheCommands::Purge { json, .. } => ("cache purge".into(), false, *json),
+            CacheCommands::Stats { json, .. } => ("cache stats".into(), true, *json),
+        },
+        Some(Commands::Update { json, .. }) => ("update".into(), false, *json),
+    };
+    if given && !supported {
+        anyhow::bail!("--json is not supported for {what}; remove --json");
+    }
+    // `given` first: CommonArgs' --json is a clap global,
+    // so one occurrence after the subcommand also fills the
+    // top-level field — that is the subcommand's own flag,
+    // not a top-level one. Only a top-level --json the
+    // subcommand did not itself receive lands here.
+    if cli.command.is_some() && cli.serve_opts.json && !given {
+        if supported {
+            anyhow::bail!(
+                "--json before `{what}` would be ignored; put --json after the subcommand"
+            );
+        }
+        anyhow::bail!("--json is not supported for {what}; remove --json");
+    }
+    Ok(())
+}
+
 fn dispatch(cli: Cli) -> Result<()> {
+    reject_unsupported_json(&cli)?;
     if cli.command.is_some() {
         check_top_level_serve_flags(&cli)?;
     }
@@ -579,7 +695,7 @@ fn dispatch(cli: Cli) -> Result<()> {
             ProxyCommands::Remove { id, args } => cmd_proxy_remove(id, args),
         },
         Some(Commands::Relay { command }) => match command {
-            RelayCommands::WorkerScript => cmd_relay_worker_script(),
+            RelayCommands::WorkerScript { json: _ } => cmd_relay_worker_script(),
         },
         Some(Commands::Env { command }) => match command {
             EnvCommands::ClaudeCode { endpoint, args } => {
@@ -604,14 +720,18 @@ fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Tui(args)) => cmd_tui(args),
         Some(Commands::Mcp(args)) => cmd_mcp(args),
         Some(Commands::Cache { command }) => match command {
-            CacheCommands::Purge { endpoint, config } => cmd_cache_purge(endpoint, config),
+            CacheCommands::Purge {
+                endpoint,
+                config,
+                json: _,
+            } => cmd_cache_purge(endpoint, config),
             CacheCommands::Stats {
                 endpoint,
                 config,
                 json,
             } => cmd_cache_stats(endpoint, config, json),
         },
-        Some(Commands::Update { check: _ }) => cmd_update_check(),
+        Some(Commands::Update { check: _, json: _ }) => cmd_update_check(),
         None => cmd_serve(cli.serve_opts),
     }
 }
@@ -620,9 +740,16 @@ fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,vibe_router_server=info,vibe_router_routing=info")
     });
+    // Logs to stderr, banner to stdout (wave 83 batch C:
+    // the fmt subscriber defaulted to stdout, so `serve >
+    // banner.txt` captured every log line and ARCHITECTURE's
+    // "process logs go to stderr" was false). warn_line and
+    // main's error line already use stderr; emit() is the
+    // only stdout path.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
@@ -849,10 +976,17 @@ fn portable_write_warning(cli: &CliConfig, access: DbAccess) -> Option<String> {
 /// otherwise the config's host/port (previously hardcoded
 /// 127.0.0.1:20128, so a server on any other port was unreachable
 /// without the flag the help implied was optional). Wildcard binds
-/// map to loopback; IPv6 literals are bracketed.
+/// map to loopback; IPv6 literals are bracketed. One trailing
+/// `/v1` segment is stripped from an explicit endpoint (the
+/// banner advertises `Endpoint: .../v1`, so that spelling must
+/// work everywhere, not double to `/v1/v1/...`); a stated path
+/// prefix before it is kept. Shape validation proper is
+/// [`validate_cli_endpoint`], applied by every consumer.
 fn resolve_endpoint(explicit: Option<String>, cfg: &AppConfig) -> String {
     if let Some(endpoint) = explicit {
-        return endpoint.trim_end_matches('/').to_string();
+        let trimmed = endpoint.trim_end_matches('/');
+        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+        return root.trim_end_matches('/').to_string();
     }
     // One rendering rule, shared with `GET /api/status`:
     // `endpoint_url` brackets IPv6 hosts and maps wildcards to
@@ -896,6 +1030,31 @@ fn storage_banner_value(sqlite_path: &str, memory_first: bool) -> String {
     } else {
         path.to_string()
     }
+}
+
+/// The banner's Auth line (wave 83 batch C): it stated
+/// only inference auth, so a distinct admin key (dashboard
+/// locked, inference open — or the reverse) was misstated
+/// as simply open/keyed. Both surfaces are named, and the
+/// fallback (admin accepts the inference keys) is stated
+/// as such instead of implying a distinct dashboard key.
+/// `(inference_keyed, admin_keyed)` is one auth-pair
+/// snapshot (`AppState::auth_flags`).
+fn auth_banner_lines((inference_keyed, admin_keyed): (bool, bool)) -> [String; 2] {
+    let inference = if inference_keyed {
+        "inference API key required"
+    } else {
+        "inference open (no API key required)"
+    };
+    let admin = match (inference_keyed, admin_keyed) {
+        (_, true) => "dashboard admin key required",
+        (true, false) => "dashboard admin accepts the inference keys",
+        (false, false) => "dashboard admin open (no key required)",
+    };
+    [
+        format!("Auth:      {inference}"),
+        format!("           {admin}"),
+    ]
 }
 
 fn render_banner(lines: &[String]) -> String {
@@ -1429,6 +1588,13 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     for warning in vibe_router_config::key_hygiene_warnings(&cfg, |name| std::env::var(name).ok()) {
         tracing::warn!("{warning}");
     }
+    // Dead-field warning (wave 83 batch C): an explicit
+    // server.log_dir is ignored — say so at startup, like
+    // `config validate` does, instead of letting the
+    // operator believe log files land there.
+    if let Some(warning) = vibe_router_config::log_dir_warning(&cfg) {
+        tracing::warn!("{warning}");
+    }
 
     let bind_addr = cfg.bind_addr();
     let bind_host = cfg.server.host.clone();
@@ -1559,11 +1725,6 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 format!("Endpoint:  {base_url}/v1"),
                 format!("Claude:    {base_url}/v1/messages"),
                 format!("Dashboard: {base_url}/"),
-                if state.inference_auth_enabled() {
-                    "Auth:      API Key required".to_string()
-                } else {
-                    "Auth:      Open (no API key required)".to_string()
-                },
                 format!(
                     "Profile:   {} (RAM: {}MB, Cores: {})",
                     state.hardware_profile.profile,
@@ -1582,6 +1743,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     )
                 ),
             ];
+            lines.splice(4..4, auth_banner_lines(state.auth_flags()));
             if bound_addrs.len() > 1 {
                 // Hostname bind resolved to several addresses:
                 // name them all, the endpoint above is only
@@ -3071,6 +3233,10 @@ fn config_validate_warnings(
     // Shared with serve startup and hot reload (wave 78
     // batch C): one wording, every surface.
     warnings.extend(vibe_router_config::key_hygiene_warnings(cfg, env_lookup));
+    // Explicit-but-ignored server.log_dir (wave 83 batch C).
+    if let Some(warning) = vibe_router_config::log_dir_warning(cfg) {
+        warnings.push(warning);
+    }
     warnings
 }
 
@@ -3525,9 +3691,14 @@ fn is_connection_refused(err: &reqwest::Error) -> bool {
 
 /// Fetch `path` from the live server (~2s bound). Fallback policy:
 /// connection-refused/timeout always falls back (labelled by the
-/// caller); a non-2xx or unparseable answer falls back only when
-/// the endpoint was implicit — an explicit `--endpoint` that
-/// answers 401/500 is an error, not a silent config view.
+/// caller); every other failure — a transport error (something
+/// non-HTTP holding the configured port, a reset, a TLS failure),
+/// a non-2xx, or an unparseable answer — falls back only when
+/// the endpoint was implicit. An explicit `--endpoint` that
+/// answers 401/500 or speaks garbage is an error, not a silent
+/// config view (wave 83 batch C: the implicit case used to
+/// hard-error on the non-HTTP port holder, the one situation
+/// the labelled config fallback exists for).
 async fn fetch_live(
     endpoint: &str,
     admin_key: &Option<String>,
@@ -3552,6 +3723,12 @@ async fn fetch_live(
                 } else {
                     "connection refused"
                 }
+            )));
+        }
+        Err(e) if !explicit => {
+            return Ok(LiveFetch::Fallback(format!(
+                "cannot reach {shown} ({})",
+                e.without_url()
             )));
         }
         Err(e) => {
@@ -4518,54 +4695,44 @@ fn endpoint_origin(url: &reqwest::Url) -> (String, String, u16) {
 ///   (error, nothing is sent). With no key configured the call
 ///   proceeds with a plaintext warning.
 ///
-/// Returns an optional warning line for the caller to print.
-/// All endpoint mentions are redacted (userinfo/query stripped).
+/// Returns the normalized endpoint plus an optional warning
+/// line for the caller to print. All endpoint mentions are
+/// redacted (userinfo/query stripped).
 fn check_admin_endpoint(
     endpoint: &str,
     cfg: &AppConfig,
     has_admin_key: bool,
-) -> Result<Option<String>> {
-    let shown = redact_url_display(endpoint);
-    if endpoint.chars().any(char::is_control) {
-        anyhow::bail!("--endpoint contains control characters; refusing to use it");
-    }
-    let url = reqwest::Url::parse(endpoint).map_err(|_| {
+    explicit: bool,
+) -> Result<(String, Option<String>)> {
+    let endpoint = validate_cli_endpoint(endpoint, explicit)?;
+    let shown = redact_url_display(&endpoint);
+    // Validated above, so this parse cannot fail; map it
+    // anyway rather than unwrap on a config-derived value.
+    let url = reqwest::Url::parse(&endpoint).map_err(|_| {
         anyhow::anyhow!(
-            "--endpoint `{shown}` is not a valid URL; expected e.g. http://127.0.0.1:20128"
+            "endpoint `{shown}` is not a valid URL; expected e.g. http://127.0.0.1:20128"
         )
     })?;
-    if !matches!(url.scheme(), "http" | "https") {
-        anyhow::bail!(
-            "--endpoint `{shown}` must use http:// or https:// (got {}://)",
-            sanitize_terminal(url.scheme())
-        );
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        anyhow::bail!(
-            "--endpoint `{shown}` embeds credentials in the URL; remove the userinfo \
-             (the admin key comes from the config, never the endpoint)"
-        );
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        anyhow::bail!("--endpoint `{shown}` must not carry a query string or fragment");
-    }
     if url.scheme() == "https" {
-        return Ok(None);
+        return Ok((endpoint, None));
     }
     let host = url.host_str().unwrap_or_default();
     if is_loopback_host(host) {
-        return Ok(None);
+        return Ok((endpoint, None));
     }
     let config_endpoint = resolve_endpoint(None, cfg);
     let config_origin = reqwest::Url::parse(&config_endpoint)
         .map(|u| endpoint_origin(&u))
         .ok();
     if config_origin.as_ref() == Some(&endpoint_origin(&url)) {
-        return Ok(Some(format!(
-            "warning: sending the admin key over plain HTTP to {shown} \
+        return Ok((
+            endpoint,
+            Some(format!(
+                "warning: sending the admin key over plain HTTP to {shown} \
              (matches the configured server origin; anyone on the path can read it — \
              prefer https or loopback)"
-        )));
+            )),
+        ));
     }
     if has_admin_key {
         anyhow::bail!(
@@ -4576,10 +4743,37 @@ fn check_admin_endpoint(
             redact_url_display(&config_endpoint)
         );
     }
-    Ok(Some(format!(
-        "warning: plain HTTP to non-loopback endpoint {shown} \
+    Ok((
+        endpoint,
+        Some(format!(
+            "warning: plain HTTP to non-loopback endpoint {shown} \
          (no admin key configured, but traffic is unencrypted)"
-    )))
+        )),
+    ))
+}
+
+/// The one endpoint-shape validator every `--endpoint`
+/// consumer shares (wave 83 batch C): admin/live commands
+/// via [`check_admin_endpoint`], `env` snippets directly.
+/// Delegates to
+/// `vibe_router_config::connect::validate_endpoint_root`
+/// (http(s) URL, host required, no userinfo/query/fragment,
+/// path prefix kept, one trailing `/v1` stripped) and names
+/// the surface the value came from; the value is shown
+/// redacted so an embedded credential never echoes.
+fn validate_cli_endpoint(endpoint: &str, explicit: bool) -> Result<String> {
+    vibe_router_config::connect::validate_endpoint_root(endpoint).map_err(|e| {
+        let reason = e.0.strip_prefix("endpoint ").unwrap_or(&e.0);
+        let shown = redact_url_display(endpoint);
+        if explicit {
+            anyhow::anyhow!("--endpoint `{shown}` {reason}")
+        } else {
+            anyhow::anyhow!(
+                "configured endpoint `{shown}` {reason} \
+                 (check server.host/server.port, or pass --endpoint)"
+            )
+        }
+    })
 }
 
 /// Resolve an admin/live command's target from the loaded
@@ -4596,7 +4790,8 @@ fn admin_command_target(
     let explicit = endpoint.is_some();
     let endpoint = resolve_endpoint(endpoint, cfg);
     let admin_key = configured_admin_key(cfg);
-    if let Some(warning) = check_admin_endpoint(&endpoint, cfg, admin_key.is_some())? {
+    let (endpoint, warning) = check_admin_endpoint(&endpoint, cfg, admin_key.is_some(), explicit)?;
+    if let Some(warning) = warning {
         warn_line(&warning);
     }
     Ok((endpoint, admin_key, explicit))
@@ -5462,7 +5657,10 @@ fn render_env_claude_code(
 fn cmd_env_tool(tool: ConnectTool, endpoint: Option<String>, args: CommonArgs) -> Result<()> {
     reject_json(&args, &format!("env {}", tool.id()))?;
     let cfg = load_cli_config(&args.config)?.cfg;
-    let endpoint = resolve_endpoint(endpoint, &cfg);
+    // Same validator as the admin commands (wave 83 batch
+    // C): garbage used to exit 0 with a broken snippet.
+    let explicit = endpoint.is_some();
+    let endpoint = validate_cli_endpoint(&resolve_endpoint(endpoint, &cfg), explicit)?;
     let (out, warnings) = render_env_tool(tool, &cfg, &endpoint, |name| std::env::var(name).ok())?;
     for warning in &warnings {
         warn_line(&format!("warning: {warning}"));
@@ -7224,6 +7422,7 @@ mod tests {
             host: None,
             port: None,
             profile: None,
+            json: false,
         })
         .expect_err("occupied port must fail");
         assert!(err.to_string().contains("bind"), "{err}");
@@ -8196,6 +8395,20 @@ id = "m"
         )
         .unwrap();
         assert!(config_validate_warnings(&cfg, none).is_empty());
+        // Explicit server.log_dir warns ignored (wave 83
+        // batch C); absent above stayed silent.
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"127.0.0.1\"\nlog_dir = \"logs\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n",
+        )
+        .unwrap();
+        let warnings = config_validate_warnings(&cfg, none);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("server.log_dir is set but ignored")),
+            "{warnings:?}"
+        );
         // Duplicate + short + admin-identical keys.
         let cfg = AppConfig::parse_str(
             "[server]\nhost = \"127.0.0.1\"\napi_keys = [\"sk-dup\", \"sk-dup\"]\n\
@@ -8946,6 +9159,79 @@ models = ["deepseek/deepseek-chat"]
         .unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["source"], "config", "{out}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn models_non_http_port_holder_implicit_falls_back_explicit_errors_wave83() {
+        use std::io::{Read, Write};
+        // Something non-HTTP holding the port: accepts, speaks
+        // garbage, closes. Implicit endpoint (config host/port)
+        // must fall back labelled with the reason; an explicit
+        // --endpoint naming it stays a hard error.
+        let non_http = |times: usize| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for _ in 0..times {
+                    if let Ok((mut stream, _)) = listener.accept() {
+                        let mut buf = vec![0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(b"HELLO NOT HTTP\r\n\r\n");
+                    }
+                }
+            });
+            port
+        };
+        let dir = temp_dir("non-http-holder");
+        let config = live_fixture_config(&dir);
+
+        let port = non_http(1);
+        let implicit_config = dir.join("implicit.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(
+            &implicit_config,
+            format!("[server]\nhost = \"127.0.0.1\"\nport = {port}\n{text}"),
+        )
+        .unwrap();
+        let out = cmd_live_or_config(
+            None,
+            &CommonArgs {
+                config: implicit_config,
+                json: true,
+            },
+            "/v1/models",
+            "models",
+            |body| body["data"].as_array().cloned(),
+            config_model_entries,
+            render_models_table,
+        )
+        .expect("implicit non-HTTP holder falls back, not hard-errors");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["source"], "config", "fallback labelled: {out}");
+        assert!(
+            out.contains("deepseek/deepseek-chat"),
+            "config entries shown: {out}"
+        );
+
+        let port = non_http(1);
+        let err = cmd_live_or_config(
+            Some(format!("http://127.0.0.1:{port}")),
+            &CommonArgs {
+                config,
+                json: false,
+            },
+            "/v1/models",
+            "models",
+            |body| body["data"].as_array().cloned(),
+            config_model_entries,
+            render_models_table,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("cannot reach Vibe Router"),
+            "explicit stays hard: {err:#}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -10031,15 +10317,107 @@ models = ["deepseek/deepseek-chat"]
                 "{argv:?}: {err}"
             );
         }
-        // cache purge has no --json at all: clap rejects it.
-        assert!(
-            Cli::try_parse_from(["vibe-router", "cache", "purge", "--json"]).is_err(),
-            "cache purge --json must not be silently accepted"
-        );
-        assert!(
-            Cli::try_parse_from(["vibe-router", "relay", "worker-script", "--json"]).is_err(),
-            "relay worker-script --json must not be silently accepted"
-        );
+        // cache purge / relay worker-script parse --json only
+        // to refuse it by name (wave 83 batch C; the full
+        // matrix is json_rejection_matrix_wave83).
+        for argv in [
+            vec!["vibe-router", "cache", "purge", "--json"],
+            vec!["vibe-router", "relay", "worker-script", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            let err = dispatch(cli).unwrap_err();
+            assert!(
+                err.to_string().contains("--json is not supported"),
+                "{argv:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_rejection_matrix_wave83() {
+        use clap::Parser as _;
+        // Wave 83 batch C: every subcommand without a JSON
+        // form refuses --json by name (the exit-1 anyhow
+        // path), including serve/cache purge/relay/update,
+        // which used to fall to clap's exit-2 usage dump.
+        let unsupported: Vec<Vec<&str>> = vec![
+            vec!["vibe-router", "--json"],
+            vec!["vibe-router", "serve", "--json"],
+            vec!["vibe-router", "--json", "serve"],
+            vec!["vibe-router", "config", "validate", "--json"],
+            vec![
+                "vibe-router",
+                "providers",
+                "keys",
+                "add",
+                "p",
+                "k",
+                "--json",
+            ],
+            vec!["vibe-router", "alias", "set", "a", "b", "--json"],
+            vec![
+                "vibe-router",
+                "proxy",
+                "add",
+                "https://example.test",
+                "--json",
+            ],
+            vec!["vibe-router", "proxy", "remove", "id", "--json"],
+            vec!["vibe-router", "relay", "worker-script", "--json"],
+            vec!["vibe-router", "env", "claude-code", "--json"],
+            vec!["vibe-router", "env", "codex", "--json"],
+            vec!["vibe-router", "env", "cursor", "--json"],
+            vec!["vibe-router", "env", "cline", "--json"],
+            vec!["vibe-router", "env", "opencode", "--json"],
+            vec!["vibe-router", "env", "openai", "--json"],
+            vec!["vibe-router", "mcp", "--json"],
+            vec!["vibe-router", "cache", "purge", "--json"],
+            vec!["vibe-router", "update", "--json"],
+            vec!["vibe-router", "update", "--check", "--json"],
+            vec!["vibe-router", "--json", "cache", "purge"],
+        ];
+        for argv in &unsupported {
+            let cli = Cli::try_parse_from(argv)
+                .unwrap_or_else(|e| panic!("{argv:?} must parse to be refused by name: {e}"));
+            let err = dispatch(cli).unwrap_err().to_string();
+            assert!(
+                err.contains("--json is not supported for"),
+                "{argv:?}: {err}"
+            );
+        }
+        // Every subcommand with a JSON form accepts --json
+        // (judged at the gate; dispatching them would run
+        // the command).
+        let supported: Vec<Vec<&str>> = vec![
+            vec!["vibe-router", "providers", "list", "--json"],
+            vec!["vibe-router", "providers", "keys", "list", "p", "--json"],
+            vec!["vibe-router", "models", "--json"],
+            vec!["vibe-router", "combos", "--json"],
+            vec!["vibe-router", "rates", "list", "--json"],
+            vec!["vibe-router", "rates", "set", "m", "1", "2", "--json"],
+            vec!["vibe-router", "rates", "unset", "m", "--json"],
+            vec!["vibe-router", "status", "--json"],
+            vec!["vibe-router", "costs", "--json"],
+            vec!["vibe-router", "alias", "list", "--json"],
+            vec!["vibe-router", "proxy", "list", "--json"],
+            vec!["vibe-router", "tui", "--json"],
+            vec!["vibe-router", "cache", "stats", "--json"],
+        ];
+        for argv in &supported {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            reject_unsupported_json(&cli)
+                .unwrap_or_else(|e| panic!("{argv:?} has a JSON form: {e}"));
+        }
+        // Top-level --json before a JSON-capable subcommand
+        // reaches it through the clap global (honored, not
+        // dropped); before a subcommand without its own
+        // --json it is refused by name (matrix above).
+        let cli = Cli::try_parse_from(["vibe-router", "--json", "models"]).unwrap();
+        reject_unsupported_json(&cli).expect("global --json reaches models");
+        match &cli.command {
+            Some(Commands::Models { args, .. }) => assert!(args.json),
+            _ => panic!("expected models"),
+        }
     }
 
     #[test]
@@ -10058,28 +10436,40 @@ models = ["deepseek/deepseek-chat"]
         );
         assert!(!err.contains("sk-admin-secret"), "{err}");
         // HTTPS remote and loopback HTTP may carry the key.
-        assert!(check_admin_endpoint("https://203.0.113.9:8443", &cfg, true)
+        assert!(
+            check_admin_endpoint("https://203.0.113.9:8443", &cfg, true, true)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(
+            check_admin_endpoint("http://127.0.0.1:20128", &cfg, true, true)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        assert!(check_admin_endpoint("http://[::1]:20128", &cfg, true, true)
             .unwrap()
+            .1
             .is_none());
-        assert!(check_admin_endpoint("http://127.0.0.1:20128", &cfg, true)
-            .unwrap()
-            .is_none());
-        assert!(check_admin_endpoint("http://[::1]:20128", &cfg, true)
-            .unwrap()
-            .is_none());
-        assert!(check_admin_endpoint("http://localhost:20128", &cfg, true)
-            .unwrap()
-            .is_none());
+        assert!(
+            check_admin_endpoint("http://localhost:20128", &cfg, true, true)
+                .unwrap()
+                .1
+                .is_none()
+        );
         // Matching config origin over plain HTTP: allowed, warned.
         cfg.server.host = "203.0.113.9".into();
         cfg.server.port = 8080;
-        let warning = check_admin_endpoint("http://203.0.113.9:8080", &cfg, true)
+        let warning = check_admin_endpoint("http://203.0.113.9:8080", &cfg, true, true)
             .unwrap()
+            .1
             .expect("plaintext warning");
         assert!(warning.contains("plain HTTP"), "{warning}");
         // No key configured: proceeds with a plaintext warning.
-        let warning = check_admin_endpoint("http://198.51.100.7:9000", &cfg, false)
+        let warning = check_admin_endpoint("http://198.51.100.7:9000", &cfg, false, true)
             .unwrap()
+            .1
             .expect("plaintext warning");
         assert!(warning.contains("no admin key"), "{warning}");
         // Credentials/query in the endpoint are refused and redacted.
@@ -10088,10 +10478,102 @@ models = ["deepseek/deepseek-chat"]
             "http://127.0.0.1:20128/?token=TOK",
             "ftp://127.0.0.1:20128",
         ] {
-            let err = check_admin_endpoint(bad, &cfg, true)
+            let err = check_admin_endpoint(bad, &cfg, true, true)
                 .unwrap_err()
                 .to_string();
             assert!(!err.contains("PASS") && !err.contains("TOK"), "{err}");
+        }
+    }
+
+    #[test]
+    fn env_garbage_endpoint_errors_wave83() {
+        use clap::Parser as _;
+        // Wave 83 batch C: `env --endpoint garbage` exited 0
+        // printing a broken snippet; the admin commands
+        // refused the same value. One validator now.
+        let dir = temp_dir("env-endpoint");
+        let config = live_fixture_config(&dir);
+        let config_arg = config.to_string_lossy().into_owned();
+        for bad in [
+            "garbage",
+            "127.0.0.1:20128",
+            "ftp://127.0.0.1:20128",
+            "http://user:SENTINEL@127.0.0.1:20128",
+            "http://127.0.0.1:20128/?token=SENTINEL",
+            "http://127.0.0.1:20128/#frag",
+        ] {
+            let cli = Cli::try_parse_from([
+                "vibe-router",
+                "env",
+                "claude-code",
+                "--endpoint",
+                bad,
+                "-c",
+                &config_arg,
+            ])
+            .unwrap();
+            let err = dispatch(cli).unwrap_err().to_string();
+            assert!(err.contains("--endpoint"), "{bad}: {err}");
+            assert!(!err.contains("SENTINEL"), "{bad} echoed secret: {err}");
+        }
+        // /v1 suffix and path prefix spellings normalize the
+        // same way on env and admin surfaces.
+        assert_eq!(
+            resolve_endpoint(
+                Some("http://127.0.0.1:20128/v1/".into()),
+                &AppConfig::minimal()
+            ),
+            "http://127.0.0.1:20128"
+        );
+        assert_eq!(
+            validate_cli_endpoint("https://example.com/router/v1", true).unwrap(),
+            "https://example.com/router"
+        );
+        let cli = Cli::try_parse_from([
+            "vibe-router",
+            "env",
+            "openai",
+            "--endpoint",
+            "https://example.com/router/v1",
+            "-c",
+            &config_arg,
+        ])
+        .unwrap();
+        dispatch(cli).expect("prefixed /v1 endpoint renders");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn auth_banner_states_both_surfaces_wave83() {
+        // All four inference/admin combinations: the old
+        // line stated inference only, misstating a distinct
+        // admin key in both directions.
+        let cases = [
+            (
+                (true, true),
+                "inference API key required",
+                "dashboard admin key required",
+            ),
+            (
+                (true, false),
+                "inference API key required",
+                "dashboard admin accepts the inference keys",
+            ),
+            (
+                (false, true),
+                "inference open (no API key required)",
+                "dashboard admin key required",
+            ),
+            (
+                (false, false),
+                "inference open (no API key required)",
+                "dashboard admin open (no key required)",
+            ),
+        ];
+        for (flags, inference, admin) in cases {
+            let lines = auth_banner_lines(flags);
+            assert!(lines[0].contains(inference), "{flags:?}: {lines:?}");
+            assert!(lines[1].contains(admin), "{flags:?}: {lines:?}");
         }
     }
 

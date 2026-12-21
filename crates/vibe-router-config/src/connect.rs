@@ -286,11 +286,79 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
+/// Validate and normalize a client endpoint root, shared by
+/// every `--endpoint` consumer (wave 83 batch C: `env
+/// --endpoint <garbage>` used to exit 0 printing a broken
+/// snippet, while the admin commands refused the same value
+/// — one validator now, so the surfaces cannot drift).
+///
+/// The endpoint must be an `http(s)` URL with a host and no
+/// userinfo, query, or fragment (credentials do not belong
+/// in it, and a query/fragment would corrupt the appended
+/// API path). A stated path prefix is kept verbatim
+/// (`https://example.com/router` roots the API at
+/// `/router/v1`, `/router/api/...` — the reverse-proxy
+/// spelling), and one trailing `/v1` segment is stripped,
+/// so `http://host:port`, `http://host:port/v1`, and
+/// `http://host:port/router/v1/` all name the same root the
+/// banner's `Endpoint: .../v1` line suggests. Returns the
+/// normalized root (no trailing slash, no `/v1` suffix).
+/// The error never echoes the offending value.
+pub fn validate_endpoint_root(endpoint: &str) -> Result<String, ConnectError> {
+    if endpoint.chars().any(char::is_control) {
+        return Err(ConnectError(
+            "endpoint contains control characters; refusing to use it".to_string(),
+        ));
+    }
+    // The URL parser silently strips tabs/newlines and reads
+    // `\` as `/` for http(s): a value needing that repair is
+    // not the URL the operator wrote, and the snippet/admin
+    // path built from it would name a different endpoint.
+    if endpoint.chars().any(char::is_whitespace) || endpoint.contains('\\') {
+        return Err(ConnectError(
+            "endpoint is not a valid URL; expected e.g. http://127.0.0.1:20128".to_string(),
+        ));
+    }
+    let url = url::Url::parse(endpoint).map_err(|_| {
+        ConnectError(
+            "endpoint is not a valid URL; expected e.g. http://127.0.0.1:20128".to_string(),
+        )
+    })?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConnectError(
+            "endpoint must use http:// or https://".to_string(),
+        ));
+    }
+    if url.host_str().is_none_or(|host| host.is_empty()) {
+        return Err(ConnectError(
+            "endpoint is not a valid URL; expected e.g. http://127.0.0.1:20128".to_string(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ConnectError(
+            "endpoint embeds credentials in the URL; remove the userinfo \
+             (keys come from the config, never the endpoint)"
+                .to_string(),
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ConnectError(
+            "endpoint must not carry a query string or fragment".to_string(),
+        ));
+    }
+    let normalized = url.to_string();
+    let root = normalized.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    Ok(root.trim_end_matches('/').to_string())
+}
+
 /// Render one tool's connection snippet.
 ///
-/// * `endpoint_root` is the server root (`http://host:port`, no
-///   `/v1` suffix; a trailing `/v1` is stripped so both spellings
-///   render the same snippet).
+/// * `endpoint_root` is the server root, judged by
+///   [`validate_endpoint_root`]: an `http(s)` URL, a stated
+///   path prefix kept, one trailing `/v1` stripped. Garbage,
+///   userinfo, and query/fragment are refused, never emitted
+///   into a snippet the operator then pastes somewhere.
 /// * `model` is the first combo, else the first declared
 ///   provider/model, else `None` (the model line is omitted with a
 ///   warning instead of silently emitting an incomplete snippet).
@@ -304,18 +372,11 @@ pub fn render_connect_snippet(
     key: &KeyRef,
     model: Option<&str>,
 ) -> Result<(String, Vec<String>), ConnectError> {
-    let root = endpoint_root.trim_end_matches('/');
-    let root = root.strip_suffix("/v1").unwrap_or(root);
-    // Endpoint/model are interpolated into text the operator pastes
+    let root = validate_endpoint_root(endpoint_root)?;
+    // The model is interpolated into text the operator pastes
     // into shells and config files: control characters (a newline
     // above all) cannot be escaped in every target syntax, so
     // refuse them outright.
-    if root.chars().any(char::is_control) {
-        return Err(ConnectError(
-            "endpoint contains control characters; refusing to emit a connection snippet"
-                .to_string(),
-        ));
-    }
     if model.is_some_and(|m| m.chars().any(char::is_control)) {
         return Err(ConnectError(
             "model name contains control characters; refusing to emit a connection snippet"
@@ -333,13 +394,6 @@ pub fn render_connect_snippet(
     }
 
     let mut warnings: Vec<String> = Vec::new();
-    if root.contains('@') || root.contains('?') || root.contains('#') {
-        warnings.push(
-            "endpoint embeds userinfo/query/fragment; it is emitted verbatim into the \
-             snippet below — check nothing secret is in it before sharing this output"
-                .to_string(),
-        );
-    }
     if model.is_none() {
         warnings.push(match tool {
             ConnectTool::ClaudeCode => {
@@ -355,7 +409,7 @@ pub fn render_connect_snippet(
         });
     }
     if tool == ConnectTool::Cursor {
-        if let Some(reason) = cursor_endpoint_problem(root) {
+        if let Some(reason) = cursor_endpoint_problem(&root) {
             warnings.push(format!(
                 "Cursor sends custom-endpoint requests through Cursor's own \
                  servers, so it cannot reach {reason}: it needs a publicly \
@@ -368,7 +422,7 @@ pub fn render_connect_snippet(
 
     let v1 = format!("{root}/v1");
     let body = match tool {
-        ConnectTool::ClaudeCode => render_claude_code(root, key, model),
+        ConnectTool::ClaudeCode => render_claude_code(&root, key, model),
         ConnectTool::Codex => render_codex(&v1, key, model),
         ConnectTool::Cursor => render_cursor(&v1, key, model),
         ConnectTool::Cline => render_cline(&v1, key, model),
@@ -887,7 +941,7 @@ mod tests {
         // Hostile endpoint/model cannot break out of shell quotes.
         let (out, _) = render_connect_snippet(
             ConnectTool::OpenAi,
-            "https://x.test/$(touch pwned)`id`\"",
+            "https://x.test/$(touch-pwned)`id`\"",
             &KeyRef::Open,
             Some("m\"; rm -rf ~ #"),
         )
@@ -935,6 +989,70 @@ mod tests {
         assert!(
             a.contains("OPENAI_BASE_URL=\"http://127.0.0.1:20128/v1\""),
             "{a}"
+        );
+    }
+
+    #[test]
+    fn garbage_endpoints_are_refused_wave83() {
+        // Wave 83 batch C: `env --endpoint <garbage>` exited
+        // 0 with a broken snippet. Every non-URL / wrong-
+        // scheme / credentialed / query-carrying endpoint is
+        // refused by the renderer itself, value never echoed.
+        for bad in [
+            "",
+            "garbage",
+            "127.0.0.1:20128",
+            "localhost:20128",
+            "//127.0.0.1:20128",
+            "ftp://127.0.0.1:20128",
+            "http://",
+            "http://:20128",
+            "http://127.0.0.1:99999",
+            "http://user:SENTINEL_PASS@127.0.0.1:20128",
+            "http://127.0.0.1:20128/?token=SENTINEL_TOK",
+            "http://127.0.0.1:20128/#frag",
+            "http://127.0.0.1:20128/router?x=1",
+            "http://127.0.0.1:20128/a b",
+            "http:\\\\127.0.0.1:20128",
+        ] {
+            let err = render_connect_snippet(ConnectTool::OpenAi, bad, &KeyRef::Open, Some("fast"))
+                .unwrap_err();
+            assert!(
+                !err.0.contains("SENTINEL"),
+                "{bad:?} echoed a secret: {err}"
+            );
+            assert!(validate_endpoint_root(bad).is_err(), "{bad:?} must refuse");
+        }
+        // Stated path prefix is kept; one trailing /v1 is
+        // stripped in every position, so all spellings of the
+        // same root render the same snippet.
+        for (input, root) in [
+            ("http://127.0.0.1:20128", "http://127.0.0.1:20128"),
+            ("http://127.0.0.1:20128/", "http://127.0.0.1:20128"),
+            ("http://127.0.0.1:20128/v1", "http://127.0.0.1:20128"),
+            ("http://127.0.0.1:20128/v1/", "http://127.0.0.1:20128"),
+            ("https://example.com/router", "https://example.com/router"),
+            (
+                "https://example.com/router/v1",
+                "https://example.com/router",
+            ),
+            (
+                "https://example.com/router/v1/",
+                "https://example.com/router",
+            ),
+        ] {
+            assert_eq!(validate_endpoint_root(input).unwrap(), root, "{input}");
+        }
+        let (prefixed, _) = render_connect_snippet(
+            ConnectTool::OpenAi,
+            "https://example.com/router/v1",
+            &KeyRef::Open,
+            Some("fast"),
+        )
+        .unwrap();
+        assert!(
+            prefixed.contains("OPENAI_BASE_URL=\"https://example.com/router/v1\""),
+            "{prefixed}"
         );
     }
 

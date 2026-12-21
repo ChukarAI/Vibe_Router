@@ -971,8 +971,9 @@ by the encoder; all values are unsigned integers.
   `usage_rollup` fold and the persisted `catalog_snapshot`).
   Health/cooldown state is in-memory only and resets on restart. There
   is no request-log file: usage lives in SQLite, process logs go to
-  stderr via tracing (`server.log_dir` is accepted for compatibility
-  and ignored). Raw usage rows are retention-bounded
+  stderr via tracing (`server.log_dir` is accepted for compatibility,
+  ignored, and warned about at validate/serve when explicitly set).
+  The serve banner is the stdout surface; log lines never mix into it. Raw usage rows are retention-bounded
   (`storage.usage_retention_days`, default 90, `0` = keep forever):
   the writer folds expired rows into a per-UTC-day `usage_rollup`
   (provider × served model × combo × role) in bounded

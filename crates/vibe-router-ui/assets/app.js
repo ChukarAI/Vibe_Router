@@ -95,6 +95,8 @@ const I18N_EN = {
   open_auth_title: "No client or admin key is required. Keep this on loopback or a trusted network, or set server.api_keys / server.admin_keys.",
   admin_key_placeholder: "Admin API key",
   unlock: "Unlock",
+  lock: "Lock",
+  change_key: "Change key",
   lang_toggle_label: "Switch language",
   theme_toggle_title: "Toggle Light / Dark mode",
   theme_toggle_label: "Toggle theme",
@@ -340,6 +342,7 @@ const I18N_EN = {
   outcome_not_tried_deadline: "not tried (deadline)",
   locked: "Locked",
   unlocked: "Unlocked",
+  key_unverified: "Key saved — unverified",
   auth_required_error: "Authentication required — enter the admin API key.",
   api_key_required: "API Key Required",
   open: "Open",
@@ -600,6 +603,8 @@ const I18N_FA = {
   open_auth_title: "هیچ کلیدی برای کاربر یا مدیر لازم نیست. این را فقط روی لوکال‌هاست یا یک شبکه مطمئن نگه دارید، یا server.api_keys / server.admin_keys را تنظیم کنید.",
   admin_key_placeholder: "کلید API مدیر",
   unlock: "باز کن",
+  lock: "قفل کن",
+  change_key: "تغییر کلید",
   lang_toggle_label: "تغییر زبان",
   theme_toggle_title: "تغییر حالت روشن / تیره",
   theme_toggle_label: "تغییر پوسته",
@@ -845,6 +850,7 @@ const I18N_FA = {
   outcome_not_tried_deadline: "آزموده نشد (مهلت)",
   locked: "قفل است",
   unlocked: "باز شد",
+  key_unverified: "کلید ذخیره شد — تأییدنشده",
   auth_required_error: "احراز هویت لازم است — کلید API مدیر را وارد کنید.",
   api_key_required: "کلید API لازم است",
   open: "باز",
@@ -1181,10 +1187,7 @@ function reloadCurrentView() {
 function rerenderForLang() {
   reloadCurrentView();
   // The key badge is state, not static text: re-apply its label.
-  const keyStatus = $("api-key-status");
-  if (keyStatus && !keyStatus.hidden) {
-    keyStatus.textContent = adminKey ? t("unlocked") : t("locked");
-  }
+  renderKeyUI();
 }
 
 function setLang(next, persist) {
@@ -1222,6 +1225,19 @@ function clearAdminKey() {
   safeStorageRemove("session", KEY_STORAGE);
 }
 
+// Key-badge state (wave 83 batch C): a saved key used to
+// read "Unlocked" immediately, before any request proved
+// it — a wrong key looked exactly like a right one until
+// the next poll 401'd. "unverified" until a successful
+// authenticated status poll (loadStatus) proves the key;
+// "locked" after a 401 or the Lock button; "changing"
+// while the bar is open to replace a saved key (the badge
+// keeps showing the previous state's verdict, and Escape
+// returns to it). A key restored from session storage
+// starts unverified for the same reason.
+let keyState = adminKey ? "unverified" : "none";
+let prevKeyState = "none";
+
 function authHeaders() {
   // X-Vibe-Admin marks a deliberate admin call so bodyless DELETEs pass the
   // server's CSRF check (a cross-site simple request cannot set this header).
@@ -1230,37 +1246,79 @@ function authHeaders() {
   return h;
 }
 
-function showKeyBar(locked) {
+function renderKeyUI() {
   const bar = $("api-key-bar");
   const status = $("api-key-status");
-  if (locked) {
-    bar.hidden = false;
+  const actions = $("api-key-actions");
+  if (!bar || !status) return;
+  bar.hidden = !(keyState === "locked" || keyState === "changing");
+  const shown = keyState === "changing" ? prevKeyState : keyState;
+  if (shown === "locked") {
     status.hidden = false;
     status.textContent = t("locked");
     status.className = "badge err";
-  } else if (adminKey) {
-    bar.hidden = true;
+  } else if (shown === "verified") {
     status.hidden = false;
     status.textContent = t("unlocked");
     status.className = "badge ok";
+  } else if (shown === "unverified") {
+    status.hidden = false;
+    status.textContent = t("key_unverified");
+    status.className = "badge warn";
   } else {
-    bar.hidden = true;
     status.hidden = true;
+  }
+  // Lock / change-key are reachable whenever a key is
+  // saved (wave 83 batch C: previously the only way to
+  // drop or replace it was closing the tab). While the
+  // change bar is open, Lock stays as the destructive
+  // exit and Change hides (the bar is already open).
+  if (actions) {
+    actions.hidden = !adminKey;
+    const change = $("api-key-change");
+    if (change) change.hidden = keyState === "changing";
   }
 }
 
 function initKeyUI() {
-  showKeyBar(false);
+  renderKeyUI();
   $("api-key-save")?.addEventListener("click", () => {
     adminKey = $("api-key-input").value.trim();
-    if (adminKey) safeStorageSet("session", KEY_STORAGE, adminKey);
-    else safeStorageRemove("session", KEY_STORAGE);
     $("api-key-input").value = "";
-    showKeyBar(false);
+    if (adminKey) {
+      safeStorageSet("session", KEY_STORAGE, adminKey);
+      // Saved, not proven: "Unlocked" waits for the poll.
+      keyState = "unverified";
+    } else {
+      safeStorageRemove("session", KEY_STORAGE);
+      keyState = "locked";
+    }
+    renderKeyUI();
     reloadCurrentView();
+  });
+  $("api-key-lock")?.addEventListener("click", () => {
+    // Lock clears the session key outright; the reload
+    // then surfaces the locked state instead of leaving
+    // unlocked data standing as current.
+    clearAdminKey();
+    keyState = "locked";
+    $("api-key-input").value = "";
+    renderKeyUI();
+    reloadCurrentView();
+  });
+  $("api-key-change")?.addEventListener("click", () => {
+    prevKeyState = keyState === "changing" ? prevKeyState : keyState;
+    keyState = "changing";
+    renderKeyUI();
+    $("api-key-input")?.focus();
   });
   $("api-key-input")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") $("api-key-save").click();
+    if (e.key === "Escape" && keyState === "changing") {
+      keyState = prevKeyState;
+      $("api-key-input").value = "";
+      renderKeyUI();
+    }
   });
   const inferenceKeyInput = $("test-inference-key");
   if (inferenceKeyInput) {
@@ -1346,7 +1404,8 @@ async function api(path, opts = {}) {
     // (and the "Unlocked" badge with it) instead of replaying it
     // on every poll and leaving the dashboard looking unlocked.
     clearAdminKey();
-    showKeyBar(true);
+    keyState = "locked";
+    renderKeyUI();
     throw new Error(t("auth_required_error"));
   }
   if (!resp.ok) {
@@ -1622,6 +1681,9 @@ function renderDataPolicyUnavailable() {
 async function loadStatus() {
   if (statusLoadInFlight) return;
   statusLoadInFlight = true;
+  // The key this poll authenticates with: a key saved or
+  // locked mid-flight must not inherit this poll's verdict.
+  const keyAtStart = adminKey;
   try {
     const [statusData, totals, costsData, healthData] = await Promise.all([
       api("/api/status"),
@@ -1629,6 +1691,21 @@ async function loadStatus() {
       api("/api/costs").catch(() => null),
       api("/api/health").catch(() => null),
     ]);
+
+    // "Unlocked" is earned here (wave 83 batch C): the
+    // authenticated poll succeeded AND the server actually
+    // required admin auth — with an open admin surface the
+    // same success proves nothing about the saved key, so
+    // it stays (or returns to) unverified.
+    if (adminKey && adminKey === keyAtStart) {
+      const proven = statusData.admin_auth_required === true;
+      if (keyState === "changing") {
+        prevKeyState = proven ? "verified" : "unverified";
+      } else if (keyState === "unverified" || keyState === "verified") {
+        keyState = proven ? "verified" : "unverified";
+      }
+      renderKeyUI();
+    }
 
     $("endpoint").textContent = statusData.endpoint;
     // Version comes from the status payload; absent = show nothing

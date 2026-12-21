@@ -164,6 +164,61 @@ mod tests {
     }
 
     #[test]
+    fn key_lock_change_and_unverified_badge_wave83() {
+        // Wave 83 batch C: no way to lock or switch the
+        // saved admin key, and the badge claimed "Unlocked"
+        // before any request proved the key. Lock clears
+        // the session key, Change reopens the bar, and the
+        // badge reads unverified until loadStatus's
+        // authenticated poll proves it (admin_auth_required
+        // must be true — an open admin surface proves
+        // nothing). Both languages carry the new strings.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let html = String::from_utf8_lossy(&get("index.html").unwrap().data).into_owned();
+        for id in ["api-key-actions", "api-key-change", "api-key-lock"] {
+            assert!(html.contains(id), "index.html must carry {id}");
+            assert!(js.contains(id), "app.js must wire {id}");
+        }
+        for key in ["\n  lock:", "\n  change_key:", "\n  key_unverified:"] {
+            assert_eq!(js.matches(key).count(), 2, "{key} in both languages");
+        }
+        // Save lands on unverified, never straight to unlocked.
+        let save = js
+            .split("api-key-save")
+            .nth(1)
+            .expect("save handler present");
+        let handler = &save[..save.len().min(700)];
+        assert!(
+            handler.contains("keyState = \"unverified\""),
+            "save is unverified until proven: {handler}"
+        );
+        // Lock clears the session key and shows locked.
+        let lock = js
+            .split("api-key-lock")
+            .nth(1)
+            .expect("lock handler present");
+        let handler = &lock[..lock.len().min(700)];
+        assert!(
+            handler.contains("clearAdminKey()") && handler.contains("keyState = \"locked\""),
+            "lock clears the session key: {handler}"
+        );
+        // Verification is earned in the status poll only.
+        let load = js
+            .split("async function loadStatus()")
+            .nth(1)
+            .expect("loadStatus present");
+        let load = &load[..load.len().min(2500)];
+        assert!(
+            load.contains("admin_auth_required === true") && load.contains("\"verified\""),
+            "unlocked only after an authenticated poll: {load}"
+        );
+        assert!(
+            !js.contains("showKeyBar"),
+            "the unverified-badge helper is gone"
+        );
+    }
+
+    #[test]
     fn unknown_paths_miss() {
         assert!(get("nope.html").is_none());
     }

@@ -895,6 +895,16 @@ select:focus {
 }
 .btn-lang:hover { border-color: var(--accent); color: var(--accent); }
 
+/* Admin-key bar + lock/change actions (wave 83 batch C):
+   inline-flex so the input, badge, and buttons wrap as one
+   header group at phone width instead of scattering. */
+.api-key-bar, .api-key-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 [lang="fa"] body {
   font-family: Tahoma, "Noto Naskh Arabic", "Segoe UI", sans-serif;
   line-height: 1.7;
