@@ -73,8 +73,9 @@ pub use price_ceiling::{
     PriceCeilingExclusion, MAX_PRICE_CEILING_DOLLARS,
 };
 pub use provider::{
-    parse_secret_reference, read_secret_file, redact_url_for_log, Auth, HeaderScheme, KeyPool,
-    KeySelectionStrategy, Provider, ProviderKind, SecretRef, Transport, MAX_SECRET_FILE_BYTES,
+    expand_tilde_home, home_dir, parse_secret_reference, read_secret_file, redact_url_for_log,
+    Auth, HeaderScheme, KeyPool, KeySelectionStrategy, Provider, ProviderKind, SecretRef,
+    Transport, MAX_SECRET_FILE_BYTES,
 };
 pub use provider_event::{ProviderEvent, ProviderEventKind, ProviderEventSink};
 pub use provider_preference::{

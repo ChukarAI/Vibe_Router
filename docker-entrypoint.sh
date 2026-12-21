@@ -37,53 +37,147 @@
 set -eu
 
 config=/data/vibe-router.toml
-# No positional argument = implicit serve; any positional
-# other than `serve` itself is a subcommand.
+# Wave 85 batch B: only a VALID serve form may plant the
+# open default. The scan mirrors the binary's own refusal
+# set for the serve flags: `serve` at most once and only
+# as the first argument (flags before it belong to the
+# top level, which refuses them combined with a
+# subcommand), each flag at most once, no --json (serve
+# has no JSON form), a real port (1-65535), a known
+# profile, a non-empty host, and no missing flag values.
+# Anything else — subcommands, --help/--version, unknown
+# flags, duplicates — runs untouched and the binary
+# refuses it by name without a config having appeared.
 is_serve=1
 want_default=0
-expect_value=0
-config_next=0
+expect=""
+seen_serve=0
+seen_config=0
+seen_host=0
+seen_port=0
+seen_profile=0
+position=0
+
+valid_port() {
+    case "$1" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    # Strip leading zeros (POSIX arithmetic reads them as
+    # octal) and bound the length before comparing.
+    _port=$1
+    while [ "${#_port}" -gt 1 ]; do
+        case "$_port" in
+            0*) _port=${_port#0} ;;
+            *) break ;;
+        esac
+    done
+    [ "${#_port}" -le 5 ] && [ "$_port" -ge 1 ] && [ "$_port" -le 65535 ]
+}
+
+valid_profile() {
+    _profile=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$_profile" in
+        auto | vps | low-ram | disk-first | portable | ram-first | usb | \
+        workstation | desktop | server) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+valid_host() {
+    case "$1" in
+        '' | -* | *[!A-Za-z0-9._:\[\]-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+# Judge one flag value; $1 = flag kind, $2 = value.
+check_value() {
+    case "$1" in
+        config)
+            [ "$seen_config" = 0 ] || is_serve=0
+            seen_config=1
+            if [ "$2" = "$config" ]; then
+                want_default=1
+            fi
+            ;;
+        host)
+            [ "$seen_host" = 0 ] || is_serve=0
+            seen_host=1
+            valid_host "$2" || is_serve=0
+            ;;
+        port)
+            [ "$seen_port" = 0 ] || is_serve=0
+            seen_port=1
+            valid_port "$2" || is_serve=0
+            ;;
+        profile)
+            [ "$seen_profile" = 0 ] || is_serve=0
+            seen_profile=1
+            valid_profile "$2" || is_serve=0
+            ;;
+    esac
+}
+
 for arg in "$@"; do
-    if [ "$config_next" = 1 ]; then
-        if [ "$arg" = "$config" ]; then
-            want_default=1
-        fi
-        config_next=0
-        continue
-    fi
-    if [ "$expect_value" = 1 ]; then
-        expect_value=0
+    position=$((position + 1))
+    if [ -n "$expect" ]; then
+        check_value "$expect" "$arg"
+        expect=""
         continue
     fi
     case "$arg" in
+        serve)
+            # Only as the first argument, only once: a
+            # second `serve` is an unexpected positional,
+            # and flags before it are top-level flags the
+            # binary refuses to combine with a subcommand.
+            if [ "$position" != 1 ] || [ "$seen_serve" = 1 ]; then
+                is_serve=0
+            fi
+            seen_serve=1
+            ;;
         --config | -c)
-            config_next=1
+            expect=config
             ;;
         --config=*)
-            if [ "${arg#--config=}" = "$config" ]; then
-                want_default=1
-            fi
+            check_value config "${arg#--config=}"
             ;;
         -c?*)
-            if [ "${arg#-c}" = "$config" ]; then
-                want_default=1
-            fi
+            check_value config "${arg#-c}"
             ;;
-        --host | --port | -p | --profile)
-            expect_value=1
+        --host)
+            expect=host
             ;;
-        --host=* | --port=* | --profile=* | -p?* | --json)
+        --host=*)
+            check_value host "${arg#--host=}"
             ;;
-        serve)
+        --port | -p)
+            expect=port
+            ;;
+        --port=*)
+            check_value port "${arg#--port=}"
+            ;;
+        -p?*)
+            check_value port "${arg#-p}"
+            ;;
+        --profile)
+            expect=profile
+            ;;
+        --profile=*)
+            check_value profile "${arg#--profile=}"
             ;;
         *)
-            # Subcommand, --help/--version, `--`, or an
-            # unknown flag the binary will refuse: never
-            # plant the open default config for it.
+            # Subcommand, --json, --help/--version, `--`,
+            # or an unknown flag the binary will refuse:
+            # never plant the open default config for it.
             is_serve=0
             ;;
     esac
 done
+# A trailing flag with no value is a clap error, not serve.
+if [ -n "$expect" ]; then
+    is_serve=0
+fi
 
 if [ "$is_serve" = 1 ] && [ "$want_default" = 1 ] && [ ! -e "$config" ] && [ ! -L "$config" ]; then
     echo "vibe-router: no config at $config; creating the Docker default" >&2

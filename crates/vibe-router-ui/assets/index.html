@@ -343,7 +343,7 @@
           <input id="test-inference-key" type="password" dir="ltr" autocomplete="off" data-i18n-placeholder="tester_inference_key_placeholder" placeholder="server.api_keys key — kept for this session only">
         </label>
         <label><span data-i18n="tester_prompt_label">Prompt</span>
-          <input id="test-prompt" dir="auto" value="Say 'Vibe Router active' in 5 words.">
+          <input id="test-prompt" dir="auto" data-i18n-value="tester_default_prompt" value="Say 'Vibe Router active' in 5 words.">
         </label>
         <div class="tester-actions">
           <button id="btn-run-test" class="btn-primary" data-i18n="test_request">Test Request</button>
@@ -407,6 +407,8 @@
         <span class="label-accent" data-i18n="relay_title">Cloudflare Worker Reverse-Proxy Relay</span>
         <button id="btn-copy-worker-script" class="btn-primary font-xs" data-i18n="copy_worker_script">📋 Copy Cloudflare Worker Script</button>
       </div>
+      <p id="relay-copy-note" class="font-xs muted" style="margin-top: 8px;" hidden></p>
+      <textarea id="relay-script-manual" class="connect-snippet mono relay-manual" dir="ltr" rows="12" readonly hidden></textarea>
       <p class="font-xs muted" style="margin-top: 8px;" data-i18n="relay_desc">
         Zero-dependency, edge-deployed relay that forwards streaming SSE and custom upstream targets cleanly without leaking server IPs.
       </p>

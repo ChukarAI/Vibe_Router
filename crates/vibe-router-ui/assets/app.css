@@ -843,6 +843,14 @@ select:focus {
   margin: 10px 0 0;
   overflow-wrap: anywhere;
 }
+/* Manually copyable relay script (shown when clipboard
+   copy is unavailable, e.g. plain-HTTP LAN). */
+.relay-manual {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  font: inherit;
+}
 .connect-snippet {
   margin: 12px 0 0;
   background: var(--bg);

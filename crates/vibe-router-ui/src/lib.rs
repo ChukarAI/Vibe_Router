@@ -204,7 +204,7 @@ mod tests {
         );
         // Verification is earned in the status poll only.
         let load = js
-            .split("async function loadStatus()")
+            .split("async function loadStatus(")
             .nth(1)
             .expect("loadStatus present");
         let load = &load[..load.len().min(2500)];
@@ -245,6 +245,133 @@ mod tests {
         let guard = body.find("if (adminKey === keyAtStart)").unwrap();
         let clear = body.find("clearAdminKey()").expect("401 still clears");
         assert!(guard < clear, "the clear sits inside the guard: {body}");
+    }
+
+    #[test]
+    fn dashboard_wave85_tester_copy_loaders_prompt() {
+        // Wave 85 batch B dashboard contracts (no JS runner
+        // in this repo; string contracts like the rest):
+        // 6. tester double-submit guard + disabled button,
+        //    re-enabled in a finally;
+        // 7. copy works on plain-HTTP LAN (clipboard API is
+        //    secure-context only): one copyText helper with
+        //    a textarea/execCommand fallback, and the relay
+        //    script presented in a manually copyable box
+        //    when copying still fails;
+        // 8. page loaders carry a generation guard so a
+        //    stale (pre-unlock) load cannot overwrite the
+        //    newer view;
+        // 11. the tester default prompt is i18n'd and a
+        //    user-edited prompt survives a language switch.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let html = String::from_utf8_lossy(&index().unwrap().data).into_owned();
+
+        // 6. Tester in-flight guard.
+        for needle in [
+            "testerInFlight",
+            "if (testerInFlight) return;",
+            "runBtn.disabled = true;",
+            "runBtn.disabled = false;",
+        ] {
+            assert!(js.contains(needle), "tester guard: {needle}");
+        }
+        let tester = js
+            .split("$(\"btn-run-test\")?.addEventListener")
+            .nth(1)
+            .expect("tester handler present");
+        let tester = &tester[..tester.len().min(14000)];
+        assert!(
+            tester.contains("} finally {") && tester.contains("testerInFlight = false;"),
+            "tester re-enables in finally: {}",
+            &tester[..tester.len().min(1200)]
+        );
+
+        // 7. One copy helper; the Clipboard API appears only
+        // inside it, with the execCommand fallback beside it.
+        assert_eq!(
+            js.matches("navigator.clipboard").count(),
+            1,
+            "clipboard API only inside copyText"
+        );
+        for needle in [
+            "async function copyText(text)",
+            "document.execCommand(\"copy\")",
+            "createElement(\"textarea\")",
+            "copyText(ONBOARD_SNIPPET)",
+            "copyText(tool.snippet)",
+            "copyText(r.request_id)",
+            "copyText(r.trace_id)",
+            "copyText(script)",
+            "relay-script-manual",
+            "copy_failed_manual",
+        ] {
+            assert!(js.contains(needle), "copy fallback: {needle}");
+        }
+        assert!(
+            html.contains("id=\"relay-script-manual\""),
+            "manual relay box"
+        );
+        assert!(
+            html.contains("<textarea"),
+            "relay script is manually copyable"
+        );
+
+        // 8. Generation guard on every page loader.
+        for needle in [
+            "pageLoadGen",
+            "function beginPageLoad(name)",
+            "function isCurrentPageLoad(name, gen)",
+        ] {
+            assert!(js.contains(needle), "loader guard: {needle}");
+        }
+        for loader in [
+            "status",
+            "assignment",
+            "assignment-preview",
+            "providers",
+            "combos",
+            "aliases",
+            "proxies",
+            "daily-usage",
+            "costs",
+            "free-tiers",
+            "connect",
+            "usage",
+        ] {
+            assert!(
+                js.contains(&format!("beginPageLoad(\"{loader}\")")),
+                "loader {loader} begins a generation"
+            );
+            assert!(
+                js.contains(&format!("isCurrentPageLoad(\"{loader}\", gen)")),
+                "loader {loader} checks its generation"
+            );
+        }
+        // A forced status reload while a poll is in flight
+        // queues a rerun instead of being dropped (the stale
+        // poll then cannot render over the unlocked view).
+        assert!(
+            js.contains("statusReloadQueued"),
+            "forced status reload queues"
+        );
+        assert!(
+            js.contains("loadStatus(true)"),
+            "unlock/lang force status reload"
+        );
+
+        // 11. Default prompt i18n + user-edit preservation.
+        assert_eq!(
+            js.matches("tester_default_prompt:").count(),
+            2,
+            "both languages"
+        );
+        assert!(
+            html.contains("data-i18n-value=\"tester_default_prompt\""),
+            "prompt input carries the i18n value hook"
+        );
+        for needle in ["data-i18n-value", "userEdited"] {
+            assert!(js.contains(needle), "prompt i18n: {needle}");
+        }
     }
 
     #[test]
@@ -566,7 +693,7 @@ mod tests {
             "/api/connect",
             "loadConnect",
             "Could not load connection snippets",
-            "navigator.clipboard.writeText(tool.snippet)",
+            "copyText(tool.snippet)",
             "connect-warning",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");

@@ -228,6 +228,7 @@ const I18N_EN = {
   tester_inference_key_label: "Inference API key (only if distinct from the admin key)",
   tester_inference_key_placeholder: "server.api_keys key — kept for this session only",
   tester_prompt_label: "Prompt",
+  tester_default_prompt: "Say 'Vibe Router active' in 5 words.",
   test_request: "Test Request",
   aliases_title: "Virtual Model Aliases",
   aliases_desc_before: "Transparently map any client model name (e.g.",
@@ -736,6 +737,7 @@ const I18N_FA = {
   tester_inference_key_label: "کلید API استنتاج (فقط اگر با کلید مدیر فرق دارد)",
   tester_inference_key_placeholder: "کلید server.api_keys — فقط برای همین نشست نگه داشته می‌شود",
   tester_prompt_label: "پرامپت",
+  tester_default_prompt: "بگو «وایب روتر فعال است» در ۵ کلمه.",
   test_request: "ارسال تست",
   aliases_title: "نام‌های مستعار مجازی مدل",
   aliases_desc_before: "هر نام مدلی که کاربر می‌فرستد (مثلاً",
@@ -1158,6 +1160,22 @@ function applyStaticI18n() {
   document.querySelectorAll("[data-i18n-aria-label]").forEach((node) => {
     node.setAttribute("aria-label", t(node.dataset.i18nAriaLabel));
   });
+  // Input values that are localized defaults (the tester
+  // prompt, wave 85 batch B: it stayed English in fa).
+  // Only the untouched default follows the language: once
+  // the user edits the field, a language switch must not
+  // overwrite their text.
+  document.querySelectorAll("[data-i18n-value]").forEach((node) => {
+    if (!node.dataset.i18nValueWired) {
+      node.dataset.i18nValueWired = "1";
+      node.addEventListener("input", () => {
+        node.dataset.userEdited = "1";
+      });
+    }
+    if (node.dataset.userEdited !== "1") {
+      node.value = t(node.dataset.i18nValue);
+    }
+  });
   const toggle = $("lang-toggle");
   if (toggle) toggle.textContent = lang === "fa" ? "English" : "فارسی";
 }
@@ -1168,8 +1186,24 @@ function applyStaticI18n() {
 // to. Shared by language switches and unlocking (wave 79
 // batch C: unlock reloaded only status, leaving a locked
 // Providers/Combos page errored until re-clicked).
+// Page-loader generations (wave 85 batch B): a slow load
+// started before unlocking (or before a language switch /
+// re-navigation) used to land after the newer load and
+// overwrite the unlocked view with the stale locked
+// error. Each loader begins a generation and renders
+// only while it is still the current one; a superseded
+// load drops its result (success and failure alike).
+const pageLoadGen = {};
+function beginPageLoad(name) {
+  pageLoadGen[name] = (pageLoadGen[name] || 0) + 1;
+  return pageLoadGen[name];
+}
+function isCurrentPageLoad(name, gen) {
+  return pageLoadGen[name] === gen;
+}
+
 function reloadCurrentView() {
-  loadStatus();
+  loadStatus(true);
   const loaders = {
     connect: loadConnect,
     assignment: loadAssignment,
@@ -1436,6 +1470,41 @@ function authFetch(path, opts = {}) {
   return fetch(path, { ...opts, headers });
 }
 
+// Copy text on any origin (wave 85 batch B): the async
+// Clipboard API exists only in secure contexts, so on a
+// plain-HTTP LAN dashboard every copy button failed.
+// Try it first, then the legacy textarea + execCommand
+// path, which works on http. Returns whether the text
+// reached the clipboard; callers present the exact text
+// for manual copying when it did not.
+async function copyText(text) {
+  const clipboard = navigator.clipboard;
+  if (clipboard?.writeText) {
+    try {
+      await clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to the legacy path.
+    }
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.position = "fixed";
+  area.style.opacity = "0";
+  document.body.appendChild(area);
+  area.select();
+  area.setSelectionRange(0, area.value.length);
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  area.remove();
+  return ok;
+}
+
 function fmtTokens(n) {
   if (n == null) return "0";
   return n >= 1_000_000
@@ -1503,6 +1572,7 @@ function fmtTime(tsMs) {
 // a tick that finds a load already running is skipped, so a late
 // response can never overwrite a newer one with staler data.
 let statusLoadInFlight = false;
+let statusReloadQueued = false;
 
 // ---------------------------------------------------------------- DATA POLICY
 //
@@ -1688,8 +1758,20 @@ function renderDataPolicyUnavailable() {
   }
 }
 
-async function loadStatus() {
-  if (statusLoadInFlight) return;
+async function loadStatus(force = false) {
+  if (statusLoadInFlight) {
+    // A poll tick is skipped, but an explicit reload
+    // (unlock, language switch) must not be: queue a
+    // rerun and supersede the in-flight load's
+    // generation so its stale result cannot render over
+    // the newer view (wave 85 batch B).
+    if (force) {
+      beginPageLoad("status");
+      statusReloadQueued = true;
+    }
+    return;
+  }
+  const gen = beginPageLoad("status");
   statusLoadInFlight = true;
   // The key this poll authenticates with: a key saved or
   // locked mid-flight must not inherit this poll's verdict.
@@ -1702,6 +1784,7 @@ async function loadStatus() {
       api("/api/health").catch(() => null),
     ]);
 
+    if (!isCurrentPageLoad("status", gen)) return;
     // "Unlocked" is earned here (wave 83 batch C): the
     // authenticated poll succeeded AND the server actually
     // required admin auth — with an open admin surface the
@@ -1885,6 +1968,7 @@ async function loadStatus() {
 
     loadAssignmentPreview();
   } catch (e) {
+    if (!isCurrentPageLoad("status", gen)) return;
     console.error("Failed to load status:", e);
     // Stale quota cards must not stand as current.
     renderQuotaUnavailable();
@@ -1938,6 +2022,10 @@ async function loadStatus() {
     loadAssignmentPreview();
   } finally {
     statusLoadInFlight = false;
+    if (statusReloadQueued) {
+      statusReloadQueued = false;
+      loadStatus(true);
+    }
   }
 }
 
@@ -2337,12 +2425,11 @@ function renderOnboarding() {
   card.appendChild(snippet);
   const copyBtn = el("button", "btn-primary font-xs", t("copy"));
   copyBtn.addEventListener("click", async () => {
-    try {
-      await navigator.clipboard.writeText(ONBOARD_SNIPPET);
-      copyBtn.textContent = t("copied");
-    } catch {
-      copyBtn.textContent = t("copy_failed_manual");
-    }
+    // The snippet itself stays visible above for manual
+    // selection when copying is unavailable.
+    copyBtn.textContent = (await copyText(ONBOARD_SNIPPET))
+      ? t("copied")
+      : t("copy_failed_manual");
     setTimeout(() => { copyBtn.textContent = t("copy"); }, 2500);
   });
   card.appendChild(copyBtn);
@@ -2483,9 +2570,11 @@ function renderRoleCard(roleKey, roleData) {
 }
 
 async function loadAssignment() {
+  const gen = beginPageLoad("assignment");
   const grid = $("roles-full-grid");
   try {
     const data = await api("/api/assignment");
+    if (!isCurrentPageLoad("assignment", gen)) return;
     $("assignment-refreshed").textContent = t("assignment_refreshed", { when: ltr(data.refreshed_at) });
     const offlineBadge = $("assignment-offline-badge");
     const roles = Object.values(data.roles || {});
@@ -2517,6 +2606,7 @@ async function loadAssignment() {
       grid.appendChild(renderRoleCard(key, role));
     }
   } catch (e) {
+    if (!isCurrentPageLoad("assignment", gen)) return;
     // The badge and refresh line must not keep claiming readiness
     // or a fresh refresh time when the load just failed.
     const offlineBadge = $("assignment-offline-badge");
@@ -2529,14 +2619,17 @@ async function loadAssignment() {
 }
 
 async function loadAssignmentPreview() {
+  const gen = beginPageLoad("assignment-preview");
   try {
     const data = await api("/api/assignment");
+    if (!isCurrentPageLoad("assignment-preview", gen)) return;
     const previewGrid = $("roles-preview-grid");
     previewGrid.replaceChildren();
     for (const [key, role] of Object.entries(data.roles)) {
       previewGrid.appendChild(renderRoleCard(key, role));
     }
   } catch (e) {
+    if (!isCurrentPageLoad("assignment-preview", gen)) return;
     // Never leave the previous role cards standing as current.
     const previewGrid = $("roles-preview-grid");
     if (previewGrid) {
@@ -2550,11 +2643,13 @@ async function loadAssignmentPreview() {
 // ---------------------------------------------------------------- PROVIDERS
 
 async function loadProviders() {
+  const gen = beginPageLoad("providers");
   try {
     const [providers, healthData] = await Promise.all([
       api("/api/providers"),
       api("/api/health").catch(() => null),
     ]);
+    if (!isCurrentPageLoad("providers", gen)) return;
 
     $("providers-count").textContent = t("n_providers", { n: providers.length });
     const rows = $("provider-rows");
@@ -2661,6 +2756,7 @@ async function loadProviders() {
       rows.appendChild(tr);
     }
   } catch (e) {
+    if (!isCurrentPageLoad("providers", gen)) return;
     console.error("Failed to load providers:", e);
     $("providers-count").textContent = t("unavailable_stale");
     // Old rows must not stand as the current provider list.
@@ -2674,8 +2770,10 @@ async function loadProviders() {
 // ---------------------------------------------------------------- COMBOS
 
 async function loadCombos() {
+  const gen = beginPageLoad("combos");
   try {
     const [combos, models] = await Promise.all([api("/api/combos"), api("/v1/models")]);
+    if (!isCurrentPageLoad("combos", gen)) return;
 
     $("combos-count").textContent = t("n_combos", { n: combos.length });
     $("combo-note").hidden = true;
@@ -2789,6 +2887,7 @@ async function loadCombos() {
       list.appendChild(div);
     }
   } catch (e) {
+    if (!isCurrentPageLoad("combos", gen)) return;
     console.error("Failed to load combos:", e);
     $("combos-count").textContent = t("unavailable_stale");
     $("combo-list").replaceChildren();
@@ -2866,8 +2965,10 @@ $("combo-save")?.addEventListener("click", async () => {
 // ---------------------------------------------------------------- VIRTUAL ALIASES
 
 async function loadAliases() {
+  const gen = beginPageLoad("aliases");
   try {
     const data = await api("/api/aliases");
+    if (!isCurrentPageLoad("aliases", gen)) return;
     const aliases = data.aliases || {};
     const keys = Object.keys(aliases);
     $("aliases-count").textContent = t("n_aliases", { n: keys.length });
@@ -2899,6 +3000,7 @@ async function loadAliases() {
       tbody.appendChild(tr);
     }
   } catch (e) {
+    if (!isCurrentPageLoad("aliases", gen)) return;
     console.error("Failed to load aliases:", e);
     $("aliases-count").textContent = t("unavailable_stale");
     $("alias-rows").replaceChildren();
@@ -2937,8 +3039,10 @@ $("alias-save")?.addEventListener("click", async () => {
 // ---------------------------------------------------------------- PROXIES & RELAY
 
 async function loadProxies() {
+  const gen = beginPageLoad("proxies");
   try {
     const data = await api("/api/proxies");
+    if (!isCurrentPageLoad("proxies", gen)) return;
     const proxies = data.proxies || [];
     $("proxies-count").textContent = t("n_proxies", { n: proxies.length });
     const tbody = $("proxy-rows");
@@ -2971,6 +3075,7 @@ async function loadProxies() {
       tbody.appendChild(tr);
     }
   } catch (e) {
+    if (!isCurrentPageLoad("proxies", gen)) return;
     console.error("Failed to load proxies:", e);
     $("proxies-count").textContent = t("unavailable_stale");
     $("proxy-rows").replaceChildren();
@@ -3049,10 +3154,29 @@ $("btn-copy-worker-script")?.addEventListener("click", async () => {
       throw new Error(t("server_returned", { status: resp.status }));
     }
     const script = await resp.text();
-    await navigator.clipboard.writeText(script);
-    const orig = btn.textContent;
-    btn.textContent = t("copied_clipboard");
-    setTimeout(() => { btn.textContent = orig; }, 2500);
+    const manual = $("relay-script-manual");
+    const note = $("relay-copy-note");
+    if (await copyText(script)) {
+      if (manual) manual.hidden = true;
+      if (note) note.hidden = true;
+      const orig = btn.textContent;
+      btn.textContent = t("copied_clipboard");
+      setTimeout(() => { btn.textContent = orig; }, 2500);
+    } else {
+      // Plain-HTTP LAN with no working copy path: present
+      // the exact script selected in a box the operator
+      // can copy manually, with the localized reason.
+      if (manual) {
+        manual.value = script;
+        manual.hidden = false;
+        manual.focus();
+        manual.select();
+      }
+      if (note) {
+        note.textContent = t("copy_failed_manual");
+        note.hidden = false;
+      }
+    }
   } catch (e) {
     alert(t("copy_script_failed", { msg: e.message }));
   }
@@ -3071,10 +3195,12 @@ $("btn-copy-worker-script")?.addEventListener("click", async () => {
 // that day, via fmtUsdFloor). A failed load clears the
 // chart and says so instead of leaving stale bars.
 async function loadDailyUsage() {
+  const gen = beginPageLoad("daily-usage");
   const chart = $("daily-chart");
   const note = $("daily-chart-note");
   try {
     const data = await api("/api/usage/daily?days=30");
+    if (!isCurrentPageLoad("daily-usage", gen)) return;
     const series = Array.isArray(data.series) ? data.series : [];
     chart.replaceChildren();
     const max = series.reduce((m, d) => Math.max(m, d.requests || 0), 0);
@@ -3118,6 +3244,7 @@ async function loadDailyUsage() {
         ? " " + t("daily_unpriced_note", { n: fmtCount(unpriced) })
         : "");
   } catch (e) {
+    if (!isCurrentPageLoad("daily-usage", gen)) return;
     console.error("Failed to load daily usage:", e);
     chart.replaceChildren();
     $("daily-axis-from").textContent = "";
@@ -3128,11 +3255,13 @@ async function loadDailyUsage() {
 }
 
 async function loadCosts() {
+  const gen = beginPageLoad("costs");
   // The trend loads independently: a costs failure must
   // not hide it, nor its failure the costs tables.
   loadDailyUsage();
   try {
     const data = await api("/api/costs");
+    if (!isCurrentPageLoad("costs", gen)) return;
     const m = data.metrics || {};
     const b = data.breakdown || {};
 
@@ -3200,6 +3329,7 @@ async function loadCosts() {
       note.textContent = t("unpriced_warning", { n: unpriced });
     }
   } catch (e) {
+    if (!isCurrentPageLoad("costs", gen)) return;
     console.error("Failed to load costs:", e);
     $("costs-total-spend").textContent = t("unavailable");
     $("costs-avg-lat").textContent = t("unavailable");
@@ -3222,7 +3352,13 @@ $("btn-refresh-costs")?.addEventListener("click", loadCosts);
 
 // ---------------------------------------------------------------- PLAYGROUND TESTER
 
+// Tester in-flight guard (wave 85 batch B): a second
+// click while a request streamed fired a duplicate
+// inference request, and the two streams interleaved
+// into one output box.
+let testerInFlight = false;
 $("btn-run-test")?.addEventListener("click", async () => {
+  if (testerInFlight) return;
   const model = $("test-model").value.trim();
   const prompt = $("test-prompt").value.trim();
   const outBox = $("test-output-box");
@@ -3233,6 +3369,10 @@ $("btn-run-test")?.addEventListener("click", async () => {
     return;
   }
 
+  const runBtn = $("btn-run-test");
+  testerInFlight = true;
+  runBtn.disabled = true;
+  try {
   statusEl.textContent = t("connecting");
   outBox.hidden = false;
   outBox.textContent = "";
@@ -3354,6 +3494,10 @@ $("btn-run-test")?.addEventListener("click", async () => {
   } catch (e) {
     outBox.textContent = t("error_msg", { msg: e.message });
     statusEl.textContent = t("execution_failed");
+  }
+  } finally {
+    testerInFlight = false;
+    runBtn.disabled = false;
   }
 });
 
@@ -3501,11 +3645,13 @@ function renderFreeTierCard(p) {
 }
 
 async function loadFreeTiers() {
+  const gen = beginPageLoad("free-tiers");
   const grid = $("free-tiers-grid");
   const note = $("free-tiers-note");
   const totalsBox = $("free-tiers-totals");
   try {
     const data = await api("/api/free-tiers");
+    if (!isCurrentPageLoad("free-tiers", gen)) return;
     const providers = Array.isArray(data.providers) ? data.providers : [];
     const totals = data.totals || {};
     grid.replaceChildren(...providers.map(renderFreeTierCard));
@@ -3547,6 +3693,7 @@ async function loadFreeTiers() {
     );
     totalsBox.hidden = false;
   } catch (e) {
+    if (!isCurrentPageLoad("free-tiers", gen)) return;
     grid.replaceChildren();
     totalsBox.hidden = true;
     totalsBox.replaceChildren();
@@ -3561,10 +3708,12 @@ async function loadFreeTiers() {
 const CONNECT_TOOLS = ["claude-code", "codex", "cursor", "cline", "opencode", "openai"];
 
 async function loadConnect() {
+  const gen = beginPageLoad("connect");
   const list = $("connect-list");
   const note = $("connect-note");
   try {
     const data = await api("/api/connect");
+    if (!isCurrentPageLoad("connect", gen)) return;
     list.replaceChildren();
     note.hidden = true;
     for (const id of CONNECT_TOOLS) {
@@ -3575,12 +3724,9 @@ async function loadConnect() {
       head.appendChild(el("h3", null, tool.title || id));
       const copyBtn = el("button", "btn-primary font-xs", t("copy"));
       copyBtn.addEventListener("click", async () => {
-        try {
-          await navigator.clipboard.writeText(tool.snippet);
-          copyBtn.textContent = t("copied");
-        } catch {
-          copyBtn.textContent = t("copy_failed_manual");
-        }
+        copyBtn.textContent = (await copyText(tool.snippet))
+          ? t("copied")
+          : t("copy_failed_manual");
         setTimeout(() => { copyBtn.textContent = t("copy"); }, 2500);
       });
       head.appendChild(copyBtn);
@@ -3602,6 +3748,7 @@ async function loadConnect() {
       note.textContent = t("no_snippets");
     }
   } catch (e) {
+    if (!isCurrentPageLoad("connect", gen)) return;
     list.replaceChildren();
     note.hidden = false;
     note.textContent = t("could_not_connect", { msg: ltr(e.message) });
@@ -3611,8 +3758,10 @@ async function loadConnect() {
 // ---------------------------------------------------------------- USAGE LOG
 
 async function loadUsage() {
+  const gen = beginPageLoad("usage");
   try {
     const rows = await api("/api/usage/recent?limit=50");
+    if (!isCurrentPageLoad("usage", gen)) return;
     const tbody = $("usage-rows");
     tbody.replaceChildren();
     const usageNote = $("usage-note");
@@ -3706,12 +3855,9 @@ async function loadUsage() {
         const copyBtn = el("button", "route-toggle", t("copy_request_id"));
         copyBtn.type = "button";
         copyBtn.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(r.request_id);
-            copyBtn.textContent = t("copied");
-          } catch {
-            copyBtn.textContent = t("copy_failed_manual");
-          }
+          copyBtn.textContent = (await copyText(r.request_id))
+            ? t("copied")
+            : t("copy_failed_manual");
           setTimeout(() => { copyBtn.textContent = t("copy_request_id"); }, 2500);
         });
         idLine.appendChild(copyBtn);
@@ -3733,12 +3879,9 @@ async function loadUsage() {
         const traceCopyBtn = el("button", "route-toggle", t("copy_trace_id"));
         traceCopyBtn.type = "button";
         traceCopyBtn.addEventListener("click", async () => {
-          try {
-            await navigator.clipboard.writeText(r.trace_id);
-            traceCopyBtn.textContent = t("copied");
-          } catch {
-            traceCopyBtn.textContent = t("copy_failed_manual");
-          }
+          traceCopyBtn.textContent = (await copyText(r.trace_id))
+            ? t("copied")
+            : t("copy_failed_manual");
           setTimeout(() => { traceCopyBtn.textContent = t("copy_trace_id"); }, 2500);
         });
         traceLine.appendChild(traceCopyBtn);
@@ -3861,6 +4004,7 @@ async function loadUsage() {
       }
     }
   } catch (e) {
+    if (!isCurrentPageLoad("usage", gen)) return;
     console.error("Failed to load usage:", e);
     $("usage-rows").replaceChildren();
     const note = $("usage-note");
@@ -3875,7 +4019,7 @@ initLang();
 initTheme();
 initKeyUI();
 loadStatus();
-$("btn-refresh-status")?.addEventListener("click", loadStatus);
+$("btn-refresh-status")?.addEventListener("click", () => loadStatus(true));
 $("btn-refresh-connect")?.addEventListener("click", loadConnect);
 $("btn-refresh-free-tiers")?.addEventListener("click", loadFreeTiers);
 setInterval(loadStatus, 5000);

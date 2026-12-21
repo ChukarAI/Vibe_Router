@@ -216,6 +216,54 @@ pub fn parse_secret_reference(value: &str) -> Option<SecretRef> {
     None
 }
 
+/// The operator's home directory for `~` expansion:
+/// `HOME` (and `USERPROFILE` on Windows, where `HOME` is
+/// commonly unset). Empty counts as unset.
+pub fn home_dir() -> Option<String> {
+    let home = std::env::var("HOME").ok();
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var("USERPROFILE").ok());
+    home.filter(|h| !h.trim().is_empty())
+}
+
+/// Expand a leading `~` / `~/` / `~\` in `raw` against
+/// `home` (wave 85 batch B: `file:~/key` secret refs
+/// opened a literal `~` path, and `file:~` / `file:~\key`
+/// anchored to the config directory). `~user/...` is not
+/// expanded (no passwd lookup) and any other value passes
+/// through unchanged. A tilde path with no home to expand
+/// against is an error naming the path, never a
+/// literal-`~` fallback. The remainder joins with the
+/// platform separator, so `~\dir\key` is a Windows path
+/// there and a backslash-bearing name elsewhere.
+pub fn expand_tilde_home(raw: &str, home: Option<&str>) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let rest = if trimmed == "~" {
+        Some("")
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        Some(rest)
+    } else {
+        trimmed.strip_prefix("~\\")
+    };
+    let Some(rest) = rest else {
+        return Ok(raw.to_string());
+    };
+    let Some(home) = home.filter(|h| !h.trim().is_empty()) else {
+        return Err(format!(
+            "path `{trimmed}` starts with `~` but HOME is not set, \
+             so it cannot be expanded; set HOME or state an absolute path"
+        ));
+    };
+    if rest.is_empty() {
+        Ok(home.to_string())
+    } else {
+        Ok(std::path::Path::new(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned())
+    }
+}
+
 /// Largest `file:` secret [`read_secret_file`] will read.
 /// Real keys are well under 1 KiB; the cap keeps a stray
 /// huge file at a secret path from being slurped whole on
@@ -233,6 +281,13 @@ pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 /// the hang. Errors name the path, never the contents.
 pub fn read_secret_file(path: &str) -> std::io::Result<String> {
     use std::io::Read;
+    // `file:~/key` expands against home here, in the one
+    // shared reader, so runtime-registered providers and
+    // inline configs behave like file-loaded ones (wave
+    // 85 batch B). Errors below name the expanded path.
+    let expanded = expand_tilde_home(path, home_dir().as_deref())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let path = expanded.as_str();
     let metadata = std::fs::metadata(path).map_err(|e| {
         std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
     })?;
@@ -457,6 +512,28 @@ mod tests {
         assert!(!dbg.contains("hunter2"), "{dbg}");
         assert!(!dbg.contains("sk-static"), "{dbg}");
         assert!(dbg.contains("api.example"), "{dbg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_secret_file_expands_home_tilde_wave85() {
+        // Wave 85 batch B: runtime `file:~/...` secrets
+        // (dashboard-registered providers, parse_str configs)
+        // opened a literal `~` path. The shared reader
+        // expands `~`, `~/`, and `~\` against home.
+        let home = std::env::var("HOME").expect("HOME set in test environment");
+        let name = format!(".vr-secret-wave85-{}", std::process::id());
+        let path = std::path::Path::new(&home).join(&name);
+        std::fs::write(&path, "sk-home\n").unwrap();
+        for raw in [format!("~/{name}"), format!("~\\{name}")] {
+            assert_eq!(read_secret_file(&raw).unwrap(), "sk-home\n", "{raw}");
+        }
+        // Bare `~` is the home directory: refused as
+        // not-a-regular-file naming the expanded path, not
+        // opened as a literal `~` file.
+        let err = read_secret_file("~").expect_err("home dir is not a secret file");
+        assert!(err.to_string().contains(&home), "{err}");
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

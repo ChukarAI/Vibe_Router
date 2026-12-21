@@ -448,14 +448,11 @@ fn config_dir(config_path: &str) -> Option<PathBuf> {
     }
 }
 
-/// The operator's home directory for `~` expansion: `HOME`
-/// (and `USERPROFILE` on Windows, where `HOME` is commonly
-/// unset). Empty counts as unset.
+/// The operator's home directory for `~` expansion (the
+/// shared core helper, so sqlite paths and `file:` secret
+/// refs expand identically).
 fn home_dir() -> Option<String> {
-    let home = std::env::var("HOME").ok();
-    #[cfg(windows)]
-    let home = home.or_else(|| std::env::var("USERPROFILE").ok());
-    home.filter(|h| !h.trim().is_empty())
+    vibe_router_core::home_dir()
 }
 
 /// Expand a leading `~` / `~/` / `~\` in `raw` against
@@ -466,28 +463,13 @@ fn home_dir() -> Option<String> {
 /// no home to expand against is a loud error naming the
 /// field, never a literal-`~` fallback.
 fn expand_tilde_path(raw: &str, home: Option<&str>) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let rest = if trimmed == "~" {
-        Some("")
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        Some(rest)
-    } else {
-        trimmed.strip_prefix("~\\")
-    };
-    let Some(rest) = rest else {
-        return Ok(raw.to_string());
-    };
-    let Some(home) = home.filter(|h| !h.trim().is_empty()) else {
-        return Err(format!(
-            "storage.sqlite_path `{trimmed}` starts with `~` but HOME is not set, \
-             so it cannot be expanded; set HOME or state an absolute path"
-        ));
-    };
-    if rest.is_empty() {
-        Ok(home.to_string())
-    } else {
-        Ok(Path::new(home).join(rest).to_string_lossy().into_owned())
-    }
+    vibe_router_core::expand_tilde_home(raw, home).map_err(|_| {
+        format!(
+            "storage.sqlite_path `{}` starts with `~` but HOME is not set, \
+             so it cannot be expanded; set HOME or state an absolute path",
+            raw.trim()
+        )
+    })
 }
 
 /// Rewrite one relative path value in place against `dir`; values
@@ -497,7 +479,9 @@ fn resolve_path_value(value: &mut String, dir: &Path) {
     if trimmed.is_empty()
         || trimmed == ":memory:"
         || trimmed.contains("{{PORTABLE_ROOT}}")
+        || trimmed == "~"
         || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
         || Path::new(trimmed).is_absolute()
     {
         return;
@@ -505,7 +489,8 @@ fn resolve_path_value(value: &mut String, dir: &Path) {
     *value = dir.join(trimmed).to_string_lossy().into_owned();
 }
 
-/// Rewrite a `file:<relative>` secret reference against `dir`;
+/// Rewrite a `file:<relative>` secret reference against `dir`
+/// and a `file:~...` reference against the home directory;
 /// `env:` references, literals, and absolute `file:` paths are
 /// untouched.
 fn resolve_secret_ref(value: &mut String, dir: &Path) {
@@ -516,6 +501,22 @@ fn resolve_secret_ref(value: &mut String, dir: &Path) {
     else {
         return;
     };
+    // `file:~/key`, `file:~`, and `file:~\key` anchor to
+    // home, never to the config directory (wave 85 batch
+    // B: the first stayed a literal `~` path, the other
+    // two anchored under the config dir). With no home to
+    // expand against the reference stays as written and
+    // the shared secret reader refuses it loudly naming
+    // the path, instead of silently reading under the
+    // config directory.
+    match vibe_router_core::expand_tilde_home(&rest, home_dir().as_deref()) {
+        Ok(expanded) if expanded != rest => {
+            *value = format!("file:{expanded}");
+            return;
+        }
+        Ok(_) => {}
+        Err(_) => return,
+    }
     let mut path = rest.clone();
     resolve_path_value(&mut path, dir);
     if path != rest {
@@ -5392,6 +5393,34 @@ id = "gpt-x"
             let toml = format!("[storage]\nsqlite_path = \"{raw}\"\n");
             let cfg = RouterConfig::parse_str(&toml).expect("tilde path parses");
             assert_eq!(cfg.storage.sqlite_path, want, "{raw}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_tilde_expands_to_home_wave85() {
+        // Wave 85 batch B: `file:~/key` never home-expanded
+        // (left literal), and `file:~` / `file:~\key` were
+        // anchored to the config directory. All three anchor
+        // to home like sqlite_path; plain relative refs keep
+        // anchoring to the config dir.
+        let home = std::env::var("HOME").expect("HOME set in test environment");
+        let dir = Path::new("/tmp/vr-config-dir-wave85");
+        for (raw, want) in [
+            ("file:~/keys/k", format!("file:{home}/keys/k")),
+            ("file:~", format!("file:{home}")),
+            ("file:~\\key", format!("file:{home}/key")),
+            (" FILE:~/keys/k ", format!("file:{home}/keys/k")),
+            (
+                "file:keys/k",
+                "file:/tmp/vr-config-dir-wave85/keys/k".to_string(),
+            ),
+            ("file:/abs/k", "file:/abs/k".to_string()),
+            ("env:MY_KEY", "env:MY_KEY".to_string()),
+        ] {
+            let mut value = raw.to_string();
+            resolve_secret_ref(&mut value, dir);
+            assert_eq!(value, want, "{raw}");
         }
     }
 

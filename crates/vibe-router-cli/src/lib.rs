@@ -3066,14 +3066,21 @@ fn secret_permission_warnings(cfg: &AppConfig, config_path: Option<&Path>) -> Ve
             continue;
         }
         seen.push(reference.named.clone());
-        if let Some(mode) = group_or_world_readable_mode(Path::new(&reference.named)) {
+        // Judge (and name) the file the reader will open:
+        // a `file:~/key` reference expands against home.
+        let named = vibe_router_core::expand_tilde_home(
+            &reference.named,
+            vibe_router_core::home_dir().as_deref(),
+        )
+        .unwrap_or_else(|_| reference.named.clone());
+        if let Some(mode) = group_or_world_readable_mode(Path::new(&named)) {
             warnings.push(format!(
                 "secret file `{}` ({}) is group/world-readable (mode {mode:04o}); \
                  every local account can read the key — restrict it with \
                  `chmod 600 {}`",
-                sanitize_terminal(&reference.named),
+                sanitize_terminal(&named),
                 sanitize_terminal(&reference.where_),
-                sanitize_terminal(&reference.named)
+                sanitize_terminal(&named)
             ));
         }
     }
@@ -3186,6 +3193,26 @@ fn discovery_banner_warning(cfg: &AppConfig) -> Option<String> {
 /// any write bit passes. Non-unix: the readonly flag.
 #[cfg(unix)]
 fn metadata_writable(meta: &std::fs::Metadata) -> bool {
+    metadata_mode_allows(meta, 0o200, 0o020, 0o002)
+}
+
+/// Whether a directory's mode/owner lets this process
+/// create entries in it: write AND execute (search) for
+/// the applicable class. A write-only directory cannot
+/// be traversed, so serve still cannot create the
+/// database under it.
+#[cfg(unix)]
+fn metadata_dir_creatable(meta: &std::fs::Metadata) -> bool {
+    metadata_mode_allows(meta, 0o300, 0o030, 0o003)
+}
+
+#[cfg(unix)]
+fn metadata_mode_allows(
+    meta: &std::fs::Metadata,
+    owner_bits: u32,
+    group_bits: u32,
+    other_bits: u32,
+) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let mode = meta.permissions().mode();
     let euid = std::fs::read_to_string("/proc/self/status")
@@ -3197,10 +3224,17 @@ fn metadata_writable(meta: &std::fs::Metadata) -> bool {
                 rest.split_whitespace().nth(1)?.parse::<u32>().ok()
             })
         });
+    // Group membership is not consulted (see above): for a
+    // non-owner, either the group or the other class
+    // carrying every bit passes.
     match euid {
-        Some(uid) if uid == meta.uid() => mode & 0o200 != 0,
-        Some(_) => mode & 0o022 != 0,
-        None => mode & 0o222 != 0,
+        Some(uid) if uid == meta.uid() => mode & owner_bits == owner_bits,
+        Some(_) => mode & group_bits == group_bits || mode & other_bits == other_bits,
+        None => {
+            mode & owner_bits == owner_bits
+                || mode & group_bits == group_bits
+                || mode & other_bits == other_bits
+        }
     }
 }
 
@@ -3209,9 +3243,15 @@ fn metadata_writable(meta: &std::fs::Metadata) -> bool {
     !meta.permissions().readonly()
 }
 
+#[cfg(not(unix))]
+fn metadata_dir_creatable(meta: &std::fs::Metadata) -> bool {
+    !meta.permissions().readonly()
+}
+
 /// `config validate`'s sqlite_path shape check (wave 79
-/// batch C, hardened wave 84): an existing directory, or a
-/// parent that is a file, can never open as SQLite —
+/// batch C, hardened waves 84-85): an existing directory,
+/// an ancestor that is a file, or a missing database in a
+/// non-writable parent can never open as SQLite —
 /// validate used to pass it and serve failed later. Wave
 /// 84: a FIFO/device, a non-SQLite text file, and a
 /// read-only database also passed. An existing path must
@@ -3273,17 +3313,56 @@ fn validate_sqlite_path(sqlite_path: &str) -> Result<()> {
         }
         return Ok(());
     }
-    if let Some(parent) = Path::new(path).parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(meta) = std::fs::metadata(parent) {
+    // Missing database (wave 85 batch B): only the
+    // immediate parent was checked, so an ancestor that is
+    // a regular file (`/data/file/sub/router.db`) and a
+    // non-writable parent both validated clean and serve
+    // failed creating the database. Walk to the nearest
+    // existing ancestor: it must be a directory serve can
+    // create the missing pieces in (mode/owner judged like
+    // the existing-file check; nothing is created here).
+    let parent = Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    let mut ancestor: &Path = parent.unwrap_or_else(|| Path::new("."));
+    loop {
+        match std::fs::metadata(ancestor) {
+            Ok(meta) => {
                 if !meta.is_dir() {
                     anyhow::bail!(
                         "storage.sqlite_path `{shown}` cannot be created: its \
-                         parent `{}` is a file, not a directory",
-                        sanitize_terminal(&parent.display().to_string())
+                         ancestor `{}` is a file, not a directory",
+                        sanitize_terminal(&ancestor.display().to_string())
                     );
                 }
+                if !metadata_dir_creatable(&meta) {
+                    anyhow::bail!(
+                        "storage.sqlite_path `{shown}` cannot be created: its \
+                         parent directory `{}` is not writable (read-only \
+                         directory or owned by another user without write \
+                         permission); serve cannot create the database there \
+                         — fix its permissions or point sqlite_path elsewhere",
+                        sanitize_terminal(&ancestor.display().to_string())
+                    );
+                }
+                break;
             }
+            Err(_) if std::fs::symlink_metadata(ancestor).is_ok() => {
+                // The ancestor exists as a broken symlink:
+                // serve cannot create through it either.
+                anyhow::bail!(
+                    "storage.sqlite_path `{shown}` cannot be created: its \
+                     ancestor `{}` is a broken symlink, not a directory",
+                    sanitize_terminal(&ancestor.display().to_string())
+                );
+            }
+            Err(_) => match ancestor.parent().filter(|p| !p.as_os_str().is_empty()) {
+                Some(next) => ancestor = next,
+                // No existing ancestor at all (a relative path
+                // whose chain never lands): the CWD judgement
+                // above is the last word; do not invent one.
+                None => break,
+            },
         }
     }
     Ok(())
@@ -3298,6 +3377,28 @@ fn inference_open(cfg: &AppConfig, env_lookup: &dyn Fn(&str) -> Option<String>) 
             .api_key_env
             .iter()
             .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// The resolved addresses serve could actually bind,
+/// judged by `probe` (wave 85 batch B): serve binds every
+/// resolved address, warns on failures, and serves on the
+/// rest, so both validate's startability and its
+/// open-auth judgement run over this subset only.
+fn bindable_addrs(
+    addrs: &[std::net::SocketAddr],
+    mut probe: impl FnMut(std::net::IpAddr) -> bool,
+) -> Vec<std::net::SocketAddr> {
+    addrs
+        .iter()
+        .copied()
+        .filter(|addr| probe(addr.ip()))
+        .collect()
+}
+
+/// First non-loopback address in `addrs`, if any: the
+/// open-auth refusal target over bindable listeners.
+fn first_non_loopback(addrs: &[std::net::SocketAddr]) -> Option<std::net::SocketAddr> {
+    addrs.iter().copied().find(|addr| !addr.ip().is_loopback())
 }
 
 /// `config validate` startability gate (wave 80 batch C):
@@ -3366,19 +3467,29 @@ fn validate_serve_startable(
     // binds an ephemeral port (never the configured one —
     // port-in-use stays out of validate's scope) and closes
     // immediately; wildcard and loopback always bind.
+    // Probe EVERY resolved address, not just until the
+    // first success (wave 85 batch B): serve binds each,
+    // warns on the failures, and serves on the rest, and
+    // its open-auth refusal judges only the listeners it
+    // actually bound. Validate used to stop at the first
+    // bindable address yet judge open-auth over ALL
+    // resolved addresses, so a hostname resolving to a
+    // bindable loopback plus a non-bindable public address
+    // failed validate while serve started loopback-only.
     let mut bind_error: Option<String> = None;
-    let mut any_bindable = false;
-    for addr in &addrs {
-        match std::net::TcpListener::bind(std::net::SocketAddr::new(addr.ip(), 0)) {
+    let bindable = bindable_addrs(&addrs, |ip| {
+        match std::net::TcpListener::bind(std::net::SocketAddr::new(ip, 0)) {
             Ok(listener) => {
                 drop(listener);
-                any_bindable = true;
-                break;
+                true
             }
-            Err(e) => bind_error = Some(format!("{}: {e}", addr.ip())),
+            Err(e) => {
+                bind_error = Some(format!("{ip}: {e}"));
+                false
+            }
         }
-    }
-    if !any_bindable {
+    });
+    if bindable.is_empty() {
         anyhow::bail!(
             "bind host `{}` is not assigned to a local interface ({}); serve \
              would fail to start — fix server.host (use 127.0.0.1, 0.0.0.0, \
@@ -3388,7 +3499,7 @@ fn validate_serve_startable(
         );
     }
     if inference_open(cfg, &env_lookup) && !cfg.server.allow_open_non_loopback {
-        if let Some(addr) = addrs.iter().find(|addr| !addr.ip().is_loopback()) {
+        if let Some(addr) = first_non_loopback(&bindable) {
             anyhow::bail!(
                 "server is open (no server.api_keys) on non-loopback address {addr} \
                  (server.host `{}`): serve will refuse to start — set server.api_keys \
@@ -4964,6 +5075,11 @@ fn configured_admin_key(cfg: &AppConfig) -> Option<String> {
 /// could influence, so they count as remote (fail closed).
 fn is_loopback_host(host: &str) -> bool {
     let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    // One trailing root dot is the same name (wave 85
+    // batch B): `localhost.` / `app.localhost.` are
+    // loopback, while `localhost.evil.example.` still is
+    // not — only the final dot comes off.
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
         return true;
     }
@@ -5948,6 +6064,19 @@ fn latest_tag_from_body(body: &serde_json::Value) -> Result<String> {
         })
 }
 
+/// The installer command `update --check` prints, by
+/// target OS (wave 85 batch B: Windows got the Unix
+/// `curl ... | sh` line, which PowerShell cannot run).
+/// Windows gets the documented `install.ps1` form; every
+/// other OS the `install.sh` form.
+fn update_install_command(os: &str) -> &'static str {
+    if os == "windows" {
+        "irm https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.sh | sh"
+    }
+}
+
 /// `update --check`: ask GitHub for the latest release tag and compare
 /// with this binary's version. Read-only by design — it prints the
 /// install command instead of replacing the running binary.
@@ -5983,7 +6112,8 @@ fn cmd_update_check() -> Result<()> {
             match (parse_version_triple(current), parse_version_triple(latest)) {
                 (Some(cur), Some(new)) if new > cur => emit(&format!(
                     "vibe-router {current}: version {latest} is available.\n\
-                     Update: curl -fsSL https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/install.sh | sh\n"
+                     Update: {}\n",
+                    update_install_command(std::env::consts::OS)
                 )),
                 (Some(_), Some(_)) => emit(&format!(
                     "vibe-router {current}: up to date (latest release {latest}).\n"
@@ -6019,6 +6149,7 @@ fn render_env_tool(
     tool: ConnectTool,
     cfg: &AppConfig,
     endpoint: &str,
+    explicit_endpoint: bool,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, Vec<String>)> {
     let has_literal_key = cfg.server.api_keys.iter().any(|k| !k.trim().is_empty());
@@ -6040,9 +6171,15 @@ fn render_env_tool(
     // A wildcard bind renders a loopback endpoint (wave 81
     // batch C): warn in the snippet and on stderr, so a
     // snippet copied to another machine does not silently
-    // point at itself.
-    if let Some(warning) = cfg.endpoint_warning() {
-        warnings.push(warning);
+    // point at itself. An explicit --endpoint is the
+    // operator's own reachable address, not the
+    // wildcard-derived loopback (wave 85 batch B: the
+    // warning fired anyway, claiming the remote endpoint
+    // in the snippet was loopback-only).
+    if !explicit_endpoint {
+        if let Some(warning) = cfg.endpoint_warning() {
+            warnings.push(warning);
+        }
     }
     let (mut out, render_warnings) =
         vibe_router_config::connect::render_connect_snippet(tool, endpoint, &key, model.as_deref())
@@ -6078,7 +6215,7 @@ fn render_env_claude_code(
     endpoint: &str,
     env_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(String, Vec<String>)> {
-    render_env_tool(ConnectTool::ClaudeCode, cfg, endpoint, env_lookup)
+    render_env_tool(ConnectTool::ClaudeCode, cfg, endpoint, false, env_lookup)
 }
 
 fn cmd_env_tool(tool: ConnectTool, endpoint: Option<String>, args: CommonArgs) -> Result<()> {
@@ -6088,7 +6225,9 @@ fn cmd_env_tool(tool: ConnectTool, endpoint: Option<String>, args: CommonArgs) -
     // C): garbage used to exit 0 with a broken snippet.
     let explicit = endpoint.is_some();
     let endpoint = validate_cli_endpoint(&resolve_endpoint(endpoint, &cfg), explicit)?;
-    let (out, warnings) = render_env_tool(tool, &cfg, &endpoint, |name| std::env::var(name).ok())?;
+    let (out, warnings) = render_env_tool(tool, &cfg, &endpoint, explicit, |name| {
+        std::env::var(name).ok()
+    })?;
     for warning in &warnings {
         warn_line(&format!("warning: {warning}"));
     }
@@ -8792,7 +8931,7 @@ id = "m"
             }];
             let endpoint = cfg.endpoint_url().strip_suffix("/v1").unwrap().to_string();
             let (out, warnings) =
-                render_env_tool(ConnectTool::ClaudeCode, &cfg, &endpoint, |_| None).unwrap();
+                render_env_tool(ConnectTool::ClaudeCode, &cfg, &endpoint, false, |_| None).unwrap();
             let warned = warnings
                 .iter()
                 .any(|w| w.contains("all interfaces") && w.contains("loopback"));
@@ -8801,6 +8940,80 @@ id = "m"
                 assert!(out.contains("WARNING:"), "{out}");
                 assert!(out.contains("reachable"), "{out}");
             }
+        }
+        // Wave 85 batch B: an explicit remote --endpoint is
+        // not the wildcard-derived loopback, so no false
+        // loopback warning rides the snippet or stderr.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.host = "0.0.0.0".into();
+        cfg.combos = vec![vibe_router_config::ComboConfig {
+            name: "combo".into(),
+            models: vec!["p/m".into()],
+            ..Default::default()
+        }];
+        let (out, warnings) = render_env_tool(
+            ConnectTool::ClaudeCode,
+            &cfg,
+            "http://192.168.1.20:20128",
+            true,
+            |_| None,
+        )
+        .unwrap();
+        assert!(
+            !warnings.iter().any(|w| w.contains("all interfaces")),
+            "{warnings:?}"
+        );
+        assert!(!out.contains("all interfaces"), "{out}");
+        assert!(out.contains("192.168.1.20"), "{out}");
+    }
+
+    #[test]
+    fn open_auth_judged_on_bindable_listeners_wave85() {
+        // Wave 85 batch B: a hostname resolving to a
+        // bindable loopback plus a non-bindable public
+        // address serves loopback-only, so validate's
+        // open-auth judgement must run over the bindable
+        // subset; any bindable non-loopback still refuses.
+        let addr = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 20128);
+        let mixed = [addr("127.0.0.1"), addr("203.0.113.7")];
+        let bindable = bindable_addrs(&mixed, |ip| ip.is_loopback());
+        assert_eq!(bindable, vec![addr("127.0.0.1")]);
+        assert_eq!(
+            first_non_loopback(&bindable),
+            None,
+            "loopback-only serves open"
+        );
+        let bindable = bindable_addrs(&mixed, |_| true);
+        assert_eq!(
+            first_non_loopback(&bindable),
+            Some(addr("203.0.113.7")),
+            "bindable non-loopback still refuses open mode"
+        );
+        assert!(
+            bindable_addrs(&mixed, |_| false).is_empty(),
+            "none bindable fails"
+        );
+        // Order does not matter: non-loopback first, only
+        // loopback bindable.
+        let reversed = [addr("203.0.113.7"), addr("::1")];
+        let bindable = bindable_addrs(&reversed, |ip| ip.is_loopback());
+        assert_eq!(first_non_loopback(&bindable), None);
+    }
+
+    #[test]
+    fn update_install_command_by_os_wave85() {
+        // Wave 85 batch B: `update --check` printed the
+        // Unix installer on Windows.
+        let windows = update_install_command("windows");
+        assert!(windows.contains("install.ps1"), "{windows}");
+        assert!(windows.contains("irm "), "{windows}");
+        assert!(windows.contains("| iex"), "{windows}");
+        assert!(!windows.contains("install.sh"), "{windows}");
+        for os in ["linux", "macos", "freebsd"] {
+            let cmd = update_install_command(os);
+            assert!(cmd.contains("install.sh"), "{os}: {cmd}");
+            assert!(cmd.contains("| sh"), "{os}: {cmd}");
+            assert!(!cmd.contains("install.ps1"), "{os}: {cmd}");
         }
     }
 
@@ -9456,6 +9669,19 @@ id = "m"
             Some(0o600),
             "implicit serve creates restrictively"
         );
+        assert_eq!(
+            run("attached", &["serve", "-p20128", "-cCONFIG"]),
+            Some(0o600),
+            "attached short forms create"
+        );
+        assert_eq!(
+            run(
+                "equals",
+                &["--port=20128", "--config=CONFIG", "--profile=vps"]
+            ),
+            Some(0o600),
+            "equals forms create"
+        );
         // Non-serve commands naming the path create nothing.
         for (name, argv) in [
             ("validate", vec!["config", "validate", "--config", "CONFIG"]),
@@ -9464,10 +9690,141 @@ id = "m"
             ("help", vec!["--help"]),
             ("serve-help", vec!["serve", "--help", "--config", "CONFIG"]),
             ("status", vec!["status", "--config", "CONFIG"]),
+            // Wave 85 batch B: invalid serve-like forms the
+            // binary refuses must not plant the open config.
+            ("dup-serve", vec!["serve", "serve", "--config", "CONFIG"]),
+            ("serve-json", vec!["serve", "--json", "--config", "CONFIG"]),
+            ("implicit-json", vec!["--json", "--config", "CONFIG"]),
+            (
+                "bad-port",
+                vec!["serve", "--port", "abc", "--config", "CONFIG"],
+            ),
+            (
+                "port-zero",
+                vec!["serve", "--port", "0", "--config", "CONFIG"],
+            ),
+            (
+                "port-big",
+                vec!["serve", "--port=99999", "--config", "CONFIG"],
+            ),
+            (
+                "port-attached-bad",
+                vec!["serve", "-p20128x", "--config", "CONFIG"],
+            ),
+            (
+                "dup-config",
+                vec!["serve", "--config", "CONFIG", "--config", "CONFIG"],
+            ),
+            (
+                "dup-config-other",
+                vec!["serve", "--config", "CONFIG", "-c", "other.toml"],
+            ),
+            (
+                "dup-host",
+                vec![
+                    "serve",
+                    "--host",
+                    "0.0.0.0",
+                    "--host",
+                    "127.0.0.1",
+                    "--config",
+                    "CONFIG",
+                ],
+            ),
+            (
+                "dup-port",
+                vec![
+                    "serve", "-p", "20128", "--port", "20129", "--config", "CONFIG",
+                ],
+            ),
+            (
+                "missing-port-value",
+                vec!["serve", "--config", "CONFIG", "--port"],
+            ),
+            (
+                "missing-config-value",
+                vec!["serve", "--config", "CONFIG", "--config"],
+            ),
+            ("config-before-serve", vec!["--config", "CONFIG", "serve"]),
+            (
+                "host-before-serve",
+                vec!["--host", "0.0.0.0", "serve", "--config", "CONFIG"],
+            ),
+            (
+                "bad-profile",
+                vec!["serve", "--profile", "bogus", "--config", "CONFIG"],
+            ),
+            ("empty-host", vec!["serve", "--host=", "--config", "CONFIG"]),
         ] {
             assert_eq!(run(name, &argv), None, "{name} must not create the config");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_sqlite_path_ancestor_and_writability_wave85() {
+        // Wave 85 batch B: validate passed a DB path whose
+        // ancestor is a regular file (only the immediate
+        // parent was checked) and a missing DB in a
+        // non-writable parent; serve cannot create either.
+        // Validate must not create anything while judging.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("validate-sqlite-wave85");
+        let file = dir.join("blocker");
+        std::fs::write(&file, b"x").unwrap();
+        let under_file = file.join("sub").join("router.db");
+        let err = validate_sqlite_path(&under_file.display().to_string())
+            .expect_err("ancestor is a file");
+        assert!(err.to_string().contains("storage.sqlite_path"), "{err}");
+        assert!(!under_file.exists(), "validate creates nothing");
+
+        let ro = dir.join("readonly");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let in_ro = ro.join("router.db");
+        let err = validate_sqlite_path(&in_ro.display().to_string())
+            .expect_err("missing DB in non-writable parent");
+        assert!(err.to_string().contains("storage.sqlite_path"), "{err}");
+        assert!(!in_ro.exists(), "validate creates nothing");
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Missing intermediate dirs under a writable ancestor
+        // still pass (serve creates them), creating nothing.
+        let nested = dir.join("a").join("b").join("router.db");
+        validate_sqlite_path(&nested.display().to_string()).expect("writable ancestor passes");
+        assert!(!nested.exists() && !dir.join("a").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn loopback_host_trailing_dot_wave85() {
+        // Wave 85 batch B: `localhost.` (FQDN root dot) was
+        // treated as remote by the admin CLI, refusing the
+        // configured key over plain HTTP to this machine.
+        for host in [
+            "localhost",
+            "localhost.",
+            "LOCALHOST.",
+            "app.localhost",
+            "app.localhost.",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "0.0.0.0",
+        ] {
+            assert!(is_loopback_host(host), "{host} is loopback");
+        }
+        for host in [
+            "localhost.evil.example",
+            "localhost.evil.example.",
+            "evillocalhost",
+            "localhost..",
+            "192.168.1.20",
+            "example.com",
+        ] {
+            assert!(!is_loopback_host(host), "{host} is not loopback");
+        }
     }
 
     #[test]
@@ -11124,7 +11481,8 @@ models = ["deepseek/deepseek-chat"]
         cfg.server.api_keys = vec!["literal-secret".into()];
         cfg.server.admin_keys = vec!["admin-secret".into()];
         for tool in ConnectTool::ALL {
-            let (out, _) = render_env_tool(tool, &cfg, "http://127.0.0.1:20128", |_| None).unwrap();
+            let (out, _) =
+                render_env_tool(tool, &cfg, "http://127.0.0.1:20128", false, |_| None).unwrap();
             assert!(!out.contains("literal-secret"), "{tool:?}: {out}");
             assert!(!out.contains("admin-secret"), "{tool:?}: {out}");
             assert!(out.contains("<your-configured-api-key>"), "{tool:?}: {out}");
