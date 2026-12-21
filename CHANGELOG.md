@@ -6,6 +6,48 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 85 audit fixes + external VM deploy** (batches A-C).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: disconnect usage honesty, citations extras,
+  `service_tier` auto, split terminal usage, dropped
+  sentinel merge, and cache-hit unreadable. Batch B:
+  entrypoint valid-serve gate, secret tilde home, validate
+  sqlite + bindable, update OS installer, dashboard
+  tester/copy/stale loaders, env warning, `localhost.`,
+  and fa prompt. Batch C: numbers/docs sync, local +
+  external VM redeploy, delta. Suspicions closed honestly:
+  affinity/round-robin stream-open is NOT a bug (success
+  is commit-gated on the first usable chunk; the residual
+  is deliberate and documented); 402/content-filter key
+  fault scope is an owner decision (a 402's sibling keys
+  are never tried and the model cooldown locks siblings;
+  the content-filter 502 model cooldown is deliberate);
+  the mixed-choice stream fault amplifier is deferred to
+  a dedicated wave; failed-attempt usage booking remains
+  an owner decision. External VM `vibe-router1`: wave-85
+  binary deployed 2026-12-22 (sha256-verified chunked
+  upload to a staged path, staged config validate passed
+  before swap, wave-84 binary kept as
+  `vibe-router.bak-pre-wave85`, auth stayed on),
+  authenticated assignment `200` with tier in the role
+  view (boss/code/debug strong
+  `nararouter/glm-5.3-flash-free` 0.605, chat standard
+  Groq `gpt-oss-120b` 0.431, all `observed_success`),
+  unauthenticated `401`; no bounded completion was run
+  this wave. Local assignment verified `200`, catalog 62
+  entries (24 stated tier strong 8/standard 12/weak 4, 50
+  latency), boss/code/debug strong
+  `gemini/gemini-3.5-flash-lite` 0.579, chat standard
+  Groq `gpt-oss-120b` 0.431, all `observed_success`.
+  Numbers (wave 85): binary 14,669,624 bytes (14.67 MB /
+  13.99 MiB), 2411 tests (2410 pass / 1 sandbox UDP fail,
+  batch B run), 85 waves, sampler 4556 one-minute samples
+  (4515 assignment 200, 41 non-200 rows), RSS mean
+  15.01 MiB, live catalog 62 entries (24 stated tier
+  strong 8/standard 12/weak 4, 50 latency; unchanged from
+  wave 84), Rust 216,371 lines, zero-key demo 12 beats
+  exit 0.
+
 - **Wave 84 audit fixes + external VM deploy** (batches A-E).
   Proof-and-launch focus continues: no marginal features.
   Batch A: `max_completion_tokens` mapping, `count_tokens`
