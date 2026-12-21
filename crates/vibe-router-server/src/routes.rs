@@ -3046,6 +3046,117 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
             return Some("`stream_options.include_usage` must be a boolean".into());
         }
     }
+    // Wave 83 batch D: the next ring of known chat fields
+    // was type-unchecked while the Responses translator
+    // rejects the same wrong types loudly — a wrong type
+    // vanished toward native upstreams or forwarded for an
+    // OpenAI upstream to reject. Type-only (plus the
+    // documented `min_p` / `logit_bias` ranges), null is
+    // unset, every message names its field.
+    if let Some(options) = present("stream_options") {
+        if options
+            .get("include_obfuscation")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_boolean())
+        {
+            return Some("`stream_options.include_obfuscation` must be a boolean".into());
+        }
+    }
+    if let Some(message) = sampling_range_error(body, "min_p", 0.0, 1.0) {
+        return Some(message);
+    }
+    for field in ["prompt_cache_key", "safety_identifier", "verbosity"] {
+        if present(field).is_some_and(|v| !v.is_string()) {
+            return Some(format!("`{field}` must be a string"));
+        }
+    }
+    if let Some(reasoning) = present("reasoning") {
+        for field in ["summary", "generate_summary"] {
+            if reasoning
+                .get(field)
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_string())
+            {
+                return Some(format!("`reasoning.{field}` must be a string"));
+            }
+        }
+    }
+    if let Some(function_call) = present("function_call") {
+        let valid = match function_call {
+            Value::String(_) => true,
+            Value::Object(obj) => obj
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.is_empty()),
+            _ => false,
+        };
+        if !valid {
+            return Some(
+                "`function_call` must be a string or an object with a `name` string".into(),
+            );
+        }
+    }
+    if let Some(logit_bias) = present("logit_bias") {
+        let Some(logit_bias) = logit_bias.as_object() else {
+            return Some("`logit_bias` must be an object".into());
+        };
+        for (token, bias) in logit_bias {
+            if bias
+                .as_f64()
+                .is_none_or(|bias| !(-100.0..=100.0).contains(&bias))
+            {
+                return Some(format!(
+                    "`logit_bias.{token}` must be a number between -100 and 100"
+                ));
+            }
+        }
+    }
+    if let Some(modalities) = present("modalities") {
+        let valid = modalities
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string));
+        if !valid {
+            return Some("`modalities` must be an array of strings".into());
+        }
+    }
+    if let Some(audio) = present("audio") {
+        if !audio.is_object() {
+            return Some("`audio` must be an object".into());
+        }
+        if audio
+            .get("voice")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string() && !v.is_object())
+        {
+            return Some("`audio.voice` must be a string or an object".into());
+        }
+        if audio
+            .get("format")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string())
+        {
+            return Some("`audio.format` must be a string".into());
+        }
+    }
+    if let Some(prediction) = present("prediction") {
+        if !prediction.is_object() {
+            return Some("`prediction` must be an object".into());
+        }
+        if prediction
+            .get("type")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string())
+        {
+            return Some("`prediction.type` must be a string".into());
+        }
+        if prediction
+            .get("content")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string() && !v.is_array())
+        {
+            return Some("`prediction.content` must be a string or an array".into());
+        }
+    }
     if present("service_tier").is_some_and(|v| !v.is_string()) {
         return Some("`service_tier` must be a string".into());
     }
@@ -4527,6 +4638,7 @@ pub async fn chat_completions(
                     );
                     finish_normalized |=
                         vibe_router_translate::normalize_tool_finish_reason(&mut parsed);
+                    vibe_router_core::normalize_body_usage(&mut parsed);
                     inject_usage_cost(&mut parsed, Some(0));
                     parsed.to_string()
                 }
@@ -4539,7 +4651,15 @@ pub async fn chat_completions(
                 HeaderValue::from_static("application/json"),
             );
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
+            attach_dropped_fields_header(
+                &mut resp,
+                &cache_hit_dropped_fields(
+                    &hit.dropped_fields,
+                    hit.served_format,
+                    hit.served_allow_ollama_client_options,
+                    &body,
+                ),
+            );
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -4580,7 +4700,15 @@ pub async fn chat_completions(
             let mut resp = Response::new(Body::from_stream(stream));
             attach_sse_headers(&mut resp, "text/event-stream");
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
+            attach_dropped_fields_header(
+                &mut resp,
+                &cache_hit_dropped_fields(
+                    &hit.dropped_fields,
+                    hit.served_format,
+                    hit.served_allow_ollama_client_options,
+                    &body,
+                ),
+            );
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -4743,6 +4871,8 @@ pub async fn chat_completions(
             let candidate = routed.candidate;
             let provider = routed.provider;
             let dropped_fields = routed.dropped_fields;
+            let served_format = routed.served_format;
+            let served_allow_ollama_client_options = routed.served_allow_ollama_client_options;
             let mut resp_body = match &routed.response {
                 UpstreamResponse::Json { body, .. } => body.clone(),
                 UpstreamResponse::Stream { .. } => Value::Null, // handled below
@@ -4777,6 +4907,13 @@ pub async fn chat_completions(
                     resp_body["model"] = Value::String(requested_model.clone());
                 }
                 ensure_created(&mut resp_body);
+                // Impossible/unreadable upstream usage
+                // (wave 83 batch D): normalize the emitted
+                // bill (clamp subsets, recompute total,
+                // strip unreadable) before cache store and
+                // cost injection; booking already extracted
+                // its verdict in transport.
+                vibe_router_core::normalize_body_usage(&mut resp_body);
                 // Wave 57 batch B: a complete tool call ending
                 // `stop` is served (and cached, below) as
                 // `tool_calls`; only the terminal label moves.
@@ -4815,6 +4952,8 @@ pub async fn chat_completions(
                             finish_normalized,
                             finish_report.locked_choices.clone(),
                             dropped_fields.clone(),
+                            served_format,
+                            served_allow_ollama_client_options,
                         );
                     }
                 }
@@ -4941,6 +5080,8 @@ pub async fn chat_completions(
                 None
             };
             let dropped_fields_cache = dropped_fields.clone();
+            let served_format_cache = served_format;
+            let served_allow_cache = served_allow_ollama_client_options;
             tokio::spawn(async move {
                 // Hold the concurrency slot until the stream
                 // outcome lands (stream end), not just until
@@ -4982,6 +5123,8 @@ pub async fn chat_completions(
                             outcome.finish_reason_normalized,
                             outcome.finish_locked_choices,
                             dropped_fields_cache,
+                            served_format_cache,
+                            served_allow_cache,
                         );
                     }
                 }
@@ -5481,7 +5624,15 @@ pub async fn anthropic_messages(
             inject_usage_cost(&mut anthropic_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(anthropic_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
+            attach_dropped_fields_header(
+                &mut resp,
+                &cache_hit_dropped_fields(
+                    &hit.dropped_fields,
+                    hit.served_format,
+                    hit.served_allow_ollama_client_options,
+                    &routed_body,
+                ),
+            );
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -5612,6 +5763,8 @@ pub async fn anthropic_messages(
             let candidate = routed.candidate;
             let provider = routed.provider;
             let dropped_fields = routed.dropped_fields;
+            let served_format = routed.served_format;
+            let served_allow_ollama_client_options = routed.served_allow_ollama_client_options;
 
             match routed.response {
                 UpstreamResponse::Json {
@@ -5663,6 +5816,8 @@ pub async fn anthropic_messages(
                                 finish_normalized,
                                 finish_report.locked_choices.clone(),
                                 dropped_fields.clone(),
+                                served_format,
+                                served_allow_ollama_client_options,
                             );
                         }
                     }
@@ -6579,7 +6734,15 @@ pub async fn responses(
             inject_usage_cost(&mut responses_resp, Some(0));
             let mut resp = (StatusCode::OK, Json(responses_resp)).into_response();
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
-            attach_dropped_fields_header(&mut resp, &hit.dropped_fields);
+            attach_dropped_fields_header(
+                &mut resp,
+                &cache_hit_dropped_fields(
+                    &hit.dropped_fields,
+                    hit.served_format,
+                    hit.served_allow_ollama_client_options,
+                    &routed_body,
+                ),
+            );
             attach_finish_normalized_header(&mut resp, finish_normalized);
             attach_route_headers(&mut resp, 0, Some("cache"), hit_strategy);
             attach_caveman_headers(&mut resp, caveman);
@@ -6710,6 +6873,8 @@ pub async fn responses(
             let candidate = routed.candidate;
             let provider = routed.provider;
             let dropped_fields = routed.dropped_fields;
+            let served_format = routed.served_format;
+            let served_allow_ollama_client_options = routed.served_allow_ollama_client_options;
 
             match routed.response {
                 UpstreamResponse::Json {
@@ -6756,6 +6921,8 @@ pub async fn responses(
                                 finish_normalized,
                                 finish_report.locked_choices.clone(),
                                 dropped_fields.clone(),
+                                served_format,
+                                served_allow_ollama_client_options,
                             );
                         }
                     }
@@ -7059,8 +7226,24 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             _ => None,
         }
     }
+    // Known string fields per operation (wave 83 batch
+    // D): wrong types forwarded for an upstream to reject
+    // or reinterpret beside the loud input checks. Null
+    // is unset; every message names its field.
+    let string_field = |field: &str| -> Option<String> {
+        body.get(field)
+            .filter(|v| !v.is_null())
+            .filter(|v| !v.is_string())
+            .map(|_| format!("`{field}` must be a string"))
+    };
     match operation {
         UpstreamOperation::Embeddings => {
+            if let Some(message) = string_field("encoding_format") {
+                return Some(message);
+            }
+            if let Some(message) = string_field("user") {
+                return Some(message);
+            }
             let Some(input) = body.get("input") else {
                 return Some("`input` is required".into());
             };
@@ -7214,6 +7397,13 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             // the document count stays allowed (return
             // all); over-return vs it gates in the
             // transport's usable-payload check.
+            if body
+                .get("return_documents")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Some("`return_documents` must be a boolean".into());
+            }
             if let Some(top_n) = body.get("top_n").filter(|v| !v.is_null()) {
                 if top_n.as_u64().is_none_or(|n| n == 0) {
                     return Some("`top_n` must be a positive integer".into());
@@ -7255,9 +7445,21 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                     return Some("`voice` must be a non-empty string".into());
                 }
             }
+            if let Some(message) = string_field("response_format") {
+                return Some(message);
+            }
+            if let Some(message) = string_field("instructions") {
+                return Some(message);
+            }
             if let Some(speed) = body.get("speed").filter(|v| !v.is_null()) {
-                if !speed.is_number() {
-                    return Some("`speed` must be a number".into());
+                // OpenAI's documented range (wave 83 batch
+                // D): an out-of-range speed forwarded for
+                // the upstream to reject or clamp silently.
+                if speed
+                    .as_f64()
+                    .is_none_or(|speed| !(0.25..=4.0).contains(&speed))
+                {
+                    return Some("`speed` must be a number between 0.25 and 4".into());
                 }
             }
             match body.get("input").and_then(Value::as_str) {
@@ -7289,6 +7491,27 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                 match n.as_u64() {
                     Some(n) if (1..=10).contains(&n) => {}
                     _ => return Some("`n` must be an integer between 1 and 10".into()),
+                }
+            }
+            for field in [
+                "size",
+                "quality",
+                "style",
+                "response_format",
+                "background",
+                "output_format",
+                "moderation",
+                "user",
+            ] {
+                if let Some(message) = string_field(field) {
+                    return Some(message);
+                }
+            }
+            if let Some(compression) = body.get("output_compression").filter(|v| !v.is_null()) {
+                if compression.as_u64().is_none_or(|c| c > 100) {
+                    return Some(
+                        "`output_compression` must be an integer between 0 and 100".into(),
+                    );
                 }
             }
             None
@@ -7635,6 +7858,11 @@ async fn side_route(
                     ) {
                         ensure_created(&mut resp_body);
                     }
+                    // Same emitted-usage discipline as chat
+                    // (wave 83 batch D); unit fields
+                    // (`seconds`, `search_units`) ride
+                    // untouched.
+                    vibe_router_core::normalize_body_usage(&mut resp_body);
                     inject_usage_cost(&mut resp_body, cost);
                     (StatusCode::OK, Json(resp_body)).into_response()
                 }
@@ -9831,6 +10059,8 @@ fn openai_committed_stream(
                 let candidate = routed.candidate;
                 let provider = routed.provider;
                 let dropped_fields = routed.dropped_fields;
+                let served_format = routed.served_format;
+                let served_allow_ollama_client_options = routed.served_allow_ollama_client_options;
                 let failovers = routed.fell_back_past as u32;
                 let ttft = routed.ttft.clone();
                 match routed.response {
@@ -9889,6 +10119,8 @@ fn openai_committed_stream(
                                         outcome.finish_reason_normalized,
                                         outcome.finish_locked_choices,
                                         dropped_fields.clone(),
+                                        served_format,
+                                        served_allow_ollama_client_options,
                                     );
                                 }
                             }
@@ -11307,10 +11539,53 @@ fn attach_route_headers(
 /// Absent when nothing was dropped. Present on non-streaming
 /// and normally-committed streaming successes on chat,
 /// Anthropic, Responses, and side surfaces, cache hits
-/// included (the dropped set stored with the entry,
-/// wave 79 audit); absent on early-committed streams
+/// included (recomputed for the hit request toward the
+/// serving format, wave 83 batch D); absent on early-committed streams
 /// (headers precede routing) and routed errors (no
 /// serving conversion to report).
+/// Dropped fields for a cache HIT (wave 83 batch D):
+/// recomputed for the current request toward the format
+/// that served the miss. The cache key excludes the
+/// non-shaping fields (`user`, `metadata`, `store`,
+/// `safety_identifier`, `prompt_cache_key`), so replaying
+/// the miss's stored list named fields this request never
+/// sent and missed ones it did (metadata MISS, then a
+/// `user` HIT still signalling `metadata`). Stored
+/// entries that cannot vary per request (an effort strip,
+/// a keyed field's drop) are kept; the per-request names
+/// come only from the recomputation.
+fn cache_hit_dropped_fields(
+    stored: &[String],
+    served_format: Option<vibe_router_core::WireFormat>,
+    served_allow_ollama_client_options: bool,
+    current_body: &Value,
+) -> Vec<String> {
+    let Some(format) = served_format else {
+        return stored.to_vec();
+    };
+    const PER_REQUEST: &[&str] = &[
+        "user",
+        "metadata",
+        "store",
+        "safety_identifier",
+        "prompt_cache_key",
+    ];
+    let mut dropped: Vec<String> = stored
+        .iter()
+        .filter(|field| !PER_REQUEST.contains(&field.as_str()))
+        .cloned()
+        .collect();
+    dropped.extend(vibe_router_translate::dropped_fields(
+        format,
+        current_body,
+        served_allow_ollama_client_options,
+    ));
+    dropped.sort();
+    dropped.dedup();
+    dropped.truncate(vibe_router_translate::MAX_DROPPED_FIELDS);
+    dropped
+}
+
 fn attach_dropped_fields_header(resp: &mut Response, dropped_fields: &[String]) {
     if dropped_fields.is_empty() {
         return;
@@ -12594,11 +12869,17 @@ fn replay_stream_frames(
             };
             let promoted = normalizer.observe_chunk(&mut value);
             normalized |= promoted;
+            // Defensive (wave 83 batch D): recorded frames
+            // are normalized at relay time now; a frame
+            // recorded before that still replays sane.
+            let usage_before = value.get("usage").cloned();
+            vibe_router_core::normalize_body_usage(&mut value);
+            let usage_changed = value.get("usage") != usage_before.as_ref();
             let inject = Some(index) == last_usage;
             if inject {
                 inject_usage_cost(&mut value, Some(0));
             }
-            if promoted || inject {
+            if promoted || inject || usage_changed {
                 format!("data: {value}\n\n").into_bytes()
             } else {
                 frame
@@ -19385,7 +19666,9 @@ mod panic_guard_tests {
                 None,
                 false,
                 Vec::new(),
-                Vec::new()
+                Vec::new(),
+                None,
+                false
             ),
             "put from before the purge must be discarded"
         );
@@ -22037,6 +22320,8 @@ mod batch3_tests {
                 status: 200,
                 events: erx,
                 dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             };
             let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
             let relay = tokio::spawn(async move {
@@ -25629,5 +25914,177 @@ mod wave81_batch_a_tests {
             }),
         };
         assert_eq!(anthropic_error_type_for(&gemini), "rate_limit_error");
+    }
+
+    #[test]
+    fn wrong_typed_known_fields_are_loud_wave83() {
+        // Wave 83 batch D: known chat/side fields the
+        // Responses translator type-checks were accepted
+        // wrong-typed on chat and side surfaces. Every
+        // rejection names its field; null is unset; valid
+        // spellings pass. The validators run before
+        // routing, so a rejection is zero upstream contact.
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "m", "messages": [
+                {"role": "user", "content": "hi"}
+            ]});
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            body
+        };
+        for (extra, needle) in [
+            (json!({"function_call": 42}), "function_call"),
+            (json!({"function_call": {"name": 42}}), "function_call"),
+            (json!({"function_call": {}}), "function_call"),
+            (json!({"min_p": "0.1"}), "min_p"),
+            (json!({"min_p": 1.5}), "min_p"),
+            (json!({"min_p": -0.1}), "min_p"),
+            (json!({"prompt_cache_key": 42}), "prompt_cache_key"),
+            (json!({"safety_identifier": true}), "safety_identifier"),
+            (json!({"reasoning": {"summary": 42}}), "reasoning.summary"),
+            (
+                json!({"stream_options": {"include_obfuscation": "yes"}}),
+                "stream_options.include_obfuscation",
+            ),
+            (json!({"logit_bias": {"1": "high"}}), "logit_bias"),
+            (json!({"logit_bias": {"1": 101}}), "logit_bias"),
+            (json!({"logit_bias": [1]}), "logit_bias"),
+            (json!({"modalities": "text"}), "modalities"),
+            (json!({"modalities": [42]}), "modalities"),
+            (json!({"audio": "mp3"}), "audio"),
+            (json!({"audio": {"voice": 42}}), "audio.voice"),
+            (json!({"audio": {"format": 42}}), "audio.format"),
+            (json!({"prediction": "text"}), "prediction"),
+            (json!({"prediction": {"type": 42}}), "prediction.type"),
+            (
+                json!({"prediction": {"type": "content", "content": 42}}),
+                "prediction.content",
+            ),
+            (json!({"verbosity": 42}), "verbosity"),
+        ] {
+            let message = validate_chat_shape(&chat(extra.clone()))
+                .unwrap_or_else(|| panic!("{extra} accepted"));
+            assert!(message.contains(needle), "{extra}: {message}");
+        }
+        for extra in [
+            json!({"function_call": "auto"}),
+            json!({"function_call": {"name": "f"}}),
+            json!({"function_call": null}),
+            json!({"min_p": 0}),
+            json!({"min_p": 1}),
+            json!({"min_p": null}),
+            json!({"prompt_cache_key": "k", "safety_identifier": "s"}),
+            json!({"prompt_cache_key": null, "safety_identifier": null}),
+            json!({"reasoning": {"summary": "auto"}}),
+            json!({"reasoning": {"summary": null}}),
+            json!({"stream_options": {"include_obfuscation": true}}),
+            json!({"logit_bias": {"1": -100, "2": 100}}),
+            json!({"logit_bias": null}),
+            json!({"modalities": ["text", "audio"]}),
+            json!({"modalities": null}),
+            json!({"audio": {"voice": "alloy", "format": "mp3"}}),
+            json!({"audio": {"voice": {"id": "v1"}}}),
+            json!({"audio": null}),
+            json!({"prediction": {"type": "content", "content": "x"}}),
+            json!({"prediction": {"type": "content", "content": []}}),
+            json!({"prediction": null}),
+            json!({"verbosity": "low"}),
+            json!({"verbosity": null}),
+        ] {
+            assert_eq!(validate_chat_shape(&chat(extra.clone())), None, "{extra}");
+        }
+
+        for (operation, body, needle) in [
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "hi", "encoding_format": 42}),
+                "encoding_format",
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "hi", "user": 42}),
+                "user",
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy",
+                       "response_format": 42}),
+                "response_format",
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy", "speed": 0.1}),
+                "speed",
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy", "speed": 4.1}),
+                "speed",
+            ),
+            (
+                UpstreamOperation::ImagesGenerations,
+                json!({"prompt": "x", "size": 1024}),
+                "size",
+            ),
+            (
+                UpstreamOperation::ImagesGenerations,
+                json!({"prompt": "x", "quality": 42}),
+                "quality",
+            ),
+            (
+                UpstreamOperation::ImagesGenerations,
+                json!({"prompt": "x", "output_compression": 101}),
+                "output_compression",
+            ),
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"],
+                       "return_documents": "yes"}),
+                "return_documents",
+            ),
+        ] {
+            let message =
+                validate_side_shape(operation, &body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for (operation, body) in [
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "hi", "encoding_format": "float",
+                       "user": null}),
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy",
+                       "response_format": "mp3", "speed": 0.25}),
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy", "speed": 4}),
+            ),
+            (
+                UpstreamOperation::AudioSpeech,
+                json!({"input": "hi", "voice": "alloy", "speed": null,
+                       "response_format": null}),
+            ),
+            (
+                UpstreamOperation::ImagesGenerations,
+                json!({"prompt": "x", "size": "1024x1024",
+                       "quality": "high", "output_compression": 100,
+                       "background": null}),
+            ),
+            (
+                UpstreamOperation::Rerank,
+                json!({"query": "q", "documents": ["a"],
+                       "return_documents": true}),
+            ),
+        ] {
+            assert_eq!(validate_side_shape(operation, &body), None, "{body}");
+        }
     }
 }

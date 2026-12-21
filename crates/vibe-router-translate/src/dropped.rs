@@ -11,7 +11,9 @@
 //! `x-vibe-dropped-fields` on the response.
 //!
 //! Nested losses are enumerated where they are known
-//! exactly (wave 81 batch C): tool `strict` and
+//! exactly (wave 81 batch C, widened wave 83 batch D):
+//! message `name`, citations toward Gemini/Ollama, tool
+//! extra fields, tool `strict` and
 //! `cache_control` breakpoints toward Gemini/Ollama,
 //! `image_url.detail` toward every native shape, unsigned
 //! `reasoning_content` toward Gemini, and a temperature
@@ -275,6 +277,111 @@ fn nested_dropped(format: WireFormat, canonical: &Value) -> Vec<String> {
         });
         if unsigned {
             dropped.push("reasoning_content".to_string());
+        }
+    }
+    // Message `name` (wave 83 batch D): only the legacy
+    // `function` role consumes it (call pairing) toward
+    // Anthropic/Gemini, and Ollama additionally carries a
+    // tool result's name as `tool_name`; every other
+    // stated name vanished silently toward native shapes.
+    let name_dropped = messages.iter().any(|message| {
+        let stated = message
+            .get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| !name.is_empty());
+        if !stated {
+            return false;
+        }
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        match format {
+            WireFormat::Ollama => !matches!(role, "tool" | "function"),
+            _ => role != "function",
+        }
+    });
+    if name_dropped {
+        dropped.push("messages.name".to_string());
+    }
+    // Citations (wave 83 batch D): Anthropic expresses a
+    // text part's citations array and a document's
+    // citations config; Gemini/Ollama have neither
+    // spelling. A message-level citations field has no
+    // native spelling anywhere.
+    let citations_present = messages.iter().any(|message| {
+        let message_level = message
+            .get("citations")
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(|a| a.is_empty()));
+        if message_level {
+            return true;
+        }
+        if format == WireFormat::Anthropic {
+            return false;
+        }
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    let citations = part
+                        .get("citations")
+                        .or_else(|| part.get("file").and_then(|file| file.get("citations")));
+                    match citations {
+                        Some(Value::Array(items)) => !items.is_empty(),
+                        Some(Value::Object(config)) => {
+                            config.get("enabled").and_then(Value::as_bool) == Some(true)
+                        }
+                        Some(value) => !value.is_null(),
+                        None => false,
+                    }
+                })
+            })
+    });
+    if citations_present {
+        dropped.push("citations".to_string());
+    }
+    // Tool extra fields (wave 83 batch D): native
+    // converters build a fresh tool from
+    // type/function/cache_control/strict, so any other
+    // stated key (on the tool or its function object)
+    // vanished silently. A verbatim-preserved Anthropic
+    // tool (`_vibe_anthropic_tool`) reaches an Anthropic
+    // upstream whole, so it signals nothing there.
+    for tool in tools {
+        if format == WireFormat::Anthropic && tool.get("_vibe_anthropic_tool").is_some() {
+            continue;
+        }
+        if let Some(obj) = tool.as_object() {
+            for (key, value) in obj {
+                if value.is_null()
+                    || key.starts_with("_vibe_")
+                    || matches!(
+                        key.as_str(),
+                        "type" | "function" | "cache_control" | "strict"
+                    )
+                {
+                    continue;
+                }
+                let name = format!("tools.{key}");
+                if signalable(&name) {
+                    dropped.push(name);
+                }
+            }
+        }
+        if let Some(function) = tool.get("function").and_then(Value::as_object) {
+            for (key, value) in function {
+                if value.is_null()
+                    || key.starts_with("_vibe_")
+                    || matches!(
+                        key.as_str(),
+                        "name" | "description" | "parameters" | "strict"
+                    )
+                {
+                    continue;
+                }
+                let name = format!("tools.function.{key}");
+                if signalable(&name) {
+                    dropped.push(name);
+                }
+            }
         }
     }
     if format == WireFormat::Anthropic
@@ -613,5 +720,108 @@ mod tests {
         assert_eq!(dropped.len(), MAX_DROPPED_FIELDS);
         assert!(dropped.iter().all(|n| signalable(n)));
         assert_eq!(dropped[0], "ext_00");
+    }
+
+    #[test]
+    fn name_citations_and_tool_extras_signal_wave83() {
+        // Wave 83 batch D: messages[].name, citations, and
+        // tool extra fields vanished silently toward
+        // native shapes.
+        let body = json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "name": "alice", "content": [
+                    {"type": "text", "text": "hi",
+                     "citations": [{"type": "char_location"}]},
+                    {"type": "file", "file": {"filename": "d.pdf",
+                     "file_data": "data:application/pdf;base64,AA=="},
+                     "citations": {"enabled": true}}
+                ]},
+                {"role": "tool", "name": "f", "tool_call_id": "c1",
+                 "content": "ok"}
+            ],
+            "tools": [{"type": "function", "vendor_ext": 1,
+                       "function": {"name": "f", "parameters": {},
+                                    "vendor_fn": true}}]
+        });
+        assert_eq!(
+            dropped_fields(WireFormat::Gemini, &body, false),
+            [
+                "citations",
+                "messages.name",
+                "tools.function.vendor_fn",
+                "tools.vendor_ext"
+            ]
+        );
+        // Ollama carries a tool result's name but not a
+        // user name; citations still drop.
+        assert_eq!(
+            dropped_fields(WireFormat::Ollama, &body, false),
+            [
+                "citations",
+                "messages.name",
+                "tools.function.vendor_fn",
+                "tools.vendor_ext"
+            ]
+        );
+        // Anthropic expresses citations (text part and
+        // document config) but not the name or tool extras.
+        assert_eq!(
+            dropped_fields(WireFormat::Anthropic, &body, false),
+            [
+                "messages.name",
+                "tools.function.vendor_fn",
+                "tools.vendor_ext"
+            ]
+        );
+        // OpenAI identity forwards everything.
+        assert!(dropped_fields(WireFormat::OpenAi, &body, false).is_empty());
+
+        // No-op spellings and consumed names signal
+        // nothing: legacy function name pairs toward
+        // Anthropic/Gemini, tool name toward Ollama,
+        // citations [] / {enabled:false}, null extras.
+        let clean = json!({
+            "model": "m",
+            "messages": [
+                {"role": "function", "name": "f", "content": "ok"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "hi", "citations": []},
+                    {"type": "file", "file": {"filename": "d.pdf",
+                     "file_data": "data:application/pdf;base64,AA=="},
+                     "citations": {"enabled": false}}
+                ]}
+            ],
+            "tools": [{"type": "function", "vendor_ext": null,
+                       "function": {"name": "f", "parameters": {}}}]
+        });
+        for format in [WireFormat::Anthropic, WireFormat::Gemini] {
+            assert!(
+                dropped_fields(format, &clean, false).is_empty(),
+                "{format:?}"
+            );
+        }
+        let ollama_clean = json!({
+            "model": "m",
+            "messages": [{"role": "tool", "name": "f",
+                          "tool_call_id": "c1", "content": "ok"}]
+        });
+        assert!(dropped_fields(WireFormat::Ollama, &ollama_clean, false).is_empty());
+
+        // A verbatim-preserved Anthropic tool reaches an
+        // Anthropic upstream whole: no tool-extra signal.
+        let preserved = json!({
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "vendor_ext": 1,
+                       "_vibe_anthropic_tool": {"name": "f"},
+                       "function": {"name": "f", "parameters": {},
+                                    "vendor_fn": true}}]
+        });
+        assert!(dropped_fields(WireFormat::Anthropic, &preserved, false).is_empty());
+        assert_eq!(
+            dropped_fields(WireFormat::Gemini, &preserved, false),
+            ["tools.function.vendor_fn", "tools.vendor_ext"]
+        );
     }
 }

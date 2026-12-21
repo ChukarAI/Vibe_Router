@@ -326,6 +326,8 @@ impl UpstreamClient for ScriptedUpstream {
                     usage: Some(Usage::reported(1, 2)),
                     retry_after: None,
                     dropped_fields: Vec::new(),
+                    served_format: None,
+                    served_allow_ollama_client_options: false,
                 }
             }
             Script::Json(status, body) => UpstreamResponse::Json {
@@ -334,6 +336,8 @@ impl UpstreamClient for ScriptedUpstream {
                 usage: Some(Usage::reported(1, 2)),
                 retry_after: None,
                 dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             },
             Script::JsonRetryAfter(status, body, retry_after) => UpstreamResponse::Json {
                 status,
@@ -341,6 +345,8 @@ impl UpstreamClient for ScriptedUpstream {
                 usage: None,
                 retry_after: Some(retry_after),
                 dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             },
             Script::DelayedJson(delay, status, body) => {
                 let remaining = req
@@ -363,6 +369,8 @@ impl UpstreamClient for ScriptedUpstream {
                             usage: Some(Usage::reported(1, 2)),
                             retry_after: None,
                             dropped_fields: Vec::new(),
+                            served_format: None,
+                            served_allow_ollama_client_options: false,
                         }
                     }
                 }
@@ -377,6 +385,8 @@ impl UpstreamClient for ScriptedUpstream {
                     status: 200,
                     events,
                     dropped_fields: Vec::new(),
+                    served_format: None,
+                    served_allow_ollama_client_options: false,
                 }
             }
             Script::Transport { timeout, msg } => UpstreamResponse::Transport(TransportError {
@@ -2586,6 +2596,8 @@ async fn budget_tripping_mid_chain_blocks_later_paid_candidate() {
                 usage: None,
                 retry_after: None,
                 dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             }
         }
     }
@@ -3543,6 +3555,8 @@ async fn same_candidate_retry_rechecks_health_gate() {
                         usage: None,
                         retry_after: None,
                         dropped_fields: Vec::new(),
+                        served_format: None,
+                        served_allow_ollama_client_options: false,
                     };
                 }
                 return UpstreamResponse::Json {
@@ -3551,6 +3565,8 @@ async fn same_candidate_retry_rechecks_health_gate() {
                     usage: None,
                     retry_after: None,
                     dropped_fields: Vec::new(),
+                    served_format: None,
+                    served_allow_ollama_client_options: false,
                 };
             }
             UpstreamResponse::Json {
@@ -3559,6 +3575,8 @@ async fn same_candidate_retry_rechecks_health_gate() {
                 usage: None,
                 retry_after: None,
                 dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             }
         }
     }
@@ -3904,6 +3922,8 @@ async fn same_candidate_retry_claims_half_open_canary() {
                     usage: None,
                     retry_after: None,
                     dropped_fields: Vec::new(),
+                    served_format: None,
+                    served_allow_ollama_client_options: false,
                 }
             } else {
                 *self.retry_claim.lock() = Some(req.probe_claim);
@@ -3915,6 +3935,8 @@ async fn same_candidate_retry_claims_half_open_canary() {
                     usage: Some(Usage::reported(1, 2)),
                     retry_after: None,
                     dropped_fields: Vec::new(),
+                    served_format: None,
+                    served_allow_ollama_client_options: false,
                 }
             }
         }

@@ -50,6 +50,12 @@ pub struct Routed {
     /// `UpstreamResponse::Json::dropped_fields`). The server
     /// signals them as `x-vibe-dropped-fields`.
     pub dropped_fields: Vec<String>,
+    /// Serving candidate's wire format + Ollama options
+    /// allowance (wave 83 batch D): stored with a cache
+    /// entry so a hit recomputes dropped fields for the
+    /// current request instead of replaying the miss's.
+    pub served_format: Option<vibe_router_core::WireFormat>,
+    pub served_allow_ollama_client_options: bool,
     /// Measured-TTFT cell of the serving send (wave 63 batch
     /// B): the transport stamps it at the first
     /// content-bearing streamed chunk, timed from that
@@ -4489,6 +4495,19 @@ where
                         | UpstreamResponse::Stream { dropped_fields, .. } => dropped_fields.clone(),
                         _ => Vec::new(),
                     };
+                    let (served_format, served_allow_ollama_client_options) = match &response {
+                        UpstreamResponse::Json {
+                            served_format,
+                            served_allow_ollama_client_options,
+                            ..
+                        }
+                        | UpstreamResponse::Stream {
+                            served_format,
+                            served_allow_ollama_client_options,
+                            ..
+                        } => (*served_format, *served_allow_ollama_client_options),
+                        _ => (None, false),
+                    };
                     // Streams are judged by the pump when they end, not
                     // at open: recording Success here would mark the
                     // provider healthy before a single byte arrived (and
@@ -4538,6 +4557,8 @@ where
                             usage,
                             fell_back_past: 0,
                             dropped_fields,
+                            served_format,
+                            served_allow_ollama_client_options,
                             ttft,
                         },
                         explanation,

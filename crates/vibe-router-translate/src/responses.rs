@@ -2058,16 +2058,26 @@ fn responses_usage(usage: Option<&Value>) -> Value {
     // stated usage reported 0/0 here, and Anthropic
     // top-level cache fields add back into the input total.
     let canonical = usage.map(vibe_router_core::read_canonical_usage);
+    // Unreadable/absurd bill (wave 83 batch D): strip
+    // the emitted usage whole (null, the no-usage
+    // spelling); booking treats the same bill as unpriced.
+    if canonical.is_some_and(|u| u.unreadable || u.absurd) {
+        return Value::Null;
+    }
     let input = canonical.and_then(|u| u.prompt_tokens);
     let output = canonical.and_then(|u| u.completion_tokens);
     let cached = canonical.map(|u| u.cache_read_input_tokens).unwrap_or(0);
     let cache_write = canonical
         .map(|u| u.cache_creation_input_tokens)
         .unwrap_or(0);
-    let reasoning = usage
-        .and_then(|u| u.get("completion_tokens_details"))
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64);
+    // Canonical reasoning is clamped to the completion
+    // total (wave 83 batch D).
+    let reasoning = canonical.and_then(|u| u.reasoning_tokens).or_else(|| {
+        usage
+            .and_then(|u| u.get("output_tokens_details"))
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(Value::as_u64)
+    });
     if input.is_none()
         && output.is_none()
         && cached == 0
@@ -3480,27 +3490,28 @@ pub fn openai_chunk_to_responses_events(
         // stated one (wave 44 audit B4).
         let canonical = vibe_router_core::read_canonical_usage(usage);
         saw_usage = canonical.stated;
-        if let Some(v) = canonical.prompt_tokens {
-            state.prompt_tokens = Some(v);
-        }
-        if let Some(v) = canonical.completion_tokens {
-            state.completion_tokens = Some(v);
-        }
-        if canonical.cache_read_input_tokens > 0 {
-            state.cached_tokens = canonical.cache_read_input_tokens;
-        }
-        if canonical.cache_creation_input_tokens > 0 {
-            state.cache_write_tokens = canonical.cache_creation_input_tokens;
-        }
-        if let Some(v) = usage
-            .get("completion_tokens_details")
-            .and_then(|d| d.get("reasoning_tokens"))
-            .and_then(Value::as_u64)
-        {
-            state.reasoning_tokens = v;
-        }
-        if saw_usage {
-            state.usage_reported = true;
+        // Unreadable/absurd (wave 83 batch D): completes
+        // the deferred terminal, emits no side of it.
+        let capture_usage = !(canonical.unreadable || canonical.absurd);
+        if capture_usage {
+            if let Some(v) = canonical.prompt_tokens {
+                state.prompt_tokens = Some(v);
+            }
+            if let Some(v) = canonical.completion_tokens {
+                state.completion_tokens = Some(v);
+            }
+            if canonical.cache_read_input_tokens > 0 {
+                state.cached_tokens = canonical.cache_read_input_tokens;
+            }
+            if canonical.cache_creation_input_tokens > 0 {
+                state.cache_write_tokens = canonical.cache_creation_input_tokens;
+            }
+            if let Some(v) = canonical.reasoning_tokens {
+                state.reasoning_tokens = v;
+            }
+            if saw_usage {
+                state.usage_reported = true;
+            }
         }
     }
 
@@ -5130,7 +5141,9 @@ mod tests {
 
     #[test]
     fn usage_total_saturates_instead_of_overflowing() {
-        // Wave 31 L4.
+        // Wave 31 L4; wave 83 batch D: an absurd bill is
+        // stripped whole (usage null, booking unpriced)
+        // instead of saturating into a stated total.
         let (_, ctx) = translate(json!({"model": "m", "input": "hi"}));
         let resp = openai_to_responses_response(
             &json!({"choices": [{"message": {"role": "assistant", "content": "x"},
@@ -5138,7 +5151,7 @@ mod tests {
                     "usage": {"prompt_tokens": u64::MAX, "completion_tokens": 5}}),
             &ctx,
         );
-        assert_eq!(resp["usage"]["total_tokens"], u64::MAX, "{resp}");
+        assert_eq!(resp["usage"], Value::Null, "{resp}");
     }
 
     #[test]

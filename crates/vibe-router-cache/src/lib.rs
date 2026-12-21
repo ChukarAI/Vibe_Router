@@ -34,7 +34,9 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vibe_router_core::{body_has_top_level_error, openai_choice_usable, FinishLockedChoice, Usage};
+use vibe_router_core::{
+    body_has_top_level_error, openai_choice_usable, FinishLockedChoice, Usage, WireFormat,
+};
 
 /// Request fields that do NOT shape the response and are excluded
 /// from the cache key. Everything else in the body is hashed: the
@@ -613,11 +615,20 @@ pub struct CachedResponse {
     /// re-promoted a blocked/failed turn to callable.
     pub finish_locked_choices: Vec<FinishLockedChoice>,
     /// Fields translation dropped toward the serving
-    /// candidate on the miss (wave 79 audit): stored so
-    /// a hit signals `x-vibe-dropped-fields` exactly
-    /// like the miss did, though no conversion runs on
-    /// replay.
+    /// candidate on the miss (wave 79 audit). Wave 83
+    /// batch D: a hit does not replay this list whole —
+    /// the non-shaping fields excluded from the cache key
+    /// differ per request, so the hit recomputes from
+    /// `served_format` for its own body and keeps only
+    /// the stored entries that cannot vary per request
+    /// (e.g. an effort strip).
     pub dropped_fields: Vec<String>,
+    /// Wire format that served the miss (wave 83 batch
+    /// D), for the hit-side dropped-fields recomputation.
+    pub served_format: Option<WireFormat>,
+    /// The serving provider's Ollama client-options
+    /// allowance, part of the same recomputation.
+    pub served_allow_ollama_client_options: bool,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -635,6 +646,10 @@ pub struct CachedStream {
     pub finish_locked_choices: Vec<FinishLockedChoice>,
     /// See [`CachedResponse::dropped_fields`].
     pub dropped_fields: Vec<String>,
+    /// See [`CachedResponse::served_format`].
+    pub served_format: Option<WireFormat>,
+    /// See [`CachedResponse::served_allow_ollama_client_options`].
+    pub served_allow_ollama_client_options: bool,
     pub created_at: Instant,
     pub approx_bytes: usize,
 }
@@ -1126,6 +1141,7 @@ impl PromptCache {
         hit
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn response_item(
         key: &str,
         body: serde_json::Value,
@@ -1133,6 +1149,8 @@ impl PromptCache {
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
         dropped_fields: Vec<String>,
+        served_format: Option<WireFormat>,
+        served_allow_ollama_client_options: bool,
     ) -> (CachedResponse, usize) {
         let body_str = serde_json::to_string(&body).unwrap_or_default();
         // Key + serialized body (capacity: spare heap is retained
@@ -1153,6 +1171,8 @@ impl PromptCache {
             finish_reason_normalized,
             finish_locked_choices,
             dropped_fields,
+            served_format,
+            served_allow_ollama_client_options,
             created_at: Instant::now(),
             approx_bytes,
         };
@@ -1172,8 +1192,16 @@ impl PromptCache {
             drop(graveyard);
             return false;
         }
-        let (item, approx_bytes) =
-            Self::response_item(&key, body, usage, false, Vec::new(), Vec::new());
+        let (item, approx_bytes) = Self::response_item(
+            &key,
+            body,
+            usage,
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+        );
         let mut graveyard = Vec::new();
         let stored =
             self.inner
@@ -1197,6 +1225,8 @@ impl PromptCache {
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
         dropped_fields: Vec<String>,
+        served_format: Option<WireFormat>,
+        served_allow_ollama_client_options: bool,
     ) -> bool {
         if !body_is_cacheable(&body) {
             let mut graveyard = Vec::new();
@@ -1216,6 +1246,8 @@ impl PromptCache {
             finish_reason_normalized,
             finish_locked_choices,
             dropped_fields,
+            served_format,
+            served_allow_ollama_client_options,
         );
         let mut graveyard = Vec::new();
         let stored = {
@@ -1249,6 +1281,7 @@ impl PromptCache {
         hit
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stream_item(
         key: &str,
         frames: Vec<Vec<u8>>,
@@ -1256,6 +1289,8 @@ impl PromptCache {
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
         dropped_fields: Vec<String>,
+        served_format: Option<WireFormat>,
+        served_allow_ollama_client_options: bool,
     ) -> (CachedStream, usize) {
         // Capacity, not length: a frame Vec's spare capacity is
         // heap the cache retains, and counting only len let one
@@ -1286,6 +1321,8 @@ impl PromptCache {
             finish_reason_normalized,
             finish_locked_choices,
             dropped_fields,
+            served_format,
+            served_allow_ollama_client_options,
             created_at: Instant::now(),
             approx_bytes,
         };
@@ -1295,8 +1332,16 @@ impl PromptCache {
     /// Cache a clean, completed SSE stream, unconditionally
     /// (see [`Self::put`]). Returns whether it was stored.
     pub fn put_stream(&self, key: String, frames: Vec<Vec<u8>>, usage: Option<Usage>) -> bool {
-        let (item, approx_bytes) =
-            Self::stream_item(&key, frames, usage, false, Vec::new(), Vec::new());
+        let (item, approx_bytes) = Self::stream_item(
+            &key,
+            frames,
+            usage,
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+            false,
+        );
         let mut graveyard = Vec::new();
         let stored =
             self.inner
@@ -1318,6 +1363,8 @@ impl PromptCache {
         finish_reason_normalized: bool,
         finish_locked_choices: Vec<FinishLockedChoice>,
         dropped_fields: Vec<String>,
+        served_format: Option<WireFormat>,
+        served_allow_ollama_client_options: bool,
     ) -> bool {
         let (item, approx_bytes) = Self::stream_item(
             &key,
@@ -1326,6 +1373,8 @@ impl PromptCache {
             finish_reason_normalized,
             finish_locked_choices,
             dropped_fields,
+            served_format,
+            served_allow_ollama_client_options,
         );
         let mut graveyard = Vec::new();
         let stored = {
@@ -1905,7 +1954,9 @@ mod tests {
             None,
             false,
             Vec::new(),
-            Vec::new()
+            Vec::new(),
+            None,
+            false
         ));
         assert!(cache.get("k").is_none());
         assert!(!cache.put_stream_if_generation(
@@ -1915,7 +1966,9 @@ mod tests {
             None,
             false,
             Vec::new(),
-            Vec::new()
+            Vec::new(),
+            None,
+            false
         ));
         assert!(cache.get_stream("s").is_none());
         // A request starting after the purge puts normally.
@@ -1927,7 +1980,9 @@ mod tests {
             None,
             false,
             Vec::new(),
-            Vec::new()
+            Vec::new(),
+            None,
+            false
         ));
         assert!(cache.get("k").is_some());
     }
@@ -2112,7 +2167,9 @@ mod tests {
             None,
             false,
             Vec::new(),
-            Vec::new()
+            Vec::new(),
+            None,
+            false
         ));
         assert!(cache.get("k").is_none());
         // Stream twin: stream partition is 350 bytes here.
@@ -2123,7 +2180,9 @@ mod tests {
             None,
             false,
             Vec::new(),
-            Vec::new()
+            Vec::new(),
+            None,
+            false
         ));
         assert!(cache.get_stream("s").is_none());
     }
@@ -2150,10 +2209,13 @@ mod tests {
                 FinishLockedChoice::BodyPosition(0),
                 FinishLockedChoice::BodyPosition(2),
             ],
-            vec!["store".to_string()]
+            vec!["store".to_string()],
+            Some(WireFormat::Anthropic),
+            false
         ));
         let hit = cache.get("k").unwrap();
         assert_eq!(hit.dropped_fields, vec!["store".to_string()]);
+        assert_eq!(hit.served_format, Some(WireFormat::Anthropic));
         assert!(hit.finish_reason_normalized);
         assert_eq!(
             hit.finish_locked_choices,
@@ -2172,10 +2234,13 @@ mod tests {
                 explicit_index: true,
                 value: 1,
             }],
-            vec!["custom_ext".to_string()]
+            vec!["custom_ext".to_string()],
+            Some(WireFormat::Gemini),
+            false
         ));
         let hit = cache.get_stream("s").unwrap();
         assert_eq!(hit.dropped_fields, vec!["custom_ext".to_string()]);
+        assert_eq!(hit.served_format, Some(WireFormat::Gemini));
         assert!(hit.finish_reason_normalized);
         assert_eq!(
             hit.finish_locked_choices,

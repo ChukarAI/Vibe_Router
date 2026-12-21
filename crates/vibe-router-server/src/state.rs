@@ -3750,7 +3750,9 @@ mod tests {
                 None,
                 false,
                 Vec::new(),
-                Vec::new()
+                Vec::new(),
+                None,
+                false
             ),
             "mid-publish capture must not put past the second purge"
         );
@@ -3762,7 +3764,9 @@ mod tests {
                 None,
                 false,
                 Vec::new(),
-                Vec::new()
+                Vec::new(),
+                None,
+                false
             ),
             "post-publish capture puts normally"
         );

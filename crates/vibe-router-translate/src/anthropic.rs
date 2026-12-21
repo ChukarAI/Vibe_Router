@@ -785,6 +785,41 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            // Tool extra fields (wave 83 batch D): a key
+            // outside the enumerated Anthropic tool fields
+            // is preserved verbatim above, but toward a
+            // non-Anthropic upstream it vanished unmarked
+            // (the function shape still served). Like an
+            // unknown top-level field, it requires
+            // Anthropic format; null/empty-container
+            // spellings state nothing to lose.
+            if let Some(obj) = t.as_object() {
+                for (key, value) in obj {
+                    let empty_container = value.as_array().is_some_and(|items| items.is_empty())
+                        || value.as_object().is_some_and(|map| map.is_empty());
+                    if !matches!(
+                        key.as_str(),
+                        "name"
+                            | "description"
+                            | "input_schema"
+                            | "cache_control"
+                            | "strict"
+                            | "type"
+                            | "defer_loading"
+                            | "allowed_callers"
+                            | "input_examples"
+                            | "eager_input_streaming"
+                    ) && !key.starts_with("_vibe_")
+                        && !value.is_null()
+                        && !empty_container
+                    {
+                        push_anthropic_only_reason(
+                            &mut anthropic_only_reasons,
+                            format!("tool field `{}`", vibe_router_core::capped_echo(key)),
+                        );
+                    }
+                }
+            }
             if let Some(eager) = t.get("eager_input_streaming").filter(|v| !v.is_null()) {
                 match eager.as_bool() {
                     Some(true) => push_anthropic_only_reason(
@@ -962,6 +997,33 @@ pub(crate) fn ensure_object_schema(schema: &mut Value) -> Result<(), String> {
 fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Option<&'static str> {
     blocks.iter().find_map(|block| {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+        // Citations (wave 83 batch D): an assistant text
+        // block's citations array and a document's
+        // `citations: {enabled: true}` config ride the
+        // verbatim preservation for Anthropic upstreams
+        // but vanished silently toward every other shape
+        // (the canonical text/file part carries neither).
+        // Require Anthropic format, like an unknown
+        // top-level field. `enabled: false` and an empty
+        // citations array state nothing to lose.
+        match block.get("citations") {
+            Some(Value::Array(items)) if !items.is_empty() => {
+                return Some("`citations`");
+            }
+            Some(Value::Object(config))
+                if config.get("enabled").and_then(Value::as_bool) == Some(true) =>
+            {
+                return Some("document `citations`");
+            }
+            _ => {}
+        }
+        // A tool_use `caller` (wave 80 batch B preserved
+        // it verbatim; wave 83 batch D): toward a
+        // non-Anthropic upstream the caller restriction
+        // vanished unmarked, widening who may call.
+        if kind == "tool_use" && block.get("caller").is_some_and(|v| !v.is_null()) {
+            return Some("tool_use `caller`");
+        }
         match kind {
             "image" | "document" => {
                 if assistant_turn {
@@ -989,7 +1051,7 @@ fn blocks_require_anthropic_format(blocks: &[Value], assistant_turn: bool) -> Op
                 }
                 None
             }
-            "tool_result" => block
+            "tool_result" | "search_result" => block
                 .get("content")
                 .and_then(Value::as_array)
                 .and_then(|parts| blocks_require_anthropic_format(parts, false)),
@@ -1031,6 +1093,13 @@ fn translate_system(system: &Value, verbatim: &mut Option<Value>) -> Option<Valu
     for block in blocks {
         match block.get("type").and_then(Value::as_str).unwrap_or("") {
             "text" => {
+                // Citations ride only the verbatim system
+                // blocks (wave 83 batch D): without this a
+                // cited system text block lost them even
+                // Anthropic-to-Anthropic.
+                if block.get("citations").is_some_and(|v| !v.is_null()) {
+                    has_non_text = true;
+                }
                 if let Some(t) = block.get("text").and_then(Value::as_str) {
                     if t.is_empty() && block.get("cache_control").is_none() {
                         continue;
@@ -1856,8 +1925,15 @@ pub fn openai_to_anthropic_response_with_stops(
     // omits unknown sides the same way (`message_start`
     // carries no usage, `message_delta` only stated
     // sides). Stated zeros stay reported zeros.
+    // Unreadable/absurd bill (wave 83 batch D): strip
+    // the emitted usage whole, extras included — booking
+    // already treats the same bill as unpriced, and the
+    // readable side alone is a fabrication.
+    let usage_unreadable = canonical.is_some_and(|u| u.unreadable || u.absurd);
     let mut usage = json!({});
-    if let Some(prompt_tokens) = prompt_tokens {
+    if usage_unreadable {
+        // fall through with the empty object
+    } else if let Some(prompt_tokens) = prompt_tokens {
         usage["input_tokens"] = json!(prompt_tokens.saturating_sub(read).saturating_sub(creation));
     }
     if let Some(completion_tokens) = completion_tokens {
@@ -1884,6 +1960,9 @@ pub fn openai_to_anthropic_response_with_stops(
         }
     }
 
+    if usage_unreadable || !vibe_router_core::normalize_usage_object(&mut usage) {
+        usage = json!({});
+    }
     let mut response = json!({
         "id": if id.starts_with("msg_") { id.to_string() } else { format!("msg_{id}") },
         "type": "message",
@@ -1908,7 +1987,10 @@ pub fn openai_to_anthropic_response_with_stops(
 /// start/delta/stop with their full payload in one delta; any
 /// other block type replays as start/stop with the block as-is.
 pub fn anthropic_response_to_stream_events(message: &Value) -> Vec<String> {
-    let usage = message.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let mut usage = message.get("usage").cloned().unwrap_or_else(|| json!({}));
+    if !vibe_router_core::normalize_usage_object(&mut usage) {
+        usage = json!({});
+    }
     // Only stated sides ride (wave 80 batch B): an
     // unknown side replayed as 0 is the fabricated-zero
     // bug in stream spelling. `message_start` keeps its
@@ -2180,33 +2262,40 @@ pub fn openai_chunk_to_anthropic_events(
         // reported input total.
         let canonical = vibe_router_core::read_canonical_usage(u);
         saw_usage = canonical.stated;
+        // Unreadable/absurd (wave 83 batch D): the chunk
+        // still completes the deferred terminal, but no
+        // side of it is emitted — booking's accumulator
+        // saw the canonical chunk and books unpriced.
+        let capture_usage = !(canonical.unreadable || canonical.absurd);
         let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-        if let Some(p) = canonical.prompt_tokens {
-            state.reported_input_tokens = Some(sat(p));
-        }
-        if let Some(c) = canonical.completion_tokens {
-            state.reported_output_tokens = Some(sat(c));
-        }
-        if canonical.cache_read_input_tokens > 0 {
-            state.reported_cache_read = sat(canonical.cache_read_input_tokens);
-        }
-        // Wave 44 audit B6: a trailing 0 must not overwrite a
-        // stated creation count (the cache-read guard above
-        // already works this way).
-        if canonical.cache_creation_input_tokens > 0 {
-            state.reported_cache_creation = sat(canonical.cache_creation_input_tokens);
-        }
-        if let Some(v) = u.get("server_tool_use") {
-            state.server_tool_use = Some(v.clone());
-        }
-        if let Some(v) = u.get("cache_creation") {
-            state.cache_creation_breakdown = Some(v.clone());
-        }
-        if let Some(v) = u.get("service_tier").filter(|v| !v.is_null()) {
-            state.usage_service_tier = Some(v.clone());
-        }
-        if let Some(v) = u.get("inference_geo").filter(|v| !v.is_null()) {
-            state.usage_inference_geo = Some(v.clone());
+        if capture_usage {
+            if let Some(p) = canonical.prompt_tokens {
+                state.reported_input_tokens = Some(sat(p));
+            }
+            if let Some(c) = canonical.completion_tokens {
+                state.reported_output_tokens = Some(sat(c));
+            }
+            if canonical.cache_read_input_tokens > 0 {
+                state.reported_cache_read = sat(canonical.cache_read_input_tokens);
+            }
+            // Wave 44 audit B6: a trailing 0 must not overwrite a
+            // stated creation count (the cache-read guard above
+            // already works this way).
+            if canonical.cache_creation_input_tokens > 0 {
+                state.reported_cache_creation = sat(canonical.cache_creation_input_tokens);
+            }
+            if let Some(v) = u.get("server_tool_use") {
+                state.server_tool_use = Some(v.clone());
+            }
+            if let Some(v) = u.get("cache_creation") {
+                state.cache_creation_breakdown = Some(v.clone());
+            }
+            if let Some(v) = u.get("service_tier").filter(|v| !v.is_null()) {
+                state.usage_service_tier = Some(v.clone());
+            }
+            if let Some(v) = u.get("inference_geo").filter(|v| !v.is_null()) {
+                state.usage_inference_geo = Some(v.clone());
+            }
         }
     }
     if let Some(container) = parsed.get("_vibe_container") {
@@ -5965,5 +6054,116 @@ mod tests {
             .find_map(|m| m.get("_vibe_anthropic_blocks"))
             .expect("caller blocks preserved");
         assert_eq!(preserved[0]["caller"]["tool_id"], "srvtoolu_1", "{out}");
+    }
+
+    #[test]
+    fn citations_and_tool_extras_require_anthropic_wave83() {
+        // Wave 83 batch D: assistant citations, document
+        // citations config, tool extra fields, and a
+        // tool_use caller were preserved verbatim for
+        // Anthropic upstreams but vanished silently toward
+        // non-Anthropic ones. They now require Anthropic
+        // format like an unknown top-level field; the
+        // verbatim preservation itself is unchanged.
+        let marked = |req: Value| {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{req} must mark: {out}"
+            );
+            out
+        };
+        let assistant_citations = marked(json!({
+            "model": "m", "max_tokens": 512,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "text", "text": "cited",
+                     "citations": [{"type": "char_location",
+                                    "document_index": 0,
+                                    "start_char_index": 0,
+                                    "end_char_index": 5,
+                                    "cited_text": "cited"}]}
+                ]}
+            ]
+        }));
+        // Verbatim blocks still ride for Anthropic.
+        assert!(
+            assistant_citations["messages"][1]["_vibe_anthropic_blocks"].is_array(),
+            "{assistant_citations}"
+        );
+        marked(json!({
+            "model": "m", "max_tokens": 512,
+            "messages": [{"role": "user", "content": [
+                {"type": "document",
+                 "source": {"type": "base64",
+                            "media_type": "application/pdf",
+                            "data": "AA=="},
+                 "citations": {"enabled": true}}
+            ]}]
+        }));
+        // Nested in a tool_result too.
+        marked(json!({
+            "model": "m", "max_tokens": 512,
+            "messages": [{"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": [
+                    {"type": "document",
+                     "source": {"type": "text",
+                                "media_type": "text/plain",
+                                "data": "doc"},
+                     "citations": {"enabled": true}}
+                 ]}
+            ]}]
+        }));
+        let tool_extra = marked(json!({
+            "model": "m", "max_tokens": 512,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"name": "f",
+                       "input_schema": {"type": "object"},
+                       "vendor_ext": {"x": 1}}]
+        }));
+        assert_eq!(
+            tool_extra["tools"][0]["_vibe_anthropic_tool"]["vendor_ext"],
+            json!({"x": 1}),
+            "verbatim tool preserved: {tool_extra}"
+        );
+        marked(json!({
+            "model": "m", "max_tokens": 512,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "f",
+                     "input": {}, "caller": {"type": "direct"}}
+                ]}
+            ]
+        }));
+
+        // No-op spellings mark nothing.
+        for req in [
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "assistant", "content": [
+                       {"type": "text", "text": "hi",
+                        "citations": []}]}]}),
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": [
+                       {"type": "document",
+                        "source": {"type": "text",
+                                   "media_type": "text/plain",
+                                   "data": "doc"},
+                        "citations": {"enabled": false}}]}]}),
+            json!({"model": "m", "max_tokens": 512,
+                   "messages": [{"role": "user", "content": "hi"}],
+                   "tools": [{"name": "f",
+                              "input_schema": {"type": "object"},
+                              "vendor_ext": null}]}),
+        ] {
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert!(
+                out.get("_vibe_require_anthropic_format").is_none(),
+                "{req} must not mark: {out}"
+            );
+        }
     }
 }

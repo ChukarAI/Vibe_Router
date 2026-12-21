@@ -946,6 +946,13 @@ fn usage_from_metadata(metadata: Option<&Value>) -> Option<Value> {
             usage["completion_tokens_details"] = json!({"reasoning_tokens": thought});
         }
     }
+    // Impossible arithmetic (wave 83 batch D): cached
+    // above prompt, a total disagreeing with its sides —
+    // clamp/recompute here so every consumer (booking,
+    // Anthropic/Responses synthesis, chat egress) sees
+    // the same sane bill. An unreadable bill rides
+    // verbatim for the booking verdict.
+    let _ = vibe_router_core::normalize_usage_object(&mut usage);
     if usage.as_object().is_some_and(|obj| obj.is_empty()) {
         None
     } else {

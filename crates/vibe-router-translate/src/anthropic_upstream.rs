@@ -1040,6 +1040,17 @@ fn document_block_from_file_part(part: &Value) -> Result<Value, String> {
             block["title"] = json!(filename);
         }
     }
+    // A stated citations config (`{enabled: true}`) is
+    // Anthropic's own document field (wave 83 batch D):
+    // carry it instead of dropping it toward the one
+    // format that expresses it.
+    if let Some(citations) = part
+        .get("citations")
+        .filter(|v| !v.is_null())
+        .or_else(|| file.get("citations").filter(|v| !v.is_null()))
+    {
+        block["citations"] = citations.clone();
+    }
     Ok(block)
 }
 

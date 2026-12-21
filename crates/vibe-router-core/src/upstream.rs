@@ -722,6 +722,19 @@ pub enum UpstreamResponse {
         /// (names only, capped/sanitized by the translator).
         /// Empty when everything was expressed or forwarded.
         dropped_fields: Vec<String>,
+        /// Wire format of the candidate that served (wave
+        /// 83 batch D): stored with a cache entry so a hit
+        /// recomputes dropped fields for the *current*
+        /// request — the non-shaping fields excluded from
+        /// the cache key (`user`/`metadata`/`store`/…)
+        /// differ per request, so replaying the miss's
+        /// header named fields the hit request never sent
+        /// and missed ones it did. `None` on error/test
+        /// responses that never cache.
+        served_format: Option<crate::WireFormat>,
+        /// The serving provider's Ollama client-options
+        /// allowance, part of the same recomputation.
+        served_allow_ollama_client_options: bool,
     },
     /// Upstream accepted the request and is streaming. `status` is 2xx.
     /// The receiver yields chunks until [`StreamEvent::Done`] or
@@ -734,6 +747,10 @@ pub enum UpstreamResponse {
         events: tokio::sync::mpsc::Receiver<StreamEvent>,
         /// See `Json::dropped_fields`.
         dropped_fields: Vec<String>,
+        /// See `Json::served_format`.
+        served_format: Option<crate::WireFormat>,
+        /// See `Json::served_allow_ollama_client_options`.
+        served_allow_ollama_client_options: bool,
     },
     Binary(Box<BinaryResponse>),
     /// Never reached a parseable HTTP response.

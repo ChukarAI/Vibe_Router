@@ -1062,6 +1062,12 @@ fn rewrite_chunk_value(
                 usage.remove("cost_micros");
                 usage.remove("cost_details");
             }
+            // Impossible/unreadable usage (wave 83 batch
+            // D): normalize the emitted chunk (the booking
+            // accumulator already observed the original and
+            // keeps its unpriced verdict); recorded frames
+            // inherit the sane spelling.
+            vibe_router_core::normalize_body_usage(&mut v);
             if v.get("created").is_none() {
                 let created = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1170,6 +1176,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         // The collector holds only rx; dropping tx in the collector's scope
@@ -1362,6 +1370,8 @@ mod tests {
                 status: 200,
                 events: erx,
                 dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
             let collector = tokio::spawn(async move {
@@ -1774,6 +1784,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         drop(rx); // client is already gone
@@ -1900,6 +1912,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let collector = tokio::spawn(async move {
@@ -1947,6 +1961,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         let collector = tokio::spawn(async move {
@@ -2001,6 +2017,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let collector = tokio::spawn(async move {
@@ -2061,6 +2079,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let relay = tokio::spawn(async move {
@@ -2109,6 +2129,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, _rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
         let relay = tokio::spawn(async move {
@@ -2252,6 +2274,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4096);
         let collector = tokio::spawn(async move {
@@ -2470,6 +2494,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let relay = tokio::spawn(async move {
@@ -2522,6 +2548,8 @@ mod tests {
             status: 200,
             events: erx,
             dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
         };
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
         let relay = tokio::spawn(async move {

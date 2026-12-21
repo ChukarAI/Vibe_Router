@@ -5447,6 +5447,123 @@ async fn cache_hit_carries_dropped_fields_header() {
 }
 
 #[tokio::test]
+async fn cache_hit_recomputes_dropped_fields_for_current_request() {
+    // Wave 83 batch D audit scenario: `metadata` and
+    // `user` are excluded from the cache key, so the hit
+    // must signal its own request's dropped fields, not
+    // replay the miss's. A (metadata) MISS signals
+    // metadata; B (user) HIT signals user, not metadata;
+    // C (neither) HIT signals neither. Gemini upstream:
+    // both fields drop toward it (`user` is expressed
+    // toward Anthropic as `metadata.user_id`).
+    let gemini_body = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":2}}"#;
+    let gemini = MockUpstream::json(200, "OK", gemini_body).await;
+    let openai = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&gemini.url(), &openai.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("gemini".into());
+    cfg.providers[1].base_url = format!("{}/v1beta", mock_origin_e2e(&gemini));
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _s) = spawn_server(&cfg).await;
+    let c = client();
+    let base_payload = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let mut a = base_payload.clone();
+    a["metadata"] = serde_json::json!({"trace_id": "t1"});
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("x-vibe-router-cache").unwrap(), "MISS");
+    assert_eq!(
+        r.headers().get("x-vibe-dropped-fields").unwrap(),
+        "metadata"
+    );
+    let _ = r.text().await.unwrap();
+
+    let mut b = base_payload.clone();
+    b["user"] = serde_json::json!("alice");
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("x-vibe-router-cache").unwrap(), "HIT");
+    assert_eq!(r.headers().get("x-vibe-dropped-fields").unwrap(), "user");
+    let _ = r.text().await.unwrap();
+
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&base_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers().get("x-vibe-router-cache").unwrap(), "HIT");
+    assert!(
+        r.headers().get("x-vibe-dropped-fields").is_none(),
+        "neither field sent, no dropped header: {:?}",
+        r.headers()
+    );
+    let _ = r.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn impossible_and_unreadable_usage_normalized_e2e() {
+    // Wave 83 batch D: cached 100 beside prompt 10,
+    // reasoning 100 beside completion 5, total 999 beside
+    // 15 echoed verbatim; float counts echoed too. The
+    // emitted bill clamps/recomputes, and an unreadable
+    // bill is stripped whole (booking unpriced).
+    let impossible = r#"{"id":"cmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":999,"prompt_tokens_details":{"cached_tokens":100},"completion_tokens_details":{"reasoning_tokens":100}}}"#;
+    let mock = MockUpstream::json(200, "OK", impossible).await;
+    let (base, _s) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 10);
+    assert_eq!(
+        body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+        5
+    );
+    assert_eq!(body["usage"]["total_tokens"], 15);
+
+    let unreadable = r#"{"id":"cmpl-2","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10.5,"completion_tokens":"5","total_tokens":15}}"#;
+    let mock = MockUpstream::json(200, "OK", unreadable).await;
+    let (base, _s) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    let r = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        body.get("usage").is_none(),
+        "unreadable usage stripped: {body}"
+    );
+}
+
+#[tokio::test]
 async fn canonical_cache_key_differentiates_max_tokens() {
     let mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;

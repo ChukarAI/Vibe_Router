@@ -1062,6 +1062,8 @@ impl HttpUpstream {
                     usage,
                     retry_after: None,
                     dropped_fields: dropped_fields.to_vec(),
+                    served_format: Some(format),
+                    served_allow_ollama_client_options: provider.allow_ollama_client_options,
                 },
                 observed,
             );
@@ -1075,6 +1077,8 @@ impl HttpUpstream {
                 usage,
                 retry_after: stated_wait,
                 dropped_fields: dropped_fields.to_vec(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
             },
             observed,
         )
@@ -1146,6 +1150,8 @@ impl HttpUpstream {
                     usage: None,
                     retry_after: stated_wait,
                     dropped_fields: dropped_fields.to_vec(),
+                    served_format: None,
+                    served_allow_ollama_client_options: false,
                 },
                 observed,
             );
@@ -1230,6 +1236,8 @@ impl HttpUpstream {
                     usage,
                     retry_after: None,
                     dropped_fields: dropped_fields.to_vec(),
+                    served_format: Some(format),
+                    served_allow_ollama_client_options: provider.allow_ollama_client_options,
                 },
                 observed,
             );
@@ -1293,6 +1301,8 @@ impl HttpUpstream {
                     status,
                     events: rx,
                     dropped_fields: dropped_fields.to_vec(),
+                    served_format: Some(format),
+                    served_allow_ollama_client_options: provider.allow_ollama_client_options,
                 },
                 observed,
             );
@@ -1309,6 +1319,8 @@ impl HttpUpstream {
                     status,
                     events,
                     dropped_fields: dropped_fields.to_vec(),
+                    served_format: Some(format),
+                    served_allow_ollama_client_options: provider.allow_ollama_client_options,
                 },
                 observed,
             ),
@@ -1499,6 +1511,8 @@ fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> U
         usage: None,
         retry_after: None,
         dropped_fields: dropped_fields.to_vec(),
+        served_format: None,
+        served_allow_ollama_client_options: false,
     }
 }
 
@@ -1568,6 +1582,8 @@ fn error_finished_response(
         usage: None,
         retry_after,
         dropped_fields: dropped_fields.to_vec(),
+        served_format: None,
+        served_allow_ollama_client_options: false,
     })
 }
 
@@ -1616,6 +1632,8 @@ fn top_level_error_response(
         usage: None,
         retry_after,
         dropped_fields: dropped_fields.to_vec(),
+        served_format: None,
+        served_allow_ollama_client_options: false,
     })
 }
 
@@ -1715,6 +1733,8 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
         usage: None,
         retry_after: None,
         dropped_fields: Vec::new(),
+        served_format: None,
+        served_allow_ollama_client_options: false,
     }
 }
 
@@ -5215,6 +5235,8 @@ fn unusable_side_response(operation: UpstreamOperation) -> UpstreamResponse {
         usage: None,
         retry_after: None,
         dropped_fields: Vec::new(),
+        served_format: None,
+        served_allow_ollama_client_options: false,
     }
 }
 

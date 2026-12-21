@@ -517,6 +517,12 @@ pub struct CanonicalUsage {
     pub cache_read_input_tokens: u64,
     /// Cache-creation subset of the prompt total.
     pub cache_creation_input_tokens: u64,
+    /// Reasoning subset of the completion total, when a
+    /// detail spelling stated it (wave 83 batch D: clamped
+    /// to the completion total like the cache subsets —
+    /// an upstream stating reasoning 100 beside completion
+    /// 5 echoed the impossible subset verbatim).
+    pub reasoning_tokens: Option<u64>,
     /// A prompt/completion field key was present at all (the
     /// translators' trailing-usage deferral test).
     pub stated: bool,
@@ -586,6 +592,36 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
         }),
     };
     let completion_tokens = get("completion_tokens").or_else(|| get("output_tokens"));
+    // Impossible subsets (wave 83 batch D): cache reads /
+    // creations are subsets of the canonical prompt total
+    // and reasoning of the completion total, but an
+    // upstream stating cached 100 beside prompt 10 (or
+    // reasoning 100 beside completion 5) was echoed and
+    // booked verbatim. Clamp each subset to its total
+    // (reads first, creations into what remains) whenever
+    // the total is stated; an unstated total keeps the
+    // stated subset (a partial bill, already unpriced).
+    let (cache_read, cache_creation) = match prompt_tokens {
+        Some(prompt) => {
+            let read = cache_read.min(prompt);
+            (read, cache_creation.min(prompt - read))
+        }
+        None => (cache_read, cache_creation),
+    };
+    let reasoning_raw = usage
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .get("output_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens"))
+                .and_then(Value::as_u64)
+        });
+    let reasoning_tokens = match (reasoning_raw, completion_tokens) {
+        (Some(reasoning), Some(completion)) => Some(reasoning.min(completion)),
+        (reasoning, _) => reasoning,
+    };
     let stated = [
         "prompt_tokens",
         "input_tokens",
@@ -606,14 +642,44 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
     ]
     .iter()
     .any(|field| token_field_unreadable(usage.get(field)))
-        || ["prompt_tokens_details", "input_tokens_details"]
-            .iter()
-            .any(|details| {
-                usage.get(details).is_some_and(|d| {
-                    token_field_unreadable(d.get("cached_tokens"))
-                        || token_field_unreadable(d.get("cache_write_tokens"))
-                })
-            });
+        || [
+            ("prompt_tokens_details", "cached_tokens"),
+            ("prompt_tokens_details", "cache_write_tokens"),
+            ("prompt_tokens_details", "audio_tokens"),
+            ("prompt_tokens_details", "text_tokens"),
+            ("input_tokens_details", "cached_tokens"),
+            ("input_tokens_details", "cache_write_tokens"),
+            ("input_tokens_details", "audio_tokens"),
+            ("input_tokens_details", "text_tokens"),
+            ("completion_tokens_details", "reasoning_tokens"),
+            ("completion_tokens_details", "audio_tokens"),
+            ("completion_tokens_details", "text_tokens"),
+            ("completion_tokens_details", "accepted_prediction_tokens"),
+            ("completion_tokens_details", "rejected_prediction_tokens"),
+            ("output_tokens_details", "reasoning_tokens"),
+            ("output_tokens_details", "audio_tokens"),
+            ("output_tokens_details", "text_tokens"),
+        ]
+        .iter()
+        .any(|(details, field)| {
+            usage
+                .get(details)
+                .is_some_and(|d| token_field_unreadable(d.get(field)))
+        })
+        // A detail container of the wrong type states a
+        // breakdown nothing can read (wave 83 batch D).
+        || [
+            "prompt_tokens_details",
+            "input_tokens_details",
+            "completion_tokens_details",
+            "output_tokens_details",
+        ]
+        .iter()
+        .any(|details| {
+            usage
+                .get(details)
+                .is_some_and(|d| !d.is_object() && !d.is_null())
+        });
     let absurd = [
         "prompt_tokens",
         "input_tokens",
@@ -636,15 +702,239 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
         || prompt_tokens.is_some_and(|v| v > MAX_SANE_TOKEN_COUNT)
         || completion_tokens.is_some_and(|v| v > MAX_SANE_TOKEN_COUNT)
         || cache_read > MAX_SANE_TOKEN_COUNT
-        || cache_creation > MAX_SANE_TOKEN_COUNT;
+        || cache_creation > MAX_SANE_TOKEN_COUNT
+        || reasoning_raw.is_some_and(|v| v > MAX_SANE_TOKEN_COUNT);
     CanonicalUsage {
         prompt_tokens,
         completion_tokens,
         cache_read_input_tokens: cache_read,
         cache_creation_input_tokens: cache_creation,
+        reasoning_tokens,
         stated,
         unreadable,
         absurd,
+    }
+}
+
+/// Normalize one emitted `usage` object in place (wave 83
+/// batch D): impossible upstream usage was echoed verbatim
+/// on every surface — cached 100 beside prompt 10,
+/// reasoning 100 beside completion 5, total 999 beside
+/// 10+5, float/string counts beside readable sides.
+/// Subsets clamp to their totals (the canonical reader's
+/// clamped values), a stated total recomputes from two
+/// stated sides (and never sits below one stated side),
+/// provably-zero spellings (`0.0`, `"0"`) become integer
+/// 0, and a duplicate non-canonical spelling
+/// (`input_tokens` beside a readable `prompt_tokens`)
+/// drops rather than disagreeing in the same object.
+/// Returns false when the bill is unreadable or absurd:
+/// the caller strips the whole object (booking already
+/// treats the same bill as unpriced — the canonical
+/// internal form keeps the unreadable spelling for that
+/// verdict; only the emitted copy strips). Unknown fields
+/// (`seconds`, `search_units`, cost, tier extras) ride
+/// untouched.
+pub fn normalize_usage_object(usage: &mut Value) -> bool {
+    if !usage.is_object() {
+        return false;
+    }
+    let canonical = read_canonical_usage(usage);
+    let obj = usage.as_object().expect("checked above");
+    if canonical.unreadable || canonical.absurd {
+        return false;
+    }
+    // Anthropic cache-creation breakdown counts are token
+    // fields too: unreadable there strips like any other.
+    if let Some(breakdown) = obj.get("cache_creation").filter(|v| !v.is_null()) {
+        if !breakdown.is_object()
+            || ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
+                .iter()
+                .any(|field| token_field_unreadable(breakdown.get(field)))
+        {
+            return false;
+        }
+    }
+    let obj = usage.as_object_mut().expect("checked above");
+    // Provably-zero spellings become integer 0.
+    for field in [
+        "prompt_tokens",
+        "input_tokens",
+        "completion_tokens",
+        "output_tokens",
+        "total_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "cache_write_tokens",
+    ] {
+        if let Some(value) = obj.get_mut(field) {
+            if !value.is_null() && value.as_u64().is_none() {
+                *value = Value::from(0);
+            }
+        }
+    }
+    for details in [
+        "prompt_tokens_details",
+        "input_tokens_details",
+        "completion_tokens_details",
+        "output_tokens_details",
+    ] {
+        if let Some(detail) = obj.get_mut(details).and_then(Value::as_object_mut) {
+            // Only known token-count leaves normalize; an
+            // unknown extension leaf rides untouched.
+            for field in [
+                "cached_tokens",
+                "cache_write_tokens",
+                "audio_tokens",
+                "text_tokens",
+                "reasoning_tokens",
+                "accepted_prediction_tokens",
+                "rejected_prediction_tokens",
+            ] {
+                if let Some(value) = detail.get_mut(field) {
+                    if !value.is_null() && value.as_u64().is_none() {
+                        *value = Value::from(0);
+                    }
+                }
+            }
+        }
+    }
+    // Duplicate spellings: the canonical spelling wins,
+    // the disagreeing twin drops.
+    if obj.get("prompt_tokens").and_then(Value::as_u64).is_some() {
+        obj.remove("input_tokens");
+    }
+    if obj
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .is_some()
+    {
+        obj.remove("output_tokens");
+    }
+    // Clamp subsets down to the canonical clamped values
+    // (never up: a smaller stated subset beside a larger
+    // twin spelling stays as stated).
+    let clamp_down = |obj: &mut serde_json::Map<String, Value>, field: &str, cap: u64| {
+        if let Some(value) = obj.get_mut(field) {
+            if let Some(count) = value.as_u64() {
+                if count > cap {
+                    *value = Value::from(cap);
+                }
+            }
+        }
+    };
+    clamp_down(
+        obj,
+        "cache_read_input_tokens",
+        canonical.cache_read_input_tokens,
+    );
+    clamp_down(
+        obj,
+        "cache_creation_input_tokens",
+        canonical.cache_creation_input_tokens,
+    );
+    clamp_down(
+        obj,
+        "cache_write_tokens",
+        canonical.cache_creation_input_tokens,
+    );
+    for details in ["prompt_tokens_details", "input_tokens_details"] {
+        if let Some(detail) = obj.get_mut(details).and_then(Value::as_object_mut) {
+            clamp_down(detail, "cached_tokens", canonical.cache_read_input_tokens);
+            clamp_down(
+                detail,
+                "cache_write_tokens",
+                canonical.cache_creation_input_tokens,
+            );
+            if let Some(prompt) = canonical.prompt_tokens {
+                clamp_down(detail, "audio_tokens", prompt);
+                clamp_down(detail, "text_tokens", prompt);
+            }
+        }
+    }
+    for details in ["completion_tokens_details", "output_tokens_details"] {
+        if let Some(detail) = obj.get_mut(details).and_then(Value::as_object_mut) {
+            if let Some(reasoning) = canonical.reasoning_tokens {
+                clamp_down(detail, "reasoning_tokens", reasoning);
+            }
+            if let Some(completion) = canonical.completion_tokens {
+                clamp_down(detail, "audio_tokens", completion);
+                clamp_down(detail, "text_tokens", completion);
+                clamp_down(detail, "accepted_prediction_tokens", completion);
+                let accepted = detail
+                    .get("accepted_prediction_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                clamp_down(
+                    detail,
+                    "rejected_prediction_tokens",
+                    completion.saturating_sub(accepted),
+                );
+            }
+        }
+    }
+    // Cache-creation breakdown subsets of the creation total.
+    if let Some(breakdown) = obj.get_mut("cache_creation").and_then(Value::as_object_mut) {
+        for field in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+            if let Some(value) = breakdown.get_mut(field) {
+                if !value.is_null() && value.as_u64().is_none() {
+                    *value = Value::from(0);
+                }
+            }
+        }
+        clamp_down(
+            breakdown,
+            "ephemeral_5m_input_tokens",
+            canonical.cache_creation_input_tokens,
+        );
+        let five = breakdown
+            .get("ephemeral_5m_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        clamp_down(
+            breakdown,
+            "ephemeral_1h_input_tokens",
+            canonical.cache_creation_input_tokens.saturating_sub(five),
+        );
+    }
+    // Total: recompute from two stated sides; beside one
+    // stated side it never sits below that side.
+    match (canonical.prompt_tokens, canonical.completion_tokens) {
+        (Some(prompt), Some(completion)) => {
+            if obj.contains_key("total_tokens") {
+                obj.insert(
+                    "total_tokens".to_string(),
+                    Value::from(prompt.saturating_add(completion)),
+                );
+            }
+        }
+        (Some(side), None) | (None, Some(side)) => {
+            clamp_down(obj, "total_tokens", u64::MAX);
+            if let Some(total) = obj.get_mut("total_tokens") {
+                if total.as_u64().is_some_and(|total| total < side) {
+                    *total = Value::from(side);
+                }
+            }
+        }
+        (None, None) => {}
+    }
+    true
+}
+
+/// Normalize a body's emitted `usage` (see
+/// [`normalize_usage_object`]): an unreadable/absurd or
+/// non-object usage strips whole; `usage: null` (the
+/// streaming no-usage spelling) and an absent usage stay.
+pub fn normalize_body_usage(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    let strip = match obj.get_mut("usage") {
+        None | Some(Value::Null) => false,
+        Some(usage) => !normalize_usage_object(usage),
+    };
+    if strip {
+        obj.remove("usage");
     }
 }
 
@@ -985,5 +1275,83 @@ mod tests {
         ] {
             assert!(ollama_body_usable(&body), "{body}");
         }
+    }
+
+    #[test]
+    fn impossible_usage_normalizes_and_unreadable_strips() {
+        // Wave 83 batch D audit case: cached 100 beside
+        // prompt 10, reasoning 100 beside completion 5,
+        // total 999 beside 15.
+        let mut body = json!({
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 999,
+                "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 100},
+                "completion_tokens_details": {"reasoning_tokens": 100}
+            }
+        });
+        normalize_body_usage(&mut body);
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 10);
+        assert_eq!(
+            body["usage"]["prompt_tokens_details"]["cache_write_tokens"],
+            0
+        );
+        assert_eq!(
+            body["usage"]["completion_tokens_details"]["reasoning_tokens"],
+            5
+        );
+        assert_eq!(body["usage"]["total_tokens"], 15);
+        let canonical = read_canonical_usage(&body["usage"]);
+        assert_eq!(canonical.cache_read_input_tokens, 10);
+        assert_eq!(canonical.reasoning_tokens, Some(5));
+
+        // Float/string counts: unreadable, stripped whole.
+        for usage in [
+            json!({"prompt_tokens": 10.5, "completion_tokens": 5}),
+            json!({"prompt_tokens": "10", "completion_tokens": 5}),
+            json!({"prompt_tokens": 10, "completion_tokens_details": "x"}),
+        ] {
+            let mut body = json!({"usage": usage});
+            assert!(read_canonical_usage(&body["usage"]).unreadable);
+            normalize_body_usage(&mut body);
+            assert!(body.get("usage").is_none(), "{body}");
+        }
+
+        // Provably-zero spellings normalize to integer 0.
+        let mut body = json!({"usage": {
+            "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
+            "prompt_tokens_details": {"cached_tokens": 0.0},
+            "cache_read_input_tokens": "0"
+        }});
+        normalize_body_usage(&mut body);
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 0);
+        assert_eq!(body["usage"]["cache_read_input_tokens"], 0);
+
+        // Anthropic spelling: input excludes cache, so
+        // cache_read above input is legitimate and stays.
+        let mut body = json!({"usage": {
+            "input_tokens": 10, "output_tokens": 5,
+            "cache_read_input_tokens": 100,
+            "cache_creation_input_tokens": 20,
+            "cache_creation": {"ephemeral_5m_input_tokens": 100,
+                               "ephemeral_1h_input_tokens": 100}
+        }});
+        normalize_body_usage(&mut body);
+        assert_eq!(body["usage"]["input_tokens"], 10);
+        assert_eq!(body["usage"]["cache_read_input_tokens"], 100);
+        assert_eq!(
+            body["usage"]["cache_creation"]["ephemeral_5m_input_tokens"],
+            20
+        );
+        assert_eq!(
+            body["usage"]["cache_creation"]["ephemeral_1h_input_tokens"],
+            0
+        );
+        assert_eq!(
+            read_canonical_usage(&body["usage"]).prompt_tokens,
+            Some(130)
+        );
     }
 }

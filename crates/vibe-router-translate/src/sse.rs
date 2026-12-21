@@ -532,12 +532,23 @@ impl UsageAccumulator {
         let estimated = self.absurd
             || self.completion == 0 && est > 0
             || self.prompt == 0 && self.completion == 0;
+        // Cache subsets clamp to the prompt total (wave
+        // 83 batch D): prompt and cache can arrive in
+        // different chunks, so the per-chunk clamp in the
+        // canonical reader is not enough at finish.
+        let (cache_read, cache_creation) = if self.prompt > 0 {
+            let read = self.cache_read.min(self.prompt);
+            let creation = self.cache_creation.min(self.prompt - read);
+            (read, creation)
+        } else {
+            (self.cache_read, self.cache_creation)
+        };
         vibe_router_core::Usage {
             prompt_tokens: self.prompt,
             completion_tokens: completion,
             estimated,
-            cache_read_input_tokens: self.cache_read,
-            cache_creation_input_tokens: self.cache_creation,
+            cache_read_input_tokens: cache_read,
+            cache_creation_input_tokens: cache_creation,
             unreadable: self.unreadable || self.absurd,
             ..Default::default()
         }
