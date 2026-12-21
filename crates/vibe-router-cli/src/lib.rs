@@ -1595,6 +1595,17 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     if let Some(warning) = vibe_router_config::log_dir_warning(&cfg) {
         tracing::warn!("{warning}");
     }
+    // Secret-file permissions at startup (wave 84 batch
+    // C): a group/world-readable config (literal keys) or
+    // `file:` secret served with no hint that every local
+    // account could read the keys. Warning only, same
+    // wording as `config validate`.
+    for warning in
+        secret_permission_warnings(&cfg, args.config.exists().then_some(args.config.as_path()))
+    {
+        tracing::warn!("{warning}");
+        warn_line(&format!("warning: {warning}"));
+    }
 
     let bind_addr = cfg.bind_addr();
     let bind_host = cfg.server.host.clone();
@@ -1767,6 +1778,16 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             // Broken pipe on the banner must not kill the server
             // (emit treats EPIPE as clean; other errors surface).
             emit(&format!("{}\n", render_banner(&lines)))?;
+        }
+        // Discovery trust boundary (wave 84 batch C): the
+        // banner warned about discovery only in the
+        // zero-providers notice, so a fully configured
+        // server silently accepted unauthenticated LAN
+        // nodes whose claimed metadata can win `auto`
+        // routing. Warn whenever discovery is on; the
+        // default itself is unchanged (owner decision).
+        if let Some(warning) = discovery_banner_warning(&cfg) {
+            warn_line(&format!("warning: {warning}"));
         }
         if state.registry.provider_ids().is_empty() {
             // Zero configured providers: say so up front and
@@ -3000,6 +3021,65 @@ fn unresolvable_provider_secret_warnings(
     warnings
 }
 
+/// Unix mode of `path` when it is group- or world-readable
+/// (`mode & 0o077 != 0`), else `None`. Non-unix platforms
+/// have no mode bits to judge (ACLs are out of scope), and a
+/// missing/unreadable path is some other check's error, so
+/// both stay silent here.
+#[cfg(unix)]
+fn group_or_world_readable_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
+    (mode & 0o077 != 0).then_some(mode)
+}
+
+#[cfg(not(unix))]
+fn group_or_world_readable_mode(_path: &Path) -> Option<u32> {
+    None
+}
+
+/// Group/world-readable secret-file warnings (wave 84
+/// batch C): the config file itself (it may hold literal
+/// server/provider keys) and every resolved `file:` secret
+/// were accepted at mode 0644 with no hint that every local
+/// account could read the keys. Warning only — serving and
+/// validate still succeed; the fix (`chmod 600`) is the
+/// operator's. Shared by `config validate` and serve
+/// startup so both name it identically. Paths are
+/// config-supplied: sanitized before the terminal.
+fn secret_permission_warnings(cfg: &AppConfig, config_path: Option<&Path>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(path) = config_path {
+        if let Some(mode) = group_or_world_readable_mode(path) {
+            warnings.push(format!(
+                "config file `{}` is group/world-readable (mode {mode:04o}); \
+                 it may contain literal keys every local account can read — \
+                 restrict it with `chmod 600 {}`",
+                sanitize_terminal(&path.display().to_string()),
+                sanitize_terminal(&path.display().to_string())
+            ));
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for reference in file_secret_refs(cfg) {
+        if seen.contains(&reference.named) {
+            continue;
+        }
+        seen.push(reference.named.clone());
+        if let Some(mode) = group_or_world_readable_mode(Path::new(&reference.named)) {
+            warnings.push(format!(
+                "secret file `{}` ({}) is group/world-readable (mode {mode:04o}); \
+                 every local account can read the key — restrict it with \
+                 `chmod 600 {}`",
+                sanitize_terminal(&reference.named),
+                sanitize_terminal(&reference.where_),
+                sanitize_terminal(&reference.named)
+            ));
+        }
+    }
+    warnings
+}
+
 /// True when a bind host is loopback-only for the open-auth
 /// warning: `localhost` (and `*.localhost`, trailing dot
 /// allowed), a loopback IP, or its IPv4-mapped form. The
@@ -3074,11 +3154,73 @@ fn providers_banner_value(count: usize, cfg: &AppConfig) -> String {
     }
 }
 
+/// Startup-banner discovery warning (wave 84 batch C):
+/// whenever local discovery is on — not only in the
+/// zero-providers notice — name its trust boundary.
+/// Discovered LAN nodes are unauthenticated and their
+/// claimed model metadata can win `auto` routing, so
+/// discovery belongs on a trusted LAN only. The default
+/// (on) is an owner decision and unchanged; this is the
+/// clearly-correct part: saying so at every startup.
+fn discovery_banner_warning(cfg: &AppConfig) -> Option<String> {
+    cfg.server.auto_discover_local.then(|| {
+        "local discovery is on (server.auto_discover_local = true, the \
+         default): unauthenticated Vibe Local nodes on this machine or LAN \
+         can register as providers, and their claimed model metadata can \
+         win `auto` routing — only run discovery on a trusted LAN, or set \
+         server.auto_discover_local = false to disable it"
+            .to_string()
+    })
+}
+
+/// Whether the current process could write an existing
+/// file, judged from mode/owner metadata only — never by
+/// opening it (wave 84 batch C: validate must not open or
+/// migrate the database it inspects). Unix: the owner write
+/// bit when we own the file, group/other write otherwise
+/// (group membership is not consulted, so a group-writable
+/// file passes even if this user is outside the group —
+/// the check catches the read-only-file case it exists
+/// for, it is not an ACL oracle). The effective uid comes
+/// from `/proc/self/status` where available; without it
+/// any write bit passes. Non-unix: the readonly flag.
+#[cfg(unix)]
+fn metadata_writable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = meta.permissions().mode();
+    let euid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                // `Uid:\t<real>\t<effective>\t<saved>\t<fs>`
+                let rest = line.strip_prefix("Uid:")?;
+                rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+            })
+        });
+    match euid {
+        Some(uid) if uid == meta.uid() => mode & 0o200 != 0,
+        Some(_) => mode & 0o022 != 0,
+        None => mode & 0o222 != 0,
+    }
+}
+
+#[cfg(not(unix))]
+fn metadata_writable(meta: &std::fs::Metadata) -> bool {
+    !meta.permissions().readonly()
+}
+
 /// `config validate`'s sqlite_path shape check (wave 79
-/// batch C): an existing directory, or a parent that is a
-/// file, can never open as SQLite — validate used to pass
-/// it and serve failed later. Metadata only; creates
-/// nothing. Empty / `:memory:` are the ephemeral forms.
+/// batch C, hardened wave 84): an existing directory, or a
+/// parent that is a file, can never open as SQLite —
+/// validate used to pass it and serve failed later. Wave
+/// 84: a FIFO/device, a non-SQLite text file, and a
+/// read-only database also passed. An existing path must
+/// now be a regular file, writable by mode/owner, and —
+/// when non-empty — carry the SQLite header (first 16
+/// bytes read, nothing opened through SQLite, nothing
+/// migrated, nothing created). Empty / `:memory:` are the
+/// ephemeral forms; a zero-length file is SQLite's own
+/// fresh-database spelling and passes.
 fn validate_sqlite_path(sqlite_path: &str) -> Result<()> {
     let path = sqlite_path.trim();
     if path.is_empty() || path == ":memory:" {
@@ -3091,6 +3233,43 @@ fn validate_sqlite_path(sqlite_path: &str) -> Result<()> {
                 "storage.sqlite_path `{shown}` is an existing directory, not a \
                  SQLite file; point it at a file path"
             );
+        }
+        if !meta.is_file() {
+            anyhow::bail!(
+                "storage.sqlite_path `{shown}` is not a regular file; a regular \
+                 file is required (a FIFO, device, or socket cannot be opened \
+                 as SQLite and would block or fail serve at startup)"
+            );
+        }
+        if !metadata_writable(&meta) {
+            anyhow::bail!(
+                "storage.sqlite_path `{shown}` is not writable (read-only file \
+                 or owned by another user without write permission); serve \
+                 cannot open it read-write — fix its permissions or point \
+                 sqlite_path elsewhere"
+            );
+        }
+        if meta.len() > 0 {
+            use std::io::Read;
+            let mut header = [0u8; 16];
+            let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+            match read {
+                Ok(()) if &header == b"SQLite format 3\0" => {}
+                Ok(()) => anyhow::bail!(
+                    "storage.sqlite_path `{shown}` exists but is not a SQLite \
+                     database (missing the SQLite file header); serve would \
+                     fail to open it — point sqlite_path at a real database \
+                     or remove the file to start fresh"
+                ),
+                Err(_) => anyhow::bail!(
+                    "storage.sqlite_path `{shown}` exists ({} bytes) but is \
+                     not a complete SQLite database (its 16-byte header \
+                     cannot be read); serve would fail to open it — point \
+                     sqlite_path at a real database or remove the file to \
+                     start fresh",
+                    meta.len()
+                ),
+            }
         }
         return Ok(());
     }
@@ -3174,6 +3353,38 @@ fn validate_serve_startable(
         anyhow::bail!(
             "bind host `{}` resolved to no addresses; serve would fail to start",
             sanitize_terminal(host)
+        );
+    }
+    // Local bindability (wave 84 batch C): a host literal
+    // naming an address assigned to no local interface
+    // (203.0.113.7, another machine's LAN IP) resolved fine
+    // and validated clean, then serve died at bind. No
+    // interface-enumeration API exists in std without a new
+    // dependency, so probe the way serve itself judges: it
+    // binds every resolved address and serves on the ones
+    // that succeed, failing only when all fail. The probe
+    // binds an ephemeral port (never the configured one —
+    // port-in-use stays out of validate's scope) and closes
+    // immediately; wildcard and loopback always bind.
+    let mut bind_error: Option<String> = None;
+    let mut any_bindable = false;
+    for addr in &addrs {
+        match std::net::TcpListener::bind(std::net::SocketAddr::new(addr.ip(), 0)) {
+            Ok(listener) => {
+                drop(listener);
+                any_bindable = true;
+                break;
+            }
+            Err(e) => bind_error = Some(format!("{}: {e}", addr.ip())),
+        }
+    }
+    if !any_bindable {
+        anyhow::bail!(
+            "bind host `{}` is not assigned to a local interface ({}); serve \
+             would fail to start — fix server.host (use 127.0.0.1, 0.0.0.0, \
+             or an address assigned to this machine)",
+            sanitize_terminal(host),
+            bind_error.unwrap_or_else(|| "no address could be bound".to_string())
         );
     }
     if inference_open(cfg, &env_lookup) && !cfg.server.allow_open_non_loopback {
@@ -3314,6 +3525,11 @@ fn cmd_config_validate(args: ValidateArgs) -> Result<()> {
         out.push_str(&format!("{warning}\n"));
     }
     for warning in config_validate_warnings(&cfg, |name| std::env::var(name).ok()) {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    // Group/world-readable config / `file:` secrets (wave
+    // 84 batch C): warning only, validate still exits 0.
+    for warning in secret_permission_warnings(&cfg, Some(args.config.as_path())) {
         out.push_str(&format!("warning: {warning}\n"));
     }
     emit(&out)
@@ -4182,14 +4398,42 @@ fn render_rates_table(entries: &[serde_json::Value]) -> String {
     out
 }
 
+/// Shape gate for `GET /api/rates` (wave 84 batch C): a
+/// wrong-shaped 200 (`{}`, an error envelope, another
+/// service entirely) used to render as an empty rates
+/// table and exit 0 — fabricated "no models priced". Like
+/// `models`/`combos`, the entry array and each entry's
+/// load-bearing fields must be present and typed.
+fn rates_entries(body: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let entries = body.get("rates")?.as_array()?;
+    for entry in entries {
+        entry.get("id")?.as_str()?;
+        entry.get("source")?.as_str()?;
+        match entry.get("effective")? {
+            serde_json::Value::Null => {}
+            effective => {
+                effective.get("prompt_micros")?.as_u64()?;
+                effective.get("completion_micros")?.as_u64()?;
+            }
+        }
+    }
+    Some(entries.clone())
+}
+
 fn cmd_rates_list(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
     let (endpoint, _status, mut body) =
         rates_admin_call(endpoint, &args, reqwest::Method::GET, "/api/rates", None)?;
+    let entries = rates_entries(&body).ok_or_else(|| {
+        anyhow::anyhow!(
+            "server at {} returned an unexpected /api/rates shape; \
+             is it a Vibe Router server?",
+            redact_url_display(&endpoint)
+        )
+    })?;
     if args.json {
         redact_json_urls(&mut body);
         return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
     }
-    let entries = body["rates"].as_array().cloned().unwrap_or_default();
     emit(&format!(
         "Rates (live from {}; ~frontier-estimate = embedded estimate, not a stated price):\n{}",
         redact_url_display(&endpoint),
@@ -4397,30 +4641,53 @@ fn mask_key(key: &str) -> String {
     format!("{}…{}", sanitize_terminal(&head), sanitize_terminal(&tail))
 }
 
+/// Pool semantics shared by every key list the CLI prints
+/// or persists (wave 84 batch C): trimmed, empties and
+/// empty `env:`/`file:` references dropped, duplicates
+/// collapsed — exactly `AuthConfig::resolve_with_extras`,
+/// the pool the transport actually rotates over. The list
+/// used to count raw entries, so blank and duplicate keys
+/// read as serving keys that never serve.
+fn pool_keys<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for value in values {
+        let trimmed = value.trim();
+        if trimmed.is_empty()
+            || vibe_router_core::parse_secret_reference(trimmed)
+                == Some(vibe_router_core::SecretRef::Empty)
+            || keys.iter().any(|k| k == trimmed)
+        {
+            continue;
+        }
+        keys.push(trimmed.to_string());
+    }
+    keys
+}
+
 /// The key pool that actually serves for a provider id, under
 /// registry precedence: a file-declared provider wins over a runtime
 /// registration of the same id. Returns the keys, their source, and
 /// whether a shadowed runtime registration also exists.
+/// Order is the serving pool's order: file providers resolve
+/// secret, secrets, auth.api_keys, then api_keys extras;
+/// runtime providers resolve auth_secret, then api_keys
+/// (see `provider_from_runtime`).
 fn serving_keys(
     file: Option<&vibe_router_config::ProviderConfig>,
     runtime: Option<&vibe_router_storage::RuntimeProvider>,
 ) -> Option<(Vec<String>, &'static str, bool)> {
     if let Some(fp) = file {
-        let mut keys = fp.api_keys.clone();
-        if !fp.auth.secret.trim().is_empty() {
-            keys.push(fp.auth.secret.clone());
-        }
-        keys.extend(fp.auth.secrets.clone());
-        keys.extend(fp.auth.api_keys.clone());
+        let credentials = provider_credentials(fp);
+        let keys = pool_keys(credentials.iter().map(String::as_str));
         return Some((keys, "config file", runtime.is_some()));
     }
     let rp = runtime?;
-    let mut keys = rp.api_keys.clone();
-    if let Some(secret) = &rp.auth_secret {
-        if !secret.trim().is_empty() {
-            keys.push(secret.clone());
-        }
-    }
+    let keys = pool_keys(
+        rp.auth_secret
+            .iter()
+            .map(String::as_str)
+            .chain(rp.api_keys.iter().map(String::as_str)),
+    );
     Some((keys, "runtime store", false))
 }
 
@@ -4435,21 +4702,29 @@ enum KeyAddOutcome {
 
 /// Merge `api_key` into `rp`'s pool, folding a lone
 /// `auth_secret` into the pool so nothing is silently dropped
-/// when the pool takes over.
+/// when the pool takes over. The stored pool is normalized
+/// to pool semantics (trimmed, empties dropped, deduped)
+/// and the duplicate check runs on the trimmed value
+/// (wave 84 batch C: ` sk-x ` beside `sk-x` used to persist
+/// as a second, identical serving key, and the reported
+/// total counted blanks and duplicates).
 fn merge_provider_key(
     rp: &mut vibe_router_storage::RuntimeProvider,
     api_key: &str,
 ) -> KeyAddOutcome {
-    let already =
-        rp.api_keys.iter().any(|k| k == api_key) || rp.auth_secret.as_deref() == Some(api_key);
-    if !rp.api_keys.iter().any(|k| k == api_key) {
-        rp.api_keys.push(api_key.to_string());
+    let api_key = api_key.trim();
+    let mut keys = pool_keys(
+        rp.api_keys
+            .iter()
+            .map(String::as_str)
+            .chain(rp.auth_secret.iter().map(String::as_str)),
+    );
+    rp.auth_secret = None;
+    let already = keys.iter().any(|k| k == api_key);
+    if !already {
+        keys.push(api_key.to_string());
     }
-    if let Some(secret) = rp.auth_secret.take() {
-        if !secret.trim().is_empty() && !rp.api_keys.contains(&secret) {
-            rp.api_keys.push(secret);
-        }
-    }
+    rp.api_keys = keys;
     if already {
         KeyAddOutcome::AlreadyExists
     } else {
@@ -4457,11 +4732,44 @@ fn merge_provider_key(
     }
 }
 
-fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs) -> Result<()> {
-    reject_json(&args, "providers keys add")?;
-    if api_key.trim().is_empty() {
+/// Validate a `providers keys add` key the way config
+/// validation judges a provider auth value (wave 84 batch
+/// C): a literal that cannot be presented in a header
+/// (inner space, control, non-ASCII) was persisted happily
+/// and then failed every request; an empty `env:`/`file:`
+/// reference names nothing. References with a name/path
+/// stay valid, as in config. Returns the trimmed key to
+/// store; the value never echoes in errors.
+fn validate_provider_key_add(api_key: &str) -> Result<String> {
+    let api_key = api_key.trim();
+    if api_key.is_empty() {
         anyhow::bail!("api_key cannot be empty");
     }
+    match vibe_router_core::parse_secret_reference(api_key) {
+        Some(vibe_router_core::SecretRef::Empty) => {
+            anyhow::bail!(
+                "api_key is an empty `env:`/`file:` reference (nothing after \
+                 the prefix); name a variable or path, or pass a literal key"
+            );
+        }
+        Some(_) => {}
+        None if !vibe_router_config::presentable_server_key(api_key) => {
+            anyhow::bail!(
+                "api_key cannot be presented in an HTTP header (visible ASCII \
+                 only, no spaces or control characters); it would fail every \
+                 request — check for stray whitespace or a copied newline"
+            );
+        }
+        None => {}
+    }
+    Ok(api_key.to_string())
+}
+
+fn cmd_provider_keys_add(provider_id: String, api_key: String, args: CommonArgs) -> Result<()> {
+    reject_json(&args, "providers keys add")?;
+    // Before any config/DB access: a refused key must not
+    // create or migrate anything.
+    let api_key = validate_provider_key_add(&api_key)?;
     let cli = load_cli_config(&args.config)?;
     let cfg = &cli.cfg;
     // A file-declared provider wins over any runtime registration of
@@ -4797,6 +5105,33 @@ fn admin_command_target(
     Ok((endpoint, admin_key, explicit))
 }
 
+/// Shape gate for `POST /api/cache/purge` (wave 84 batch
+/// C): any 2xx used to print "purged" without reading the
+/// body, so a wrong-shaped 200 from another service (or a
+/// proxy's canned page) fabricated success. The server
+/// answers `{"status": "purged"}`; anything else is an
+/// error, not a purge.
+fn cache_purge_ok(body: &serde_json::Value) -> bool {
+    body.get("status").and_then(serde_json::Value::as_str) == Some("purged")
+}
+
+/// Shape gate for `GET /api/cache/stats` (wave 84 batch
+/// C): a wrong-shaped 200 rendered as all-zero statistics
+/// and exited 0. Every counter the table prints must be
+/// present and numeric; `None` is a wrong shape, never
+/// zeros.
+fn cache_stats_fields(body: &serde_json::Value) -> Option<(u64, u64, f64, u64, u64, u64, u64)> {
+    Some((
+        body.get("hits")?.as_u64()?,
+        body.get("misses")?.as_u64()?,
+        body.get("hit_rate")?.as_f64()?,
+        body.get("evictions")?.as_u64()?,
+        body.get("cached_prompts")?.as_u64()?,
+        body.get("memory_bytes")?.as_u64()?,
+        body.get("max_memory_bytes")?.as_u64()?,
+    ))
+}
+
 fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
     let cfg = load_cli_config(&config)?.cfg;
     let (endpoint, admin_key, _explicit) = admin_command_target(endpoint, &cfg)?;
@@ -4812,8 +5147,22 @@ fn cmd_cache_purge(endpoint: Option<String>, config: PathBuf) -> Result<()> {
             anyhow::Error::new(e.without_url())
                 .context(format!("cannot reach Vibe Router at {shown}"))
         })?;
-        if !resp.status().is_success() {
-            anyhow::bail!("server returned {} at {shown}", resp.status());
+        let status = resp.status();
+        let body: serde_json::Value = read_response_json_capped(resp)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+            .with_context(|| format!("server at {shown} returned {status}"))?;
+        if !status.is_success() {
+            anyhow::bail!(
+                "server returned {status} at {shown}{}",
+                admin_error_detail(&body)
+            );
+        }
+        if !cache_purge_ok(&body) {
+            anyhow::bail!(
+                "server at {shown} returned an unexpected /api/cache/purge \
+                 shape; is it a Vibe Router server? (cache not confirmed purged)"
+            );
         }
         emit(&format!("✓ Prompt cache purged ({shown})\n"))
     })
@@ -4849,23 +5198,29 @@ fn cmd_cache_stats(endpoint: Option<String>, config: PathBuf, json: bool) -> Res
             );
         }
 
+        // Wrong-shaped 200 (wave 84 batch C): fabricated
+        // zeros are not statistics, in JSON form either.
+        let Some((hits, misses, hit_rate, evictions, cached, memory, max_memory)) =
+            cache_stats_fields(&body)
+        else {
+            anyhow::bail!(
+                "server at {shown} returned an unexpected /api/cache/stats \
+                 shape; is it a Vibe Router server?"
+            );
+        };
+
         if json {
             redact_json_urls(&mut body);
             return emit(&format!("{}\n", serde_json::to_string_pretty(&body)?));
         }
 
-        let g = |k: &str| body.get(k).cloned().unwrap_or(serde_json::Value::Null);
-        let hits = g("hits").as_u64().unwrap_or(0);
-        let misses = g("misses").as_u64().unwrap_or(0);
-        let rate = fmt_cache_hit_rate(hits, misses, g("hit_rate").as_f64().unwrap_or(0.0));
+        let rate = fmt_cache_hit_rate(hits, misses, hit_rate);
         emit(&format!(
             "Cache statistics ({shown})\n  Hits:          {hits}\n  Misses:        {misses}\n  \
-             Hit rate:      {rate}\n  Evictions:     {}\n  Cached prompts:{}\n  \
+             Hit rate:      {rate}\n  Evictions:     {evictions}\n  Cached prompts:{cached}\n  \
              Memory:        {:.2} MB / {:.2} MB\n",
-            g("evictions").as_u64().unwrap_or(0),
-            g("cached_prompts").as_u64().unwrap_or(0),
-            g("memory_bytes").as_u64().unwrap_or(0) as f64 / 1_048_576.0,
-            g("max_memory_bytes").as_u64().unwrap_or(0) as f64 / 1_048_576.0
+            memory as f64 / 1_048_576.0,
+            max_memory as f64 / 1_048_576.0
         ))
     })
 }
@@ -5293,32 +5648,86 @@ async fn validate_proxy_input(
     Ok((id, url, tag))
 }
 
+/// `alias set` success line, with the restart note
+/// (wave 84 batch C): sibling writes (keys add, proxy
+/// add) name it; alias set omitted it, so the alias read
+/// as live while the running server kept serving
+/// without it.
+fn alias_set_message(
+    previous: Option<&str>,
+    alias: &str,
+    target: &str,
+    sqlite_path: &str,
+) -> String {
+    format!(
+        "{} alias `{}` -> `{}`\n  Persisted to {}. Restart the server to apply.\n",
+        alias_write_outcome(previous, target),
+        sanitize_terminal(alias),
+        sanitize_terminal(target),
+        sanitize_terminal(sqlite_path)
+    )
+}
+
 fn cmd_alias_set(alias: String, target: String, args: CommonArgs) -> Result<()> {
     reject_json(&args, "alias set")?;
     let cli = load_cli_config(&args.config)?;
     ensure_direct_db(&cli, DbAccess::Write, "save an alias")?;
     let cfg = cli.cfg;
+    // Validate before opening the database (wave 84 batch
+    // C): the async open creates and migrates the file, so
+    // an invalid alias (bad name, unresolvable target,
+    // cycle) used to leave a created/migrated database
+    // behind its error. Stored aliases — needed for the
+    // cycle/shadow checks — are read through the truly
+    // read-only store when the file exists, and are empty
+    // by definition when it does not. Only when that read
+    // itself fails (an old schema that needs the migration
+    // the open performs) does validation fall back to
+    // after the open, as before.
+    let db_path = cfg.storage.sqlite_path.trim();
+    let stored_readonly: std::result::Result<std::collections::HashMap<String, String>, String> =
+        if Path::new(db_path).exists() {
+            vibe_router_storage::open_readonly(db_path)
+                .and_then(|store| store.aliases())
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(std::collections::HashMap::new())
+        };
+    let prevalidated = match stored_readonly {
+        Ok(stored) => {
+            let previous = stored.get(alias.trim()).cloned();
+            // Same validation as POST /api/aliases and the MCP tool.
+            let (alias, target) = validate_alias_input(&cfg, Ok(stored), &alias, &target)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Some((alias, target, previous))
+        }
+        Err(_) => None,
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     rt.block_on(async {
         let backend =
             vibe_router_storage::SqliteAsyncBackend::open(&cfg.storage.sqlite_path).await?;
-        // Same validation as POST /api/aliases and the MCP tool.
-        let stored = backend.get_aliases().await.map_err(|e| e.to_string());
-        let previous = stored
-            .as_ref()
-            .ok()
-            .and_then(|m| m.get(alias.trim()).cloned());
-        let (alias, target) =
-            validate_alias_input(&cfg, stored, &alias, &target).map_err(|e| anyhow::anyhow!(e))?;
+        let (alias, target, previous) = match prevalidated {
+            Some(validated) => validated,
+            None => {
+                let stored = backend.get_aliases().await.map_err(|e| e.to_string());
+                let previous = stored
+                    .as_ref()
+                    .ok()
+                    .and_then(|m| m.get(alias.trim()).cloned());
+                let (alias, target) = validate_alias_input(&cfg, stored, &alias, &target)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                (alias, target, previous)
+            }
+        };
         backend.save_alias(&alias, &target).await?;
-        emit(&format!(
-            "{} alias `{}` -> `{}` in {}\n",
-            alias_write_outcome(previous.as_deref(), &target),
-            sanitize_terminal(&alias),
-            sanitize_terminal(&target),
-            sanitize_terminal(&cfg.storage.sqlite_path)
+        emit(&alias_set_message(
+            previous.as_deref(),
+            &alias,
+            &target,
+            &cfg.storage.sqlite_path,
         ))
     })
 }
@@ -8572,6 +8981,387 @@ id = "m"
         );
         assert!(validate_secrets(&cfg_pooled, &none, true).is_err());
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_permission_warnings_wave84() {
+        // Wave 84 batch C: a group/world-readable config or
+        // `file:` secret served and validated silently.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("secret-perms");
+        let config = dir.join("vibe-router.toml");
+        let key_file = dir.join("provider.key");
+        std::fs::write(&key_file, "sk-fake-provider-key").unwrap();
+        std::fs::write(&config, "[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\", \"file:{}\"]\n",
+            key_file.display(),
+            key_file.display()
+        ))
+        .unwrap();
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(
+            warnings.len(),
+            2,
+            "config + deduped secret file: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("config file") && w.contains("0644")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("secret file")
+                && w.contains("0640")
+                && w.contains("chmod 600")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().all(|w| !w.contains("sk-fake")),
+            "values never print: {warnings:?}"
+        );
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            secret_permission_warnings(&cfg, Some(&config)).is_empty(),
+            "mode 600 is silent"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validate_sqlite_and_bindability_wave84() {
+        // Wave 84 batch C: validate passed a non-SQLite text
+        // file, a FIFO, and a read-only database as
+        // sqlite_path, and a bind host assigned to no local
+        // interface. All are unstartable; all must fail
+        // validate naming the path/host, creating nothing.
+        let dir = temp_dir("validate-sqlite-bind");
+        let text_db = dir.join("notdb.db");
+        std::fs::write(&text_db, "not sqlite at all").unwrap();
+        let err = validate_sqlite_path(&text_db.display().to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains("not a SQLite"), "{err:#}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fifo = dir.join("fifo.db");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let err = validate_sqlite_path(&fifo.display().to_string()).unwrap_err();
+            assert!(format!("{err:#}").contains("not a regular file"), "{err:#}");
+
+            // Real header, read-only mode: still unstartable.
+            let ro_db = dir.join("ro.db");
+            let mut bytes = b"SQLite format 3\0".to_vec();
+            bytes.resize(100, 0);
+            std::fs::write(&ro_db, &bytes).unwrap();
+            std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o444)).unwrap();
+            let err = validate_sqlite_path(&ro_db.display().to_string()).unwrap_err();
+            assert!(format!("{err:#}").contains("not writable"), "{err:#}");
+            // Same file writable passes; zero-length passes.
+            std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+            validate_sqlite_path(&ro_db.display().to_string()).unwrap();
+            let empty = dir.join("empty.db");
+            std::fs::write(&empty, "").unwrap();
+            validate_sqlite_path(&empty.display().to_string()).unwrap();
+        }
+
+        // Non-local literal (TEST-NET-3, assigned nowhere):
+        // keyed config so only bindability can fail it.
+        let cfg = AppConfig::parse_str(
+            "[server]\nhost = \"203.0.113.7\"\napi_keys = [\"sk-fake-long-enough\"]\n",
+        )
+        .unwrap();
+        let err = validate_serve_startable(&cfg, |_| None).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("203.0.113.7"), "{text}");
+        assert!(text.contains("not assigned to a local interface"), "{text}");
+        // Loopback and wildcard bind anywhere.
+        for host in ["127.0.0.1", "0.0.0.0", "::1"] {
+            let cfg = AppConfig::parse_str(&format!(
+                "[server]\nhost = \"{host}\"\nallow_open_non_loopback = true\n"
+            ))
+            .unwrap();
+            validate_serve_startable(&cfg, |_| None)
+                .unwrap_or_else(|e| panic!("{host} must validate: {e:#}"));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rates_and_cache_wrong_shape_200_is_an_error_wave84() {
+        // Wave 84 batch C: `rates list` and `cache
+        // stats`/`purge` fabricated empty/zero success on a
+        // wrong-shaped 200 (`{}` exited 0).
+        assert!(rates_entries(&serde_json::json!({})).is_none());
+        assert!(rates_entries(&serde_json::json!({"rates": {}})).is_none());
+        assert!(rates_entries(&serde_json::json!({"rates": [{"id": "a/m"}]})).is_none());
+        assert!(rates_entries(&serde_json::json!({
+            "rates": [{"id": "a/m", "source": "unpriced", "effective": null}]
+        }))
+        .is_some());
+        assert!(cache_stats_fields(&serde_json::json!({})).is_none());
+        assert!(cache_stats_fields(&serde_json::json!({
+            "hits": 1, "misses": 2, "hit_rate": 0.5, "evictions": 0,
+            "cached_prompts": 3, "memory_bytes": 10, "max_memory_bytes": 20
+        }))
+        .is_some());
+        assert!(!cache_purge_ok(&serde_json::json!({})));
+        assert!(cache_purge_ok(&serde_json::json!({"status": "purged"})));
+
+        // End to end against a stub answering 200 {}.
+        let dir = temp_dir("wrong-shape");
+        let config = live_fixture_config(&dir);
+        let args = CommonArgs {
+            config: config.clone(),
+            json: false,
+        };
+        let (endpoint, _rx) = stub_server("200 OK", "{}");
+        let err = cmd_rates_list(Some(endpoint), args.clone()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected /api/rates shape"),
+            "{err:#}"
+        );
+
+        let (endpoint, _rx) = stub_server("200 OK", "{}");
+        let err = cmd_cache_stats(Some(endpoint), config.clone(), false).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected /api/cache/stats shape"),
+            "{err:#}"
+        );
+
+        let (endpoint, _rx) = stub_server("200 OK", "{}");
+        let err = cmd_cache_purge(Some(endpoint), config.clone()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unexpected /api/cache/purge shape"),
+            "{err:#}"
+        );
+
+        // Correct shapes still succeed.
+        let (endpoint, _rx) = stub_server("200 OK", r#"{"status":"purged"}"#);
+        cmd_cache_purge(Some(endpoint), config).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn provider_keys_pool_semantics_and_add_validation_wave84() {
+        // Wave 84 batch C: keys list counted blanks and
+        // duplicates as serving keys; keys add persisted
+        // header-unpresentable keys and exact-string
+        // duplicates (` sk-x ` beside `sk-x`).
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\" sk-extra \", \"\", \"sk-extra\"]\n\
+             [providers.auth]\nsecret = \"sk-main\"\nsecrets = [\" sk-main \", \"sk-two\"]\n\
+             api_keys = [\"sk-two\", \"  \"]\n",
+        )
+        .unwrap();
+        let (keys, source, _) = serving_keys(cfg.providers.first(), None).unwrap();
+        assert_eq!(
+            keys,
+            vec!["sk-main", "sk-two", "sk-extra"],
+            "pool order/dedup"
+        );
+        assert_eq!(source, "config file");
+
+        let runtime: vibe_router_storage::RuntimeProvider =
+            serde_json::from_value(serde_json::json!({
+                "id": "p",
+                "base_url": "https://x.test/v1",
+                "auth_secret": " sk-main ",
+                "api_keys": ["sk-main", "", " sk-two ", "sk-two"],
+            }))
+            .unwrap();
+        let (keys, source, _) = serving_keys(None, Some(&runtime)).unwrap();
+        assert_eq!(keys, vec!["sk-main", "sk-two"]);
+        assert_eq!(source, "runtime store");
+
+        // Add validation mirrors config: unpresentable
+        // literals and empty references refuse, references
+        // and padded literals pass trimmed.
+        for bad in ["sk two", "sk\ttwo", "sk-é", "env:", "file: ", ""] {
+            assert!(
+                validate_provider_key_add(bad).is_err(),
+                "{bad:?} must refuse"
+            );
+        }
+        assert_eq!(validate_provider_key_add("  sk-good  ").unwrap(), "sk-good");
+        assert_eq!(
+            validate_provider_key_add("env:FAKE_KEY").unwrap(),
+            "env:FAKE_KEY"
+        );
+
+        // Merge dedups on the trimmed value and normalizes
+        // the stored pool, so the reported total is honest.
+        let mut rp = runtime.clone();
+        assert_eq!(
+            merge_provider_key(&mut rp, " sk-two "),
+            KeyAddOutcome::AlreadyExists
+        );
+        assert_eq!(rp.api_keys, vec!["sk-main", "sk-two"]);
+        assert!(rp.auth_secret.is_none(), "lone secret folded into the pool");
+        assert_eq!(
+            merge_provider_key(&mut rp, "sk-three"),
+            KeyAddOutcome::Added
+        );
+        assert_eq!(rp.api_keys, vec!["sk-main", "sk-two", "sk-three"]);
+    }
+
+    #[test]
+    fn alias_set_validates_before_creating_db_wave84() {
+        // Wave 84 batch C: alias set opened/migrated the DB
+        // before validating, so an invalid alias created
+        // the database file behind its error; success also
+        // omitted the restart note siblings print.
+        let dir = temp_dir("alias-validate-first");
+        let db = dir.join("vr.db");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "[storage]\nsqlite_path = \"{}\"\n\
+                 [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+                 [[providers.models]]\nid = \"m\"\n",
+                db.display()
+            ),
+        )
+        .unwrap();
+        let args = CommonArgs {
+            config: config.clone(),
+            json: false,
+        };
+        let err = cmd_alias_set("bad/name".into(), "p/m".into(), args.clone()).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot contain"), "{err:#}");
+        assert!(!db.exists(), "invalid alias must not create the database");
+        let err = cmd_alias_set("ok".into(), "nope/nothing".into(), args.clone()).unwrap_err();
+        assert!(format!("{err:#}").contains("does not resolve"), "{err:#}");
+        assert!(
+            !db.exists(),
+            "unresolvable target must not create the database"
+        );
+
+        cmd_alias_set("fast".into(), "p/m".into(), args.clone()).unwrap();
+        assert!(db.exists(), "valid alias persists");
+        // Chaining through the stored alias still validates
+        // (read-only stored read, not a config-only guess).
+        cmd_alias_set("faster".into(), "fast".into(), args).unwrap();
+
+        let message = alias_set_message(None, "fast", "p/m", "/tmp/vr.db");
+        assert!(message.contains("Restart the server to apply"), "{message}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn discovery_banner_warns_whenever_on_wave84() {
+        // Wave 84 batch C: discovery warned only in the
+        // zero-providers notice. With providers configured
+        // it must still name the trusted-LAN boundary; the
+        // default itself is unchanged.
+        let cfg =
+            AppConfig::parse_str("[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n")
+                .unwrap();
+        assert!(
+            cfg.server.auto_discover_local,
+            "default unchanged (owner decision)"
+        );
+        let warning = discovery_banner_warning(&cfg).expect("discovery on warns");
+        assert!(warning.contains("unauthenticated"), "{warning}");
+        assert!(warning.contains("trusted LAN"), "{warning}");
+        assert!(warning.contains("auto_discover_local = false"), "{warning}");
+
+        let cfg = AppConfig::parse_str("[server]\nauto_discover_local = false\n").unwrap();
+        assert!(
+            discovery_banner_warning(&cfg).is_none(),
+            "discovery off is silent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_entrypoint_serve_gate_and_mode_wave84() {
+        // Wave 84 batch C: the entrypoint planted the open
+        // default config for non-serve commands naming the
+        // path, and created it world-readable. Run the real
+        // script (config path redirected into a temp dir,
+        // stub binary on PATH) through the invocation forms.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = std::fs::read_to_string(root.join("docker-entrypoint.sh")).unwrap();
+        assert!(script.contains("umask 077"), "{script}");
+        assert!(script.contains("chmod 600"), "{script}");
+
+        let dir = temp_dir("entrypoint-gate");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("vibe-router");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run = |name: &str, argv: &[&str]| -> Option<u32> {
+            let case = dir.join(name);
+            std::fs::create_dir_all(&case).unwrap();
+            let config = case.join("vibe-router.toml");
+            let local = script.replace("/data/vibe-router.toml", &config.display().to_string());
+            let entry = case.join("entrypoint.sh");
+            std::fs::write(&entry, local).unwrap();
+            let path = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let argv: Vec<String> = argv
+                .iter()
+                .map(|a| a.replace("CONFIG", &config.display().to_string()))
+                .collect();
+            let status = std::process::Command::new("sh")
+                .arg(&entry)
+                .args(&argv)
+                .env("PATH", path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}: entrypoint failed");
+            config
+                .exists()
+                .then(|| std::fs::metadata(&config).unwrap().permissions().mode() & 0o777)
+        };
+
+        // Image CMD form and implicit-serve form create, 600.
+        assert_eq!(
+            run(
+                "cmd",
+                &["serve", "--host", "0.0.0.0", "--port", "20128", "--config", "CONFIG"]
+            ),
+            Some(0o600),
+            "image CMD form creates restrictively"
+        );
+        assert_eq!(
+            run("implicit", &["--config", "CONFIG", "--host", "0.0.0.0"]),
+            Some(0o600),
+            "implicit serve creates restrictively"
+        );
+        // Non-serve commands naming the path create nothing.
+        for (name, argv) in [
+            ("validate", vec!["config", "validate", "--config", "CONFIG"]),
+            ("models", vec!["models", "--config", "CONFIG"]),
+            ("global-models", vec!["-c", "CONFIG", "models"]),
+            ("help", vec!["--help"]),
+            ("serve-help", vec!["serve", "--help", "--config", "CONFIG"]),
+            ("status", vec!["status", "--config", "CONFIG"]),
+        ] {
+            assert_eq!(run(name, &argv), None, "{name} must not create the config");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

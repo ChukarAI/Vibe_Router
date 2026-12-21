@@ -219,6 +219,35 @@ mod tests {
     }
 
     #[test]
+    fn api_401_only_clears_the_rejected_key_wave84() {
+        // Wave 84 batch C: the shared api() 401 handler
+        // cleared adminKey unconditionally, so a slow poll
+        // sent with the old key landing after the user saved
+        // a new one wiped the new key (loadStatus already
+        // guarded its success verdict with keyAtStart). The
+        // handler must capture the key at send time and only
+        // clear/lock when it is still current.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let api = js
+            .split("async function api(path, opts = {})")
+            .nth(1)
+            .expect("api() present");
+        let body = &api[..api.len().min(1600)];
+        let capture = body
+            .find("const keyAtStart = adminKey;")
+            .expect("api() captures the key at send time");
+        let fetch = body.find("await fetch").expect("api() fetches");
+        assert!(capture < fetch, "capture precedes the fetch: {body}");
+        assert!(
+            body.contains("if (adminKey === keyAtStart)"),
+            "401 clears only the still-current key: {body}"
+        );
+        let guard = body.find("if (adminKey === keyAtStart)").unwrap();
+        let clear = body.find("clearAdminKey()").expect("401 still clears");
+        assert!(guard < clear, "the clear sits inside the guard: {body}");
+    }
+
+    #[test]
     fn unknown_paths_miss() {
         assert!(get("nope.html").is_none());
     }

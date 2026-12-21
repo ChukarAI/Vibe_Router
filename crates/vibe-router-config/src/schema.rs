@@ -776,6 +776,45 @@ impl RouterConfig {
                 )));
             }
         }
+        // A reference-shaped server/admin key (wave 84 batch
+        // C): `env:NAME` / `file:/path` in `server.api_keys`
+        // or `server.admin_keys` is NOT resolved the way
+        // provider secrets are — it was copied literally, so
+        // the guessable reference text itself became the key
+        // while `config validate` reported 0/0 secrets
+        // resolved and exited 0. Reject it naming the
+        // `*_key_env` field that does resolve. The shared
+        // parser, so ` ENV:NAME ` / `File:/path` spellings
+        // are caught too; the value never echoes. This
+        // validation runs on load, parse, and hot reload
+        // (all three funnel through here), so a reload
+        // introducing a reference key is refused and the
+        // previous config keeps serving.
+        for (field, env_field, keys) in [
+            (
+                "server.api_keys",
+                "server.api_key_env",
+                &self.server.api_keys,
+            ),
+            (
+                "server.admin_keys",
+                "server.admin_key_env",
+                &self.server.admin_keys,
+            ),
+        ] {
+            if keys
+                .iter()
+                .any(|k| vibe_router_core::parse_secret_reference(k).is_some())
+            {
+                return Err(ConfigError::invalid(format!(
+                    "{field} contains an `env:`/`file:` secret reference, which \
+                     is not resolved for server keys and would be accepted as a \
+                     literal, guessable key; name the environment variable in \
+                     {env_field} instead (for a key stored in a file, load it \
+                     into an environment variable and name that variable)"
+                )));
+            }
+        }
         // A server key that can never be presented in a
         // header (non-visible-ASCII, controls, inner spaces)
         // is a config error naming the field, never echoing
@@ -6617,5 +6656,82 @@ id = "gpt-x"
              headers = [[\"x-a\", \"tenant a b\"]]\n",
         )
         .expect("presentable provider config parses");
+    }
+
+    #[test]
+    fn reference_shaped_server_keys_are_rejected_wave84() {
+        // Wave 84 batch C (HIGH): `env:NAME` in
+        // server.api_keys / `file:/path` in
+        // server.admin_keys configured cleanly and the
+        // reference text itself became the literal,
+        // guessable key. Every spelling the shared parser
+        // recognises must reject, naming the *_key_env
+        // field that does resolve, never echoing the value.
+        for (field, env_field, toml) in [
+            (
+                "server.api_keys",
+                "server.api_key_env",
+                "[server]\napi_keys = [\"env:FAKE_NAME\"]\n",
+            ),
+            (
+                "server.api_keys",
+                "server.api_key_env",
+                "[server]\napi_keys = [\"sk-real-fake\", \" file:/tmp/fake-key \"]\n",
+            ),
+            (
+                "server.admin_keys",
+                "server.admin_key_env",
+                "[server]\nadmin_keys = [\"file:/tmp/fake-admin\"]\n",
+            ),
+            (
+                "server.admin_keys",
+                "server.admin_key_env",
+                "[server]\nadmin_keys = [\"ENV:FAKE_ADMIN\"]\n",
+            ),
+            (
+                "server.api_keys",
+                "server.api_key_env",
+                "[server]\napi_keys = [\"env:\"]\n",
+            ),
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("reference key must reject");
+            let text = err.to_string();
+            assert!(text.contains(field), "{field}: {text}");
+            assert!(text.contains(env_field), "points at {env_field}: {text}");
+            assert!(!text.contains("FAKE"), "value must not echo: {text}");
+            assert!(!text.contains("fake-key"), "value must not echo: {text}");
+        }
+        // The resolving spellings and plain literals (even
+        // ones merely containing the words) stay valid, and
+        // provider references are untouched.
+        RouterConfig::parse_str(
+            "[server]\napi_keys = [\"sk-fake-literal\"]\napi_key_env = [\"FAKE_NAME\"]\n\
+             admin_key_env = [\"FAKE_ADMIN\"]\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:FAKE_PROVIDER\", \"file:/tmp/fake-provider\"]\n",
+        )
+        .expect("env-name lists and provider references parse");
+    }
+
+    #[test]
+    fn parse_errors_redact_literal_keys_wave84() {
+        // Wave 84 batch C: a syntax or type error on a
+        // secret-bearing line echoed the literal key in the
+        // TOML snippet (and again in the type message).
+        for toml in [
+            "[server]\napi_keys = [\"FAKE-SYNTAX-KEY\" \n",
+            "[server]\nadmin_keys = \"FAKE-TYPE-KEY\"\n",
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"FAKE-PROVIDER-KEY\" \n",
+            "[alerts]\nwebhook_secret = [\"FAKE-WEBHOOK\" \n",
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             [providers.auth]\nsecret = [\"FAKE-AUTH-SECRET\" \n",
+        ] {
+            let err = RouterConfig::parse_str(toml).expect_err("broken TOML must reject");
+            let text = err.to_string();
+            assert!(!text.contains("FAKE-"), "key echoed: {text}");
+            assert!(text.contains("line"), "position kept: {text}");
+            assert!(text.contains("<redacted>"), "redaction marked: {text}");
+        }
     }
 }

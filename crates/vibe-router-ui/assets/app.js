@@ -1397,15 +1397,25 @@ function showPage(name) {
 // ---------------------------------------------------------------- API
 
 async function api(path, opts = {}) {
+  // The key this request authenticates with (wave 84 batch C):
+  // a 401 verdict belongs to that key only. loadStatus already
+  // guarded its success verdict this way; the shared handler
+  // did not, so a slow poll sent with the old key could land
+  // after the user saved a new one and clear the new key.
+  const keyAtStart = adminKey;
   const headers = { ...(opts.headers || {}), ...authHeaders() };
   const resp = await fetch(path, { ...opts, headers });
   if (resp.status === 401) {
     // A stored key the server just rejected is a bad key: drop it
     // (and the "Unlocked" badge with it) instead of replaying it
-    // on every poll and leaving the dashboard looking unlocked.
-    clearAdminKey();
-    keyState = "locked";
-    renderKeyUI();
+    // on every poll and leaving the dashboard looking unlocked —
+    // but only when the rejected key is still the current one.
+    // A key saved (or locked) mid-flight keeps its own verdict.
+    if (adminKey === keyAtStart) {
+      clearAdminKey();
+      keyState = "locked";
+      renderKeyUI();
+    }
     throw new Error(t("auth_required_error"));
   }
   if (!resp.ok) {
