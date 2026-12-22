@@ -501,6 +501,36 @@ fn scan_model_value(value: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found
     found.len() > before
 }
 
+/// Scan a top-level routing value (`provider` / `models` /
+/// `fallbacks`, wave 88 API-surface audit) for the
+/// api_key kind only. The routing position stays exempt
+/// for ordinary PII shapes (an email-shaped provider id
+/// is not outbound text, wave 62), but a secret-shaped
+/// entry rides candidate resolution, error echoes and
+/// usage rows exactly like a secret-shaped `model` id,
+/// so it counts under `warn` and refuses under
+/// `block`/`redact` (never rewritten). Returns whether
+/// any secret matched.
+fn scan_routing_secret(value: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found>) -> bool {
+    let mut local: Vec<Found> = Vec::new();
+    scan_value(
+        value,
+        cfg,
+        false,
+        ScanMode::Carrier,
+        ScanCtx::Generic,
+        &mut local,
+        &mut 0,
+    );
+    let before = found.len();
+    found.extend(
+        local
+            .into_iter()
+            .filter(|item| item.kind == GuardrailKind::ApiKey),
+    );
+    found.len() > before
+}
+
 /// Scan `body` (canonical shape) and apply the configured
 /// actions. Every forwarded text carrier scans (wave 33 audit
 /// H1, widened wave 34): canonical `messages` (injection by
@@ -513,11 +543,13 @@ fn scan_model_value(value: &Value, cfg: &GuardrailsConfig, found: &mut Vec<Found
 /// verbatim (`metadata`, `user`, `response_format` schema
 /// text, unknown fields) plus the restored Anthropic
 /// carriers and the preserved-fields bag. Only
-/// router-internal `_vibe_*` markers and the top-level
-/// routing fields (`provider` / `models` / `fallbacks`, stripped before
-/// forwarding) are exempt from the counted scan; the
-/// model value scans PII-only (see
-/// [`scan_model_value`]). Identifier-shaped fields (`user`, `stop`,
+/// router-internal `_vibe_*` markers are exempt from the
+/// counted scan; the top-level routing fields
+/// (`provider` / `models` / `fallbacks`, stripped before
+/// forwarding) scan api_key-only (wave 88 audit, see
+/// [`scan_routing_secret`]) and the model value scans
+/// PII-only (see [`scan_model_value`]).
+/// Identifier-shaped fields (`user`, `stop`,
 /// …) scan PII only: an override phrase there is data, not
 /// instruction text the model reads. Under `block` the body
 /// is left byte-identical; under `redact` every PII match —
@@ -626,9 +658,15 @@ fn apply_guardrails_shape(
                     &mut unscannable_text,
                 ),
                 TopClass::Model => {
-                    model_pii = scan_model_value(value, cfg, &mut found);
+                    model_pii |= scan_model_value(value, cfg, &mut found);
                 }
-                TopClass::Internal | TopClass::Routing => {}
+                // Routing values scan api_key-only (wave 88
+                // audit, see `scan_routing_secret`); internal
+                // markers never leave the router.
+                TopClass::Routing => {
+                    model_pii |= scan_routing_secret(value, cfg, &mut found);
+                }
+                TopClass::Internal => {}
             }
         }
     }
@@ -798,11 +836,12 @@ fn redact_message(msg: &mut Value, cfg: &GuardrailsConfig) -> usize {
 /// through to the classifier, not be refused by a chat-shaped
 /// heuristic. A leaked secret or PII in that same text is
 /// still outbound, so the PII action (warn/redact/block)
-/// applies exactly as on chat. Only `_vibe_*` markers and
-/// the top-level routing fields (`provider` / `models`,
-/// wave 62 audit — router-enforced, stripped before
-/// forwarding on side surfaces too) are exempt; the model
-/// value scans PII-only like chat (see [`scan_model_value`] —
+/// applies exactly as on chat. Only `_vibe_*` markers are
+/// exempt; the top-level routing fields (`provider` /
+/// `models` / `fallbacks`, router-enforced, stripped
+/// before forwarding on side surfaces too) scan
+/// api_key-only (wave 88 audit) and the model value scans
+/// PII-only like chat (see [`scan_model_value`] —
 /// passthrough suffixes forward verbatim, and `redact`
 /// refuses rather than rewriting the id).
 pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> GuardrailsStats {
@@ -814,13 +853,17 @@ pub fn apply_guardrails_side(body: &mut Value, cfg: &GuardrailsConfig) -> Guardr
     let mut model_pii = false;
     if let Some(obj) = body.as_object() {
         for (key, value) in obj {
-            if key.starts_with("_vibe_")
-                || matches!(key.as_str(), "provider" | "models" | "fallbacks")
-            {
+            if key.starts_with("_vibe_") {
+                continue;
+            }
+            // Routing values scan api_key-only (wave 88
+            // audit, see `scan_routing_secret`).
+            if matches!(key.as_str(), "provider" | "models" | "fallbacks") {
+                model_pii |= scan_routing_secret(value, cfg, &mut found);
                 continue;
             }
             if key == "model" {
-                model_pii = scan_model_value(value, cfg, &mut found);
+                model_pii |= scan_model_value(value, cfg, &mut found);
                 continue;
             }
             scan_text_into(key, cfg, false, false, &mut found);
@@ -3166,6 +3209,51 @@ mod tests {
         );
         assert_eq!(body["input"], "mail [REDACTED:email]", "{body}");
         assert_eq!(body["provider"]["only"][0], "bob@company.com", "{body}");
+    }
+
+    #[test]
+    fn secret_shaped_routing_entries_scan_api_key_only() {
+        // Wave 88 API-surface audit: `models[]` / `fallbacks`
+        // entries are exempt as routing fields (email-shaped
+        // provider ids must not block, wave 62), but a
+        // secret-shaped entry was never scanned at all — it
+        // rides candidate resolution, error echoes and usage
+        // rows exactly like a secret-shaped `model` id. Scan
+        // routing values for the api_key kind only: warn
+        // counts, block/redact refuse (never rewritten).
+        let secret = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+        for action in [PiiAction::Warn, PiiAction::Block, PiiAction::Redact] {
+            let mut body = json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "models": [format!("good/{secret}"), "good/m"],
+                "fallbacks": [{"model": format!("x/{secret}")}]
+            });
+            let before = body.clone();
+            let stats = apply_guardrails(&mut body, &cfg(action, InjectionAction::Block));
+            assert_eq!(stats.api_key, 2, "chat {action:?}: {stats:?}");
+            assert_eq!(stats.blocked, action != PiiAction::Warn, "chat {action:?}");
+            assert_eq!(body, before, "chat {action:?}: never rewritten");
+
+            let mut body = json!({
+                "model": "emb-combo",
+                "input": "hello",
+                "models": [format!("good/{secret}")]
+            });
+            let stats = apply_guardrails_side(&mut body, &cfg(action, InjectionAction::Warn));
+            assert_eq!(stats.api_key, 1, "side {action:?}: {stats:?}");
+            assert_eq!(stats.blocked, action != PiiAction::Warn, "side {action:?}");
+        }
+        // Email-shaped routing ids stay exempt (wave 62).
+        let mut body = json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "provider": {"only": ["jane@company.com"]},
+            "models": ["jane@company.com/m"]
+        });
+        let stats = apply_guardrails(&mut body, &cfg(PiiAction::Block, InjectionAction::Block));
+        assert_eq!(stats.total(), 0, "{stats:?}");
+        assert!(!stats.blocked);
     }
 
     #[test]

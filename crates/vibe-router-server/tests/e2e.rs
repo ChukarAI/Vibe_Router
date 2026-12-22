@@ -920,6 +920,64 @@ async fn combo_429_retry_after_fails_over_and_cools_candidate() {
 }
 
 #[tokio::test]
+async fn combo_quota_text_wait_and_account_blocked_403_cool_and_skip() {
+    // Wave 88 quota-failover (live daily-free row): the
+    // attempt cap burned on dead head candidates every
+    // request — a 429 stating "retry in 19618 seconds" in
+    // message text (no Retry-After) cooled ~29s, and a 403
+    // inference_blocked cooled not at all. Both must fail
+    // over to the healthy member, cool long (capped at
+    // limits.cooldown.max_ms), and be skipped next request.
+    for (status, reason, body) in [
+        (
+            429,
+            "Too Many Requests",
+            r#"{"error":{"message":"daily free allowance exhausted, retry in 19618 seconds","code":"quota_exceeded"}}"#,
+        ),
+        (
+            403,
+            "Forbidden",
+            r#"{"error":{"message":"inference_blocked: inference is blocked for this account","code":"inference_blocked"}}"#,
+        ),
+    ] {
+        let good = MockUpstream::json(200, "OK", OK_BODY).await;
+        let bad = MockUpstream::json(status, reason, body).await;
+        let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
+        let c = client();
+        for i in 0..2 {
+            let resp = c
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{status} request {i} served by backup");
+            assert_eq!(resp.headers()["x-vibe-router-provider"], "good");
+            let _ = resp.text().await.unwrap();
+        }
+        assert_eq!(
+            bad.request_count(),
+            1,
+            "{status}: cooled candidate skipped on the next request"
+        );
+        assert_eq!(good.wait_for_requests(2).await, 2);
+        let evidence = state.health.evidence("bad/m");
+        assert_eq!(
+            evidence.last_error.map(|(s, _)| s),
+            Some(status),
+            "{status} verdict recorded"
+        );
+        let remaining = evidence
+            .cooldown_remaining
+            .unwrap_or_else(|| panic!("{status}: candidate cooling"));
+        assert!(
+            remaining > Duration::from_secs(1500),
+            "{status}: long cooldown capped at max_ms, got {remaining:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn combo_404_model_not_found_fails_over_and_surfaces_when_all_fail() {
     // Wave 78 batch E proof gap: a JSON 404 model_not_found
     // from candidate A (the non-JSON 404 and invalid-model
@@ -951,9 +1009,12 @@ async fn combo_404_model_not_found_fails_over_and_surfaces_when_all_fail() {
     assert_eq!(good.wait_for_requests(2).await, 2);
     let evidence = state.health.evidence("bad/m");
     assert_eq!(evidence.last_error.map(|(status, _)| status), Some(404));
+    let remaining = evidence
+        .cooldown_remaining
+        .expect("404 books a cooling verdict");
     assert!(
-        evidence.cooldown_remaining.is_some(),
-        "404 books a cooling verdict"
+        remaining > Duration::from_secs(540),
+        "wave 88 quota-failover: dead catalog entry cools long, not 30s: {remaining:?}"
     );
 
     // All candidates gone: the honest 404 with the upstream

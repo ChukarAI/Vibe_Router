@@ -2040,44 +2040,102 @@ pub fn valid_header_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
+/// Narrow account/billing-blocked wording (wave 88
+/// quota-failover): the account itself cannot serve —
+/// inference blocked, account suspended, credits gone —
+/// as opposed to one dead key or a content-filter refusal.
+/// Such a candidate cools long instead of failing over
+/// without cooldown and re-burning an attempt on every
+/// request. Shared by the default text rules below and
+/// the classifier builtin (defaults-replaced configs), so
+/// the two lists cannot drift. An operator text rule for
+/// the same needle overrides the default (custom rules
+/// merge first); transport key rotation for pooled keys
+/// still runs before this verdict ever surfaces.
+pub(crate) const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
+    "inference_blocked",
+    "inference blocked",
+    "account_blocked",
+    "account blocked",
+    "account is blocked",
+    "account_suspended",
+    "account suspended",
+    "account is suspended",
+    "account_disabled",
+    "account disabled",
+    "account deactivated",
+    "account banned",
+    "organization suspended",
+    "organisation suspended",
+    "workspace suspended",
+    "insufficient credits",
+    "insufficient credit",
+    "credits exhausted",
+    "credit exhausted",
+    "out of credits",
+    "no credits remaining",
+    "insufficient balance",
+    "balance exhausted",
+    "insufficient funds",
+    "billing disabled",
+];
+
+/// Cooldown for an account-blocked candidate: long (the
+/// auth-cooldown scale), capped at `limits.cooldown.max_ms`
+/// by the classifier verdict like every rule cooldown.
+pub(crate) const ACCOUNT_BLOCKED_COOLDOWN_MS: u64 = 30 * 60_000;
+
+/// Narrow quota/free-allowance wording beyond the original
+/// "quota exceeded" (wave 88 quota-failover): the machine
+/// code `quota_exceeded` never matched the spaced needle,
+/// and `insufficient_quota` / free-allowance exhaustion
+/// fell to the bare status rule. Backoff verdicts, floored
+/// by any stated wait in the message text.
+pub(crate) const QUOTA_NEEDLES: &[&str] = &[
+    "quota_exceeded",
+    "quota exhausted",
+    "insufficient_quota",
+    "insufficient quota",
+    "free allowance",
+    "allowance exhausted",
+    "daily limit reached",
+    "daily quota",
+    "usage limit reached",
+];
+
 fn default_error_rules() -> Vec<ErrorRule> {
-    vec![
+    fn text_backoff(needle: &str) -> ErrorRule {
+        ErrorRule {
+            match_: ErrorRuleMatch::Text(needle.into()),
+            fallback: true,
+            backoff: true,
+            cooldown_ms: None,
+            failover_without_cooldown: false,
+        }
+    }
+    let mut rules = vec![
         // Text rules first — they catch wording a bare status would miss.
-        ErrorRule {
-            match_: ErrorRuleMatch::Text("rate limit".into()),
-            fallback: true,
-            backoff: true,
-            cooldown_ms: None,
-            failover_without_cooldown: false,
-        },
-        ErrorRule {
-            match_: ErrorRuleMatch::Text("too many requests".into()),
-            fallback: true,
-            backoff: true,
-            cooldown_ms: None,
-            failover_without_cooldown: false,
-        },
-        ErrorRule {
-            match_: ErrorRuleMatch::Text("quota exceeded".into()),
-            fallback: true,
-            backoff: true,
-            cooldown_ms: None,
-            failover_without_cooldown: false,
-        },
-        ErrorRule {
-            match_: ErrorRuleMatch::Text("overloaded".into()),
-            fallback: true,
-            backoff: true,
-            cooldown_ms: None,
-            failover_without_cooldown: false,
-        },
-        ErrorRule {
-            match_: ErrorRuleMatch::Text("capacity".into()),
-            fallback: true,
-            backoff: true,
-            cooldown_ms: None,
-            failover_without_cooldown: false,
-        },
+        text_backoff("rate limit"),
+        text_backoff("too many requests"),
+        text_backoff("quota exceeded"),
+        text_backoff("overloaded"),
+        text_backoff("capacity"),
+    ];
+    rules.extend(QUOTA_NEEDLES.iter().map(|needle| text_backoff(needle)));
+    // Account-blocked wording cools the candidate long
+    // (wave 88 quota-failover, see ACCOUNT_BLOCKED_NEEDLES):
+    // text rules evaluate before the 401/403 status rules
+    // below, so only this narrow wording cools — a generic
+    // dead key and a content-filter 403 keep
+    // failover-without-cooldown.
+    rules.extend(ACCOUNT_BLOCKED_NEEDLES.iter().map(|needle| ErrorRule {
+        match_: ErrorRuleMatch::Text((*needle).into()),
+        fallback: true,
+        backoff: false,
+        cooldown_ms: Some(ACCOUNT_BLOCKED_COOLDOWN_MS),
+        failover_without_cooldown: false,
+    }));
+    rules.extend([
         // Then status rules. 401/403 are key faults: the transport rotates to
         // the next healthy key and cools the offending key (long auth cooldown).
         // They must NOT cool the whole candidate/model, or a single dead key
@@ -2085,6 +2143,9 @@ fn default_error_rules() -> Vec<ErrorRule> {
         // — but they DO fail over: a dead-key candidate must not stop the
         // chain when a healthy member sits behind it. Hence
         // failover_without_cooldown, not a plain non-fallback client error.
+        // The one exception is the narrow account-blocked wording above:
+        // rotation has already run (or there is no pool) by the time that
+        // verdict surfaces, and the account cannot serve on any key.
         ErrorRule {
             match_: ErrorRuleMatch::Status(401),
             fallback: false,
@@ -2120,7 +2181,8 @@ fn default_error_rules() -> Vec<ErrorRule> {
             cooldown_ms: Some(3_000),
             failover_without_cooldown: false,
         },
-    ]
+    ]);
+    rules
 }
 
 // ---------------------------------------------------------------------------

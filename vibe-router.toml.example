@@ -821,7 +821,15 @@ class = "fast"
 # NOT cool the whole candidate — but they DO fail over to the next
 # combo member. The defaults encode that as
 # failover_without_cooldown = true; do not add fallback = true
-# rules for them (that would cool the whole candidate).
+# rules for them (that would cool the whole candidate). The one
+# exception is narrow account-blocked wording (inference_blocked,
+# account suspended, insufficient credits, ...): the account cannot
+# serve on any key, so that candidate cools long (30m, capped at
+# limits.cooldown.max_ms). Quota wording (quota_exceeded,
+# insufficient_quota, free allowance, ...) backs off, and a wait
+# stated in the message text ("retry in 19618 seconds") floors the
+# cooldown exactly like a stated Retry-After. Dead-catalog faults
+# (404/410, invalid-model 400) cool at least 10 minutes.
 # Rule keys: match ({ Text = "..." } or { Status = 503 }), fallback,
 # backoff, cooldown_ms, failover_without_cooldown. The same rules
 # judge a typed in-stream error after first content exactly as a

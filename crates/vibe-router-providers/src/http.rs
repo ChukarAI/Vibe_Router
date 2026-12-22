@@ -1891,6 +1891,19 @@ fn now_ms() -> u64 {
 /// healthy key. Like 429, pre-SSE streaming errors arrive as `Json`, so both
 /// paths are covered. Request-scoped errors (400/404/422) are neither key
 /// faults nor rate limits — they fail fast without rotating keys.
+/// The wait an error body states in its message text
+/// (wave 88 quota-failover), from the same message shapes
+/// the driver extracts for the classifier.
+fn stated_wait_in_body(body: &serde_json::Value) -> Option<Duration> {
+    let message = body
+        .pointer("/error/message")
+        .and_then(|m| m.as_str())
+        .or_else(|| body.get("message").and_then(|m| m.as_str()))
+        .or_else(|| body.get("error").and_then(|m| m.as_str()))
+        .or_else(|| body.as_str())?;
+    vibe_router_core::parse_stated_wait(message)
+}
+
 fn is_key_fault(resp: &UpstreamResponse) -> bool {
     matches!(
         resp,
@@ -2834,13 +2847,18 @@ impl UpstreamClient for HttpUpstream {
                 // (wave 84 batch B: an in-stream typed error's
                 // `retry_after` rides the gate failure, with no
                 // header hint beside it); the longer stated
-                // wait wins.
+                // wait wins. Wave 88 quota-failover: a wait
+                // stated only in the message text ("retry in
+                // 19618 seconds") counts the same, so the key
+                // does not reopen inside the quota window.
                 let hint = observed
                     .as_ref()
                     .and_then(|o| o.cooldown_hint_ms())
                     .map(Duration::from_millis)
                     .max(match &resp {
-                        UpstreamResponse::Json { retry_after, .. } => *retry_after,
+                        UpstreamResponse::Json {
+                            retry_after, body, ..
+                        } => (*retry_after).max(stated_wait_in_body(body)),
                         _ => None,
                     });
                 if record_key_state {

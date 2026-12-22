@@ -650,6 +650,61 @@ async fn attempt_cap_bounds_combo_walk() {
 }
 
 #[tokio::test]
+async fn attempt_cap_spent_on_distinct_candidates() {
+    // Wave 88 quota-failover verification: duplicate chain
+    // members dedupe before the walk, so a capped walk
+    // spends its sends on distinct candidates — the cap is
+    // never burned re-trying a member already tried in
+    // this request (same-candidate retries and key
+    // rotation are the counted exceptions, tested above).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec![
+            "a/x".to_string(),
+            "a/x".to_string(),
+            "b/y".to_string(),
+            "b/y".to_string(),
+            "c/z".to_string(),
+            "d/w".to_string(),
+        ],
+    );
+    let mut scripts = HashMap::new();
+    for m in ["x", "y", "z", "w"] {
+        scripts.insert(m.to_string(), vec![Script::Json(503, err_body("down"))]);
+    }
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 3,
+            ..quick_policy()
+        },
+    );
+    let body = serde_json::json!({"model": "chain", "messages": []});
+    assert!(r.route(body).await.is_err());
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 3, "cap is exact");
+    let models: Vec<String> = upstream
+        .seen_bodies
+        .lock()
+        .iter()
+        .map(|b| b["model"].as_str().unwrap_or_default().to_string())
+        .collect();
+    let mut distinct = models.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        models.len(),
+        distinct.len(),
+        "distinct candidates: {models:?}"
+    );
+}
+
+#[tokio::test]
 async fn attempt_cap_counts_same_candidate_retries() {
     // 502 retries once per TestClassifier; with cap 1 the retry
     // send must not happen, and the chain must not advance.
@@ -6608,6 +6663,60 @@ async fn price_ceiling_free_and_subscription_pass_zero_ceiling() {
         .await
         .unwrap();
     assert_eq!(routed.provider, "c", "subscription is unmetered");
+}
+
+#[tokio::test]
+async fn free_only_failover_never_lands_paid() {
+    // Wave 88 quota-failover verification: under a zero
+    // ceiling (free-only), a quota-failed free head fails
+    // over past a paid member to the next free member —
+    // failover pressure never lands on a paid candidate.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string(), "c/z".to_string()],
+    );
+    let mut prices = HashMap::new();
+    prices.insert("b/y".to_string(), stated_price(5_000_000, 5_000_000));
+    let mut metadata = HashMap::new();
+    metadata.insert("a/x".to_string(), (None, None, Some(true)));
+    metadata.insert("c/z".to_string(), (None, None, Some(true)));
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_prices(prices)
+            .with_metadata(metadata),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(429, err_body("quota exceeded"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            price_ceiling: vibe_router_core::PriceCeiling {
+                prompt_micros: Some(0),
+                completion_micros: Some(0),
+            },
+            ..quick_policy()
+        },
+    );
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap();
+    assert_eq!(routed.provider, "c", "next free member serves");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "paid member never contacted"
+    );
 }
 
 #[tokio::test]

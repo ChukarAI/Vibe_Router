@@ -5962,6 +5962,17 @@ enum ResponseClass {
     },
 }
 
+/// The upstream's stated wait: the header/field value, or
+/// the wait stated in the error message text itself
+/// ("retry in 19618 seconds", wave 88 quota-failover —
+/// some quota upstreams state it nowhere else). The
+/// longer stated wait wins, so the cooldown floor, the
+/// same-candidate retry floor and the terminal
+/// `Retry-After` all honour the same number.
+fn stated_wait(header: Option<std::time::Duration>, message: &str) -> Option<std::time::Duration> {
+    header.max(vibe_router_core::parse_stated_wait(message))
+}
+
 fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
     match resp {
         UpstreamResponse::Json {
@@ -5982,10 +5993,10 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 if let Some((status, message, fields)) = all_error_finished(body) {
                     return ResponseClass::Fail {
                         status,
+                        retry_after: stated_wait(*retry_after, &message),
                         body: message.clone(),
                         client_body: message,
                         fields,
-                        retry_after: *retry_after,
                     };
                 }
                 ResponseClass::Ok
@@ -6003,10 +6014,10 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 };
                 ResponseClass::Fail {
                     status: *status,
+                    retry_after: stated_wait(*retry_after, &message),
                     body: message,
                     client_body,
                     fields,
-                    retry_after: *retry_after,
                 }
             }
         }

@@ -84,6 +84,112 @@ pub fn floor_fallback_cooldown(
     }
 }
 
+/// The wait an error message states in its own text
+/// (wave 88 quota-failover): "retry in 19618 seconds",
+/// "retry after 2 hours", "try again in 5 minutes".
+/// Some upstreams state the quota window only there — no
+/// `Retry-After` header, no `retry_after` field — and the
+/// candidate then cooled only the short rule window,
+/// reopened inside the stated wait, and burned failover
+/// attempts on every request. Narrow phrase shapes only
+/// (a retry verb, an optional softener, a number, a time
+/// unit): "retry in 3 attempts" and a bare "5 minutes"
+/// state no wait. The longest stated wait wins; the
+/// result is capped at 7 days here and at the operator's
+/// cooldown ceiling by the caller that floors with it.
+pub fn parse_stated_wait(text: &str) -> Option<Duration> {
+    const VERBS: &[&str] = &[
+        "retry in ",
+        "retry after ",
+        "retrying in ",
+        "try again in ",
+        "try again after ",
+    ];
+    const SOFTENERS: &[&str] = &[
+        "about ",
+        "approximately ",
+        "approx. ",
+        "approx ",
+        "~",
+        "in ",
+    ];
+    const UNITS: &[(&str, u64)] = &[
+        ("seconds", 1),
+        ("second", 1),
+        ("secs", 1),
+        ("sec", 1),
+        ("minutes", 60),
+        ("minute", 60),
+        ("mins", 60),
+        ("min", 60),
+        ("hours", 3_600),
+        ("hour", 3_600),
+        ("hrs", 3_600),
+        ("hr", 3_600),
+        ("days", 86_400),
+        ("day", 86_400),
+        ("s", 1),
+        ("m", 60),
+        ("h", 3_600),
+        ("d", 86_400),
+    ];
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut best: Option<Duration> = None;
+    for verb in VERBS {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(verb) {
+            let start = from + pos;
+            from = start + 1;
+            // Token boundary before the verb: "xretry in"
+            // is not the phrase.
+            if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                continue;
+            }
+            let mut rest = &lower[start + verb.len()..];
+            for softener in SOFTENERS {
+                if let Some(stripped) = rest.strip_prefix(softener) {
+                    rest = stripped;
+                    break;
+                }
+            }
+            let rest = rest.trim_start_matches([' ', '\t']);
+            // Number: digits with an optional decimal part.
+            let num_len = rest
+                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .unwrap_or(rest.len());
+            let Ok(value) = rest[..num_len].parse::<f64>() else {
+                continue;
+            };
+            if !value.is_finite() || value <= 0.0 {
+                continue;
+            }
+            let unit_rest = rest[num_len..].trim_start_matches([' ', '\t']);
+            // Longest unit first so "seconds" wins over "s"
+            // and the unit must end at a token boundary
+            // ("5 meters" states no wait).
+            let mut units: Vec<&(&str, u64)> = UNITS.iter().collect();
+            units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
+            for (unit, secs) in units {
+                let Some(tail) = unit_rest.strip_prefix(unit) else {
+                    continue;
+                };
+                if tail
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    continue;
+                }
+                let wait = Duration::from_secs_f64((value * *secs as f64).min(7.0 * 86_400.0));
+                best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
+                break;
+            }
+        }
+    }
+    best
+}
+
 /// The HTTP status an in-stream error payload stands for, so
 /// the driver's classifier (text rules, retry table, terminal
 /// ranking) judges it exactly like the same error returned
@@ -276,5 +382,38 @@ mod in_stream_error_status_tests {
             in_stream_error_status(&json!("model exploded")),
             (502, None)
         );
+    }
+
+    #[test]
+    fn stated_wait_parses_narrow_retry_phrases_only() {
+        use super::parse_stated_wait;
+        let secs = |text: &str| parse_stated_wait(text).map(|d| d.as_secs());
+        assert_eq!(
+            secs("daily allowance exhausted, retry in 19618 seconds"),
+            Some(19_618)
+        );
+        assert_eq!(secs("try again in 5 minutes"), Some(300));
+        assert_eq!(secs("quota exceeded; retry after 2 hours"), Some(7_200));
+        assert_eq!(secs("retry in about 30s"), Some(30));
+        assert_eq!(secs("Retry in 1.5 hours."), Some(5_400));
+        assert_eq!(secs("retry in 1 day"), Some(86_400));
+        // Longest stated wait wins.
+        assert_eq!(
+            secs("retry in 5 minutes; window resets, retry in 2 hours"),
+            Some(7_200)
+        );
+        // Absurd waits cap at 7 days.
+        assert_eq!(secs("retry in 99999 days"), Some(7 * 86_400));
+        for text in [
+            "retry in 3 attempts",
+            "retry later",
+            "5 minutes remaining",
+            "retry in 5 meters",
+            "retry in 0 seconds",
+            "the request took 5 seconds, retry",
+            "",
+        ] {
+            assert_eq!(secs(text), None, "{text}");
+        }
     }
 }

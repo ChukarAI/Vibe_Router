@@ -2108,10 +2108,12 @@ async fn typed_mid_stream_error_uses_classifier_verdict_parity() {
             0u32,
         ),
         (
+            // Wave 88 quota-failover: dead-catalog faults
+            // cool long (10min), mid-stream parity included.
             r#"data: {"error":{"message":"Invalid model or alias: mock/m1","code":400}}"#,
             400,
-            20,
-            40,
+            540,
+            660,
             0,
         ),
         (

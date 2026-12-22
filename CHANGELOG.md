@@ -6,6 +6,23 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 88 quota-failover** (batch B, owner priority):
+  a stated wait in error message text ("retry in 19618
+  seconds", no `Retry-After` header/field) now floors
+  the candidate cooldown, the key-pool cooldown and the
+  terminal `Retry-After`, capped at
+  `limits.cooldown.max_ms`; quota/free-allowance wording
+  (`quota_exceeded`, `insufficient_quota`, ...) backs
+  off; narrow account-blocked 401/402/403 wording
+  (`inference_blocked`, account suspended, insufficient
+  credits, ...) and bare 402 cool the candidate long
+  instead of `failover_no_cooldown` (generic dead-key
+  and content-filter 403 unchanged, pooled-key rotation
+  still first); dead-catalog 404/410 and invalid-model
+  400 cool at least 10 minutes. Guardrails scan
+  `models[]`/`fallbacks` entries for secret-shaped
+  values (api_key kind only; email-shaped routing ids
+  stay exempt).
 - **Wave 87 audit fixes + external VM deploy** (batches A-D).
   Proof-and-launch focus continues: no marginal features.
   Batch A: beta dropped-field signals + loud beta/version

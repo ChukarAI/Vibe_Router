@@ -37,9 +37,14 @@
 
 use std::time::Duration;
 
-use vibe_router_core::{floor_fallback_cooldown, ErrorClassifier, Fallback, Outcome, RetryHint};
+use vibe_router_core::{
+    floor_fallback_cooldown, parse_stated_wait, ErrorClassifier, Fallback, Outcome, RetryHint,
+};
 
-use crate::schema::{ErrorRule, ErrorRuleMatch, LimitsConfig, RetryConfig, StrategyConfig};
+use crate::schema::{
+    ErrorRule, ErrorRuleMatch, LimitsConfig, RetryConfig, StrategyConfig,
+    ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_NEEDLES,
+};
 
 /// Classifier backed by the config rule table.
 #[derive(Debug, Clone)]
@@ -96,7 +101,52 @@ impl ConfigClassifier {
         Outcome::Fallback(Fallback::new(status).with_cooldown(self.capped(cooldown)))
     }
 
-    fn builtin(&self, status: u16, lower: &str) -> Outcome {
+    /// Cooldown for a dead-catalog candidate fault (404 /
+    /// invalid-model 400, wave 88 quota-failover): at
+    /// least 10 minutes so a gone model stops re-burning
+    /// attempt-cap slots on the transient flap, never
+    /// below an operator's longer transient window, and
+    /// capped at `limits.cooldown.max_ms` like every
+    /// verdict.
+    fn dead_candidate_cooldown(&self) -> Duration {
+        self.capped(Duration::from_millis(self.transient_ms.max(10 * 60_000)))
+    }
+
+    fn builtin(&self, status: u16, lower: &str, prev_level: u32) -> Outcome {
+        // Account-blocked wording (wave 88 quota-failover)
+        // cools the candidate long even when the default
+        // text rules were replaced: the account cannot
+        // serve on any key, so failover-without-cooldown
+        // re-burns an attempt every request. Quota wording
+        // on an account status backs off the same way.
+        // Narrow needles only — a content-filter 403 and a
+        // generic dead key keep the verdict below.
+        if matches!(status, 401..=403)
+            && ACCOUNT_BLOCKED_NEEDLES
+                .iter()
+                .any(|needle| lower.contains(needle))
+        {
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS))),
+            );
+        }
+        if matches!(status, 402 | 403)
+            && (lower.contains("quota exceeded")
+                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle)))
+        {
+            let level = (prev_level + 1).min(self.backoff_max_levels);
+            let delay = self
+                .backoff_base_ms
+                .saturating_mul(1u64 << level.saturating_sub(1).min(20))
+                .min(self.backoff_max_ms)
+                .max(1);
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(delay)))
+                    .with_backoff(level),
+            );
+        }
         // Account-scoped 4xx keep their configured rules (401/402/403/429);
         // a bare 4xx that matched nothing is the caller's problem.
         // Unmatched 401/403 (defaults replaced) still fail over
@@ -105,18 +155,37 @@ impl ConfigClassifier {
         if matches!(status, 401 | 403) {
             return Outcome::FailoverNoCooldown { status };
         }
+        // Bare 402 is the billing fault without the wording
+        // (wave 88 quota-failover): the account cannot pay
+        // for this candidate, so it cools on the
+        // account-blocked scale, not the transient window.
+        // An explicit operator 402 rule still wins.
+        if status == 402 {
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS))),
+            );
+        }
         // Upstream 404 is a candidate fault, not a client fault:
         // the client asked for a combo/auto model (or a declared
         // provider/model) and the router picked this candidate.
         // A catalog model that vanished — JSON `model_not_found`
         // or a bare non-JSON 404 page — must fail over to the
-        // next chain member and cool briefly, not stop the chain
-        // as `invalid_request_error`. The client's own bad
+        // next chain member and cool long (wave 88
+        // quota-failover: the 30s transient window let dead
+        // catalog entries re-burn attempt-cap slots on every
+        // flap), not stop the chain as
+        // `invalid_request_error`. The client's own bad
         // request is 400/422 and still stops the chain below.
-        if status == 404 {
+        // An explicit operator 404 rule still wins (checked
+        // earlier).
+        // 410 Gone is the same dead-catalog fault stated
+        // permanently (wave 88 quota-failover same-class
+        // hunt: it fell into the client-4xx arm and stopped
+        // the chain).
+        if matches!(status, 404 | 410) {
             return Outcome::Fallback(
-                Fallback::new(status)
-                    .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
+                Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
             );
         }
         // Upstream 408 is the candidate not answering in
@@ -138,14 +207,13 @@ impl ConfigClassifier {
         // watch: daily-free died on a stale catalog alias,
         // "Invalid model or alias: openai/gpt-6-luna:classic").
         // The router chose this candidate, so the next member
-        // may serve; cool briefly like 404 so a gone model is
+        // may serve; cool long like 404 so a gone model is
         // not hammered every request. Narrow wording only —
         // a generic 400 (bad params, …) stays a client error
         // below.
         if status == 400 && is_invalid_model_wording(lower) {
             return Outcome::Fallback(
-                Fallback::new(status)
-                    .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
+                Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
             );
         }
         // Context-window overflow (400, or 413 from gateways
@@ -406,7 +474,7 @@ impl ErrorClassifier for ConfigClassifier {
                 }
             }
         }
-        self.builtin(status, &lower)
+        self.builtin(status, &lower, prev_level)
     }
 
     fn classify_with_retry_after(
@@ -419,9 +487,16 @@ impl ErrorClassifier for ConfigClassifier {
         // The stated wait floors the rule cooldown, capped at
         // the configured `limits.cooldown.max_ms` ceiling —
         // the same cap every rule verdict already carries.
+        // Wave 88 quota-failover: a wait stated only in the
+        // message text ("retry in 19618 seconds", no header
+        // or field) counts exactly like a stated
+        // Retry-After; the longer stated wait wins. The
+        // floor applies to fallback verdicts only, so a
+        // client error quoting a wait stays a client error.
+        let stated = retry_after.max(parse_stated_wait(body_text));
         floor_fallback_cooldown(
             self.classify(status, body_text, prev_level),
-            retry_after,
+            stated,
             Some(Duration::from_millis(self.max_ms)),
         )
     }
@@ -918,6 +993,158 @@ mod tests {
             fb(&c.classify(502, "", 7)).backoff_level,
             None,
             "builtin transient fallback must not reset the level"
+        );
+    }
+
+    #[test]
+    fn quota_text_wait_floors_cooldown_capped_at_max() {
+        // Wave 88 quota-failover (live daily-free): a 429
+        // whose message stated "retry in ~19618 seconds"
+        // with no Retry-After header/field cooled only the
+        // short backoff window, reopened, and burned the
+        // attempt cap again every request. The stated wait
+        // in the message text floors the cooldown, capped
+        // at limits.cooldown.max_ms (30min by default).
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        let cooldown = |status: u16, body: &str| {
+            fb(&c.classify_with_retry_after(status, body, 0, None)).cooldown
+        };
+        assert_eq!(
+            cooldown(
+                429,
+                "daily free allowance exhausted, retry in 19618 seconds (code: quota_exceeded)"
+            ),
+            Some(Duration::from_secs(30 * 60)),
+            "stated daily wait floors, capped at max_ms"
+        );
+        assert_eq!(
+            cooldown(429, "rate limit exceeded, try again in 5 minutes"),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            cooldown(429, "quota exceeded; retry after 2 hours"),
+            Some(Duration::from_secs(30 * 60)),
+            "hours parse and cap"
+        );
+        // A short stated wait never under-cools the rule.
+        let short = cooldown(429, "rate limit exceeded, retry in 1 seconds").unwrap();
+        assert!(short >= Duration::from_secs(2), "{short:?}");
+        // No stated wait: quota wording still backs off.
+        assert!(fb(&c.classify(429, "insufficient_quota", 0))
+            .backoff_level
+            .is_some());
+        // A client error quoting a wait stays a client error.
+        assert_eq!(
+            c.classify_with_retry_after(400, "retry in 5 minutes is not a parameter", 0, None),
+            Outcome::ClientError { status: 400 }
+        );
+    }
+
+    #[test]
+    fn account_blocked_403_cools_content_filter_and_dead_key_do_not() {
+        // Wave 88 quota-failover (live daily-free): OpenRouter
+        // `*:free` candidates answered 403 inference_blocked
+        // (account-level) and classified failover_no_cooldown,
+        // so every request re-burned attempts on them. Narrow
+        // account/billing wording cools the candidate long;
+        // a content-filter 403 and a generic dead-key 401/403
+        // keep failover-without-cooldown (transport key
+        // rotation still runs first for pooled keys; this
+        // verdict is what surfaces when rotation is done or
+        // there is no pool).
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in [
+            "inference_blocked: inference is blocked for this account",
+            "account suspended",
+            "your account is blocked",
+            "insufficient credits: add credits to continue",
+            "credits exhausted",
+            "insufficient balance",
+        ] {
+            let o = c.classify(403, body, 0);
+            assert_eq!(
+                fb(&o).cooldown,
+                Some(Duration::from_secs(30 * 60)),
+                "account-blocked cools long, capped at max_ms: {body}"
+            );
+        }
+        for (status, body) in [
+            (403, "content_filter: flagged by the content policy"),
+            (403, "invalid api key"),
+            (401, "invalid api key"),
+            (401, "unauthorized"),
+        ] {
+            assert_eq!(
+                c.classify(status, body, 0),
+                Outcome::FailoverNoCooldown { status },
+                "generic key/content fault unchanged: {status} {body}"
+            );
+        }
+        // Bare 402 is the same billing fault without the
+        // wording: long cooldown, not the transient window.
+        assert_eq!(
+            fb(&c.classify(402, "payment required", 0)).cooldown,
+            Some(Duration::from_secs(30 * 60))
+        );
+        // Defaults replaced: the builtin agrees on the
+        // account-blocked wording.
+        let c = classifier(vec![]);
+        assert!(
+            fb(&c.classify(403, "inference_blocked", 0))
+                .cooldown
+                .is_some_and(|d| d >= Duration::from_secs(600)),
+            "builtin cools account-blocked"
+        );
+        assert_eq!(
+            c.classify(403, "invalid api key", 0),
+            Outcome::FailoverNoCooldown { status: 403 }
+        );
+    }
+
+    #[test]
+    fn dead_candidate_404_and_invalid_model_cool_long_operator_rule_wins() {
+        // Wave 88 quota-failover: dead catalog entries
+        // (404 / invalid-model 400) cooled only the 30s
+        // transient window, so the hourly flap re-burned
+        // attempt-cap slots on them. They are candidate
+        // faults with no near-term self-heal: cool at
+        // least 10 minutes (capped at max_ms). An explicit
+        // operator rule still wins.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for (status, body) in [
+            (404, "model_not_found: gone"),
+            (404, "Not Found"),
+            // 410 Gone is the same dead-catalog fault.
+            (410, "gone"),
+            (400, "Invalid model or alias: foo/bar"),
+        ] {
+            let cooldown = fb(&c.classify(status, body, 0)).cooldown.unwrap();
+            assert!(
+                cooldown >= Duration::from_secs(600),
+                "{status} {body} cools long, got {cooldown:?}"
+            );
+        }
+        // Operator explicit 404 rule wins over the builtin.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(404),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            fb(&c.classify(404, "gone", 0)).cooldown,
+            Some(Duration::from_secs(5))
+        );
+        // A transient 503 keeps its short rule cooldown.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        assert_eq!(
+            fb(&c.classify(503, "upstream went away", 0)).cooldown,
+            Some(Duration::from_secs(5))
         );
     }
 }
