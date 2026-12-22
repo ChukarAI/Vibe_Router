@@ -6,6 +6,64 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 86 audit fixes + external VM deploy** (batches A-D).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: multi-choice stream mixed verdict (one shared
+  verdict aligned with non-streaming: a usable non-error
+  choice by terminal means success for health, key state,
+  booking and cache on chat, Anthropic and Responses in any
+  order; the error-choice frame still relays and `[DONE]`
+  is still sent; all-choices-error still rotates/cools),
+  split typed choice errors, per-choice terminal lock, and
+  disconnect verdict snapshot; this closes the wave-85
+  deferred mixed-choice stream fault amplifier. Batch B:
+  Anthropic thinking/format fidelity (extra `thinking` /
+  `output_config.format` keys require an Anthropic-format
+  candidate), preserved-field types loud `400`,
+  `count_tokens` role validation, unit-price honesty
+  (`unit_price_micros` advertised explicitly, no bare 0/0
+  for a unit-only rate, sample counts null when unsampled),
+  content/embeddings/side shape gates, unknown `/v1/*`
+  JSON `404` for every method, and reasoning replay
+  preferring `content` over `summary`; speech `voice`
+  stays optional, the upstream-default reading deliberate
+  and pinned by test. Batch C: dashboard lock clears the
+  tester key, readiness not-ready-member basis, reload
+  warnings, cursor loopback forms, live shape gate,
+  terminal sanitize, root DB validate, zero-traffic badge,
+  secret read bits, stale-page banner, and validate empty
+  dir. Batch D: numbers/docs sync, local verify, external
+  VM redeploy, delta. Suspicions verdicts: mixed-choice
+  amplifier CLOSED (batch A); TTS voice deliberate;
+  anthropic-beta signal, count_tokens guardrails parity,
+  auth fallthrough, readiness ping scope, FIFO race,
+  header 390 render, symlink anchor, and watcher chmod
+  stamp are deferred/policy items, not proven bugs.
+  External VM `vibe-router1`: wave-86 binary deployed
+  2026-12-22 (sha256-verified chunked upload to
+  `/root/vibe-router.staged-wave86`, staged config validate
+  passed via the guest loader before swap, wave-85 binary
+  kept as `vibe-router.bak-pre-wave86`, auth stayed on),
+  authenticated assignment `200` with tier in the role
+  view (all roles standard Groq `gpt-oss-120b` 0.431, all
+  `observed_success`, all ready), unauthenticated `401`;
+  no bounded completion was run this wave. Local
+  assignment verified `200`, catalog 61 entries (25 stated
+  tier strong 8/standard 13/weak 4, 47 latency), all roles
+  strong `gemini/gemini-3.5-flash-lite` 0.579, all
+  `observed_success`.
+  Numbers (wave 86): binary 14,748,664 bytes (14.75 MB /
+  14.06 MiB, sha256 `7dff853e...722d2c65`), 2441 tests
+  (2439 pass in the batch C full-suite run; 2 fail there:
+  1 expected sandbox UDP fail and 1 guardrail timing flake
+  that passes isolated, so no single run is claimed at
+  2440 pass), 86 waves, sampler 4793 one-minute samples
+  (4750 assignment 200, 43 non-200 rows), RSS mean
+  15.09 MiB, live catalog 61 entries (25 stated tier
+  strong 8/standard 13/weak 4, 47 latency; feed-dependent,
+  wave 85 was 62/24/50), Rust 220,123 lines, zero-key
+  demo 12 beats exit 0.
+
 - **Wave 85 audit fixes + external VM deploy** (batches A-C).
   Proof-and-launch focus continues: no marginal features.
   Batch A: disconnect usage honesty, citations extras,
