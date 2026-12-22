@@ -6,6 +6,52 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 88 audit + quota-failover + VM deploy** (batches
+  A-C, B2, D). Batch A: invalid env names rejected at
+  load naming the field and never looked up (no panic),
+  padded `storage.sqlite_path` normalized at load, CLI
+  admin key refuses a broken named env before sending,
+  permission warnings cover write bits and group-writable
+  parents, entrypoint trims profile and recognises the
+  dotted default config path. Batch B/B2 quota-failover
+  (owner priority): stated text wait floors cooldown,
+  account-blocked 403 (incl. probed "Inference is
+  blocked on this account") cools the candidate,
+  quota/free-allowance verdicts floor at 10 minutes,
+  dead-catalog 404/410/invalid-model cool at least
+  10 minutes, guardrails scan `models[]`/`fallbacks`
+  secret-shaped entries. Live daily-free: two walks
+  covered the whole 30-candidate chain (all free
+  candidates genuinely quota/blocked/404), third request
+  answered in 53ms with earliest reopen, no attempt
+  burn. Batch C: split combo no longer outranks a
+  proven-ready single, combo own-name aggregate does
+  not prove the ready member, auth-fault cooldown capped
+  at operator max, id-only tool call not usable,
+  unreadable usage keeps the readable side flagged
+  unpriced, combo context from eligible members only,
+  held chunk does not reset heartbeat, bounded
+  aggregates/costs/totals reads with stale fallback,
+  one-snapshot assignment and health evidence.
+  Numbers (wave 88): binary 14,843,224 bytes (14.84 MB /
+  14.15 MiB, sha256 `b2c46abf...d3b131a3`), 2499 tests
+  (2498 pass, 1 expected sandbox UDP fail), 88 waves,
+  catalog 61 entries (25 stated tier strong 8/standard
+  13/weak 4, 48 latency), Rust 225,557 lines, zero-key
+  demo 12 beats exit 0. External VM `vibe-router1`:
+  wave-88 binary deployed 2026-12-22 (sha256-verified
+  chunked upload, staged validate exit 0, wave-87 kept
+  as `vibe-router.bak-pre-wave88`, auth on),
+  assignment with key `200` real tier, `401` without,
+  real completion through the VM Router returned exact
+  `OK`, assignment then all roles
+  `gemini/gemini-3.1-flash-lite` observed_success.
+  Deferred API items: tracestate guardrails bypass,
+  anthropic-version dropped signal, user vs
+  metadata.user_id conflict, lone
+  max_completion_tokens:0 messages parity, embeddings
+  dimensions/encoding gate, Responses encrypted-only
+  reasoning signal. Owner-decision list unchanged.
 - **Wave 88 quota-failover live follow-up** (batch B2):
   the account-blocked wording actually probed upstream
   ("Inference is blocked on this account...", no machine
