@@ -2099,14 +2099,29 @@ pub(crate) const ACCOUNT_BLOCKED_COOLDOWN_MS: u64 = 30 * 60_000;
 /// and `insufficient_quota` / free-allowance exhaustion
 /// fell to the bare status rule. Backoff verdicts, floored
 /// by any stated wait in the message text and by
-/// [`QUOTA_COOLDOWN_FLOOR_MS`] even without one.
+/// [`QUOTA_COOLDOWN_FLOOR_MS`] even without one. Wave 89
+/// batch B2 live follow-up: llm7 states "Your free token
+/// allowance has been reached. Please retry in 32768
+/// seconds." — neither "free allowance" nor "allowance
+/// exhausted" appears in it, so the verdict was the bare
+/// status rule at model scope and every sibling burned an
+/// attempt. The reached/token variants below close that;
+/// "token allowance reached" / "free allowance reached"
+/// are already covered by "allowance reached" / "free
+/// allowance" and "token allowance exhausted" by
+/// "allowance exhausted", so only the unsubsumed needles
+/// are listed here (the provider-scope list in the
+/// classifier spells every variant out).
 pub(crate) const QUOTA_NEEDLES: &[&str] = &[
     "quota_exceeded",
     "quota exhausted",
     "insufficient_quota",
     "insufficient quota",
     "free allowance",
+    "free token allowance",
     "allowance exhausted",
+    "allowance has been reached",
+    "allowance reached",
     "daily limit reached",
     "daily quota",
     "usage limit reached",

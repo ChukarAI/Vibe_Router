@@ -19,7 +19,10 @@
 //!      chosen by the router from config/catalog, so an upstream 404 (JSON
 //!      model-not-found or a non-JSON error page alike) means that
 //!      candidate's model/endpoint is gone — fall over and cool it, or a
-//!      dead catalog entry stops the whole free/auto chain. Anything else
+//!      dead catalog entry stops the whole free/auto chain. The non-JSON
+//!      404/410 (HTML auth wall / dead gateway, the router-generated
+//!      detail) cools at provider scope — siblings share the gateway —
+//!      while a JSON model-not-found cools only that model. Anything else
 //!      is transient. Same for a 400 whose wording/code clearly
 //!      names an invalid/unknown model or alias (a stale catalog
 //!      alias, e.g. "Invalid model or alias: …"): candidate fault,
@@ -242,9 +245,21 @@ impl ConfigClassifier {
         // permanently (wave 88 quota-failover same-class
         // hunt: it fell into the client-4xx arm and stopped
         // the chain).
+        // Scope (wave 89 batch B2 live follow-up): a JSON
+        // model-not-found is this candidate's model gone —
+        // model scope, siblings may serve. A non-JSON
+        // 404/410 (the router-generated detail for an HTML
+        // auth-wall/dead-gateway page, live: ten kilo
+        // siblings each burned an attempt on it) is the
+        // gateway itself — provider scope, so the driver's
+        // pool-less gate cools the provider and its in-walk
+        // sibling skip stops the burn. An explicit operator
+        // 404/410 rule still wins above at model scope.
         if matches!(status, 404 | 410) {
             return Outcome::Fallback(
-                Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
+                Fallback::new(status)
+                    .with_scope(scope_for(status, lower))
+                    .with_cooldown(self.dead_candidate_cooldown()),
             );
         }
         // Upstream 408 is the candidate not answering in
@@ -342,15 +357,28 @@ impl ConfigClassifier {
 /// (see [`is_model_scope_wording`]) — those cool one model.
 /// `insufficient_quota` is included: it states the account
 /// has no quota left (the billing fault), unlike the bare
-/// `quota_exceeded` a per-model window also states.
+/// `quota_exceeded` a per-model window also states. Wave 89
+/// batch B2 live follow-up: llm7's exact wording is "Your
+/// free token allowance has been reached. Please retry in
+/// 32768 seconds." — it carries none of the batch-B needles
+/// ("free allowance" is split by "token", the verb is
+/// "reached" not "exhausted"), so siblings kept burning
+/// attempts; the token/reached variants are listed
+/// explicitly even where one subsumes another.
 fn is_provider_scope_wording(lower: &str) -> bool {
     const NEEDLES: &[&str] = &[
         "free allowance",
+        "free token allowance",
+        "free allowance reached",
         "free-tier allowance",
         "free tier allowance",
         "allowance exhausted",
         "allowance has been exhausted",
         "allowance is exhausted",
+        "allowance has been reached",
+        "allowance reached",
+        "token allowance reached",
+        "token allowance exhausted",
         "daily free",
         "daily_free",
         "daily allowance",
@@ -404,6 +432,15 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "model's quota",
         "model allowance",
         "allowance for this model",
+        // Wave 89 batch B2: the token/reached provider
+        // variants must not widen a stated per-model
+        // allowance ("free token allowance for this model
+        // has been reached", "allowance reached for this
+        // model") to the whole provider.
+        "model token allowance",
+        "token allowance for this model",
+        "allowance reached for this model",
+        "allowance exhausted for this model",
         "tokens per minute",
         "token per minute",
         "requests per minute",
@@ -432,13 +469,40 @@ fn is_billing_wording(lower: &str) -> bool {
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
+/// A non-JSON 404/410: the router's own generated detail
+/// for an HTML error page (auth wall / dead gateway), wave
+/// 89 batch B2 live follow-up. The phrase is not upstream
+/// vocabulary — the driver's error extraction and core's
+/// in-stream detail replace an HTML body/message with
+/// exactly "upstream returned a non-JSON error response
+/// (HTTP {status})" — so matching it (status included) is
+/// matching a router-stated fact, the explicit-flag
+/// equivalent without plumbing a flag through the
+/// classifier trait and both detail paths. A JSON
+/// model-not-found 404 keeps the provider's own wording
+/// ("model_not_found: …") and never carries the phrase:
+/// that candidate's model is gone, its siblings may serve.
+/// The HTML 404/410 is the gateway itself answering, so
+/// every sibling behind it shares the fault.
+fn is_non_json_gateway_wording(status: u16, lower: &str) -> bool {
+    matches!(status, 404 | 410)
+        && lower.contains(&format!(
+            "upstream returned a non-json error response (http {status})"
+        ))
+}
+
 /// The cooldown scope a default/builtin verdict carries for
 /// this status + wording (wave 89 batch B). Provider only
-/// on clear account/provider evidence or a bare 402 (the
+/// on clear account/provider evidence, a bare 402 (the
 /// billing fault without wording; the driver gates it to
-/// pool-less candidates). Dead-catalog 404/410 and stated
-/// per-model limits are always model scope.
+/// pool-less candidates), or a non-JSON 404/410 dead
+/// gateway (batch B2; same pool-less gate and in-walk
+/// sibling skip in the driver). JSON dead-catalog 404/410
+/// and stated per-model limits are always model scope.
 fn scope_for(status: u16, lower: &str) -> CooldownScope {
+    if is_non_json_gateway_wording(status, lower) {
+        return CooldownScope::Provider;
+    }
     if matches!(status, 404 | 410) || is_model_scope_wording(lower) {
         return CooldownScope::Model;
     }
@@ -1362,6 +1426,13 @@ mod tests {
             "quota exceeded",
             "insufficient_quota",
             "allowance exhausted",
+            // Wave 89 batch B2 live follow-up: llm7's
+            // wording without its stated wait still floors
+            // (it matched no quota needle before, so the
+            // verdict was the bare 429 backoff step).
+            "Your free token allowance has been reached.",
+            "token allowance reached",
+            "allowance reached",
         ] {
             let o = c.classify(429, body, 0);
             assert_eq!(
@@ -1393,6 +1464,19 @@ mod tests {
             .cooldown,
             Some(Duration::from_secs(30 * 60)),
             "longer stated wait still floors, capped at max_ms"
+        );
+        // Wave 89 batch B2: llm7's exact live sentence,
+        // stated wait and all, floors capped the same way.
+        assert_eq!(
+            fb(&c.classify_with_retry_after(
+                429,
+                "Your free token allowance has been reached. Please retry in 32768 seconds.",
+                0,
+                None
+            ))
+            .cooldown,
+            Some(Duration::from_secs(30 * 60)),
+            "llm7 exact wording: stated wait floors, capped at max_ms"
         );
         // Plain rate-limit wording is unchanged.
         assert_eq!(
@@ -1482,6 +1566,16 @@ mod tests {
             fb(&c.classify(404, "gone", 0)).cooldown,
             Some(Duration::from_secs(5))
         );
+        // Batch B2: the operator rule also wins over the
+        // non-JSON provider-scope verdict (custom rules are
+        // always model scope).
+        let o = c.classify(
+            404,
+            "upstream returned a non-JSON error response (HTTP 404)",
+            0,
+        );
+        assert_eq!(fb(&o).cooldown, Some(Duration::from_secs(5)));
+        assert_eq!(fb(&o).scope, CooldownScope::Model);
         // A transient 503 keeps its short rule cooldown.
         let cfg = crate::schema::RouterConfig::default();
         let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
@@ -1506,6 +1600,31 @@ mod tests {
             (429, "daily free allowance exhausted"),
             (429, "free allowance exhausted for this account"),
             (429, "allowance exhausted"),
+            // Wave 89 batch B2 live follow-up: llm7's exact
+            // sentence and every token/reached variant are
+            // account allowance evidence, provider scope.
+            (
+                429,
+                "Your free token allowance has been reached. Please retry in 32768 seconds.",
+            ),
+            (429, "free token allowance exhausted"),
+            (429, "token allowance reached"),
+            (429, "token allowance exhausted"),
+            (429, "allowance has been reached"),
+            (429, "allowance reached"),
+            (429, "free allowance reached"),
+            (400, "Your free token allowance has been reached."),
+            // Batch B2: a non-JSON 404/410 is the dead
+            // gateway itself (router-generated detail for
+            // an HTML page), provider scope.
+            (
+                404,
+                "upstream returned a non-JSON error response (HTTP 404)",
+            ),
+            (
+                410,
+                "upstream returned a non-JSON error response (HTTP 410)",
+            ),
             (429, "account quota exceeded"),
             (429, "organization quota exceeded"),
             (429, "project quota exceeded"),
@@ -1535,7 +1654,23 @@ mod tests {
             (429, "per-model quota exceeded"),
             (429, "model quota exceeded: tokens per minute limit"),
             (429, "free allowance for this model exhausted"),
+            // Batch B2 guard: per-model allowance wording
+            // still wins over the new token/reached provider
+            // needles in the same message.
+            (429, "free token allowance for this model has been reached"),
+            (429, "token allowance for this model reached"),
+            (429, "allowance reached for this model"),
+            (429, "free allowance exhausted for this model"),
+            // Batch B2: JSON model-not-found and a plain
+            // 404/410 stay model scope; only the exact
+            // router-generated non-JSON detail (status
+            // matching) is the dead gateway.
             (404, "model_not_found: gone"),
+            (404, "Not Found"),
+            (
+                404,
+                "upstream returned a non-JSON error response (HTTP 403)",
+            ),
             (410, "gone"),
             (400, "Invalid model or alias: foo/bar"),
         ] {
@@ -1552,6 +1687,31 @@ mod tests {
         assert_eq!(
             fb(&c.classify(429, "daily free allowance exhausted", 0)).scope,
             CooldownScope::Provider
+        );
+        // Batch B2: the builtin agrees on llm7's exact
+        // wording and on the non-JSON dead gateway, while
+        // a JSON model-not-found stays model scope.
+        assert_eq!(
+            fb(&c.classify(
+                429,
+                "Your free token allowance has been reached. Please retry in 32768 seconds.",
+                0
+            ))
+            .scope,
+            CooldownScope::Provider
+        );
+        assert_eq!(
+            fb(&c.classify(
+                404,
+                "upstream returned a non-JSON error response (HTTP 404)",
+                0
+            ))
+            .scope,
+            CooldownScope::Provider
+        );
+        assert_eq!(
+            fb(&c.classify(404, "model_not_found: gone", 0)).scope,
+            CooldownScope::Model
         );
         assert_eq!(
             fb(&c.classify(402, "payment required", 0)).scope,
@@ -1589,6 +1749,10 @@ mod tests {
         for status in [400, 409, 422] {
             for body in [
                 "daily free allowance exhausted (code: quota_exceeded)",
+                // Batch B2: llm7's allowance wording on a
+                // client-error status is the same candidate
+                // fault, not a terminal client error.
+                "Your free token allowance has been reached. Please retry in 32768 seconds.",
                 "insufficient credits: add credits to continue",
                 "Inference is blocked on this account",
                 "billing disabled for this account",

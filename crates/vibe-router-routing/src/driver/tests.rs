@@ -447,23 +447,41 @@ impl ErrorClassifier for TestClassifier {
         {
             return Outcome::ContextOverflow { status };
         }
+        let lower = body.to_ascii_lowercase();
         match status {
-            400 if !(body.contains("model_not_found") || body.contains("unknown model")) => {
+            400 if !(lower.contains("model_not_found")
+                || lower.contains("unknown model")
+                || lower.contains("invalid model")) =>
+            {
                 Outcome::ClientError { status }
             }
             _ => {
                 // Provider scope only on clear account quota
                 // wording (wave 89 batch B), mirroring the
                 // config classifier: bare quota_exceeded and
-                // per-model limits stay model scope.
-                let lower = body.to_ascii_lowercase();
-                let provider = !lower.contains("per-model")
+                // per-model limits stay model scope. Batch B2
+                // mirrors the llm7 token/reached allowance
+                // variants and the non-JSON 404/410 dead
+                // gateway (the router-generated detail).
+                let model_scoped = lower.contains("per-model")
+                    || lower.contains("allowance for this model")
+                    || lower.contains("token allowance for this model")
+                    || lower.contains("allowance reached for this model")
+                    || lower.contains("allowance exhausted for this model");
+                let provider = !model_scoped
                     && (lower.contains("free allowance")
+                        || lower.contains("free token allowance")
                         || lower.contains("allowance exhausted")
+                        || lower.contains("allowance has been reached")
+                        || lower.contains("allowance reached")
                         || lower.contains("account blocked")
                         || lower.contains("inference is blocked")
                         || lower.contains("insufficient credits")
-                        || lower.contains("billing disabled"));
+                        || lower.contains("billing disabled")
+                        || (matches!(status, 404 | 410)
+                            && lower.contains(&format!(
+                                "upstream returned a non-json error response (http {status})"
+                            ))));
                 if provider {
                     Outcome::Fallback(
                         vibe_router_core::Fallback::new(status)
@@ -787,6 +805,164 @@ async fn quota_dead_provider_sibling_skipped_without_cap_charge() {
         "sibling explained blocked_cooldown: {:?}",
         outcomes(&explain)
     );
+}
+
+#[tokio::test]
+async fn llm7_free_token_allowance_sibling_skipped() {
+    // Wave 89 batch B2 live follow-up: llm7's exact wording
+    // ("Your free token allowance has been reached. Please
+    // retry in 32768 seconds.") matched no provider-scope
+    // needle, so radar-llm7/llm7 siblings each burned an
+    // attempt in the live daily-free walk. It is account
+    // allowance evidence: sibling a/y is skipped without a
+    // send or cap charge and distinct provider b/z serves
+    // within cap 2.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("Your free token allowance has been reached. Please retry in 32768 seconds."),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) =
+        explained(&r, serde_json::json!({"model": "chain", "messages": []})).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "llm7 sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
+async fn non_json_404_410_gateway_sibling_skipped() {
+    // Wave 89 batch B2 live follow-up: kilo/radar-kilo
+    // answered an HTML auth-wall 404 (detail: the
+    // router-generated "upstream returned a non-JSON error
+    // response (HTTP 404)") and ten siblings each burned an
+    // attempt. The gateway itself is dead, not one model:
+    // provider scope skips sibling a/y without a send or
+    // cap charge and b/z serves within cap 2. 410 is the
+    // same fault stated permanently.
+    for status in [404, 410] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(
+                status,
+                serde_json::Value::String(
+                    "<!DOCTYPE html><html><head><title>Sign in</title></head></html>".to_string(),
+                ),
+            )],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let registry =
+            Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            Policy {
+                max_attempts: 2,
+                ..quick_policy()
+            },
+        );
+        let (routed, explain) =
+            explained(&r, serde_json::json!({"model": "chain", "messages": []})).await;
+        let routed = routed.expect("distinct provider serves");
+        assert_eq!(routed.candidate.model, "b/z", "status {status}");
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            2,
+            "status {status}: dead-gateway sibling not contacted"
+        );
+        assert!(
+            outcomes(&explain).contains(&"blocked_cooldown"),
+            "status {status}: sibling explained blocked_cooldown: {:?}",
+            outcomes(&explain)
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_invalid_model_sibling_still_contacted() {
+    // Batch B2 guard: a JSON model-not-found 404 (and the
+    // same fault as an invalid-model 400) is this
+    // candidate's model gone, model scope — the sibling on
+    // the same pool-less provider still gets its attempt
+    // and serves. Only the non-JSON dead gateway above
+    // skips siblings.
+    for (status, message) in [
+        (404, "model_not_found: gone"),
+        (400, "Invalid model or alias: a/x"),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(status, err_body(message))],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        let registry =
+            Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let routed = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .expect("sibling serves");
+        assert_eq!(routed.candidate.model, "a/y", "status {status}");
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            2,
+            "status {status}: sibling contacted"
+        );
+    }
 }
 
 #[tokio::test]
