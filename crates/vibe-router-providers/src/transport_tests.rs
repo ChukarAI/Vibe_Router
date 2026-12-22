@@ -3020,6 +3020,266 @@ async fn choice_error_after_content_classifies_health_and_key() {
     );
 }
 
+/// Wave 86 batch A: mixed good+error in any order is
+/// one upstream send on a multi-key pool, every key
+/// stays healthy, health records success, and the
+/// client stream carries the error choice, the good
+/// content, [DONE] and a Done terminal.
+#[tokio::test]
+async fn mixed_orderings_one_send_keys_healthy_wave86() {
+    let error = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n";
+    let good = "data: {\"choices\":[{\"index\":1,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let same = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\"}},{\"index\":1,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n";
+    for chunks in [vec![error, good], vec![good, error], vec![same]] {
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30 * 60),
+        ));
+        let mut scripted: Vec<String> = chunks.into_iter().map(str::to_string).collect();
+        scripted.push("data: [DONE]\n\n".into());
+        let mock = MockUpstream::sse(scripted).await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        let seen = drain_stream(&mut events).await;
+        let text: Vec<&str> = seen
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Chunk(d) => Some(d.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.iter().any(|d| d.contains("real")), "{seen:?}");
+        assert!(text.iter().any(|d| d.contains("rate_limited")), "{seen:?}");
+        assert_eq!(text.last(), Some(&"[DONE]"), "{seen:?}");
+        assert!(matches!(seen.last(), Some(StreamEvent::Done)), "{seen:?}");
+        assert_eq!(mock.request_count(), 1, "exactly one upstream send");
+        let pool = &registry.provider("mock").expect("provider").key_pool;
+        assert_eq!(pool.healthy_keys(), 3, "every key stays healthy");
+        let mut entry = None;
+        for _ in 0..200 {
+            entry = health
+                .snapshot()
+                .into_iter()
+                .find(|m| m.model == "mock/m1" && m.last_success_at.is_some());
+            if entry.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let entry = entry.expect("health success recorded");
+        assert!(entry.last_error.is_none(), "no health failure: {entry:?}");
+    }
+}
+
+/// Wave 86 batch A: all choices error still rotates and
+/// cools exactly the limited key; a split typed error
+/// (either order) classifies the same at the gate.
+#[tokio::test]
+async fn all_error_and_split_typed_error_rotate_wave86() {
+    let good_reply = || crate::mock::Reply::Sse {
+        chunks: vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ],
+        silence: None,
+    };
+    let scenarios: Vec<Vec<String>> = vec![
+        // All choices error, same frame.
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}},{\"index\":1,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ],
+        // Stated error, then error finish.
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null,\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n".into(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ],
+        // Error finish, then late error object.
+        vec![
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n".into(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null,\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n".into(),
+            "data: [DONE]\n\n".into(),
+        ],
+    ];
+    for chunks in scenarios {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Sse {
+                chunks,
+                silence: None,
+            },
+            good_reply(),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream after rotation, got {resp:?}");
+        };
+        let seen = drain_stream(&mut events).await;
+        assert!(
+            seen.iter()
+                .any(|e| matches!(e, StreamEvent::Chunk(d) if d.contains("hi"))),
+            "{seen:?}"
+        );
+        assert_eq!(mock.request_count(), 2, "rotated to the second key");
+        let pool = &registry.provider("mock").expect("provider").key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "exactly the limited key cools");
+        let cooldown = pool.earliest_cooldown().expect("key cooling");
+        assert!(
+            cooldown >= Duration::from_secs(100),
+            "stated 120s wait honoured: {cooldown:?}"
+        );
+    }
+}
+
+/// Wave 86 batch A: duplicate error terminal after clean
+/// finishes and post-finish deltas beside a live sibling
+/// are stripped in the pump; keys and health stay clean.
+#[tokio::test]
+async fn duplicate_terminal_stripped_in_pump_wave86() {
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{\"content\":\"b\"},\"finish_reason\":null}]}\n\n".into(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"LATE\"},\"finish_reason\":null},{\"index\":1,\"delta\":{\"content\":\"c\"},\"finish_reason\":\"stop\"}]}\n\n".into(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"}}],\"usage\":{\"prompt_tokens\":99,\"completion_tokens\":99}}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let seen = drain_stream(&mut events).await;
+    let text: Vec<&str> = seen
+        .iter()
+        .filter_map(|e| match e {
+            StreamEvent::Chunk(d) => Some(d.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(!text.iter().any(|d| d.contains("LATE")), "{seen:?}");
+    assert!(!text.iter().any(|d| d.contains("slow down")), "{seen:?}");
+    assert!(!text.iter().any(|d| d.contains("99")), "{seen:?}");
+    assert_eq!(text.last(), Some(&"[DONE]"), "{seen:?}");
+    assert_eq!(mock.request_count(), 1);
+    let pool = &registry.provider("mock").expect("provider").key_pool;
+    assert_eq!(pool.healthy_keys(), 2, "duplicate terminal cools nothing");
+}
+
+/// Wave 86 batch A: client disconnect after a known
+/// verdict books it (typed error cools the key, complete
+/// mixed terminal records success); content-only stays
+/// neutral.
+#[tokio::test]
+async fn disconnect_verdict_snapshot_wave86() {
+    async fn disconnect_after(
+        chunks: Vec<String>,
+    ) -> (
+        Arc<Registry>,
+        Arc<vibe_router_health::HealthState>,
+        MockUpstream,
+    ) {
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30 * 60),
+        ));
+        let mock = MockUpstream::sse_then_silence(chunks, Duration::from_secs(30)).await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(30)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        // Drain what the gate/pump already sent, then
+        // disconnect during the upstream silence.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        while events.try_recv().is_ok() {}
+        drop(events);
+        (registry, health, mock)
+    }
+    async fn wait_health(
+        health: &Arc<vibe_router_health::HealthState>,
+        want_error: bool,
+    ) -> vibe_router_health::ModelHealth {
+        for _ in 0..300 {
+            if let Some(entry) = health.snapshot().into_iter().find(|m| {
+                m.model == "mock/m1"
+                    && if want_error {
+                        m.last_error.is_some()
+                    } else {
+                        m.last_success_at.is_some()
+                    }
+            }) {
+                return entry;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("health verdict never recorded (want_error={want_error})");
+    }
+
+    // Typed error stated, no good choice: key cools,
+    // health failure 429, exactly once.
+    let (registry, health, _mock) = disconnect_after(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n".into(),
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n".into(),
+    ])
+    .await;
+    let entry = wait_health(&health, true).await;
+    assert_eq!(entry.last_error.as_ref().map(|e| e.status), Some(429));
+    let pool = &registry.provider("mock").expect("provider").key_pool;
+    assert_eq!(
+        pool.healthy_keys(),
+        1,
+        "disconnect after error cools the key"
+    );
+    let cooldown = pool.earliest_cooldown().expect("key cooling");
+    assert!(cooldown >= Duration::from_secs(100), "{cooldown:?}");
+
+    // Complete mixed terminal before [DONE]: success.
+    let (registry, health, _mock) = disconnect_after(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\"}},{\"index\":1,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n".into(),
+    ])
+    .await;
+    let entry = wait_health(&health, false).await;
+    assert!(entry.last_error.is_none(), "{entry:?}");
+    let pool = &registry.provider("mock").expect("provider").key_pool;
+    assert_eq!(pool.healthy_keys(), 2);
+
+    // Content only: neutral, no verdict either way.
+    let (registry, health, _mock) = disconnect_after(vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n".into(),
+    ])
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let entry = health.snapshot().into_iter().find(|m| m.model == "mock/m1");
+    if let Some(entry) = entry {
+        assert!(entry.last_error.is_none(), "neutral: {entry:?}");
+        assert!(entry.last_success_at.is_none(), "neutral: {entry:?}");
+        assert_eq!(entry.in_flight, 0, "in-flight released: {entry:?}");
+    }
+    let pool = &registry.provider("mock").expect("provider").key_pool;
+    assert_eq!(pool.healthy_keys(), 2);
+}
+
 /// Wave 69 batch B: an in-stream 429 rotates to the next key
 /// inside the same execute, exactly like a pre-stream 429.
 #[tokio::test]

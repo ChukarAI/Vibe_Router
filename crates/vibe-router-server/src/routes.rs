@@ -12202,82 +12202,63 @@ async fn flush_held_terminal(
     true
 }
 
-/// Terminal evidence in one converted chunk, for the
-/// Anthropic/Responses relays: `(clean_terminal, error_finish)`.
-/// `[DONE]` or a non-blank, non-error `finish_reason` is clean
-/// terminal evidence; a trimmed `"error"` finish is terminal
-/// too, but it is a failure the relays must label as itself
-/// (wave 72 audit), never as truncation and never as a clean
-/// completion when `[DONE]` follows it — the chat relay's
-/// `saw_error_finish` rule, mirrored.
-fn chunk_terminal_evidence(chunk_data: &str, parsed: Option<&Value>) -> (bool, bool) {
-    let mut clean = chunk_data.trim() == "[DONE]";
-    let mut error_finish = false;
-    if let Some(choices) = parsed
+/// Pre-processing facts of one converted chunk against
+/// the shared choice tracker (wave 86 batch A):
+/// `(overflow, has_unseen, typed_upgrade)`. A duplicate
+/// error terminal is none of these; a late typed error
+/// object for an error-finished choice is preserved.
+fn frame_choice_facts(
+    parsed: Option<&Value>,
+    choices: &vibe_router_core::ChoiceTracker,
+) -> (bool, bool, bool) {
+    let Some(list) = parsed
         .and_then(|v| v.get("choices"))
         .and_then(Value::as_array)
-    {
-        for choice in choices {
-            if let Some(finish) = choice
-                .get("finish_reason")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|f| !f.is_empty())
-            {
-                if finish == "error" {
-                    error_finish = true;
-                } else {
-                    clean = true;
-                }
-            }
-        }
-    }
-    (clean, error_finish)
+    else {
+        return (false, false, false);
+    };
+    let identities: Vec<((bool, u64), bool)> = list
+        .iter()
+        .enumerate()
+        .map(|(position, choice)| {
+            (
+                vibe_router_core::stream_choice_identity(position, choice),
+                false,
+            )
+        })
+        .collect();
+    let overflow = choices.would_overflow(&identities);
+    let has_unseen = choices.has_unseen(&identities);
+    let typed_upgrade = list.iter().enumerate().any(|(position, choice)| {
+        let identity = vibe_router_core::stream_choice_identity(position, choice);
+        choices.is_error_finished(identity)
+            && !choices.has_typed_error_for(identity)
+            && vibe_router_core::openai_choice_stated_error(choice).is_some()
+    });
+    (overflow, has_unseen, typed_upgrade)
 }
 
-/// Capture a chunk's typed in-stream error (wave 76
-/// audit): records its classification into `error_status`
-/// (first typed stands, upgraded only from the generic
-/// 502 — the pump/relay rule) and its stated code into
-/// `stated_error_code` on the same verdict (wave 82
-/// batch B), and returns `(message, type, code, param)`
-/// for the surface's error frame, mirroring the
-/// translators' own extraction. `None` when the chunk
-/// states no error.
-fn typed_error_payload(
-    parsed: Option<&Value>,
-    error_status: &mut Option<u16>,
-    stated_error_code: &mut Option<String>,
-) -> Option<(String, String, Value, Option<String>)> {
-    // Shared top-level-error predicate (wave 78 audit): a
-    // bare `type: "error"` chunk is the error it states;
-    // empty/false/blank `error` beside usable content is a
-    // success envelope. A choice-level typed error is the
-    // same verdict (wave 84 batch B).
-    let parsed = parsed?;
-    let choice_error;
-    let generic = json!({"type": "api_error"});
-    let error = if vibe_router_core::body_has_top_level_error(parsed) {
-        parsed.get("error").unwrap_or(&generic)
-    } else {
-        choice_error = vibe_router_core::openai_choice_error(parsed)?;
-        &choice_error
-    };
+/// Note one typed error into a `(status, stated code)`
+/// slot: first typed stands, upgraded only from the
+/// generic 502 (the pump/relay rule, wave 76 audit);
+/// status and code always ride the same payload
+/// (wave 82 batch B).
+fn note_typed_slot(slot: &mut Option<(u16, Option<String>)>, error: &Value) {
     let status = vibe_router_core::in_stream_error_status(error).0;
+    let code = vibe_router_core::UpstreamErrorFields::from_error_value(error).stated_code();
+    match slot {
+        None => *slot = Some((status, code)),
+        Some((502, _)) if status != 502 => *slot = Some((status, code)),
+        _ => {}
+    }
+}
+
+/// `(message, type, code, param)` of one typed error
+/// object, mirroring the translators' own extraction.
+fn typed_error_fields(error: &Value) -> (String, String, Value, Option<String>) {
     // Bounded stated fields (wave 81 batch A): a numeric
     // code stays numeric and the param rides along.
     let fields = vibe_router_core::UpstreamErrorFields::from_error_value(error);
-    match *error_status {
-        None => {
-            *error_status = Some(status);
-            *stated_error_code = fields.stated_code();
-        }
-        Some(502) if status != 502 => {
-            *error_status = Some(status);
-            *stated_error_code = fields.stated_code();
-        }
-        _ => {}
-    }
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -12300,7 +12281,49 @@ fn typed_error_payload(
         .clone()
         .or_else(|| fields.err_type.clone().map(Value::String))
         .unwrap_or_else(|| json!("server_error"));
-    Some((message, err_type, code, fields.param))
+    (message, err_type, code, fields.param)
+}
+
+/// Capture a chunk's top-level typed in-stream error
+/// (wave 76 audit): records its classification into
+/// `error_status` (first typed stands, upgraded only
+/// from the generic 502) and its stated code into
+/// `stated_error_code` on the same verdict, and returns
+/// `(message, type, code, param)` for the surface's
+/// error frame. `None` when the chunk states no
+/// top-level error. A choice-level typed error is the
+/// tracker's pending mixed verdict (wave 86 batch A),
+/// never this immediate terminal: beside a usable
+/// sibling it does not fail the surface at all.
+fn typed_error_payload(
+    parsed: Option<&Value>,
+    error_status: &mut Option<u16>,
+    stated_error_code: &mut Option<String>,
+) -> Option<(String, String, Value, Option<String>)> {
+    // Shared top-level-error predicate (wave 78 audit): a
+    // bare `type: "error"` chunk is the error it states;
+    // empty/false/blank `error` beside usable content is a
+    // success envelope.
+    let parsed = parsed?;
+    if !vibe_router_core::body_has_top_level_error(parsed) {
+        return None;
+    }
+    let generic = json!({"type": "api_error"});
+    let error = parsed.get("error").unwrap_or(&generic);
+    let status = vibe_router_core::in_stream_error_status(error).0;
+    let fields = vibe_router_core::UpstreamErrorFields::from_error_value(error);
+    match *error_status {
+        None => {
+            *error_status = Some(status);
+            *stated_error_code = fields.stated_code();
+        }
+        Some(502) if status != 502 => {
+            *error_status = Some(status);
+            *stated_error_code = fields.stated_code();
+        }
+        _ => {}
+    }
+    Some(typed_error_fields(error))
 }
 
 /// Drive one Anthropic streaming response: translate upstream
@@ -12370,7 +12393,17 @@ pub(crate) async fn anthropic_stream_task(
     // translator and book a clean completion.
     let mut error_status: Option<u16> = None;
     let mut stated_error_code: Option<String> = None;
+    // Top-level error payload seen (wave 86 batch A:
+    // choice-level errors are the tracker's pending
+    // mixed verdict, not this immediate failure).
     let mut saw_error_payload = false;
+    // Shared per-choice mixed-verdict tracker: error
+    // choices strip before the translator, so a good
+    // sibling in any order is the converted choice and
+    // the terminal label is its clean finish.
+    let mut choices = vibe_router_core::ChoiceTracker::new();
+    let mut choice_error: Option<(u16, Option<String>)> = None;
+    let mut choice_error_value: Option<Value> = None;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     // Post-terminal pin bound (wave 83 batch B), as on
@@ -12411,23 +12444,35 @@ pub(crate) async fn anthropic_stream_task(
                 // the pure trailing usage chunk, other
                 // frames are ignored whole — booking
                 // included — so booked usage equals the
-                // terminal usage shown. Error payloads
-                // still surface (wave 76), as does [DONE].
+                // terminal usage shown. Top-level error
+                // payloads still surface (wave 76), as
+                // does [DONE]; a choice error beside the
+                // converted good choice does not (wave 86
+                // batch A mixed verdict).
                 let parsed_gate = serde_json::from_str::<Value>(&chunk_data).ok();
                 let is_error_gate = parsed_gate
                     .as_ref()
                     .is_some_and(vibe_router_core::body_has_top_level_error);
+                let (overflow, _has_unseen, typed_upgrade) =
+                    frame_choice_facts(parsed_gate.as_ref(), &choices);
+                if overflow {
+                    // Malformed stream: finish from the
+                    // evidence held, never relay the
+                    // overflow frame.
+                    upstream_completed = saw_usable
+                        && !stream_state.errored
+                        && !saw_error_payload
+                        && (saw_terminal_evidence || choices.all_finished());
+                    terminal_known = true;
+                    break 'stream;
+                }
                 let post_terminal_state = stream_state.finished || stream_state.finish_pending();
                 if post_terminal_state {
                     post_terminal.observe_terminal(Instant::now());
                 }
                 if chunk_data.trim() != "[DONE]"
                     && !is_error_gate
-                    // An error finish on any choice books
-                    // as error even after a clean finish
-                    // (wave 80 audit, chat-relay parity):
-                    // never dropped into a clean booking.
-                    && !chunk_terminal_evidence(&chunk_data, parsed_gate.as_ref()).1
+                    && !typed_upgrade
                     && (stream_state.finished
                         || (stream_state.finish_pending()
                             && !parsed_gate
@@ -12449,8 +12494,7 @@ pub(crate) async fn anthropic_stream_task(
                         upstream_completed = saw_usable
                             && !stream_state.errored
                             && !saw_error_payload
-                            && saw_terminal_evidence
-                            && !saw_error_finish;
+                            && (saw_terminal_evidence || choices.all_finished());
                         terminal_known = true;
                         break 'stream;
                     }
@@ -12466,36 +12510,100 @@ pub(crate) async fn anthropic_stream_task(
                     upstream_completed = saw_usable
                         && !stream_state.errored
                         && !saw_error_payload
-                        && saw_terminal_evidence
-                        && !saw_error_finish;
+                        && (saw_terminal_evidence || choices.all_finished());
                     terminal_known = true;
                     break 'stream;
                 }
+                // Shared choice processing (wave 86 batch
+                // A): error choices and already-finished
+                // choices strip before the translator and
+                // the usage accumulator, so post-finish
+                // deltas and duplicate terminals move
+                // neither the surface nor the booking,
+                // and the good sibling converts in any
+                // order.
+                let mut chunk_data = chunk_data;
+                let mut frame_outcome = vibe_router_core::ChoiceFrameOutcome::default();
+                if let Ok(mut value) = serde_json::from_str::<Value>(&chunk_data) {
+                    let pure_trailing_usage =
+                        vibe_router_translate::chunk_is_pure_trailing_usage(&value);
+                    let has_usage = value.get("usage").is_some_and(Value::is_object);
+                    frame_outcome = choices
+                        .process_frame(&mut value, vibe_router_core::ChoiceFrameMode::SingleChoice);
+                    // Note the pending verdict before any
+                    // drop below: an all-error frame strips
+                    // whole for this surface, but its typed
+                    // classification still books/mints.
+                    saw_usable = choices.has_usable_good();
+                    if frame_outcome.error_finish {
+                        saw_error_finish = true;
+                    }
+                    if let Some(error) = frame_outcome
+                        .typed_error
+                        .clone()
+                        .or_else(|| choices.stated_typed_error())
+                    {
+                        note_typed_slot(&mut choice_error, &error);
+                        if choice_error_value.is_none() {
+                            choice_error_value = Some(error);
+                        }
+                    }
+                    if frame_outcome.all_choices_stripped && !pure_trailing_usage && !has_usage {
+                        // Nothing live for this surface (an
+                        // error choice pending a sibling, a
+                        // duplicate terminal): drop whole,
+                        // bounded like other ignored frames.
+                        if tx.is_closed() {
+                            client_disconnected = true;
+                            break 'stream;
+                        }
+                        if post_terminal.note_ignored(Instant::now()) {
+                            upstream_completed = saw_usable
+                                && !stream_state.errored
+                                && !saw_error_payload
+                                && (saw_terminal_evidence || choices.all_finished());
+                            terminal_known = true;
+                            break 'stream;
+                        }
+                        continue 'stream;
+                    }
+                    chunk_data = value.to_string();
+                }
+                if !post_terminal_state {
+                    post_terminal.reset();
+                }
                 acc.observe(&chunk_data);
-                // Usable-payload gate (core predicate): envelope-only
-                // chunks are not handed to the translator until real
-                // content has flowed. Otherwise a shapeless stream's
-                // finish+usage chunks would flush a clean
-                // message_delta/message_stop before the terminal
-                // verdict could turn it into an error. Error payloads
-                // always pass (they terminate the message as an
-                // error); the first usable chunk opens the message.
+                // Usable-payload gate: envelope-only and
+                // error-choice chunks are not handed to
+                // the translator until a usable non-error
+                // choice has flowed. Otherwise a shapeless
+                // stream's finish+usage chunks would flush
+                // a clean terminal before the verdict could
+                // turn it into an error. Top-level error
+                // payloads always pass (they terminate the
+                // message as an error).
                 let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
                 let typed_error =
                     typed_error_payload(parsed.as_ref(), &mut error_status, &mut stated_error_code);
                 let is_error = typed_error.is_some();
                 saw_error_payload |= is_error;
-                if !is_error
-                    && parsed
-                        .as_ref()
-                        .is_some_and(vibe_router_core::openai_body_usable)
-                {
-                    saw_usable = true;
+                saw_usable = choices.has_usable_good();
+                if chunk_data.trim() == "[DONE]" || frame_outcome.clean_finish {
+                    saw_terminal_evidence = true;
                 }
-                let (clean_terminal, error_finish) =
-                    chunk_terminal_evidence(&chunk_data, parsed.as_ref());
-                saw_terminal_evidence |= clean_terminal;
-                saw_error_finish |= error_finish;
+                if frame_outcome.error_finish {
+                    saw_error_finish = true;
+                }
+                if let Some(error) = frame_outcome
+                    .typed_error
+                    .clone()
+                    .or_else(|| choices.stated_typed_error())
+                {
+                    note_typed_slot(&mut choice_error, &error);
+                    if choice_error_value.is_none() {
+                        choice_error_value = Some(error);
+                    }
+                }
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
@@ -12567,7 +12675,7 @@ pub(crate) async fn anthropic_stream_task(
                 if saw_usable
                     && !stream_state.errored
                     && !saw_terminal_evidence
-                    && !saw_error_finish
+                    && !choices.all_finished()
                 {
                     truncated = true;
                 }
@@ -12579,22 +12687,36 @@ pub(crate) async fn anthropic_stream_task(
                 // the message: Done after it is not success.
                 // Neither is Done over a shapeless or
                 // truncated stream.
+                // Mixed good+error completes (wave 86
+                // batch A); a top-level error never does.
                 upstream_completed = saw_usable
                     && !stream_state.errored
                     && !saw_error_payload
-                    && saw_terminal_evidence
-                    && !saw_error_finish
+                    && (saw_terminal_evidence || choices.all_finished())
                     && !truncated;
                 let done_evs = if truncated {
                     vibe_router_translate::anthropic_stream_error_events(
                         &mut stream_state,
                         "upstream stream truncated: connection closed without a terminal marker",
                     )
-                } else if saw_error_finish && !stream_state.finished {
-                    vibe_router_translate::anthropic_stream_error_events(
-                        &mut stream_state,
-                        "upstream stream ended with an error finish_reason",
-                    )
+                } else if (saw_error_finish || choice_error_value.is_some())
+                    && !saw_usable
+                    && !stream_state.finished
+                {
+                    match &choice_error_value {
+                        Some(error) => {
+                            let (message, err_type, _code, _param) = typed_error_fields(error);
+                            vibe_router_translate::anthropic_stream_error_events_typed(
+                                &mut stream_state,
+                                &message,
+                                &err_type,
+                            )
+                        }
+                        None => vibe_router_translate::anthropic_stream_error_events(
+                            &mut stream_state,
+                            "upstream stream ended with an error finish_reason",
+                        ),
+                    }
                 } else if saw_usable || stream_state.errored {
                     vibe_router_translate::openai_chunk_to_anthropic_events(
                         "[DONE]",
@@ -12678,7 +12800,7 @@ pub(crate) async fn anthropic_stream_task(
         if saw_usable
             && !stream_state.errored
             && !saw_terminal_evidence
-            && !saw_error_finish
+            && !choices.all_finished()
             && !client_disconnected
         {
             truncated = true;
@@ -12688,11 +12810,21 @@ pub(crate) async fn anthropic_stream_task(
                 &mut stream_state,
                 "upstream stream truncated: connection closed without a terminal marker",
             )
-        } else if saw_error_finish {
-            vibe_router_translate::anthropic_stream_error_events(
-                &mut stream_state,
-                "upstream stream ended with an error finish_reason",
-            )
+        } else if (saw_error_finish || choice_error_value.is_some()) && !saw_usable {
+            match &choice_error_value {
+                Some(error) => {
+                    let (message, err_type, _code, _param) = typed_error_fields(error);
+                    vibe_router_translate::anthropic_stream_error_events_typed(
+                        &mut stream_state,
+                        &message,
+                        &err_type,
+                    )
+                }
+                None => vibe_router_translate::anthropic_stream_error_events(
+                    &mut stream_state,
+                    "upstream stream ended with an error finish_reason",
+                ),
+            }
         } else if saw_usable || stream_state.errored {
             vibe_router_translate::anthropic_stream_finish_events(&mut stream_state)
         } else {
@@ -12714,8 +12846,31 @@ pub(crate) async fn anthropic_stream_task(
             client_disconnected = true;
         }
     }
+    // A complete clean/mixed terminal already seen
+    // books success even when the client left before
+    // the terminal event (wave 86 batch A); the pending
+    // choice typed verdict resolves only with no usable
+    // good choice, so a disconnect after a stated error
+    // books its failure instead of 499.
+    if !upstream_completed
+        && saw_usable
+        && choices.all_finished()
+        && !saw_error_payload
+        && !stream_state.errored
+    {
+        upstream_completed = true;
+    }
+    if error_status.is_none() && !saw_usable {
+        if let Some((status, code)) = choice_error.clone() {
+            error_status = Some(status);
+            stated_error_code = code;
+        }
+    }
     let upstream_failed = !upstream_completed
-        && (terminal_known || truncated || saw_error_finish || saw_error_payload);
+        && (terminal_known
+            || truncated
+            || saw_error_payload
+            || ((saw_error_finish || choice_error.is_some()) && !saw_usable));
     // Pre-terminal disconnect with no failure verdict
     // (wave 85 batch A): disconnect usage (stated
     // prompt exact / prompt estimate / content
@@ -12803,7 +12958,17 @@ pub(crate) async fn responses_stream_task(
     // as on the Anthropic relay).
     let mut error_status: Option<u16> = None;
     let mut stated_error_code: Option<String> = None;
+    // Top-level error payload seen (wave 86 batch A:
+    // choice-level errors are the tracker's pending
+    // mixed verdict, not this immediate failure).
     let mut saw_error_payload = false;
+    // Shared per-choice mixed-verdict tracker: error
+    // choices strip before the translator, so a good
+    // sibling in any order is the converted choice and
+    // the terminal label is its clean finish.
+    let mut choices = vibe_router_core::ChoiceTracker::new();
+    let mut choice_error: Option<(u16, Option<String>)> = None;
+    let mut choice_error_value: Option<Value> = None;
     let hold_terminal = cost_resolver.is_some();
     let mut held_terminal: Vec<String> = Vec::new();
     // Post-terminal pin bound (wave 83 batch B), as on
@@ -12839,23 +13004,40 @@ pub(crate) async fn responses_stream_task(
         };
         match event {
             vibe_router_core::StreamEvent::Chunk(chunk_data) => {
-                // Post-terminal gate, as on the Anthropic
-                // relay (wave 79 audit).
+                // Post-terminal gate (wave 79 audit): once
+                // the translator finished, or awaits only
+                // the pure trailing usage chunk, other
+                // frames are ignored whole — booking
+                // included — so booked usage equals the
+                // terminal usage shown. Top-level error
+                // payloads still surface (wave 76), as
+                // does [DONE]; a choice error beside the
+                // converted good choice does not (wave 86
+                // batch A mixed verdict).
                 let parsed_gate = serde_json::from_str::<Value>(&chunk_data).ok();
                 let is_error_gate = parsed_gate
                     .as_ref()
                     .is_some_and(vibe_router_core::body_has_top_level_error);
+                let (overflow, _has_unseen, typed_upgrade) =
+                    frame_choice_facts(parsed_gate.as_ref(), &choices);
+                if overflow {
+                    // Malformed stream: finish from the
+                    // evidence held, never relay the
+                    // overflow frame.
+                    upstream_completed = saw_usable
+                        && !stream_state.errored
+                        && !saw_error_payload
+                        && (saw_terminal_evidence || choices.all_finished());
+                    terminal_known = true;
+                    break 'stream;
+                }
                 let post_terminal_state = stream_state.finished || stream_state.finish_pending();
                 if post_terminal_state {
                     post_terminal.observe_terminal(Instant::now());
                 }
                 if chunk_data.trim() != "[DONE]"
                     && !is_error_gate
-                    // An error finish on any choice books
-                    // as error even after a clean finish
-                    // (wave 80 audit, chat-relay parity):
-                    // never dropped into a clean booking.
-                    && !chunk_terminal_evidence(&chunk_data, parsed_gate.as_ref()).1
+                    && !typed_upgrade
                     && (stream_state.finished
                         || (stream_state.finish_pending()
                             && !parsed_gate
@@ -12877,8 +13059,7 @@ pub(crate) async fn responses_stream_task(
                         upstream_completed = saw_usable
                             && !stream_state.errored
                             && !saw_error_payload
-                            && saw_terminal_evidence
-                            && !saw_error_finish;
+                            && (saw_terminal_evidence || choices.all_finished());
                         terminal_known = true;
                         break 'stream;
                     }
@@ -12894,32 +13075,100 @@ pub(crate) async fn responses_stream_task(
                     upstream_completed = saw_usable
                         && !stream_state.errored
                         && !saw_error_payload
-                        && saw_terminal_evidence
-                        && !saw_error_finish;
+                        && (saw_terminal_evidence || choices.all_finished());
                     terminal_known = true;
                     break 'stream;
                 }
+                // Shared choice processing (wave 86 batch
+                // A): error choices and already-finished
+                // choices strip before the translator and
+                // the usage accumulator, so post-finish
+                // deltas and duplicate terminals move
+                // neither the surface nor the booking,
+                // and the good sibling converts in any
+                // order.
+                let mut chunk_data = chunk_data;
+                let mut frame_outcome = vibe_router_core::ChoiceFrameOutcome::default();
+                if let Ok(mut value) = serde_json::from_str::<Value>(&chunk_data) {
+                    let pure_trailing_usage =
+                        vibe_router_translate::chunk_is_pure_trailing_usage(&value);
+                    let has_usage = value.get("usage").is_some_and(Value::is_object);
+                    frame_outcome = choices
+                        .process_frame(&mut value, vibe_router_core::ChoiceFrameMode::SingleChoice);
+                    // Note the pending verdict before any
+                    // drop below: an all-error frame strips
+                    // whole for this surface, but its typed
+                    // classification still books/mints.
+                    saw_usable = choices.has_usable_good();
+                    if frame_outcome.error_finish {
+                        saw_error_finish = true;
+                    }
+                    if let Some(error) = frame_outcome
+                        .typed_error
+                        .clone()
+                        .or_else(|| choices.stated_typed_error())
+                    {
+                        note_typed_slot(&mut choice_error, &error);
+                        if choice_error_value.is_none() {
+                            choice_error_value = Some(error);
+                        }
+                    }
+                    if frame_outcome.all_choices_stripped && !pure_trailing_usage && !has_usage {
+                        // Nothing live for this surface (an
+                        // error choice pending a sibling, a
+                        // duplicate terminal): drop whole,
+                        // bounded like other ignored frames.
+                        if tx.is_closed() {
+                            client_disconnected = true;
+                            break 'stream;
+                        }
+                        if post_terminal.note_ignored(Instant::now()) {
+                            upstream_completed = saw_usable
+                                && !stream_state.errored
+                                && !saw_error_payload
+                                && (saw_terminal_evidence || choices.all_finished());
+                            terminal_known = true;
+                            break 'stream;
+                        }
+                        continue 'stream;
+                    }
+                    chunk_data = value.to_string();
+                }
+                if !post_terminal_state {
+                    post_terminal.reset();
+                }
                 acc.observe(&chunk_data);
-                // Usable-payload gate, as on the Anthropic relay:
-                // error payloads always pass (they terminate the
-                // response as failed); the first usable chunk opens
-                // the response.
+                // Usable-payload gate: envelope-only and
+                // error-choice chunks are not handed to
+                // the translator until a usable non-error
+                // choice has flowed. Otherwise a shapeless
+                // stream's finish+usage chunks would flush
+                // a clean terminal before the verdict could
+                // turn it into an error. Top-level error
+                // payloads always pass (they terminate the
+                // message as an error).
                 let parsed = serde_json::from_str::<Value>(&chunk_data).ok();
                 let typed_error =
                     typed_error_payload(parsed.as_ref(), &mut error_status, &mut stated_error_code);
                 let is_error = typed_error.is_some();
                 saw_error_payload |= is_error;
-                if !is_error
-                    && parsed
-                        .as_ref()
-                        .is_some_and(vibe_router_core::openai_body_usable)
-                {
-                    saw_usable = true;
+                saw_usable = choices.has_usable_good();
+                if chunk_data.trim() == "[DONE]" || frame_outcome.clean_finish {
+                    saw_terminal_evidence = true;
                 }
-                let (clean_terminal, error_finish) =
-                    chunk_terminal_evidence(&chunk_data, parsed.as_ref());
-                saw_terminal_evidence |= clean_terminal;
-                saw_error_finish |= error_finish;
+                if frame_outcome.error_finish {
+                    saw_error_finish = true;
+                }
+                if let Some(error) = frame_outcome
+                    .typed_error
+                    .clone()
+                    .or_else(|| choices.stated_typed_error())
+                {
+                    note_typed_slot(&mut choice_error, &error);
+                    if choice_error_value.is_none() {
+                        choice_error_value = Some(error);
+                    }
+                }
                 if !saw_usable && !is_error {
                     ticker.reset();
                     continue 'stream;
@@ -12979,7 +13228,7 @@ pub(crate) async fn responses_stream_task(
                 if saw_usable
                     && !stream_state.errored
                     && !saw_terminal_evidence
-                    && !saw_error_finish
+                    && !choices.all_finished()
                 {
                     truncated = true;
                 }
@@ -12991,22 +13240,37 @@ pub(crate) async fn responses_stream_task(
                 // the message: Done after it is not success.
                 // Neither is Done over a shapeless or
                 // truncated stream.
+                // Mixed good+error completes (wave 86
+                // batch A); a top-level error never does.
                 upstream_completed = saw_usable
                     && !stream_state.errored
                     && !saw_error_payload
-                    && saw_terminal_evidence
-                    && !saw_error_finish
+                    && (saw_terminal_evidence || choices.all_finished())
                     && !truncated;
                 let done_evs = if truncated {
                     vibe_router_translate::responses_stream_error_events(
                         &mut stream_state,
                         "upstream stream truncated: connection closed without a terminal marker",
                     )
-                } else if saw_error_finish && !stream_state.finished {
-                    vibe_router_translate::responses_stream_error_events(
-                        &mut stream_state,
-                        "upstream stream ended with an error finish_reason",
-                    )
+                } else if (saw_error_finish || choice_error_value.is_some())
+                    && !saw_usable
+                    && !stream_state.finished
+                {
+                    match &choice_error_value {
+                        Some(error) => {
+                            let (message, _err_type, code, param) = typed_error_fields(error);
+                            vibe_router_translate::responses_stream_error_events_typed(
+                                &mut stream_state,
+                                &message,
+                                &code,
+                                param.as_deref(),
+                            )
+                        }
+                        None => vibe_router_translate::responses_stream_error_events(
+                            &mut stream_state,
+                            "upstream stream ended with an error finish_reason",
+                        ),
+                    }
                 } else if saw_usable || stream_state.errored {
                     vibe_router_translate::openai_chunk_to_responses_events(
                         "[DONE]",
@@ -13080,7 +13344,7 @@ pub(crate) async fn responses_stream_task(
         if saw_usable
             && !stream_state.errored
             && !saw_terminal_evidence
-            && !saw_error_finish
+            && !choices.all_finished()
             && !client_disconnected
         {
             truncated = true;
@@ -13090,11 +13354,22 @@ pub(crate) async fn responses_stream_task(
                 &mut stream_state,
                 "upstream stream truncated: connection closed without a terminal marker",
             )
-        } else if saw_error_finish {
-            vibe_router_translate::responses_stream_error_events(
-                &mut stream_state,
-                "upstream stream ended with an error finish_reason",
-            )
+        } else if (saw_error_finish || choice_error_value.is_some()) && !saw_usable {
+            match &choice_error_value {
+                Some(error) => {
+                    let (message, _err_type, code, param) = typed_error_fields(error);
+                    vibe_router_translate::responses_stream_error_events_typed(
+                        &mut stream_state,
+                        &message,
+                        &code,
+                        param.as_deref(),
+                    )
+                }
+                None => vibe_router_translate::responses_stream_error_events(
+                    &mut stream_state,
+                    "upstream stream ended with an error finish_reason",
+                ),
+            }
         } else if saw_usable || stream_state.errored {
             vibe_router_translate::responses_stream_finish_events(&mut stream_state)
         } else {
@@ -13116,8 +13391,31 @@ pub(crate) async fn responses_stream_task(
             client_disconnected = true;
         }
     }
+    // A complete clean/mixed terminal already seen
+    // books success even when the client left before
+    // the terminal event (wave 86 batch A); the pending
+    // choice typed verdict resolves only with no usable
+    // good choice, so a disconnect after a stated error
+    // books its failure instead of 499.
+    if !upstream_completed
+        && saw_usable
+        && choices.all_finished()
+        && !saw_error_payload
+        && !stream_state.errored
+    {
+        upstream_completed = true;
+    }
+    if error_status.is_none() && !saw_usable {
+        if let Some((status, code)) = choice_error.clone() {
+            error_status = Some(status);
+            stated_error_code = code;
+        }
+    }
     let upstream_failed = !upstream_completed
-        && (terminal_known || truncated || saw_error_finish || saw_error_payload);
+        && (terminal_known
+            || truncated
+            || saw_error_payload
+            || ((saw_error_finish || choice_error.is_some()) && !saw_usable));
     // Pre-terminal disconnect with no failure verdict
     // (wave 85 batch A): disconnect usage (stated
     // prompt exact / prompt estimate / content
@@ -22549,6 +22847,163 @@ mod batch3_tests {
             );
             assert!(!frames.iter().any(|f| f.contains("POST")), "{frames:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn mixed_orderings_anthropic_and_responses_wave86() {
+        // Wave 86 batch A: error-first, good-first and
+        // same-frame mixed streams convert the good
+        // sibling on both single-choice surfaces, end
+        // clean (end_turn / response.completed), book no
+        // typed status; all-error and split typed errors
+        // still book 429 with the stated code, and a
+        // top-level error beside good still fails.
+        async fn run_anthropic(
+            chunks: Vec<&str>,
+        ) -> (bool, bool, Option<u16>, Option<String>, bool, String) {
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+            let owned: Vec<String> = chunks.into_iter().map(str::to_string).collect();
+            tokio::spawn(async move {
+                for chunk in owned {
+                    let _ = etx.send(vibe_router_core::StreamEvent::Chunk(chunk)).await;
+                }
+                let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut text = String::new();
+                while let Some(bytes) = rx.recv().await {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                text
+            });
+            let (completed, disconnected, _usage, _recorded, _truncated, status, code, failed) =
+                anthropic_stream_task(
+                    erx,
+                    "claude-test",
+                    Vec::new(),
+                    tx,
+                    std::time::Duration::from_millis(20),
+                    None,
+                    0,
+                )
+                .await;
+            let text = collector.await.expect("collector ok");
+            (completed, disconnected, status, code, failed, text)
+        }
+        async fn run_responses(
+            chunks: Vec<&str>,
+        ) -> (bool, bool, Option<u16>, Option<String>, bool, String) {
+            let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+                &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+            )
+            .expect("responses request translates");
+            let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+            let owned: Vec<String> = chunks.into_iter().map(str::to_string).collect();
+            tokio::spawn(async move {
+                for chunk in owned {
+                    let _ = etx.send(vibe_router_core::StreamEvent::Chunk(chunk)).await;
+                }
+                let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+            let collector = tokio::spawn(async move {
+                let mut text = String::new();
+                while let Some(bytes) = rx.recv().await {
+                    text.push_str(&String::from_utf8_lossy(&bytes));
+                }
+                text
+            });
+            let (completed, disconnected, _usage, _recorded, _truncated, status, code, failed) =
+                responses_stream_task(erx, ctx, tx, std::time::Duration::from_millis(20), None, 0)
+                    .await;
+            let text = collector.await.expect("collector ok");
+            (completed, disconnected, status, code, failed, text)
+        }
+
+        let error = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited","retry_after":120}}]}"#;
+        let good = r#"{"id":"c1","choices":[{"index":1,"delta":{"content":"real"},"finish_reason":"stop"}]}"#;
+        let same = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}},{"index":1,"delta":{"content":"real"},"finish_reason":"stop"}]}"#;
+        let usage = r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+        for chunks in [
+            vec![error, good, usage],
+            vec![good, error, usage],
+            vec![same, usage],
+        ] {
+            let (completed, disconnected, status, code, failed, text) =
+                run_anthropic(chunks.clone()).await;
+            assert!(completed && !disconnected && !failed, "{text}");
+            assert_eq!(status, None, "{text}");
+            assert_eq!(code, None, "{text}");
+            assert!(text.contains("real"), "{text}");
+            assert!(text.contains("end_turn"), "{text}");
+            assert!(text.contains("message_stop"), "{text}");
+            assert!(!text.contains("event: error"), "{text}");
+
+            let (completed, disconnected, status, code, failed, text) = run_responses(chunks).await;
+            assert!(completed && !disconnected && !failed, "{text}");
+            assert_eq!(status, None, "{text}");
+            assert_eq!(code, None, "{text}");
+            assert!(text.contains("real"), "{text}");
+            assert!(text.contains("response.completed"), "{text}");
+            assert!(!text.contains("response.failed"), "{text}");
+        }
+
+        // All-error: typed terminal + booking both surfaces.
+        let all_error = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}},{"index":1,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}}]}"#;
+        let (completed, _d, status, code, failed, text) = run_anthropic(vec![all_error]).await;
+        assert!(!completed && failed, "{text}");
+        assert_eq!(status, Some(429), "{text}");
+        assert_eq!(code.as_deref(), Some("rate_limited"), "{text}");
+        assert!(text.contains("event: error"), "{text}");
+        let (completed, _d, status, code, failed, text) = run_responses(vec![all_error]).await;
+        assert!(!completed && failed, "{text}");
+        assert_eq!(status, Some(429), "{text}");
+        assert_eq!(code.as_deref(), Some("rate_limited"), "{text}");
+        assert!(text.contains("response.failed"), "{text}");
+
+        // Split typed error, both orders, both surfaces.
+        let stated = r#"{"choices":[{"index":0,"delta":{},"finish_reason":null,"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited","retry_after":120}}]}"#;
+        let finish = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
+        for chunks in [vec![stated, finish], vec![finish, stated]] {
+            let (completed, _d, status, code, failed, text) = run_anthropic(chunks.clone()).await;
+            assert!(!completed && failed, "{text}");
+            assert_eq!(status, Some(429), "{text}");
+            assert_eq!(code.as_deref(), Some("rate_limited"), "{text}");
+            let (completed, _d, status, code, failed, text) = run_responses(chunks).await;
+            assert!(!completed && failed, "{text}");
+            assert_eq!(status, Some(429), "{text}");
+            assert_eq!(code.as_deref(), Some("rate_limited"), "{text}");
+        }
+
+        // Top-level error beside good content still fails.
+        let top =
+            r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}}"#;
+        let (completed, _d, status, _c, failed, text) = run_anthropic(vec![good, top]).await;
+        assert!(!completed && failed, "{text}");
+        assert_eq!(status, Some(429), "{text}");
+        let (completed, _d, status, _c, failed, text) = run_responses(vec![good, top]).await;
+        assert!(!completed && failed, "{text}");
+        assert_eq!(status, Some(429), "{text}");
+
+        // Duplicate error terminal + post-finish delta
+        // stripped: clean terminal and usage stand.
+        let dup = vec![
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"},{"index":1,"delta":{"content":"b"},"finish_reason":null}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"LATE"},"finish_reason":null},{"index":1,"delta":{"content":"c"},"finish_reason":"stop"}]}"#,
+            r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error"}}],"usage":{"prompt_tokens":99,"completion_tokens":99}}"#,
+            usage,
+        ];
+        let (completed, _d, status, _c, failed, text) = run_anthropic(dup.clone()).await;
+        assert!(completed && !failed, "{text}");
+        assert_eq!(status, None, "{text}");
+        assert!(!text.contains("LATE"), "{text}");
+        assert!(text.contains("end_turn"), "{text}");
+        let (completed, _d, status, _c, failed, text) = run_responses(dup).await;
+        assert!(completed && !failed, "{text}");
+        assert_eq!(status, None, "{text}");
+        assert!(!text.contains("LATE"), "{text}");
+        assert!(text.contains("response.completed"), "{text}");
     }
 
     #[tokio::test]

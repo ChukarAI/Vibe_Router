@@ -35,9 +35,9 @@ use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use vibe_router_core::{
-    body_has_top_level_error, in_stream_error_status, openai_body_usable, openai_choice_error,
-    read_canonical_usage, Candidate, ChoiceTracker, PostTerminalBound, StreamEvent,
-    UpstreamErrorFields, UpstreamResponse, Usage,
+    body_has_top_level_error, in_stream_error_status, openai_body_usable, read_canonical_usage,
+    Candidate, ChoiceFrameMode, ChoiceTracker, PostTerminalBound, StreamEvent, UpstreamErrorFields,
+    UpstreamResponse, Usage,
 };
 use vibe_router_translate::{
     chunk_is_pure_trailing_usage, encode_frame, ToolFinishStreamNormalizer, UsageAccumulator,
@@ -414,10 +414,21 @@ pub(crate) async fn relay_with_heartbeat(
     let mut saw_done_token = false;
     let mut saw_finish_reason = false;
     let mut saw_error_finish = false;
-    // At least one chunk carried usable payload (core predicate).
-    // Garbage may forward to the client, but a stream of only
-    // garbage/envelope must not complete or cache.
+    // A usable non-error choice has been seen (the
+    // tracker's mixed-verdict half, wave 86 batch A):
+    // garbage may forward to the client, but a stream
+    // with no such choice must not complete or cache,
+    // and an error sibling beside one does not fail it.
     let mut saw_usable = false;
+    // Typed classifications, split top-level vs
+    // choice-level (wave 86 batch A): the top-level
+    // always punishes; the choice-level is pending
+    // while a usable sibling may still arrive and is
+    // resolved into the outcome only with no good
+    // choice. `(status, stated code)` pairs ride
+    // together (wave 82 batch B).
+    let mut top_error: Option<(u16, Option<String>)> = None;
+    let mut choice_error: Option<(u16, Option<String>)> = None;
     // Post-terminal gate (wave 79 audit, choice-scoped
     // wave 80): once every choice *seen so far* has
     // finished, later frames for those choices are
@@ -425,8 +436,9 @@ pub(crate) async fn relay_with_heartbeat(
     // riding either) except a pure trailing usage chunk
     // completing a terminal usage not yet stated, error
     // payloads (wave 76: an error after finish is still
-    // the failure it states), an error finish on any
-    // choice, and a frame naming a choice never seen
+    // the failure it states), a typed-error upgrade
+    // for an error-finished choice, and a frame naming
+    // a choice never seen
     // before: interleaved n>1 streams finish one choice
     // per frame, so a solo finish is not the stream's
     // terminal frame and the next choice's frames are
@@ -477,6 +489,12 @@ pub(crate) async fn relay_with_heartbeat(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     ticker.tick().await; // interval's first tick is immediate; consume it
     let mut terminal: Option<Terminal> = None;
+    // A complete clean/mixed terminal frame actually
+    // relayed (or held for cost): a later disconnect
+    // books its success (wave 86 batch A). A disconnect
+    // detected on the finish frame's own send is still
+    // the pre-terminal 499 (wave 81 batch B).
+    let mut complete_terminal_relayed = false;
     'relay: loop {
         let event = tokio::select! {
             event = events.recv() => match event {
@@ -503,8 +521,8 @@ pub(crate) async fn relay_with_heartbeat(
                     terminal = Some(Terminal::DoneToken);
                     break 'relay;
                 }
-                let inspected = inspect_chunk(&data);
-                if choices.would_overflow(&inspected.choices) {
+                let inspected_pre = inspect_chunk(&data);
+                if choices.would_overflow(&inspected_pre.choices) {
                     // Malformed stream (wave 84 batch B):
                     // relay none of the overflow frame and
                     // finish from the existing evidence, the
@@ -512,14 +530,17 @@ pub(crate) async fn relay_with_heartbeat(
                     terminal = Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
                     break 'relay;
                 }
-                let has_unseen_choice = choices.has_unseen(&inspected.choices);
+                let has_unseen_choice = choices.has_unseen(&inspected_pre.choices);
+                let typed_upgrade = inspected_pre.stated_error_choices.iter().any(|identity| {
+                    choices.is_error_finished(*identity) && !choices.has_typed_error_for(*identity)
+                });
                 if terminal_seen
-                    && !inspected.is_error
-                    && inspected.finish.as_deref() != Some("error")
+                    && !inspected_pre.is_error
+                    && !typed_upgrade
                     && !has_unseen_choice
-                    && !(inspected.pure_trailing_usage
-                        && ((inspected.prompt_stated && !terminal_usage_sides.0)
-                            || (inspected.completion_stated && !terminal_usage_sides.1)))
+                    && !(inspected_pre.pure_trailing_usage
+                        && ((inspected_pre.prompt_stated && !terminal_usage_sides.0)
+                            || (inspected_pre.completion_stated && !terminal_usage_sides.1)))
                 {
                     // Ignored post-terminal frame: check the
                     // client is still there (no send happens
@@ -553,9 +574,44 @@ pub(crate) async fn relay_with_heartbeat(
                     terminal = Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
                     break 'relay;
                 }
-                // Overflow was checked above, before any
-                // classification could relay the frame.
-                let _ = choices.observe(&inspected.choices);
+                // Shared choice processing (wave 86 batch
+                // A): already-finished choices strip, the
+                // typed choice error is remembered per
+                // choice across split frames, and the
+                // stripped frame is what relays and
+                // records, so a cache replay matches.
+                let terminal_seen_before = terminal_seen;
+                let mut data = data;
+                let mut frame_outcome = vibe_router_core::ChoiceFrameOutcome::default();
+                if let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&data) {
+                    frame_outcome = choices.process_frame(&mut value, ChoiceFrameMode::RelayAll);
+                    if frame_outcome.all_choices_stripped && !inspected_pre.pure_trailing_usage {
+                        // Nothing live remains (a duplicate
+                        // terminal, post-finish deltas):
+                        // drop the frame whole, usage
+                        // included, bounded like other
+                        // ignored frames so junk beside a
+                        // live sibling cannot pin the relay.
+                        if out.is_closed() {
+                            outcome.client_disconnected = true;
+                            break 'relay;
+                        }
+                        if post_terminal.note_ignored(Instant::now()) {
+                            terminal =
+                                Some(bound_terminal(saw_usable, saw_error, saw_error_finish));
+                            break 'relay;
+                        }
+                        continue 'relay;
+                    }
+                    data = value.to_string();
+                }
+                if !terminal_seen_before {
+                    // A live frame resets the dropped-junk
+                    // bound; terminal evidence below
+                    // re-arms it.
+                    post_terminal.reset();
+                }
+                let inspected = inspect_chunk(&data);
                 terminal_seen = choices.all_finished();
                 if terminal_seen {
                     post_terminal.observe_terminal(Instant::now());
@@ -564,40 +620,41 @@ pub(crate) async fn relay_with_heartbeat(
                     terminal_usage_sides.0 |= inspected.prompt_stated;
                     terminal_usage_sides.1 |= inspected.completion_stated;
                 }
-                if inspected.usable {
-                    saw_usable = true;
-                }
+                saw_usable = choices.has_usable_good();
                 if inspected.is_error {
                     saw_error = true;
                 }
-                if inspected.error_status.is_some() {
-                    // Typed classification, top-level or
-                    // choice-level (wave 84 batch B). First
-                    // typed stands, upgraded only from the
-                    // generic 502 (the pump's rule, wave 76
-                    // audit); the stated code rides the same
-                    // verdict so status and code never come
-                    // from different payloads (wave 82 batch
-                    // B). A choice-level error does not set
-                    // `saw_error`: its frame relays as stated
-                    // and the error finish still owes the
-                    // client the synthesized error frame.
-                    match (outcome.error_status, inspected.error_status) {
-                        (None, Some(status)) => {
-                            outcome.error_status = Some(status);
-                            outcome.stated_error_code = inspected.stated_error_code.clone();
-                        }
-                        (Some(502), Some(status)) if status != 502 => {
-                            outcome.error_status = Some(status);
-                            outcome.stated_error_code = inspected.stated_error_code.clone();
-                        }
+                // Typed classification, split by level:
+                // first typed stands, upgraded only from
+                // the generic 502 (the pump's rule).
+                let note_typed = |slot: &mut Option<(u16, Option<String>)>,
+                                  status: u16,
+                                  code: Option<String>| {
+                    match slot {
+                        None => *slot = Some((status, code)),
+                        Some((502, _)) if status != 502 => *slot = Some((status, code)),
                         _ => {}
                     }
+                };
+                if let Some(status) = inspected.error_status {
+                    note_typed(&mut top_error, status, inspected.stated_error_code.clone());
                 }
-                match inspected.finish.as_deref() {
-                    Some("error") => saw_error_finish = true,
-                    Some(_) => saw_finish_reason = true,
-                    None => {}
+                let pending_choice_error = frame_outcome
+                    .typed_error
+                    .clone()
+                    .or_else(|| choices.stated_typed_error());
+                if let Some(error) = pending_choice_error {
+                    note_typed(
+                        &mut choice_error,
+                        in_stream_error_status(&error).0,
+                        UpstreamErrorFields::from_error_value(&error).stated_code(),
+                    );
+                }
+                if frame_outcome.error_finish {
+                    saw_error_finish = true;
+                }
+                if frame_outcome.clean_finish {
+                    saw_finish_reason = true;
                 }
                 acc.observe(&data);
                 outcome.events_sent += 1;
@@ -648,6 +705,9 @@ pub(crate) async fn relay_with_heartbeat(
                             &frame,
                         );
                         held = Some(value);
+                        if saw_usable && choices.all_finished() && !saw_error {
+                            complete_terminal_relayed = true;
+                        }
                         ticker.reset();
                         continue 'relay;
                     }
@@ -691,6 +751,9 @@ pub(crate) async fn relay_with_heartbeat(
                     outcome.client_disconnected = true;
                     break 'relay;
                 }
+                if saw_usable && choices.all_finished() && !saw_error {
+                    complete_terminal_relayed = true;
+                }
                 ticker.reset();
             }
             StreamEvent::Done => {
@@ -711,8 +774,22 @@ pub(crate) async fn relay_with_heartbeat(
         }
     }
 
+    // Resolve the split typed verdict (wave 86 batch
+    // A): top-level always; choice-level only with no
+    // usable good choice.
+    let resolved_error = if saw_error {
+        top_error.clone()
+    } else if !saw_usable {
+        choice_error.clone()
+    } else {
+        None
+    };
+    if let Some((status, code)) = resolved_error {
+        outcome.error_status = Some(status);
+        outcome.stated_error_code = code;
+    }
     outcome.terminal_marker_seen =
-        (saw_done_token || saw_finish_reason) && !saw_error_finish && !saw_error && saw_usable;
+        (saw_done_token || saw_finish_reason || choices.all_finished()) && !saw_error && saw_usable;
     outcome.usage = acc.finish();
     outcome.finish_locked_choices = finish_normalizer.locked_choices().to_vec();
 
@@ -731,10 +808,22 @@ pub(crate) async fn relay_with_heartbeat(
         // completion estimated from content seen,
         // never a reported 0/0 or a partial-unreadable
         // row for a known prompt.
+        // A complete clean/mixed terminal already seen
+        // books success even though the client left
+        // before `[DONE]` (wave 86 batch A, pump parity);
+        // a stated error with no good choice books its
+        // typed status through `error_status` above.
+        if complete_terminal_relayed {
+            outcome.upstream_completed = true;
+            outcome.upstream_failed = false;
+        } else if saw_error || (saw_error_finish && !saw_usable) || outcome.error_status.is_some() {
+            outcome.upstream_failed = true;
+        }
         if outcome.client_disconnected
             && outcome.error_status.is_none()
             && !saw_error
-            && !saw_error_finish
+            && !(saw_error_finish && !saw_usable)
+            && !outcome.upstream_completed
         {
             outcome.usage = acc.finish_disconnected(prompt_estimate);
         }
@@ -745,16 +834,18 @@ pub(crate) async fn relay_with_heartbeat(
     // Closed with the same shape is the same verdict defence
     // in depth (a Done over content with no marker must not
     // synthesize a clean end).
-    let terminal_evidence = saw_done_token || saw_finish_reason;
+    let terminal_evidence = saw_done_token || saw_finish_reason || choices.all_finished();
     outcome.truncated = matches!(terminal, Terminal::Truncated(_))
         || (matches!(terminal, Terminal::Eof | Terminal::Closed)
             && saw_usable
             && !terminal_evidence
-            && !saw_error
-            && !saw_error_finish);
+            && !saw_error);
+    // Mixed good+error completes (wave 86 batch A):
+    // the error-choice frame already relayed as stated,
+    // `[DONE]` is still owed, and the row books 200
+    // and caches. A top-level error never completes.
     let completed_upstream = matches!(terminal, Terminal::DoneToken | Terminal::Eof)
         && !saw_error
-        && !saw_error_finish
         && saw_usable
         && terminal_evidence;
     // Booking verdict, fixed before any terminal send can
@@ -868,7 +959,7 @@ pub(crate) async fn relay_with_heartbeat(
         Some((message, "stream_truncated"))
     } else if let Terminal::Error(message) = &terminal {
         Some((message.clone(), "api_error"))
-    } else if saw_error_finish {
+    } else if saw_error_finish && !saw_usable {
         Some((
             "upstream stream ended with an error finish_reason".to_string(),
             "api_error",
@@ -890,7 +981,7 @@ pub(crate) async fn relay_with_heartbeat(
         return outcome;
     }
     if matches!(terminal, Terminal::DoneToken)
-        || (matches!(terminal, Terminal::Eof) && terminal_evidence && !saw_error)
+        || (matches!(terminal, Terminal::Eof) && terminal_evidence && !saw_error && saw_usable)
     {
         // Terminate: `[DONE]` passed through, or synthesized on
         // EOF after a finish_reason so the client's parser sees
@@ -921,7 +1012,7 @@ pub(crate) async fn relay_with_heartbeat(
 /// failure it already stated, never a fabricated clean
 /// end and never truncation over stated terminal evidence.
 fn bound_terminal(saw_usable: bool, saw_error: bool, saw_error_finish: bool) -> Terminal {
-    if saw_error_finish {
+    if saw_error_finish && !saw_usable {
         Terminal::Error("upstream stream ended with an error finish_reason".to_string())
     } else if saw_error {
         Terminal::Error("upstream stream ended with an error".to_string())
@@ -968,6 +1059,9 @@ struct InspectedChunk {
     /// is every *seen* choice finished, not every
     /// choice in one frame.
     choices: Vec<((bool, u64), bool)>,
+    /// Identities stating a typed choice error in this
+    /// frame (wave 86 batch A typed-upgrade detection).
+    stated_error_choices: Vec<(bool, u64)>,
     /// The pure trailing usage chunk (see
     /// `chunk_is_pure_trailing_usage`).
     pure_trailing_usage: bool,
@@ -989,6 +1083,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
             usable: false,
             has_usage_object: false,
             choices: Vec::new(),
+            stated_error_choices: Vec::new(),
             pure_trailing_usage: false,
             has_stated_usage: false,
             prompt_stated: false,
@@ -996,25 +1091,16 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         };
     };
     let is_error = body_has_top_level_error(&v);
-    // Typed classification from the top-level error, else
-    // a choice-level typed error (wave 84 batch B: booking
-    // read only the top level, so a choice rate limit
-    // booked a generic 502). `is_error` stays top-level
-    // only: a usable sibling beside the error choice is
-    // still usable payload.
-    let choice_error;
+    // Typed classification from the top-level error
+    // only: a choice-level typed error is the tracker's
+    // pending verdict (wave 86 batch A), resolved by
+    // the relay against the usable-good half.
     let (error_status, stated_error_code) = if is_error {
         let generic = serde_json::json!({"type": "api_error"});
         let error = v.get("error").unwrap_or(&generic);
         (
             Some(in_stream_error_status(error).0),
             UpstreamErrorFields::from_error_value(error).stated_code(),
-        )
-    } else if let Some(error) = openai_choice_error(&v) {
-        choice_error = error;
-        (
-            Some(in_stream_error_status(&choice_error).0),
-            UpstreamErrorFields::from_error_value(&choice_error).stated_code(),
         )
     } else {
         (None, None)
@@ -1069,6 +1155,22 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
                 .collect()
         })
         .unwrap_or_default();
+    let stated_error_choices = v
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .map(|choices| {
+            choices
+                .iter()
+                .enumerate()
+                .filter(|(_, choice)| {
+                    vibe_router_core::openai_choice_stated_error(choice).is_some()
+                })
+                .map(|(position, choice)| {
+                    vibe_router_core::stream_choice_identity(position, choice)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let pure_trailing_usage = chunk_is_pure_trailing_usage(&v);
     let canonical_usage = v
         .get("usage")
@@ -1083,6 +1185,7 @@ fn inspect_chunk(data: &str) -> InspectedChunk {
         usable,
         has_usage_object,
         choices,
+        stated_error_choices,
         pure_trailing_usage,
         has_stated_usage,
         prompt_stated: canonical_usage.is_some_and(|u| u.prompt_stated),
@@ -1707,8 +1810,11 @@ mod tests {
         );
         assert!(outcome.terminal_marker_seen);
 
-        // Same shape, choice 1 ends in error: surfaced and
-        // booked as failure, never clean/cacheable.
+        // Same shape, choice 1 ends in error: wave 86
+        // batch A mixed verdict — choice 0's usable clean
+        // finish serves, the error frame relays as stated,
+        // and the stream completes cacheable (this half
+        // previously pinned the order-dependent failure).
         let (frames, outcome) = run(
             vec![
                 frame(0, "first", "null"),
@@ -1724,8 +1830,10 @@ mod tests {
             frames.iter().any(|f| f.contains("SECOND")),
             "choice 1 content dropped: {frames:?}"
         );
-        assert!(!outcome.completed, "error finish booked clean: {frames:?}");
-        assert!(!outcome.terminal_marker_seen);
+        assert!(outcome.completed, "mixed verdict serves: {frames:?}");
+        assert!(outcome.terminal_marker_seen);
+        assert_eq!(outcome.error_status, None);
+        assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
     }
 
     #[tokio::test]
@@ -1928,11 +2036,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_choice_error_finish_wins_over_earlier_stop() {
-        // Wave 74 audit, relay half: stop on choice 0 must
-        // not mask error on choice 1 in the same finish
-        // chunk — no completion, no cache eligibility, an
-        // error frame instead of [DONE].
+    async fn multi_choice_mixed_verdict_serves_wave86() {
+        // Wave 86 batch A: stop on choice 0 beside error
+        // on choice 1 is the mixed verdict non-streaming
+        // already serves — completion, cache eligibility,
+        // the error choice relayed as stated, then [DONE]
+        // (wave 74 pinned the opposite).
         let content = r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":null},{"index":1,"delta":{"content":"b"},"finish_reason":null}]}"#;
         let fin = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"error"}]}"#;
         let (frames, outcome) = run(
@@ -1944,18 +2053,248 @@ mod tests {
             "a/x",
         )
         .await;
-        assert!(!outcome.completed, "{frames:?}");
-        assert!(
-            !outcome.terminal_marker_seen,
-            "not stream-cache eligible: {frames:?}"
-        );
+        assert!(outcome.completed, "{frames:?}");
+        assert!(outcome.terminal_marker_seen, "cache eligible: {frames:?}");
+        assert_eq!(outcome.error_status, None);
         assert!(
             frames
                 .iter()
+                .any(|f| f.contains(r#""finish_reason":"error""#)),
+            "error choice relayed as stated: {frames:?}"
+        );
+        assert!(
+            !frames
+                .iter()
                 .any(|f| f.contains("upstream stream ended with an error finish_reason")),
+            "no synthesized error frame: {frames:?}"
+        );
+        assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
+    }
+
+    #[tokio::test]
+    async fn mixed_orderings_complete_and_record_wave86() {
+        // Wave 86 batch A: error-first, good-first and
+        // same-frame mixed streams all complete, relay the
+        // error choice as stated, end with [DONE], book no
+        // typed status and record exactly the client view.
+        let error = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited","retry_after":120}}]}"#;
+        let good = r#"{"id":"c1","choices":[{"index":1,"delta":{"content":"real"},"finish_reason":"stop"}]}"#;
+        let same = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}},{"index":1,"delta":{"content":"real"},"finish_reason":"stop"}]}"#;
+        for events in [vec![error, good], vec![good, error], vec![same]] {
+            let mut scripted: Vec<StreamEvent> = events
+                .into_iter()
+                .map(|c| StreamEvent::Chunk(c.into()))
+                .collect();
+            scripted.push(StreamEvent::Chunk(DONE_TOKEN.into()));
+            let (frames, outcome) = run(scripted, "m").await;
+            assert!(outcome.completed, "{frames:?}");
+            assert!(outcome.upstream_completed, "{frames:?}");
+            assert!(!outcome.upstream_failed, "{frames:?}");
+            assert!(outcome.terminal_marker_seen, "{frames:?}");
+            assert_eq!(outcome.error_status, None, "{frames:?}");
+            assert_eq!(outcome.stated_error_code, None, "{frames:?}");
+            assert!(frames.iter().any(|f| f.contains("real")), "{frames:?}");
+            assert!(
+                frames.iter().any(|f| f.contains("rate_limited")),
+                "error choice relayed as stated: {frames:?}"
+            );
+            assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
+            let recorded: Vec<String> = outcome
+                .recorded_frames
+                .iter()
+                .map(|f| String::from_utf8_lossy(f).trim().to_string())
+                .collect();
+            assert_eq!(recorded, frames, "replay matches client view");
+        }
+    }
+
+    #[tokio::test]
+    async fn all_error_and_top_level_error_still_fail_wave86() {
+        // All choices error: typed booking, no completion.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}},{"index":1,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}}]}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(!outcome.completed, "{frames:?}");
+        assert!(!outcome.terminal_marker_seen, "{frames:?}");
+        assert_eq!(outcome.error_status, Some(429));
+        assert_eq!(outcome.stated_error_code.as_deref(), Some("rate_limited"));
+        assert!(!frames.iter().any(|f| f == "data: [DONE]"), "{frames:?}");
+
+        // Top-level error beside good content keeps the
+        // failure policy (never the mixed verdict).
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(chunk("real")),
+                StreamEvent::Chunk(
+                    r#"{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(!outcome.completed, "{frames:?}");
+        assert!(!outcome.terminal_marker_seen, "{frames:?}");
+        assert_eq!(outcome.error_status, Some(429));
+        assert_eq!(outcome.stated_error_code.as_deref(), Some("rate_limited"));
+    }
+
+    #[tokio::test]
+    async fn split_typed_choice_error_both_orders_wave86() {
+        // Wave 86 batch A: finish and error object in
+        // separate frames, either order, classify 429
+        // with the stated code.
+        let stated = r#"{"choices":[{"index":0,"delta":{},"finish_reason":null,"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited","retry_after":120}}]}"#;
+        let finish = r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error"}]}"#;
+        for events in [vec![stated, finish], vec![finish, stated]] {
+            let mut scripted: Vec<StreamEvent> = events
+                .into_iter()
+                .map(|c| StreamEvent::Chunk(c.into()))
+                .collect();
+            scripted.push(StreamEvent::Chunk(DONE_TOKEN.into()));
+            let (frames, outcome) = run(scripted, "m").await;
+            assert!(!outcome.completed, "{frames:?}");
+            assert_eq!(outcome.error_status, Some(429), "{frames:?}");
+            assert_eq!(
+                outcome.stated_error_code.as_deref(),
+                Some("rate_limited"),
+                "{frames:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_terminal_and_post_finish_deltas_stripped_wave86() {
+        // Wave 86 batch A: a duplicate error terminal
+        // after clean finishes (with inflated usage) and
+        // post-finish deltas beside a live sibling never
+        // reach the client, the recording or the booking.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"},{"index":1,"delta":{"content":"b"},"finish_reason":null}]}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"LATE"},"finish_reason":null},{"index":1,"delta":{"content":"c"},"finish_reason":"stop"}]}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(
+                    r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error"}}],"usage":{"prompt_tokens":99,"completion_tokens":99}}"#
+                        .into(),
+                ),
+                StreamEvent::Chunk(
+                    r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#.into(),
+                ),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "m",
+        )
+        .await;
+        assert!(outcome.completed, "{frames:?}");
+        assert_eq!(outcome.error_status, None, "{frames:?}");
+        assert_eq!(outcome.usage, Usage::reported(3, 2), "{frames:?}");
+        assert!(!frames.iter().any(|f| f.contains("LATE")), "{frames:?}");
+        assert!(
+            !frames.iter().any(|f| f.contains("slow down")),
             "{frames:?}"
         );
-        assert!(!frames.iter().any(|f| f == "data: [DONE]"), "{frames:?}");
+        assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
+        assert!(
+            !outcome
+                .recorded_frames
+                .iter()
+                .any(|f| String::from_utf8_lossy(f).contains("LATE")),
+            "recording stores the stripped frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_verdict_snapshot_wave86() {
+        // Wave 86 batch A: disconnect after a stated typed
+        // error books the failure; after a complete mixed
+        // terminal books success; content-only stays the
+        // neutral 499 shape.
+        async fn disconnect_after(chunks: Vec<String>) -> StreamOutcome {
+            let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+            let owned = chunks;
+            let producer = tokio::spawn(async move {
+                for chunk in owned {
+                    let _ = etx.send(StreamEvent::Chunk(chunk)).await;
+                }
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                drop(etx);
+            });
+            let resp = UpstreamResponse::Stream {
+                status: 200,
+                events: erx,
+                dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+            let relay = tokio::spawn(async move {
+                relay_with_heartbeat(
+                    &Candidate::direct("a/x"),
+                    resp,
+                    "a/x",
+                    tx,
+                    RelayOptions::new(Some(MAX_RECORDED_BYTES)),
+                    Duration::from_millis(20),
+                )
+                .await
+            });
+            // Drain the scripted frames, then disconnect
+            // during the upstream pause.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            while rx.try_recv().is_ok() {}
+            drop(rx);
+            let outcome = tokio::time::timeout(Duration::from_secs(2), relay)
+                .await
+                .expect("relay terminates on disconnect")
+                .expect("relay ok");
+            producer.abort();
+            outcome
+        }
+
+        let outcome = disconnect_after(vec![
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","code":"rate_limited"}}]}"#.into(),
+        ])
+        .await;
+        assert!(outcome.client_disconnected);
+        assert!(outcome.upstream_failed, "stated error books failure");
+        assert_eq!(outcome.error_status, Some(429));
+        assert_eq!(outcome.stated_error_code.as_deref(), Some("rate_limited"));
+
+        let outcome = disconnect_after(vec![
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error"}},{"index":1,"delta":{"content":"real"},"finish_reason":"stop"}]}"#.into(),
+        ])
+        .await;
+        assert!(outcome.client_disconnected);
+        assert!(
+            outcome.upstream_completed,
+            "complete mixed terminal books success"
+        );
+        assert!(!outcome.upstream_failed);
+        assert_eq!(outcome.error_status, None);
+
+        let outcome = disconnect_after(vec![chunk("hi")]).await;
+        assert!(outcome.client_disconnected);
+        assert!(!outcome.upstream_completed);
+        assert!(
+            !outcome.upstream_failed,
+            "content-only disconnect is neutral"
+        );
+        assert_eq!(outcome.error_status, None);
     }
 
     #[tokio::test]

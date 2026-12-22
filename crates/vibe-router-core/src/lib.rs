@@ -64,7 +64,8 @@ pub use payload::{
     anthropic_block_usable, anthropic_body_usable, anthropic_delta_usable,
     body_has_top_level_error, gemini_body_usable, normalize_body_usage, normalize_usage_object,
     ollama_body_usable, openai_body_usable, openai_choice_error, openai_choice_error_finished,
-    openai_choice_usable, read_canonical_usage, token_field_unreadable, CanonicalUsage,
+    openai_choice_stated_error, openai_choice_usable, read_canonical_usage, stream_choice_identity,
+    token_field_unreadable, CanonicalUsage, ChoiceFrameMode, ChoiceFrameOutcome,
     ChoiceTrackOutcome, ChoiceTracker, PostTerminalBound, MAX_SANE_TOKEN_COUNT,
     MAX_TRACKED_STREAM_CHOICES, POST_TERMINAL_MAX_ELAPSED, POST_TERMINAL_MAX_IGNORED_FRAMES,
 };

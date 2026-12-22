@@ -49,10 +49,10 @@ use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_detail,
     in_stream_error_status, ollama_body_usable, openai_body_usable, openai_choice_error,
     openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
-    token_field_unreadable, Auth, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme,
-    MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink,
-    SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient,
-    UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
+    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
+    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -1346,6 +1346,20 @@ const GATE_MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
 /// an answer and commits). Envelope chunks buffer in order
 /// and replay intact ahead of the live stream on release.
 ///
+/// A choice-level error before release is a *pending*
+/// verdict, not an immediate failure (wave 86 batch A):
+/// the mixed good+error verdict is order-independent, so
+/// an error-finished choice buffers like envelope and a
+/// usable sibling in any later frame releases the gate
+/// with the error frame replayed as stated. Only when
+/// the stream ends ([DONE]/EOF), stalls, crosses the
+/// envelope bound, or the request deadline expires with
+/// no usable sibling does the gate return the typed
+/// choice failure (429 + stated wait, key rotation,
+/// failover — wave 84 batch B), with the typed error
+/// remembered per choice across split frames. A
+/// top-level error still fails at once.
+///
 /// A terminal failure before release returns the ordinary
 /// attempt failure the driver already knows how to retry,
 /// fail over, classify, and book: an in-stream error payload
@@ -1366,6 +1380,18 @@ async fn gate_stream(
 ) -> Result<mpsc::Receiver<StreamEvent>, Box<UpstreamResponse>> {
     let mut buffered: Vec<StreamEvent> = Vec::new();
     let mut buffered_bytes = 0usize;
+    // Shared mixed-verdict tracker: remembers a typed
+    // choice error stated in any frame and whether a
+    // usable non-error choice has arrived.
+    let mut choices = ChoiceTracker::new();
+    // The pending typed choice failure, returned only
+    // when no usable sibling releases the gate.
+    let pending_failure = |choices: &ChoiceTracker| -> Option<Box<UpstreamResponse>> {
+        choices
+            .typed_choice_error()
+            .or_else(|| choices.stated_typed_error())
+            .map(|error| Box::new(typed_choice_error_response(error, dropped_fields)))
+    };
     loop {
         let next = match deadline {
             Some(deadline) => {
@@ -1373,6 +1399,9 @@ async fn gate_stream(
                 if remaining.is_zero() {
                     if let Some(c) = completion {
                         c.suppress_neutral_release();
+                    }
+                    if let Some(failure) = pending_failure(&choices) {
+                        return Err(failure);
                     }
                     return Err(Box::new(UpstreamResponse::Transport(transport(
                         TransportErrorKind::Timeout,
@@ -1384,6 +1413,9 @@ async fn gate_stream(
                     Err(_) => {
                         if let Some(c) = completion {
                             c.suppress_neutral_release();
+                        }
+                        if let Some(failure) = pending_failure(&choices) {
+                            return Err(failure);
                         }
                         return Err(Box::new(UpstreamResponse::Transport(transport(
                             TransportErrorKind::Timeout,
@@ -1397,6 +1429,9 @@ async fn gate_stream(
         match next {
             Some(StreamEvent::Chunk(data)) => {
                 if data.trim() == "[DONE]" {
+                    if let Some(failure) = pending_failure(&choices) {
+                        return Err(failure);
+                    }
                     return Err(Box::new(gate_json_failure(
                         502,
                         "upstream stream ended without any content",
@@ -1413,8 +1448,12 @@ async fn gate_stream(
                     if let Some(error) = top_level_error_response(value, dropped_fields) {
                         return Err(Box::new(error));
                     }
-                    if openai_body_usable(value) {
+                    let mut tracked = value.clone();
+                    let outcome = choices.process_frame(&mut tracked, ChoiceFrameMode::RelayAll);
+                    if outcome.usable_good || choices.has_usable_good() {
                         // Release: replay the buffered envelope
+                        // (a pending error-choice frame
+                        // included, as stated)
                         // and this chunk ahead of the live
                         // stream, preserving backpressure and
                         // the disconnect signal (a dropped
@@ -1450,17 +1489,11 @@ async fn gate_stream(
                         });
                         return Ok(rx);
                     }
-                    // Choice-level typed error before any
-                    // content (wave 84 batch B): classify
-                    // exactly like the non-streaming shape
-                    // gate (429 + stated wait, key rotation,
-                    // failover), never buffer it into a
-                    // generic 502 at [DONE]. A usable
-                    // sibling released the gate above, as a
-                    // mixed good+error body serves.
-                    if let Some(error) = error_finished_response(value, dropped_fields) {
-                        return Err(Box::new(error));
-                    }
+                    // No usable sibling yet: a choice error
+                    // frame buffers as the pending verdict
+                    // (bounded like envelope below) instead
+                    // of exhausting the key pool on a stream
+                    // whose good choice simply arrives later.
                 }
                 buffered_bytes = buffered_bytes.saturating_add(data.len());
                 buffered.push(StreamEvent::Chunk(data));
@@ -1474,6 +1507,9 @@ async fn gate_stream(
                     if let Some(c) = completion {
                         c.suppress_neutral_release();
                     }
+                    if let Some(failure) = pending_failure(&choices) {
+                        return Err(failure);
+                    }
                     return Err(Box::new(gate_json_failure(
                         502,
                         "upstream stream sent only envelope chunks before the commit gate bound",
@@ -1482,6 +1518,9 @@ async fn gate_stream(
                 }
             }
             Some(StreamEvent::Done) => {
+                if let Some(failure) = pending_failure(&choices) {
+                    return Err(failure);
+                }
                 return Err(Box::new(gate_json_failure(
                     502,
                     "upstream stream ended without any content",
@@ -1489,12 +1528,21 @@ async fn gate_stream(
                 )));
             }
             Some(StreamEvent::Truncated(message)) => {
+                if let Some(failure) = pending_failure(&choices) {
+                    return Err(failure);
+                }
                 // Unreachable in practice (truncation requires
                 // usable content, which releases the gate), but
                 // a gated attempt must never hang on it.
                 return Err(Box::new(gate_json_failure(502, &message, dropped_fields)));
             }
             Some(StreamEvent::Error(message)) => {
+                // A stall after a stated choice error is
+                // that typed failure, not a generic
+                // timeout the key pool cannot classify.
+                if let Some(failure) = pending_failure(&choices) {
+                    return Err(failure);
+                }
                 let lower = message.to_ascii_lowercase();
                 if lower.contains("timeout") || lower.contains("stalled") {
                     return Err(Box::new(UpstreamResponse::Transport(transport(
@@ -1505,6 +1553,9 @@ async fn gate_stream(
                 return Err(Box::new(gate_json_failure(502, &message, dropped_fields)));
             }
             None => {
+                if let Some(failure) = pending_failure(&choices) {
+                    return Err(failure);
+                }
                 return Err(Box::new(gate_json_failure(
                     502,
                     "upstream stream ended without any content",
@@ -1569,6 +1620,17 @@ fn error_finished_response(
         return None;
     }
     let error = openai_choice_error(body)?;
+    Some(typed_choice_error_response(error, dropped_fields))
+}
+
+/// The classified JSON failure for one typed choice
+/// error object (see [`error_finished_response`]; the
+/// commit gate's pending verdict builds the same
+/// response from its remembered error).
+fn typed_choice_error_response(
+    error: serde_json::Value,
+    dropped_fields: &[String],
+) -> UpstreamResponse {
     let (status, retry_after) = in_stream_error_status(&error);
     let mut error = error;
     if error.get("code").is_none() {
@@ -1576,7 +1638,7 @@ fn error_finished_response(
             error["code"] = serde_json::Value::String(err_type.to_string());
         }
     }
-    Some(UpstreamResponse::Json {
+    UpstreamResponse::Json {
         status,
         body: serde_json::json!({"error": error}),
         usage: None,
@@ -1584,7 +1646,7 @@ fn error_finished_response(
         dropped_fields: dropped_fields.to_vec(),
         served_format: None,
         served_allow_ollama_client_options: false,
-    })
+    }
 }
 
 /// The classified failure for a 2xx JSON body stating a
@@ -2900,9 +2962,11 @@ async fn pump_stream(
                 gated: false,
                 typed,
             } => c.failure(timeout, typed),
-            // Client went away: no health verdict — but a half-open
-            // canary claim must not strand, so release it neutrally.
-            PumpOutcome::Abandoned => c.neutral(),
+            // Client went away: book the verdict snapshot
+            // already known (wave 86 batch A), else release
+            // neutrally so a half-open canary claim and the
+            // in-flight slot never strand.
+            PumpOutcome::Abandoned(verdict) => c.abandoned(verdict),
         }
         // The in-flight guard inside `completion` releases the slot
         // when this Arc drops at the end of the pump task.
@@ -2916,7 +2980,12 @@ async fn pump_stream(
 /// event, was booked as a health Success with the breaker closed —
 /// a dead provider looked perfectly healthy and kept winning
 /// failover. The verdict now requires evidence:
-///   * an in-stream error event is a failure, whatever follows;
+///   * a top-level in-stream error event is a failure,
+///     whatever follows; a choice-level error is the
+///     shared mixed verdict (wave 86 batch A): a usable
+///     non-error choice seen by the terminal succeeds in
+///     any order, and the typed choice error punishes
+///     only when no such choice exists;
 ///   * usable is judged on the *converted* canonical chunks
 ///     (wave 72 audit), the same chunks and predicate the
 ///     commit gate releases on: judging the native frames
@@ -2953,51 +3022,114 @@ struct StreamVerdict {
     format: Option<WireFormat>,
     usable_chunks: usize,
     malformed_chunks: usize,
+    /// Clean terminal evidence: `[DONE]`, a clean
+    /// finish, or the native terminal marker.
     saw_terminal: bool,
+    saw_done_token: bool,
+    /// A top-level error statement (never a choice
+    /// error: that is the tracker's mixed verdict).
     saw_error: bool,
     /// The error was stated as an OpenAI `finish_reason:
     /// "error"` (keeps its own terminal label, wave 72).
     saw_error_finish: bool,
-    /// The typed classification of an in-stream error
-    /// payload (wave 76 audit): `(status, stated wait)` from
-    /// core's shared verdict, so health/key accounting books
-    /// a mid-stream 429/401 as itself instead of a generic
-    /// 502. `None` when no error payload stated one (stall,
-    /// truncation, error finish, empty stream).
+    /// The typed classification of a top-level in-stream
+    /// error payload (wave 76 audit), so health/key
+    /// accounting books a mid-stream 429/401 as itself
+    /// instead of a generic 502.
     error_status: Option<TypedStreamError>,
+    /// The typed classification of a choice-level error
+    /// (wave 84/86): pending while a usable sibling may
+    /// still arrive; applied only with no usable
+    /// non-error choice.
+    choice_error_status: Option<TypedStreamError>,
+    /// The shared per-choice mixed-verdict tracker,
+    /// fed every converted canonical chunk.
+    choices: ChoiceTracker,
+}
+
+/// What the pump does with one converted chunk after
+/// the shared choice processing (wave 86 batch A).
+enum ConvertedDisposition {
+    /// Forward this (possibly stripped) chunk.
+    Forward(String),
+    /// Nothing live remains: drop the frame whole,
+    /// usage included.
+    Drop,
+    /// The identity cap overflowed: forward none of
+    /// the frame, finish from prior evidence.
+    Overflow,
 }
 
 impl StreamVerdict {
-    /// Record a typed in-stream error payload. The native
-    /// frame is observed before its converted chunk, and
-    /// the native spelling is the richer one (a Gemini
-    /// numeric `code`, an Anthropic `retry_after` the
-    /// converter drops): the first classification stands,
-    /// upgraded only from the generic 502 by a typed
-    /// converted spelling, or with a stated wait the first
-    /// spelling lacked.
-    fn note_error(&mut self, error: &serde_json::Value) {
-        self.saw_error = true;
+    fn has_good(&self) -> bool {
+        self.choices.has_usable_good()
+    }
+
+    /// The typed classification that actually punishes:
+    /// the top-level error always; the choice error
+    /// only when no usable non-error choice exists.
+    fn typed_error(&self) -> Option<TypedStreamError> {
+        if self.saw_error {
+            return self.error_status.clone();
+        }
+        if !self.has_good() {
+            return self.choice_error_status.clone();
+        }
+        None
+    }
+
+    /// The verdict snapshot a client disconnect books
+    /// (wave 86 batch A): a stated error with no usable
+    /// good choice is the failure it stated, a complete
+    /// clean/mixed terminal is success, anything else
+    /// (content only, a sibling still live) is neutral.
+    fn abandoned_verdict(&self) -> AbandonedVerdict {
+        if self.saw_error {
+            return AbandonedVerdict::Failure(self.error_status.clone());
+        }
+        if !self.has_good()
+            && (self.choices.has_error_finish() || self.choices.has_stated_typed_error())
+        {
+            return AbandonedVerdict::Failure(self.choice_error_status.clone());
+        }
+        if self.has_good() && (self.saw_done_token || self.choices.all_finished()) {
+            return AbandonedVerdict::Success;
+        }
+        AbandonedVerdict::Neutral
+    }
+
+    fn note_typed(slot: &mut Option<TypedStreamError>, error: &serde_json::Value) {
         let (status, retry_after) = in_stream_error_status(error);
         let candidate = TypedStreamError {
             status,
             retry_after,
             detail: in_stream_error_detail(error, status),
         };
-        match &self.error_status {
-            None => self.error_status = Some(candidate),
-            Some(prev) if prev.status == 502 && candidate.status != 502 => {
-                self.error_status = Some(candidate)
-            }
+        match slot {
+            None => *slot = Some(candidate),
+            Some(prev) if prev.status == 502 && candidate.status != 502 => *slot = Some(candidate),
             Some(prev)
                 if prev.status == candidate.status
                     && prev.retry_after.is_none()
                     && candidate.retry_after.is_some() =>
             {
-                self.error_status = Some(candidate)
+                *slot = Some(candidate)
             }
             Some(_) => {}
         }
+    }
+
+    /// Record a typed top-level in-stream error payload.
+    /// The native frame is observed before its converted
+    /// chunk, and the native spelling is the richer one
+    /// (a Gemini numeric `code`, an Anthropic
+    /// `retry_after` the converter drops): the first
+    /// classification stands, upgraded only from the
+    /// generic 502 by a typed converted spelling, or
+    /// with a stated wait the first spelling lacked.
+    fn note_error(&mut self, error: &serde_json::Value) {
+        self.saw_error = true;
+        Self::note_typed(&mut self.error_status, error);
     }
 
     /// Record a chunk's top-level error under the shared
@@ -3018,22 +3150,6 @@ impl StreamVerdict {
         true
     }
 
-    /// Record a choice-level typed error (wave 84 batch
-    /// B): the same classification as the top-level
-    /// spelling, so health/key accounting books a
-    /// mid-stream choice rate limit as 429 with its stated
-    /// wait instead of a generic 502. Returns whether one
-    /// was stated.
-    fn note_choice_error(&mut self, body: &serde_json::Value) -> bool {
-        match openai_choice_error(body) {
-            Some(error) => {
-                self.note_error(&error);
-                true
-            }
-            None => false,
-        }
-    }
-
     fn observe(&mut self, format: WireFormat, event: Option<&str>, data: &str) {
         self.format = Some(format);
         match format {
@@ -3041,51 +3157,21 @@ impl StreamVerdict {
             WireFormat::OpenAi => {
                 if data.trim() == "[DONE]" {
                     self.saw_terminal = true;
+                    self.saw_done_token = true;
                 } else {
                     match serde_json::from_str::<serde_json::Value>(data) {
                         Ok(v) => {
-                            if self.note_top_level_error(&v) {
-                            } else {
-                                // Terminal evidence: any
-                                // non-blank finish_reason (an
-                                // empty or whitespace-only
-                                // string proves nothing, wave
-                                // 71 audit; a padded `"error "`
-                                // is the error it states).
-                                // `error` is a
-                                // failure, never a clean end;
-                                // anything else (stop, length,
-                                // tool_calls, content_filter, ...)
-                                // proves the provider finished,
-                                // even when it then closes
-                                // without `[DONE]`. Every
-                                // choice is scanned (wave 74
-                                // audit): an error finish on
-                                // any choice wins over a clean
-                                // sibling's stop/length in the
-                                // same chunk — first-non-blank
-                                // masked an n=2 error as clean.
-                                if let Some(choices) =
-                                    v.get("choices").and_then(serde_json::Value::as_array)
-                                {
-                                    for choice in choices {
-                                        match choice
-                                            .get("finish_reason")
-                                            .and_then(serde_json::Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|f| !f.is_empty())
-                                        {
-                                            Some("error") => {
-                                                self.saw_error = true;
-                                                self.saw_error_finish = true;
-                                            }
-                                            Some(_) => self.saw_terminal = true,
-                                            None => {}
-                                        }
-                                    }
-                                }
-                                self.note_choice_error(&v);
-                            }
+                            // Top-level error evidence stays
+                            // native; choice finishes, usable
+                            // payload, and the typed choice
+                            // error are judged on the
+                            // converted chunk through the
+                            // shared tracker (wave 86 batch
+                            // A), so a duplicate terminal or
+                            // an error sibling beside a good
+                            // choice cannot move the verdict
+                            // here first.
+                            self.note_top_level_error(&v);
                         }
                         Err(_) => self.malformed_chunks += 1,
                     }
@@ -3228,29 +3314,69 @@ impl StreamVerdict {
         }
     }
 
-    /// Count one converted canonical chunk toward usable
-    /// payload: core's predicate, the same one the commit
-    /// gate releases on, so gate and pump cannot disagree
-    /// about whether content arrived (wave 72 audit). An
+    /// Process one converted canonical chunk through
+    /// the shared choice tracker (wave 86 batch A):
+    /// already-finished choices strip, a typed choice
+    /// error is remembered per choice, and usable is
+    /// judged on the stripped frame — the same chunks
+    /// and predicate the commit gate releases on, so
+    /// gate and pump cannot disagree about whether
+    /// content arrived (wave 72 audit). A top-level
     /// error payload is never usable and is failure
     /// evidence (a converter-minted cap error the client
-    /// already received must not book as health success at
-    /// the terminal marker), and `[DONE]` is terminal
+    /// already received must not book as health success
+    /// at the terminal marker), and `[DONE]` is terminal
     /// evidence, not content.
-    fn observe_converted(&mut self, chunk: &str) {
+    fn process_converted(&mut self, chunk: &str) -> ConvertedDisposition {
         if chunk.trim() == "[DONE]" {
-            return;
+            self.saw_terminal = true;
+            self.saw_done_token = true;
+            return ConvertedDisposition::Forward(chunk.to_string());
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) else {
-            return;
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(chunk) else {
+            return ConvertedDisposition::Forward(chunk.to_string());
         };
         if self.note_top_level_error(&value) {
-            return;
+            return ConvertedDisposition::Forward(chunk.to_string());
         }
-        if openai_body_usable(&value) {
+        let pure_trailing_usage = chunk_is_pure_trailing_usage(&value);
+        let outcome = self
+            .choices
+            .process_frame(&mut value, ChoiceFrameMode::RelayAll);
+        if outcome.overflow {
+            return ConvertedDisposition::Overflow;
+        }
+        if outcome.all_choices_stripped && !pure_trailing_usage {
+            // Nothing live remains: the frame (and any
+            // usage riding a duplicate terminal) drops
+            // whole and moves no verdict.
+            return ConvertedDisposition::Drop;
+        }
+        if outcome.usable_good {
             self.usable_chunks += 1;
         }
-        self.note_choice_error(&value);
+        if outcome.clean_finish {
+            self.saw_terminal = true;
+        }
+        if outcome.error_finish {
+            self.saw_error_finish = true;
+        }
+        if let Some(error) = &outcome.typed_error {
+            Self::note_typed(&mut self.choice_error_status, error);
+        } else if let Some(error) = self.choices.stated_typed_error() {
+            // A stated typed error whose finish has not
+            // arrived yet is already the pending
+            // classification a disconnect/stall books.
+            Self::note_typed(&mut self.choice_error_status, &error);
+        }
+        ConvertedDisposition::Forward(value.to_string())
+    }
+
+    /// Observe one converted chunk without forwarding
+    /// it (the verdict tests' mirror of the pump).
+    #[cfg(test)]
+    fn observe_converted(&mut self, chunk: &str) {
+        let _ = self.process_converted(chunk);
     }
 
     /// EOF with usable content and zero terminal evidence:
@@ -3259,19 +3385,24 @@ impl StreamVerdict {
     /// whose content-then-EOF used to mask as clean success).
     /// Meaningful only at EOF: mid-stream the marker simply
     /// has not arrived yet. Zero usable content is the
-    /// empty-stream failure, not truncation.
+    /// empty-stream failure, not truncation; every seen
+    /// choice finished (a mixed good+error pair included)
+    /// is terminal evidence, not truncation.
     fn is_truncated(&self) -> bool {
-        self.usable_chunks > 0 && !self.saw_terminal && !self.saw_error
+        self.has_good() && !self.saw_terminal && !self.saw_error && !self.choices.all_finished()
     }
 
     fn is_failure(&self) -> bool {
-        // Zero usable payload is failure even with a terminal
-        // marker: a bare `[DONE]` / `message_stop` stream — or one
-        // padded with shapeless chunks — delivered no completion,
-        // and booking it as success poisons health and the stream
-        // cache. A truncated stream (usable content, no
-        // terminal evidence) is failure too.
-        self.saw_error || self.usable_chunks == 0 || self.is_truncated()
+        // No usable non-error choice is failure even with
+        // a terminal marker: a bare `[DONE]` /
+        // `message_stop` stream, a shapeless stream, and
+        // an all-error-finished stream delivered no
+        // completion, and booking any as success poisons
+        // health and the stream cache. A top-level error
+        // beside good content and a truncated stream are
+        // failures too; an error sibling beside a usable
+        // good choice is not (wave 86 batch A).
+        self.saw_error || !self.has_good() || self.is_truncated()
     }
 }
 
@@ -3504,11 +3635,16 @@ impl UpstreamStream {
 
 /// Converted-frame facts the post-terminal bound
 /// classifies on (wave 83 batch B), aggregated over the
-/// chunks one native frame converted to.
+/// chunks one native frame converted to, judged against
+/// the tracker state before the frame (wave 86 batch
+/// A: a duplicate error terminal is not preserved, a
+/// typed-error upgrade for an error-finished choice
+/// is).
 struct ConvertedFrameInfo {
     choices: Vec<((bool, u64), bool)>,
     is_error: bool,
-    error_finish: bool,
+    has_unseen: bool,
+    typed_upgrade: bool,
     pure_trailing_usage: bool,
     has_stated_usage: bool,
     /// Which usage sides the frame stated (wave 85
@@ -3517,11 +3653,12 @@ struct ConvertedFrameInfo {
     completion_stated: bool,
 }
 
-fn converted_frame_info(converted: &[String]) -> ConvertedFrameInfo {
+fn converted_frame_info(converted: &[String], tracker: &ChoiceTracker) -> ConvertedFrameInfo {
     let mut info = ConvertedFrameInfo {
         choices: Vec::new(),
         is_error: false,
-        error_finish: false,
+        has_unseen: false,
+        typed_upgrade: false,
         pure_trailing_usage: false,
         has_stated_usage: false,
         prompt_stated: false,
@@ -3544,16 +3681,16 @@ fn converted_frame_info(converted: &[String]) -> ConvertedFrameInfo {
         }
         if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
             for (position, choice) in choices.iter().enumerate() {
-                let identity = match choice.get("index").and_then(serde_json::Value::as_u64) {
-                    Some(index) => (true, index),
-                    None => (false, position as u64),
-                };
+                let identity = vibe_router_core::stream_choice_identity(position, choice);
                 let finish = choice
                     .get("finish_reason")
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|finish| !finish.is_empty());
-                info.error_finish |= finish == Some("error");
+                info.has_unseen |= !tracker.is_seen(identity);
+                info.typed_upgrade |= tracker.is_error_finished(identity)
+                    && !tracker.has_typed_error_for(identity)
+                    && vibe_router_core::openai_choice_stated_error(choice).is_some();
                 info.choices.push((identity, finish.is_some()));
             }
         }
@@ -3576,7 +3713,7 @@ async fn bound_finish(
     gated: bool,
 ) -> PumpOutcome {
     if verdict.is_failure() {
-        let message = if verdict.saw_error_finish {
+        let message = if verdict.saw_error_finish && !verdict.has_good() {
             "upstream stream ended with an error finish_reason"
         } else if verdict.saw_error {
             "upstream stream ended with an error"
@@ -3587,15 +3724,17 @@ async fn bound_finish(
         return PumpOutcome::Failed {
             timeout: false,
             gated,
-            typed: verdict.error_status.clone(),
+            typed: verdict.typed_error(),
         };
     }
     if format != WireFormat::OpenAi {
         match forward(tx, "[DONE]".to_string(), deadline).await {
             Ok(()) => {}
-            Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+            Err(ForwardError::Abandoned) => {
+                return PumpOutcome::Abandoned(verdict.abandoned_verdict())
+            }
             Err(ForwardError::TotalTimeout) => {
-                return total_timeout_kill(tx, deadline, gated).await;
+                return total_timeout_kill(tx, deadline, gated, verdict.typed_error()).await;
             }
         }
     }
@@ -3639,10 +3778,10 @@ async fn pump_stream_inner(
     // and unseen choices are preserved within the bound;
     // an unseen choice reopens the stream.
     let mut post_terminal = PostTerminalBound::new();
-    // Shared core tracker (wave 84 batch B): the 4097th
-    // distinct choice is malformed and finishes from the
-    // evidence held, never an unseen reset forever.
-    let mut choices = ChoiceTracker::new();
+    // The shared core tracker lives in the verdict
+    // (wave 84/86): the 4097th distinct choice is
+    // malformed and finishes from the evidence held,
+    // never an unseen reset forever.
     // Sides the terminal frame(s) stated (wave 85
     // batch A): a pure trailing chunk stating only the
     // missing side completes a split terminal bill.
@@ -3667,12 +3806,18 @@ async fn pump_stream_inner(
         let next = tokio::select! {
             biased;
             next = tokio::time::timeout(budget, response.chunk()) => next,
-            _ = tx.closed() => return PumpOutcome::Abandoned,
+            _ = tx.closed() => return PumpOutcome::Abandoned(verdict.abandoned_verdict()),
         };
         let (frames, eof) = match next {
             Err(_) => {
                 if deadline.expired() {
-                    return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
+                    return total_timeout_kill(
+                        &tx,
+                        deadline,
+                        gated(&verdict),
+                        verdict.typed_error(),
+                    )
+                    .await;
                 }
                 send_terminal(
                     &tx,
@@ -3687,7 +3832,7 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed {
                     timeout: true,
                     gated: gated(&verdict),
-                    typed: verdict.error_status,
+                    typed: verdict.typed_error(),
                 };
             }
             Ok(Err(e)) => {
@@ -3700,7 +3845,7 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed {
                     timeout: false,
                     gated: gated(&verdict),
-                    typed: verdict.error_status,
+                    typed: verdict.typed_error(),
                 };
             }
             Ok(Ok(None)) => (decoder.finish(), true),
@@ -3737,27 +3882,29 @@ async fn pump_stream_inner(
             // Post-terminal classification (wave 83 batch
             // B) before the verdict observes the frame: an
             // ignored frame's content/error must not move
-            // the verdict it is being ignored under.
-            let info = converted_frame_info(&converted);
-            if choices.would_overflow(&info.choices) {
+            // the verdict it is being ignored under. A
+            // duplicate terminal strips in processing and
+            // is not preserved; a typed-error upgrade and
+            // an unseen live choice are (wave 86 batch A).
+            let info = converted_frame_info(&converted, &verdict.choices);
+            if verdict.choices.would_overflow(&info.choices) {
                 // Malformed stream (wave 84 batch B):
                 // forward none of the overflow frame and
                 // finish from the existing evidence, the
                 // ignored-frame bound's verdict.
                 return bound_finish(&tx, deadline, format, &verdict, gated(&verdict)).await;
             }
-            let all_finished = choices.all_finished();
-            if terminal == FrameTerminal::None && all_finished {
-                let has_unseen = choices.has_unseen(&info.choices);
+            let all_finished_before = verdict.choices.all_finished();
+            if terminal == FrameTerminal::None && all_finished_before {
                 let preserved = info.is_error
-                    || info.error_finish
-                    || has_unseen
+                    || info.typed_upgrade
+                    || info.has_unseen
                     || (info.pure_trailing_usage
                         && ((info.prompt_stated && !terminal_usage_sides.0)
                             || (info.completion_stated && !terminal_usage_sides.1)));
                 if !preserved {
                     if tx.is_closed() {
-                        return PumpOutcome::Abandoned;
+                        return PumpOutcome::Abandoned(verdict.abandoned_verdict());
                     }
                     if post_terminal.note_ignored(Instant::now()) {
                         return bound_finish(&tx, deadline, format, &verdict, gated(&verdict))
@@ -3768,29 +3915,61 @@ async fn pump_stream_inner(
                 if post_terminal.note_preserved(Instant::now()) {
                     return bound_finish(&tx, deadline, format, &verdict, gated(&verdict)).await;
                 }
-                if has_unseen {
+                if info.has_unseen {
                     post_terminal.reset();
                     terminal_usage_sides = (false, false);
                 }
             }
             verdict.observe(format, event.as_deref(), &data);
+            // Process converted chunks through the shared
+            // tracker: stripped frames forward as stripped,
+            // a frame with nothing live drops whole (and
+            // counts toward the ignored-frame bound, so
+            // post-finish junk beside a live sibling
+            // cannot pin the pump either).
+            let mut forwarded: Vec<String> = Vec::with_capacity(converted.len());
             for chunk in &converted {
-                verdict.observe_converted(chunk);
+                match verdict.process_converted(chunk) {
+                    ConvertedDisposition::Forward(chunk) => forwarded.push(chunk),
+                    ConvertedDisposition::Drop => {}
+                    ConvertedDisposition::Overflow => {
+                        return bound_finish(&tx, deadline, format, &verdict, gated(&verdict))
+                            .await;
+                    }
+                }
+            }
+            if forwarded.is_empty() && !converted.is_empty() && terminal == FrameTerminal::None {
+                if tx.is_closed() {
+                    return PumpOutcome::Abandoned(verdict.abandoned_verdict());
+                }
+                if post_terminal.note_ignored(Instant::now()) {
+                    return bound_finish(&tx, deadline, format, &verdict, gated(&verdict)).await;
+                }
+                continue;
+            }
+            if !all_finished_before && !forwarded.is_empty() {
+                // A live frame resets the dropped-junk
+                // bound; terminal evidence below re-arms
+                // it when every choice has finished.
+                post_terminal.reset();
             }
             if terminal == FrameTerminal::Finish && verdict.is_failure() {
-                // Terminal marker over a shapeless stream: the
-                // converted finish/usage chunks (or a bare
-                // `[DONE]`) must not present an empty success
-                // while health books a failure. The client gets
-                // an error instead; garbage already forwarded
-                // stands. A stated error finish keeps its own
-                // label: `[DONE]` after it is not "without any
-                // content" when content plainly arrived.
+                // Terminal marker over a shapeless/all-error
+                // stream: the converted finish/usage chunks
+                // (or a bare `[DONE]`) must not present an
+                // empty success while health books a
+                // failure. The client gets an error instead;
+                // garbage already forwarded stands. A stated
+                // error finish with no good sibling keeps
+                // its own label: `[DONE]` after it is not
+                // "without any content" when content plainly
+                // arrived. A mixed good+error stream is not
+                // a failure here: `[DONE]` forwards below.
                 tracing::warn!(
                     malformed_chunks = verdict.malformed_chunks,
                     "stream ended without any usable content"
                 );
-                let message = if verdict.saw_error_finish {
+                let message = if verdict.saw_error_finish && !verdict.has_good() {
                     "upstream stream ended with an error finish_reason"
                 } else if verdict.saw_error {
                     "upstream stream ended with an error"
@@ -3801,23 +3980,28 @@ async fn pump_stream_inner(
                 return PumpOutcome::Failed {
                     timeout: false,
                     gated: gated(&verdict),
-                    typed: verdict.error_status,
+                    typed: verdict.typed_error(),
                 };
             }
-            for chunk in converted {
+            for chunk in forwarded {
                 stamp_ttft(&ttft, attempt_started, &chunk);
                 match forward(&tx, chunk, deadline).await {
                     Ok(()) => {}
-                    Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                    Err(ForwardError::Abandoned) => {
+                        return PumpOutcome::Abandoned(verdict.abandoned_verdict())
+                    }
                     Err(ForwardError::TotalTimeout) => {
-                        return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
+                        return total_timeout_kill(
+                            &tx,
+                            deadline,
+                            gated(&verdict),
+                            verdict.typed_error(),
+                        )
+                        .await;
                     }
                 }
             }
-            // Overflow was checked above, before the
-            // verdict or forwarding could move on the frame.
-            let _ = choices.observe(&info.choices);
-            if choices.all_finished() {
+            if verdict.choices.all_finished() {
                 post_terminal.observe_terminal(Instant::now());
                 if info.has_stated_usage || info.pure_trailing_usage {
                     terminal_usage_sides.0 |= info.prompt_stated;
@@ -3834,7 +4018,7 @@ async fn pump_stream_inner(
                     return PumpOutcome::Failed {
                         timeout: false,
                         gated: gated(&verdict),
-                        typed: verdict.error_status,
+                        typed: verdict.typed_error(),
                     };
                 }
                 FrameTerminal::Finish => {
@@ -3848,11 +4032,16 @@ async fn pump_stream_inner(
                             match forward(&tx, "[DONE]".to_string(), deadline).await {
                                 Ok(()) => {}
                                 Err(ForwardError::Abandoned) => {
-                                    return PumpOutcome::Abandoned;
+                                    return PumpOutcome::Abandoned(verdict.abandoned_verdict());
                                 }
                                 Err(ForwardError::TotalTimeout) => {
-                                    return total_timeout_kill(&tx, deadline, gated(&verdict))
-                                        .await;
+                                    return total_timeout_kill(
+                                        &tx,
+                                        deadline,
+                                        gated(&verdict),
+                                        verdict.typed_error(),
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -3869,7 +4058,7 @@ async fn pump_stream_inner(
             return PumpOutcome::Failed {
                 timeout: false,
                 gated: gated(&verdict),
-                typed: verdict.error_status,
+                typed: verdict.typed_error(),
             };
         }
         if eof {
@@ -3894,9 +4083,20 @@ async fn pump_stream_inner(
             stamp_ttft(&ttft, attempt_started, &chunk);
             match forward(&tx, chunk, deadline).await {
                 Ok(()) => {}
-                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                // Truncation is a known failure verdict: a
+                // disconnect on its terminal chunks books
+                // it, never neutral.
+                Err(ForwardError::Abandoned) => {
+                    return PumpOutcome::Abandoned(AbandonedVerdict::Failure(verdict.typed_error()))
+                }
                 Err(ForwardError::TotalTimeout) => {
-                    return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
+                    return total_timeout_kill(
+                        &tx,
+                        deadline,
+                        gated(&verdict),
+                        verdict.typed_error(),
+                    )
+                    .await;
                 }
             }
         }
@@ -3911,23 +4111,31 @@ async fn pump_stream_inner(
         return PumpOutcome::Failed {
             timeout: false,
             gated: gated(&verdict),
-            typed: verdict.error_status,
+            typed: verdict.typed_error(),
         };
     }
-    if format == WireFormat::Anthropic && verdict.usable_chunks > 0 && !verdict.saw_error {
+    if format == WireFormat::Anthropic && verdict.has_good() && !verdict.saw_error {
         for chunk in converter.finish() {
             stamp_ttft(&ttft, attempt_started, &chunk);
             match forward(&tx, chunk, deadline).await {
                 Ok(()) => {}
-                Err(ForwardError::Abandoned) => return PumpOutcome::Abandoned,
+                Err(ForwardError::Abandoned) => {
+                    return PumpOutcome::Abandoned(verdict.abandoned_verdict())
+                }
                 Err(ForwardError::TotalTimeout) => {
-                    return total_timeout_kill(&tx, deadline, gated(&verdict)).await;
+                    return total_timeout_kill(
+                        &tx,
+                        deadline,
+                        gated(&verdict),
+                        verdict.typed_error(),
+                    )
+                    .await;
                 }
             }
         }
     }
     if verdict.is_failure() {
-        if verdict.usable_chunks == 0 && !verdict.saw_error {
+        if !verdict.has_good() && !verdict.saw_error && !verdict.saw_error_finish {
             tracing::warn!(
                 malformed_chunks = verdict.malformed_chunks,
                 saw_terminal = verdict.saw_terminal,
@@ -3950,7 +4158,7 @@ async fn pump_stream_inner(
         return PumpOutcome::Failed {
             timeout: false,
             gated: gated(&verdict),
-            typed: verdict.error_status,
+            typed: verdict.typed_error(),
         };
     }
     send_terminal(&tx, StreamEvent::Done, deadline).await;
@@ -4060,6 +4268,7 @@ async fn total_timeout_kill(
     tx: &mpsc::Sender<StreamEvent>,
     deadline: StreamDeadline,
     gated: bool,
+    typed: Option<TypedStreamError>,
 ) -> PumpOutcome {
     send_terminal(
         tx,
@@ -4070,7 +4279,9 @@ async fn total_timeout_kill(
     PumpOutcome::Failed {
         timeout: true,
         gated,
-        typed: None,
+        // A typed error already stated before the cap
+        // keeps its classification (wave 86 batch A).
+        typed,
     }
 }
 
@@ -4642,9 +4853,21 @@ enum PumpOutcome {
         gated: bool,
         typed: Option<TypedStreamError>,
     },
-    /// The client went away mid-stream (a send failed). Not the upstream's
-    /// fault: no health verdict is recorded.
-    Abandoned,
+    /// The client went away mid-stream (a send failed),
+    /// carrying the verdict snapshot already known
+    /// (wave 86 batch A): a stated error books its
+    /// failure, a complete terminal books success, and
+    /// anything else releases neutrally — a disconnect
+    /// must not erase a punishment already stated, nor
+    /// invent one for content alone.
+    Abandoned(AbandonedVerdict),
+}
+
+/// The health/key verdict a client disconnect books.
+enum AbandonedVerdict {
+    Success,
+    Failure(Option<TypedStreamError>),
+    Neutral,
 }
 
 /// Reports a stream's terminal outcome back into health and the key pool,
@@ -4847,6 +5070,22 @@ impl StreamCompletion {
     /// neutral release (see `suppress_neutral`).
     fn suppress_neutral_release(&self) {
         self.suppress_neutral.store(true, Ordering::SeqCst);
+    }
+
+    /// Client disconnected with a known verdict snapshot
+    /// (wave 86 batch A): exactly one record — success,
+    /// the stated failure, or the neutral release. A
+    /// gate cut that handed ownership to the driver
+    /// (`suppress_neutral`) books nothing here.
+    fn abandoned(&self, verdict: AbandonedVerdict) {
+        if self.suppress_neutral.load(Ordering::SeqCst) {
+            return;
+        }
+        match verdict {
+            AbandonedVerdict::Success => self.success(),
+            AbandonedVerdict::Failure(typed) => self.failure(false, typed),
+            AbandonedVerdict::Neutral => self.neutral(),
+        }
     }
 
     /// Client disconnected: no success/failure verdict, but release
@@ -7016,13 +7255,14 @@ mod tests {
     }
 
     #[test]
-    fn multi_choice_error_finish_wins_over_earlier_stop() {
-        // Wave 74 audit: an n=2 stream whose finish chunk
-        // states stop on choice 0 and error on choice 1
-        // booked clean because the verdict took the first
-        // non-blank finish. Any error-class finish on any
-        // choice is the failure it states, however clean a
-        // sibling choice ended.
+    fn multi_choice_mixed_verdict_any_order_wave86() {
+        // Wave 74 audit pinned any error finish as the
+        // stream failure; wave 86 batch A aligns the
+        // stream verdict with the non-streaming mixed
+        // rule: a usable non-error choice succeeds in
+        // any order, and only an all-error stream (or a
+        // top-level error) fails. The error finish is
+        // still recorded as stated.
         for finish in [
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"},{"index":1,"delta":{},"finish_reason":"error"}]}"#,
             r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"},{"index":1,"delta":{},"finish_reason":" error "}]}"#,
@@ -7038,9 +7278,55 @@ mod tests {
                     (None, "[DONE]"),
                 ],
             );
-            assert!(v.is_failure(), "{finish}");
+            assert!(!v.is_failure(), "mixed good+error serves: {finish}");
             assert!(v.saw_error_finish, "{finish}");
+            assert!(v.typed_error().is_none(), "{finish}");
         }
+        // Error first, good sibling later: same verdict.
+        let v = verdict(
+            WireFormat::OpenAi,
+            &[
+                (
+                    None,
+                    r#"{"choices":[{"index":0,"delta":{},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error"}}]}"#,
+                ),
+                (
+                    None,
+                    r#"{"choices":[{"index":1,"delta":{"content":"real"},"finish_reason":"stop"}]}"#,
+                ),
+                (None, "[DONE]"),
+            ],
+        );
+        assert!(!v.is_failure() && v.typed_error().is_none());
+        // All choices error: failure, typed as stated.
+        let v = verdict(
+            WireFormat::OpenAi,
+            &[
+                (
+                    None,
+                    r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"error","error":{"message":"slow down","type":"rate_limit_error","retry_after":120}}]}"#,
+                ),
+                (None, "[DONE]"),
+            ],
+        );
+        assert!(v.is_failure() && v.saw_error_finish);
+        assert_eq!(v.typed_error().map(|t| t.status), Some(429));
+        // Top-level error beside good content still fails.
+        let v = verdict(
+            WireFormat::OpenAi,
+            &[
+                (
+                    None,
+                    r#"{"choices":[{"index":0,"delta":{"content":"a"},"finish_reason":"stop"}]}"#,
+                ),
+                (
+                    None,
+                    r#"{"error":{"message":"overloaded","type":"overloaded_error"}}"#,
+                ),
+                (None, "[DONE]"),
+            ],
+        );
+        assert!(v.is_failure() && v.saw_error);
     }
 
     #[test]

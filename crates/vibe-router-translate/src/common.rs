@@ -1021,29 +1021,57 @@ fn choice_identity(position: usize, choice: &Value) -> ChoiceIdentity {
     }
 }
 
+/// A choice a single-choice surface may convert: usable
+/// payload, not error-finished, and stating no typed
+/// error (wave 86 batch A: the selectors read the first
+/// usable choice even when it error-finished, so a
+/// mixed good+error body converted the error choice's
+/// payload and terminal label instead of the good
+/// sibling the non-streaming verdict serves).
+fn convertible_choice(choice: &Value) -> bool {
+    vibe_router_core::openai_choice_usable(choice)
+        && !vibe_router_core::openai_choice_error_finished(choice)
+        && vibe_router_core::openai_choice_stated_error(choice).is_none()
+}
+
 /// The choice a single-choice surface (Anthropic/Responses)
-/// converts from a complete body: the first *usable* choice
-/// (wave 78 audit: conversion read `choices[0]` while the
-/// usable predicate accepts any choice, so content stated
-/// only on choice 1 became a clean empty success), else
-/// `choices[0]` for envelope/finish handling.
+/// converts from a complete body: the first convertible
+/// choice (wave 78 audit: conversion read `choices[0]`
+/// while the usable predicate accepts any choice, so
+/// content stated only on choice 1 became a clean empty
+/// success; wave 86 batch A: an error-finished usable
+/// choice is not convertible beside a good sibling),
+/// else a usable non-error-finished choice stating an
+/// error object under a clean finish, else `choices[0]`
+/// only when no non-error usable choice exists, for
+/// envelope/finish handling.
 pub(crate) fn first_usable_choice(body: &Value) -> Option<&Value> {
     let choices = body.get("choices").and_then(Value::as_array)?;
     choices
         .iter()
-        .find(|choice| vibe_router_core::openai_choice_usable(choice))
+        .find(|choice| convertible_choice(choice))
+        .or_else(|| {
+            choices.iter().find(|choice| {
+                vibe_router_core::openai_choice_usable(choice)
+                    && !vibe_router_core::openai_choice_error_finished(choice)
+            })
+        })
         .or_else(|| choices.first())
 }
 
 /// The choice a single-choice surface converts from one
-/// streamed chunk, locking onto the first usable choice's
-/// identity for the rest of the stream so a usable sibling
-/// never mixes into the message. Before any usable choice,
-/// `choices[0]` carries envelope/finish handling as before.
-/// A locked choice absent from a multi-choice chunk yields
+/// streamed chunk, locking onto the first convertible
+/// choice's identity for the rest of the stream so a
+/// usable sibling never mixes into the message. Before
+/// any convertible choice, `choices[0]` carries
+/// envelope/finish handling as before — except a
+/// same-frame good sibling always wins over an
+/// error-finished choice 0 (wave 86 batch A). A locked
+/// choice absent from a multi-choice chunk yields
 /// `None` (nothing of another choice is converted); a
 /// single-choice chunk is the locked choice continuing
-/// under a shifted position / dropped index.
+/// under a shifted position / dropped index, unless it
+/// explicitly names a different error choice.
 pub(crate) fn select_stream_choice<'a>(
     body: &'a Value,
     locked: &mut Option<ChoiceIdentity>,
@@ -1059,7 +1087,19 @@ pub(crate) fn select_stream_choice<'a>(
             return Some(choice);
         }
         return if choices.len() == 1 {
-            choices.first()
+            let only = choices.first()?;
+            let explicit_other = only
+                .get("index")
+                .and_then(Value::as_u64)
+                .is_some_and(|index| (true, index) != identity);
+            if explicit_other
+                && (vibe_router_core::openai_choice_error_finished(only)
+                    || vibe_router_core::openai_choice_stated_error(only).is_some())
+            {
+                None
+            } else {
+                Some(only)
+            }
         } else {
             None
         };
@@ -1067,10 +1107,53 @@ pub(crate) fn select_stream_choice<'a>(
     if let Some((pos, choice)) = choices
         .iter()
         .enumerate()
-        .find(|(_, choice)| vibe_router_core::openai_choice_usable(choice))
+        .find(|(_, choice)| convertible_choice(choice))
     {
         *locked = Some(choice_identity(pos, choice));
         return Some(choice);
     }
     choices.first()
+}
+
+#[cfg(test)]
+mod selector_tests {
+    use super::*;
+
+    #[test]
+    fn selectors_skip_error_choice_both_orders_wave86() {
+        // Wave 86 batch A: an error-finished usable
+        // choice converted ahead of the good sibling on
+        // Anthropic/Responses, same frame and complete
+        // body, in either order.
+        let error = json!({"index": 0, "message": {"content": "bad"},
+            "delta": {"content": "bad"}, "finish_reason": "error",
+            "error": {"message": "slow down", "type": "rate_limit_error"}});
+        let good = json!({"index": 1, "message": {"content": "real"},
+            "delta": {"content": "real"}, "finish_reason": "stop"});
+        for choices in [
+            vec![error.clone(), good.clone()],
+            vec![good.clone(), error.clone()],
+        ] {
+            let body = json!({"choices": choices});
+            let picked = first_usable_choice(&body).expect("a choice");
+            assert_eq!(picked["message"]["content"], json!("real"), "{body}");
+            let mut locked = None;
+            let picked = select_stream_choice(&body, &mut locked).expect("a choice");
+            assert_eq!(picked["delta"]["content"], json!("real"), "{body}");
+            assert_eq!(locked, Some((true, 1)));
+        }
+        // No non-error usable choice: choices[0] still
+        // carries the error terminal handling.
+        let body = json!({"choices": [error]});
+        assert_eq!(
+            first_usable_choice(&body).map(|c| c["finish_reason"].clone()),
+            Some(json!("error"))
+        );
+        let mut locked = None;
+        assert_eq!(
+            select_stream_choice(&body, &mut locked).map(|c| c["finish_reason"].clone()),
+            Some(json!("error"))
+        );
+        assert_eq!(locked, None, "an error choice never locks");
+    }
 }

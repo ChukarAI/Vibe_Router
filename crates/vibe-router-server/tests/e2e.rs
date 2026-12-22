@@ -3736,6 +3736,143 @@ async fn opt_in_stream_caching_e2e() {
     assert_eq!(mock.request_count(), 1);
 }
 
+#[tokio::test]
+async fn mixed_orderings_all_surfaces_wave86_e2e() {
+    // Wave 86 batch A: error-first, good-first and
+    // same-frame mixed good+error streams on chat,
+    // Anthropic and Responses, multi-key pool: exactly
+    // one upstream send, keys healthy, health success,
+    // booking 200 with no error code, clean terminal.
+    // Chat also proves stream-cache put + replay (the
+    // Anthropic/Responses surfaces have no stream-cache
+    // path for any stream, clean or mixed).
+    let error = "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n";
+    let good = "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":1,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let same = "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\",\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\"}},{\"index\":1,\"delta\":{\"content\":\"real\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let usage = "data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n";
+    let surfaces: Vec<(&str, serde_json::Value, Vec<&str>, Vec<&str>)> = vec![
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "good/m", "stream": true, "temperature": 0.0,
+                "messages": [{"role": "user", "content": "mixed wave86"}]}),
+            vec!["real", "rate_limited", "data: [DONE]"],
+            vec!["upstream stream ended"],
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "good/m", "max_tokens": 16, "stream": true,
+                "messages": [{"role": "user", "content": "mixed wave86"}]}),
+            vec!["real", "end_turn", "message_stop"],
+            vec!["event: error"],
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "good/m", "stream": true, "input": "mixed wave86"}),
+            vec!["real", "response.completed"],
+            vec!["response.failed"],
+        ),
+    ];
+    for chunks in [vec![error, good], vec![good, error], vec![same]] {
+        for (path, payload, wants, rejects) in &surfaces {
+            let mut scripted: Vec<String> = chunks.iter().map(|c| c.to_string()).collect();
+            scripted.push(usage.into());
+            scripted.push("data: [DONE]\n\n".into());
+            let mock = MockUpstream::sse(scripted).await;
+            let mut cfg = pooled_cfg(&mock.url(), vec!["sk-key-1", "sk-key-2", "sk-key-3"]);
+            cfg.cache.enabled = true;
+            cfg.router.cache.enabled = true;
+            cfg.cache.stream_cache = true;
+            cfg.router.cache.stream_cache = true;
+            let (base, state) = spawn_server(&cfg).await;
+            let c = client();
+            let resp = c
+                .post(format!("{base}{path}"))
+                .json(payload)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200, "{path}");
+            let body = resp.text().await.unwrap();
+            for want in wants {
+                assert!(body.contains(want), "{path} missing {want}: {body}");
+            }
+            for reject in rejects {
+                assert!(!body.contains(reject), "{path} has {reject}: {body}");
+            }
+            assert_eq!(mock.request_count(), 1, "{path}: exactly one send");
+            let rows = wait_rows(&state, 1).await;
+            assert_eq!(rows[0].record.status, 200, "{path}: booking 200");
+            assert_eq!(rows[0].record.error_code, None, "{path}: no error code");
+            assert!(rows[0].record.streamed, "{path}");
+            let pool = &state.registry.provider("good").expect("provider").key_pool;
+            assert_eq!(pool.healthy_keys(), 3, "{path}: keys healthy");
+            let mut entry = None;
+            for _ in 0..200 {
+                entry = state
+                    .health
+                    .snapshot()
+                    .into_iter()
+                    .find(|m| m.model == "good/m" && m.last_success_at.is_some());
+                if entry.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let entry = entry.expect("health success recorded");
+            assert!(entry.last_error.is_none(), "{path}: {entry:?}");
+            if *path == "/v1/chat/completions" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let resp = c
+                    .post(format!("{base}{path}"))
+                    .json(payload)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), 200, "{path} replay");
+                assert_eq!(
+                    resp.headers().get("x-vr-cache").unwrap(),
+                    "HIT",
+                    "{path}: stream cache replay"
+                );
+                let replay = resp.text().await.unwrap();
+                assert!(replay.contains("real"), "{replay}");
+                assert!(replay.contains("data: [DONE]"), "{replay}");
+                assert_eq!(mock.request_count(), 1, "{path}: replay sends nothing");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn split_typed_choice_error_books_upstream_code_wave86_e2e() {
+    // Wave 86 batch A: split typed choice error, both
+    // orders, books 429 / upstream:<code> on chat.
+    let stated = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null,\"error\":{\"message\":\"slow down\",\"type\":\"rate_limit_error\",\"code\":\"rate_limited\",\"retry_after\":120}}]}\n\n";
+    let finish = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n";
+    let content = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+    for chunks in [vec![content, stated, finish], vec![content, finish, stated]] {
+        let mut scripted: Vec<String> = chunks.into_iter().map(str::to_string).collect();
+        scripted.push("data: [DONE]\n\n".into());
+        let mock = MockUpstream::sse(scripted).await;
+        let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+        let resp = client()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&serde_json::json!({"model": "good/m", "stream": true,
+                "messages": [{"role": "user", "content": "split wave86"}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let _ = resp.text().await.unwrap();
+        let rows = wait_rows(&state, 1).await;
+        assert_eq!(rows[0].record.status, 429, "split typed error books 429");
+        assert_eq!(
+            rows[0].record.error_code.as_deref(),
+            Some("upstream:rate_limited")
+        );
+    }
+}
+
 // ---------------------------------------------------------------- Vibe-Link & Anthropic & Portable Mode
 
 #[tokio::test]

@@ -484,27 +484,51 @@ impl PostTerminalBound {
     }
 }
 
+/// The typed error one choice states, normalized to an
+/// error object: a non-empty `choices[].error` object as
+/// stated, or a non-blank string spelling as
+/// `{"message": …}`. `None` when the choice states none.
+/// The statement is read whether or not this same frame
+/// error-finishes the choice (wave 86 batch A: the typed
+/// error and the error finish split across frames in
+/// either order must classify as the one verdict they
+/// state, so [`ChoiceTracker`] remembers it per choice).
+pub fn openai_choice_stated_error(choice: &Value) -> Option<Value> {
+    match choice.get("error") {
+        Some(Value::Object(error)) if !error.is_empty() => Some(Value::Object(error.clone())),
+        Some(Value::String(message)) if !message.trim().is_empty() => {
+            Some(serde_json::json!({"message": message}))
+        }
+        _ => None,
+    }
+}
+
 /// The typed error one error-finished choice states
-/// (wave 84 batch B), normalized to an error object: a
-/// non-empty `choices[].error` object as stated, or a
-/// non-blank string spelling as `{"message": …}`. `None`
-/// when no error-finished choice states one. Shared by
-/// the non-streaming shape gate, the stream commit gate,
-/// the pump verdict, and every relay's booking, so a
-/// choice-level rate limit classifies exactly like the
-/// top-level spelling everywhere.
+/// (wave 84 batch B), normalized to an error object.
+/// `None` when no error-finished choice states one in
+/// this same body. Shared by the non-streaming shape
+/// gate and the driver, so a choice-level rate limit
+/// classifies exactly like the top-level spelling.
+/// Streaming consumers use [`ChoiceTracker`], which
+/// also remembers a typed error stated in a different
+/// frame than the error finish (wave 86 batch A).
 pub fn openai_choice_error(body: &Value) -> Option<Value> {
     body.get("choices")
         .and_then(Value::as_array)?
         .iter()
         .filter(|choice| openai_choice_error_finished(choice))
-        .find_map(|choice| match choice.get("error") {
-            Some(Value::Object(error)) if !error.is_empty() => Some(Value::Object(error.clone())),
-            Some(Value::String(message)) if !message.trim().is_empty() => {
-                Some(serde_json::json!({"message": message}))
-            }
-            _ => None,
-        })
+        .find_map(openai_choice_stated_error)
+}
+
+/// Identity of one streamed choice across chunks: the
+/// stated `index` when present, else its array position,
+/// tagged so an explicit 0 never aliases a positional 0
+/// (the finish normalizer's identity rule).
+pub fn stream_choice_identity(position: usize, choice: &Value) -> (bool, u64) {
+    match choice.get("index").and_then(Value::as_u64) {
+        Some(index) => (true, index),
+        None => (false, position as u64),
+    }
 }
 
 /// Cap on distinct stream choice identities tracked for
@@ -519,26 +543,112 @@ pub enum ChoiceTrackOutcome {
     Overflow,
 }
 
-/// The shared seen/finished choice tracker for the chat
-/// relay and the transport pump (wave 84 batch B: the two
-/// duplicated copies capped insertion at 4096, so the
-/// 4097th distinct choice always read as unseen, reset
-/// the post-terminal bound on every frame, and relayed
-/// forever with the heartbeat/stall timeout refreshed).
+/// How a consumer relays the choices of one frame
+/// (wave 86 batch A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChoiceFrameMode {
+    /// Chat / transport: an error-finished choice's
+    /// frame relays as stated beside a good sibling;
+    /// only already-finished choices strip.
+    RelayAll,
+    /// Anthropic/Responses: one choice converts, so an
+    /// error-finished (or error-stating) choice strips
+    /// whole and can never lock the surface onto itself
+    /// ahead of a good sibling; the surface's terminal
+    /// error is minted from the shared verdict at the
+    /// end when no good choice ever arrived.
+    SingleChoice,
+}
+
+/// What one processed frame stated, after stripping
+/// (see [`ChoiceTracker::process_frame`]).
+#[derive(Debug, Clone, Default)]
+pub struct ChoiceFrameOutcome {
+    /// The frame would exceed the identity cap: nothing
+    /// was tracked or stripped; finish from prior
+    /// evidence.
+    pub overflow: bool,
+    /// A top-level error statement: the frame is kept
+    /// whole and its choices were not tracked (the
+    /// top-level verdict overrides any choice verdict).
+    pub top_level_error: bool,
+    /// Every choice entry stripped (already finished,
+    /// or error choice on a single-choice surface) and
+    /// the frame originally carried choices: the caller
+    /// drops the frame whole (usage included) unless it
+    /// is a pure trailing usage frame or a single-choice
+    /// usage carrier.
+    pub all_choices_stripped: bool,
+    /// A choice never seen before was live in this
+    /// frame (reopens a post-terminal stream).
+    pub has_unseen: bool,
+    /// A live non-error choice carried usable payload
+    /// in this frame.
+    pub usable_good: bool,
+    /// A live choice clean-finished in this frame
+    /// (first finish only; duplicates strip).
+    pub clean_finish: bool,
+    /// A live choice error-finished in this frame
+    /// (first finish only; a duplicate error terminal
+    /// after a clean finish strips and states nothing).
+    pub error_finish: bool,
+    /// A typed error object arrived for a choice whose
+    /// first finish was already error (wave 86 batch
+    /// A): the sanitized entry is kept as a preserved
+    /// frame so the classification upgrades.
+    pub typed_upgrade: bool,
+    /// The typed choice error now applicable from this
+    /// frame (error finish with a remembered/stated
+    /// typed error, or a typed upgrade), if any.
+    pub typed_error: Option<Value>,
+}
+
+/// The shared per-choice stream verdict tracker
+/// (wave 84 batch B identity cap; wave 86 batch A the
+/// one mixed good+error verdict). Every streaming
+/// surface — commit gate, transport pump, chat relay,
+/// Anthropic/Responses relays — feeds each canonical
+/// frame through [`ChoiceTracker::process_frame`] so
+/// they cannot disagree:
+///
+///   * a non-error usable choice seen by the terminal
+///     is success, whatever an error-finished sibling
+///     stated, in any frame order (the non-streaming
+///     `openai_body_usable` rule); the typed choice
+///     error punishes only when no such choice exists;
+///   * a typed error stated in any frame is remembered
+///     per choice and applies when that choice
+///     error-finishes, including a late error object
+///     after the error finish;
+///   * a finished choice is terminal-locked: later
+///     content/tool/duplicate-terminal entries for it
+///     strip (the frame drops when nothing live
+///     remains), except the typed-error upgrade above.
+///     An error finish for a clean-finished choice is
+///     ignored exactly like a clean duplicate.
+///
 /// The 4097th distinct identity is a malformed stream:
-/// [`ChoiceTracker::observe`] reports
-/// [`ChoiceTrackOutcome::Overflow`] and inserts nothing,
-/// and the caller stops relaying that frame and finishes
-/// from the evidence already held (the bound terminal),
-/// never an LRU/Bloom approximation that could drop a
-/// live choice's finish state.
-#[derive(Debug, Default)]
+/// processing reports overflow and mutates nothing, and
+/// the caller stops relaying that frame and finishes
+/// from the evidence already held, never an LRU/Bloom
+/// approximation that could drop a live choice's state.
+#[derive(Debug, Clone, Default)]
 pub struct ChoiceTracker {
     seen: std::collections::HashSet<(bool, u64)>,
-    finished: std::collections::HashSet<(bool, u64)>,
-    /// Seen-but-unfinished count, maintained incrementally
-    /// so `all_finished` is O(1) per frame (a scan per
-    /// frame is quadratic over a 4096-choice stream).
+    finished_clean: std::collections::HashSet<(bool, u64)>,
+    finished_error: std::collections::HashSet<(bool, u64)>,
+    /// Choices that carried usable payload while not
+    /// error-finished. A later error finish on the same
+    /// choice revokes it (checked in
+    /// [`ChoiceTracker::has_usable_good`]).
+    usable: std::collections::HashSet<(bool, u64)>,
+    /// Remembered typed error per choice identity, in
+    /// first-statement order for a deterministic pick.
+    typed_errors: Vec<((bool, u64), Value)>,
+    /// Seen-but-unfinished count, maintained
+    /// incrementally so `all_finished` is O(1) per
+    /// frame (a scan per frame is quadratic over a
+    /// 4096-choice stream).
     unfinished: usize,
 }
 
@@ -557,8 +667,8 @@ impl ChoiceTracker {
     }
 
     /// True when tracking this frame would exceed the
-    /// distinct-identity cap (duplicates inside the frame
-    /// count once).
+    /// distinct-identity cap (duplicates inside the
+    /// frame count once).
     pub fn would_overflow(&self, choices: &[((bool, u64), bool)]) -> bool {
         let mut fresh = 0usize;
         for (index, (identity, _)) in choices.iter().enumerate() {
@@ -574,29 +684,239 @@ impl ChoiceTracker {
         false
     }
 
-    /// Track one frame's choices atomically: on overflow
-    /// nothing is inserted, so the caller's evidence is
-    /// exactly the pre-frame state it finishes from.
+    /// Track one frame's choices atomically: on
+    /// overflow nothing is inserted, so the caller's
+    /// evidence is exactly the pre-frame state it
+    /// finishes from. A finished identity here records
+    /// a clean finish (the pre-wave-86 spelling; frame
+    /// processing records the error kind itself).
     pub fn observe(&mut self, choices: &[((bool, u64), bool)]) -> ChoiceTrackOutcome {
         if self.would_overflow(choices) {
             return ChoiceTrackOutcome::Overflow;
         }
         for (identity, finished) in choices {
-            if self.seen.insert(*identity) && !self.finished.contains(identity) {
+            if self.seen.insert(*identity) && !self.is_finished(*identity) {
                 self.unfinished += 1;
             }
-            if *finished && self.finished.insert(*identity) && self.seen.contains(identity) {
-                self.unfinished -= 1;
+            if *finished && self.finished_clean.insert(*identity) {
+                if self.finished_error.remove(identity) {
+                    // Was already counted finished.
+                } else if self.seen.contains(identity) {
+                    self.unfinished -= 1;
+                }
             }
         }
         ChoiceTrackOutcome::Tracked
     }
 
     /// Every seen choice has finished (and at least one
-    /// was seen): terminal evidence for the post-terminal
-    /// gate.
+    /// was seen): terminal evidence for the
+    /// post-terminal gate.
     pub fn all_finished(&self) -> bool {
         !self.seen.is_empty() && self.unfinished == 0
+    }
+
+    /// The choice already reached a terminal finish
+    /// (clean or error): later entries strip.
+    pub fn is_finished(&self, identity: (bool, u64)) -> bool {
+        self.finished_clean.contains(&identity) || self.finished_error.contains(&identity)
+    }
+
+    /// Any choice error-finished (first finish error).
+    pub fn has_error_finish(&self) -> bool {
+        !self.finished_error.is_empty()
+    }
+
+    /// A non-error usable choice has been seen: the
+    /// mixed-verdict success half. Usable payload on a
+    /// choice that later error-finished does not count.
+    pub fn has_usable_good(&self) -> bool {
+        self.usable
+            .iter()
+            .any(|identity| !self.finished_error.contains(identity))
+    }
+
+    /// A typed error was stated for some choice (it
+    /// punishes only once that choice error-finishes
+    /// and no usable good choice exists; on a client
+    /// disconnect the stated verdict already stands).
+    pub fn has_stated_typed_error(&self) -> bool {
+        !self.typed_errors.is_empty()
+    }
+
+    /// The choice was seen in an earlier frame.
+    pub fn is_seen(&self, identity: (bool, u64)) -> bool {
+        self.seen.contains(&identity)
+    }
+
+    /// The choice's first finish was error.
+    pub fn is_error_finished(&self, identity: (bool, u64)) -> bool {
+        self.finished_error.contains(&identity)
+    }
+
+    /// A typed error is remembered for this choice.
+    pub fn has_typed_error_for(&self, identity: (bool, u64)) -> bool {
+        self.typed_error_for(identity).is_some()
+    }
+
+    /// The first stated typed error, whether or not
+    /// its choice has error-finished yet.
+    pub fn stated_typed_error(&self) -> Option<Value> {
+        self.typed_errors.first().map(|(_, error)| error.clone())
+    }
+
+    /// The typed error of the first-stated choice that
+    /// error-finished, if any stated one.
+    pub fn typed_choice_error(&self) -> Option<Value> {
+        self.typed_errors
+            .iter()
+            .find(|(identity, _)| self.finished_error.contains(identity))
+            .map(|(_, error)| error.clone())
+    }
+
+    fn remember_typed_error(&mut self, identity: (bool, u64), error: Value) {
+        if let Some((_, existing)) = self.typed_errors.iter_mut().find(|(id, _)| *id == identity) {
+            // First classification stands, upgraded only
+            // from the generic 502, or with a stated wait
+            // the first spelling lacked (the pump's rule).
+            let (prev_status, prev_wait) = crate::in_stream_error_status(existing);
+            let (status, wait) = crate::in_stream_error_status(&error);
+            if (prev_status == 502 && status != 502)
+                || (prev_status == status && prev_wait.is_none() && wait.is_some())
+            {
+                *existing = error;
+            }
+            return;
+        }
+        self.typed_errors.push((identity, error));
+    }
+
+    fn typed_error_for(&self, identity: (bool, u64)) -> Option<Value> {
+        self.typed_errors
+            .iter()
+            .find(|(id, _)| *id == identity)
+            .map(|(_, error)| error.clone())
+    }
+
+    /// Process one canonical frame in place: track its
+    /// choices, remember stated typed errors, and strip
+    /// already-finished choices (plus, on a
+    /// single-choice surface, error choices) from
+    /// `body["choices"]`. The caller relays/records the
+    /// stripped frame, so a cache replay states exactly
+    /// what the client saw.
+    pub fn process_frame(&mut self, body: &mut Value, mode: ChoiceFrameMode) -> ChoiceFrameOutcome {
+        let mut outcome = ChoiceFrameOutcome::default();
+        if body_has_top_level_error(body) {
+            outcome.top_level_error = true;
+            return outcome;
+        }
+        let Some(choices) = body.get("choices").and_then(Value::as_array).cloned() else {
+            return outcome;
+        };
+        if choices.is_empty() {
+            return outcome;
+        }
+        let identities: Vec<((bool, u64), bool)> = choices
+            .iter()
+            .enumerate()
+            .map(|(position, choice)| (stream_choice_identity(position, choice), false))
+            .collect();
+        if self.would_overflow(&identities) {
+            outcome.overflow = true;
+            return outcome;
+        }
+        let mut kept: Vec<Value> = Vec::with_capacity(choices.len());
+        for (position, choice) in choices.into_iter().enumerate() {
+            let identity = stream_choice_identity(position, &choice);
+            let finish = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|finish| !finish.is_empty())
+                .map(str::to_string);
+            let stated_error = openai_choice_stated_error(&choice);
+            if self.finished_clean.contains(&identity) {
+                // Terminal lock: a duplicate terminal
+                // (clean or error), post-finish content,
+                // and a late error object for a
+                // clean-finished choice all strip.
+                continue;
+            }
+            if self.finished_error.contains(&identity) {
+                // The one exception: a late typed error
+                // object upgrades the classification.
+                // Keep a sanitized entry (identity,
+                // error finish, stated error; no
+                // post-finish delta) as a preserved
+                // frame; anything else strips.
+                if let Some(error) = stated_error {
+                    let is_new = self.typed_error_for(identity).is_none();
+                    self.remember_typed_error(identity, error.clone());
+                    if is_new {
+                        outcome.typed_upgrade = true;
+                        outcome.typed_error = Some(error.clone());
+                        let mut entry = serde_json::Map::new();
+                        if let Some(index) = choice.get("index") {
+                            entry.insert("index".to_string(), index.clone());
+                        }
+                        entry.insert("delta".to_string(), Value::Object(serde_json::Map::new()));
+                        entry.insert(
+                            "finish_reason".to_string(),
+                            Value::String("error".to_string()),
+                        );
+                        entry.insert("error".to_string(), error);
+                        kept.push(Value::Object(entry));
+                    }
+                }
+                continue;
+            }
+            if self.seen.insert(identity) {
+                self.unfinished += 1;
+                outcome.has_unseen = true;
+            }
+            if let Some(error) = &stated_error {
+                self.remember_typed_error(identity, error.clone());
+            }
+            let error_finish = finish.as_deref() == Some("error");
+            if !error_finish && openai_choice_usable(&choice) {
+                self.usable.insert(identity);
+                outcome.usable_good = true;
+            }
+            match finish.as_deref() {
+                Some("error") => {
+                    self.finished_error.insert(identity);
+                    self.unfinished -= 1;
+                    outcome.error_finish = true;
+                    if outcome.typed_error.is_none() {
+                        outcome.typed_error = self.typed_error_for(identity);
+                    }
+                }
+                Some(_) => {
+                    self.finished_clean.insert(identity);
+                    self.unfinished -= 1;
+                    outcome.clean_finish = true;
+                }
+                None => {}
+            }
+            // Single-choice surfaces never convert an
+            // error choice: strip error-finished and
+            // error-stating entries (and later entries
+            // of a choice that stated an error) so the
+            // good sibling, whenever it arrives, is the
+            // converted choice.
+            if mode == ChoiceFrameMode::SingleChoice
+                && (error_finish || self.typed_error_for(identity).is_some())
+            {
+                continue;
+            }
+            kept.push(choice);
+        }
+        outcome.all_choices_stripped = kept.is_empty();
+        if let Some(object) = body.as_object_mut() {
+            object.insert("choices".to_string(), Value::Array(kept));
+        }
+        outcome
     }
 }
 
@@ -1261,6 +1581,133 @@ mod tests {
         assert!(!tracker.has_unseen(&[((true, 1), false)]));
         tracker.observe(&[((true, 1), true)]);
         assert!(tracker.all_finished());
+    }
+
+    #[test]
+    fn choice_tracker_mixed_verdict_any_order_wave86() {
+        // Wave 86 batch A: one shared mixed verdict. An
+        // error-finished typed choice beside a usable
+        // non-error choice is success in every order
+        // (error first, good first, same frame); the
+        // typed error applies only with no good choice.
+        let err = json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": "error",
+            "error": {"message": "slow down", "type": "rate_limit_error", "retry_after": 120}}]});
+        let good = json!({"choices": [{"index": 1,
+            "delta": {"content": "real"}, "finish_reason": "stop"}]});
+        let same = json!({"choices": [
+            {"index": 0, "delta": {}, "finish_reason": "error",
+             "error": {"message": "slow down", "type": "rate_limit_error"}},
+            {"index": 1, "delta": {"content": "real"}, "finish_reason": "stop"}]});
+        for frames in [vec![err.clone(), good.clone()], vec![good, err], vec![same]] {
+            let mut tracker = ChoiceTracker::new();
+            for mut frame in frames {
+                tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+            }
+            assert!(tracker.has_usable_good());
+            assert!(tracker.has_error_finish());
+            assert!(tracker.all_finished());
+            assert!(tracker.typed_choice_error().is_some());
+        }
+        // All choices error: no good half.
+        let mut tracker = ChoiceTracker::new();
+        let mut frame = json!({"choices": [
+            {"index": 0, "delta": {"content": "x"}, "finish_reason": "error"},
+            {"index": 1, "delta": {}, "finish_reason": "error"}]});
+        tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+        assert!(!tracker.has_usable_good());
+        // Content on a choice that then error-finishes
+        // is revoked; a clean sibling keeps the verdict.
+        let mut tracker = ChoiceTracker::new();
+        for mut frame in [
+            json!({"choices": [{"index": 0, "delta": {"content": "x"}}]}),
+            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "error"}]}),
+        ] {
+            tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+        }
+        assert!(!tracker.has_usable_good());
+    }
+
+    #[test]
+    fn choice_tracker_split_typed_error_both_orders_wave86() {
+        // Wave 86 batch A: the typed error object and
+        // the error finish split across frames, either
+        // order, classify as the stated 429 with its
+        // wait; the late object is a preserved upgrade.
+        let stated = json!({"choices": [{"index": 0, "delta": {},
+            "error": {"message": "slow down", "type": "rate_limit_error", "retry_after": 120}}]});
+        let finish = json!({"choices": [{"index": 0, "delta": {},
+            "finish_reason": "error"}]});
+        for frames in [vec![stated.clone(), finish.clone()], vec![finish, stated]] {
+            let mut tracker = ChoiceTracker::new();
+            let mut last = ChoiceFrameOutcome::default();
+            for mut frame in frames {
+                last = tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+                assert!(!last.all_choices_stripped, "{frame}");
+            }
+            let typed = tracker.typed_choice_error().expect("typed remembered");
+            assert_eq!(crate::in_stream_error_status(&typed).0, 429);
+            assert_eq!(
+                crate::in_stream_error_status(&typed).1,
+                Some(Duration::from_secs(120))
+            );
+            assert!(last.typed_error.is_some() || last.typed_upgrade);
+        }
+    }
+
+    #[test]
+    fn choice_tracker_terminal_lock_strips_wave86() {
+        // Wave 86 batch A: a duplicate error terminal
+        // after clean finishes strips whole (usage
+        // included by the caller dropping the frame);
+        // post-finish deltas strip while a sibling is
+        // live; pure usage frames pass untouched.
+        let mut tracker = ChoiceTracker::new();
+        let mut frame = json!({"choices": [
+            {"index": 0, "delta": {"content": "a"}, "finish_reason": "stop"},
+            {"index": 1, "delta": {"content": "b"}, "finish_reason": null}]});
+        tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+        // Post-finish delta for choice 0 beside live
+        // choice 1: only the live entry remains.
+        let mut frame = json!({"choices": [
+            {"index": 0, "delta": {"content": "POST"}, "finish_reason": "error",
+             "error": {"message": "late", "type": "rate_limit_error"}},
+            {"index": 1, "delta": {"content": "more"}, "finish_reason": "stop"}]});
+        let outcome = tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+        assert!(!outcome.all_choices_stripped);
+        assert!(!outcome.error_finish, "duplicate error terminal ignored");
+        assert_eq!(frame["choices"].as_array().map(Vec::len), Some(1));
+        assert_eq!(frame["choices"][0]["index"], json!(1));
+        assert!(tracker.has_usable_good() && !tracker.has_error_finish());
+        // Duplicate terminal with inflated usage: every
+        // choice strips, caller drops the frame whole.
+        let mut frame = json!({"choices": [
+            {"index": 0, "delta": {}, "finish_reason": "error"}],
+            "usage": {"prompt_tokens": 999, "completion_tokens": 999}});
+        let outcome = tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+        assert!(outcome.all_choices_stripped);
+        assert!(!tracker.has_error_finish());
+        // Pure trailing usage is not a choice frame.
+        let mut frame = json!({"choices": [],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1}});
+        let outcome = tracker.process_frame(&mut frame, ChoiceFrameMode::RelayAll);
+        assert!(!outcome.all_choices_stripped);
+    }
+
+    #[test]
+    fn choice_tracker_single_choice_strips_error_choice_wave86() {
+        // Wave 86 batch A: single-choice surfaces strip
+        // the error choice in any order so the good
+        // sibling converts; the verdict still records.
+        let mut tracker = ChoiceTracker::new();
+        let mut frame = json!({"choices": [
+            {"index": 0, "delta": {}, "finish_reason": "error",
+             "error": {"message": "slow down", "type": "rate_limit_error"}},
+            {"index": 1, "delta": {"content": "real"}, "finish_reason": "stop"}]});
+        let outcome = tracker.process_frame(&mut frame, ChoiceFrameMode::SingleChoice);
+        assert!(outcome.error_finish && outcome.usable_good);
+        assert_eq!(frame["choices"].as_array().map(Vec::len), Some(1));
+        assert_eq!(frame["choices"][0]["index"], json!(1));
     }
 
     #[test]
