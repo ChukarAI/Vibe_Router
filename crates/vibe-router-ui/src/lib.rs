@@ -375,6 +375,129 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_wave86_batch_c_contracts() {
+        // Wave 86 batch C dashboard contracts (string
+        // contracts; the file also passes `node --check`):
+        // P1 Lock clears the tester inference key from
+        //    sessionStorage and its input;
+        // P2 observed_success_not_ready_member renders amber
+        //    untested, only true observed_success is green;
+        // P8 zero-traffic estimated badge is a neutral dash;
+        // P10 a failed status poll marks the current page
+        //    stale via a banner present on every page, in
+        //    both languages, portrait-safe CSS.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let html = String::from_utf8_lossy(&index().unwrap().data).into_owned();
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+
+        // P1: clearInferenceKey removes storage + input, and
+        // the Lock handler calls it.
+        for needle in [
+            "function clearInferenceKey()",
+            "safeStorageRemove(\"session\", INFERENCE_KEY_STORAGE)",
+            "input.value = \"\"",
+        ] {
+            assert!(js.contains(needle), "P1: {needle}");
+        }
+        let lock = js
+            .split("$(\"api-key-lock\")?.addEventListener")
+            .nth(1)
+            .expect("lock handler present");
+        let lock = &lock[..lock.len().min(900)];
+        assert!(
+            lock.contains("clearAdminKey();") && lock.contains("clearInferenceKey();"),
+            "lock clears both keys: {lock}"
+        );
+
+        // P2: distinct basis handled, amber untested class,
+        // green only on exact observed_success.
+        for needle in [
+            "observed_success_not_ready_member",
+            "untested_member_title",
+            "basis === \"observed_success\"",
+        ] {
+            assert!(js.contains(needle), "P2: {needle}");
+        }
+        assert_eq!(
+            js.matches("untested_member_title:").count(),
+            2,
+            "both languages"
+        );
+        let card = js
+            .split("function renderRoleCard")
+            .nth(1)
+            .expect("renderRoleCard present");
+        let card = &card[..card.len().min(2600)];
+        assert!(
+            card.contains("untestedReady\n      ? \"warn\""),
+            "untested ready is amber: {card}"
+        );
+
+        // P8: zero requests renders the neutral dash, not a
+        // green 0%.
+        assert!(
+            js.contains("if (totals.requests > 0) {"),
+            "estimated ratio gated on traffic"
+        );
+        let ratio = js
+            .split("const ratioBadge = $(\"token-ratio-badge\");")
+            .nth(1)
+            .expect("ratio badge present");
+        let ratio = &ratio[..ratio.len().min(900)];
+        assert!(
+            ratio.contains("ratioBadge.textContent = \"—\";")
+                && ratio.contains("ratioBadge.className = \"badge\";"),
+            "zero-traffic badge neutral: {ratio}"
+        );
+
+        // P10: banner element outside the page sections,
+        // poll failure/success wiring, both languages, and
+        // CSS that cannot overflow a 390px portrait viewport
+        // (block, max-width 100%, wraps; main padding 14px
+        // under 640px, border-box globally).
+        assert!(
+            html.contains("id=\"page-stale-banner\""),
+            "stale banner element"
+        );
+        let banner_at = html.find("page-stale-banner").expect("banner");
+        let first_page_at = html.find("id=\"page-status\"").expect("status page");
+        assert!(
+            banner_at < first_page_at,
+            "banner sits above every page section"
+        );
+        for needle in [
+            "function renderPageStaleBanner()",
+            "statusPollFailed = true;",
+            "statusPollFailed = false;",
+            "lastStatusOkAt = Date.now();",
+            "page_stale_banner",
+            "page_stale_banner_never",
+        ] {
+            assert!(js.contains(needle), "P10: {needle}");
+        }
+        assert_eq!(
+            js.matches("page_stale_banner:").count(),
+            2,
+            "both languages"
+        );
+        assert_eq!(
+            js.matches("page_stale_banner_never:").count(),
+            2,
+            "both languages"
+        );
+        for needle in [
+            "#page-stale-banner {",
+            "display: block;",
+            "max-width: 100%;",
+            "overflow-wrap: break-word;",
+            "* { box-sizing: border-box; }",
+            "main { padding: 16px 14px; }",
+        ] {
+            assert!(css.contains(needle), "P10 portrait CSS: {needle}");
+        }
+    }
+
+    #[test]
     fn unknown_paths_miss() {
         assert!(get("nope.html").is_none());
     }

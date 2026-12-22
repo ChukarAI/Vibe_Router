@@ -448,6 +448,7 @@ const I18N_EN = {
   status_cooling: "cooling",
   status_unavailable: "unavailable",
   untested_title: "No successful request has been observed on this route yet",
+  untested_member_title: "A success was observed, but not on a currently ready member — the route that would serve now is untested",
   no_model_assigned: "(no model assigned)",
   ctx_default: "{n} ctx (default)",
   ctx_plain: "{n} ctx",
@@ -460,6 +461,8 @@ const I18N_EN = {
   ready_untested_title: "Every role has an assigned model, but no successful request has been observed on any role route yet",
   roles_not_ready: "Roles not all ready",
   unavailable_stale_cap: "Unavailable (stale)",
+  page_stale_banner: "Connection lost — this page may be stale (last successful status update {when})",
+  page_stale_banner_never: "Connection lost — this page may be stale (no successful status update yet)",
   assignment_refresh_failed: "Assignment refresh failed — assignments unavailable",
   could_not_assignments: "Could not load assignments: {msg}",
   roles_unavailable_stale: "Roles unavailable (stale): {msg}",
@@ -957,6 +960,7 @@ const I18N_FA = {
   status_cooling: "در حال خنک‌شدن",
   status_unavailable: "در دسترس نیست",
   untested_title: "هنوز درخواست موفقی روی این مسیر دیده نشده است",
+  untested_member_title: "موفقیتی دیده شده، اما نه روی عضوی که اکنون آماده است — مسیری که الان پاسخ می‌دهد تست‌نشده است",
   no_model_assigned: "(مدلی تخصیص نیافته)",
   ctx_default: "{n} زمینه (پیش‌فرض)",
   ctx_plain: "{n} زمینه",
@@ -969,6 +973,8 @@ const I18N_FA = {
   ready_untested_title: "هر نقش مدل تخصیص‌یافته دارد، اما هنوز درخواست موفقی روی مسیر هیچ نقشی دیده نشده است",
   roles_not_ready: "همه نقش‌ها آماده نیستند",
   unavailable_stale_cap: "در دسترس نیست (قدیمی)",
+  page_stale_banner: "اتصال قطع شد — این صفحه ممکن است قدیمی باشد (آخرین به‌روزرسانی موفق وضعیت {when})",
+  page_stale_banner_never: "اتصال قطع شد — این صفحه ممکن است قدیمی باشد (هنوز به‌روزرسانی موفق وضعیتی نبوده است)",
   assignment_refresh_failed: "تازه‌سازی تخصیص ناموفق بود — تخصیص‌ها در دسترس نیستند",
   could_not_assignments: "تخصیص‌ها بارگذاری نشدند: {msg}",
   roles_unavailable_stale: "نقش‌ها در دسترس نیستند (قدیمی): {msg}",
@@ -1219,6 +1225,7 @@ function reloadCurrentView() {
 }
 
 function rerenderForLang() {
+  renderPageStaleBanner();
   reloadCurrentView();
   // The key badge is state, not static text: re-apply its label.
   renderKeyUI();
@@ -1257,6 +1264,16 @@ const INFERENCE_KEY_STORAGE = "vibe_router_inference_key";
 function clearAdminKey() {
   adminKey = "";
   safeStorageRemove("session", KEY_STORAGE);
+}
+
+// Lock drops the tester inference key too (wave 86 batch
+// C): it used to survive Lock in sessionStorage and in the
+// tester input, so "locked" still left a live inference
+// credential on the page.
+function clearInferenceKey() {
+  safeStorageRemove("session", INFERENCE_KEY_STORAGE);
+  const input = $("test-inference-key");
+  if (input) input.value = "";
 }
 
 // Key-badge state (wave 83 batch C): a saved key used to
@@ -1333,8 +1350,10 @@ function initKeyUI() {
   $("api-key-lock")?.addEventListener("click", () => {
     // Lock clears the session key outright; the reload
     // then surfaces the locked state instead of leaving
-    // unlocked data standing as current.
+    // unlocked data standing as current. The tester
+    // inference key goes with it (wave 86 batch C).
     clearAdminKey();
+    clearInferenceKey();
     keyState = "locked";
     $("api-key-input").value = "";
     renderKeyUI();
@@ -1574,6 +1593,26 @@ function fmtTime(tsMs) {
 let statusLoadInFlight = false;
 let statusReloadQueued = false;
 
+// Stale-page banner (wave 86 batch C): the 5s poll only
+// refreshes the status page, so on Providers/Combos/etc. a
+// dead server left the last-loaded data standing as current
+// with no age. A failed poll now marks whichever page is
+// showing as possibly stale, with the last successful
+// status update time; the next successful poll clears it.
+let lastStatusOkAt = null;
+let statusPollFailed = false;
+function renderPageStaleBanner() {
+  const banner = $("page-stale-banner");
+  if (!banner) return;
+  banner.hidden = !statusPollFailed;
+  if (statusPollFailed) {
+    banner.textContent =
+      lastStatusOkAt == null
+        ? t("page_stale_banner_never")
+        : t("page_stale_banner", { when: ltr(fmtTime(lastStatusOkAt)) });
+  }
+}
+
 // ---------------------------------------------------------------- DATA POLICY
 //
 // Operator-declared data-policy surface (wave 40 batch C),
@@ -1785,6 +1824,11 @@ async function loadStatus(force = false) {
     ]);
 
     if (!isCurrentPageLoad("status", gen)) return;
+    // Poll succeeded: clear any stale-page banner (wave 86
+    // batch C) and stamp the last-good time it reports.
+    lastStatusOkAt = Date.now();
+    statusPollFailed = false;
+    renderPageStaleBanner();
     // "Unlocked" is earned here (wave 83 batch C): the
     // authenticated poll succeeded AND the server actually
     // required admin auth — with an open admin surface the
@@ -1836,10 +1880,18 @@ async function loadStatus(force = false) {
     $("stat-tokens-cache-read").textContent = fmtTokens(totals.cache_read_input_tokens || 0);
     $("stat-tokens-cache-creation").textContent = fmtTokens(totals.cache_creation_input_tokens || 0);
 
-    const ratio = totals.requests > 0 ? Math.round((estRows / totals.requests) * 100) : 0;
     const ratioBadge = $("token-ratio-badge");
-    ratioBadge.textContent = t("pct_estimated", { n: ratio });
-    ratioBadge.className = `badge ${ratio > 25 ? "warn" : ratio === 0 ? "ok" : ""}`;
+    if (totals.requests > 0) {
+      const ratio = Math.round((estRows / totals.requests) * 100);
+      ratioBadge.textContent = t("pct_estimated", { n: ratio });
+      ratioBadge.className = `badge ${ratio > 25 ? "warn" : ratio === 0 ? "ok" : ""}`;
+    } else {
+      // Zero traffic (wave 86 batch C): a green "0%
+      // estimated" claimed measured usage that does not
+      // exist — neutral dash, like the latency n/a.
+      ratioBadge.textContent = "—";
+      ratioBadge.className = "badge";
+    }
 
     if (costsData && costsData.metrics) {
       const m = costsData.metrics;
@@ -1970,6 +2022,11 @@ async function loadStatus(force = false) {
   } catch (e) {
     if (!isCurrentPageLoad("status", gen)) return;
     console.error("Failed to load status:", e);
+    // Mark the current page (whichever it is) possibly
+    // stale (wave 86 batch C): non-status pages have no
+    // poll of their own.
+    statusPollFailed = true;
+    renderPageStaleBanner();
     // Stale quota cards must not stand as current.
     renderQuotaUnavailable();
     // Same for data-policy counts and declaration cards.
@@ -2496,24 +2553,30 @@ function renderRoleCard(roleKey, roleData) {
   header.appendChild(el("span", "role-title", roleKey));
   const status = roleData.status || "unavailable";
   // "ready" is only proven when readiness.basis says a success
-  // was actually observed; never_observed (or a missing basis)
-  // is an untested route and renders neutral, distinct from a
-  // proven-ready green badge.
+  // was actually observed on a ready member; never_observed,
+  // observed_success_not_ready_member (wave 86 batch C: the
+  // proven member is cooling, the ready one untested), or a
+  // missing basis is an untested route and renders amber,
+  // distinct from a proven-ready green badge. Only a true
+  // observed_success is green.
   const basis = roleData.readiness?.basis;
   const provenReady = status === "ready" && basis === "observed_success";
   const untestedReady = status === "ready" && !provenReady;
   const statusCls = provenReady
     ? "ok"
-    : status === "cooling"
-      ? "cooling"
-      : status === "rate_limited"
-        ? "rate_limited"
-        : "";
+    : untestedReady
+      ? "warn"
+      : status === "cooling"
+        ? "cooling"
+        : status === "rate_limited"
+          ? "rate_limited"
+          : "";
   const statusText =
     status === "rate_limited"
       ? t("rate_limited")
       : untestedReady
-        ? basis === "never_observed"
+        ? basis === "never_observed" ||
+          basis === "observed_success_not_ready_member"
           ? t("ready_untested")
           : t("ready_unverified")
         : status === "ready"
@@ -2528,7 +2591,9 @@ function renderRoleCard(roleKey, roleData) {
       statusText,
       statusCls,
       untestedReady
-        ? t("untested_title")
+        ? basis === "observed_success_not_ready_member"
+          ? t("untested_member_title")
+          : t("untested_title")
         : undefined
     )
   );

@@ -472,23 +472,25 @@ fn cursor_endpoint_problem(root: &str) -> Option<String> {
     } else {
         hostport.split(':').next().unwrap_or(hostport)
     };
+    // Local names (wave 86 batch C): `*.localhost` and a
+    // trailing dot are loopback spellings too — `app.localhost`
+    // and `localhost.` used to pass unwarned while `localhost`
+    // warned.
     let host_lc = host.to_ascii_lowercase();
-    let local_name = host_lc == "localhost" || host_lc.ends_with(".local");
-    let private_ip = host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-        }
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // unique-local fc00::/7
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
-        }
-    });
+    let host_lc = host_lc.trim_end_matches('.');
+    let local_name =
+        host_lc == "localhost" || host_lc.ends_with(".localhost") || host_lc.ends_with(".local");
+    // Shared non-public classifier (wave 86 batch C): the
+    // hand-rolled table here missed IPv4-mapped forms
+    // (`[::ffff:127.0.0.1]`, `[::ffff:192.168.1.5]`) and CGNAT
+    // shared space (100.64.0.0/10, private-with-warning: not
+    // publicly reachable from Cursor's servers). The alert
+    // table unwraps mapped/embedded forms and covers CGNAT,
+    // documentation, and reserved ranges — none of which
+    // Cursor can reach either.
+    let private_ip = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(crate::alert_ip_non_public);
     if local_name || private_ip {
         return Some(format!("a loopback/private address ({host})"));
     }
@@ -891,6 +893,17 @@ mod tests {
             "https://10.0.0.5:20128",
             "https://[::1]:20128",
             "http://router.example.com:20128",
+            // Wave 86 batch C: loopback spellings that used to
+            // pass unwarned.
+            "https://app.localhost:20128",
+            "https://localhost.:20128",
+            "https://app.localhost.:20128",
+            "https://[::ffff:127.0.0.1]:20128",
+            "https://[::ffff:192.168.1.5]:20128",
+            // CGNAT shared space: private-with-warning, not
+            // publicly reachable.
+            "https://100.64.1.1:20128",
+            "https://[::ffff:100.64.1.1]:20128",
         ] {
             let (_, warnings) =
                 render_connect_snippet(ConnectTool::Cursor, root, &KeyRef::Open, Some("fast"))
@@ -910,6 +923,18 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(out.contains("https://router.example.com/v1"), "{out}");
         assert!(out.contains("fast"), "{out}");
+        // Public HTTPS stays warning-free in its other
+        // spellings: trailing dot, IPv4-mapped public address.
+        for root in [
+            "https://router.example.com.",
+            "https://[::ffff:8.8.8.8]:20128",
+            "https://8.8.8.8:20128",
+        ] {
+            let (_, warnings) =
+                render_connect_snippet(ConnectTool::Cursor, root, &KeyRef::Open, Some("fast"))
+                    .unwrap();
+            assert!(warnings.is_empty(), "{root}: {warnings:?}");
+        }
     }
 
     #[test]

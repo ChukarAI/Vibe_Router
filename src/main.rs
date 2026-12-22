@@ -10,7 +10,13 @@ fn main() {
         // `{err:#}` prints the full anyhow cause chain: without it every
         // config failure collapsed to "Configuration invalid in <file>"
         // and the actual reason (syntax, unknown key, semantic) was lost.
-        eprintln!("error: {err:#}");
+        // Sanitized at this boundary (wave 86 batch C): the chain
+        // carries config-supplied names/paths, whose terminal
+        // escapes reached stderr raw. Newlines/tabs survive.
+        eprintln!(
+            "error: {}",
+            vibe_router_cli::sanitize_terminal_multiline(&format!("{err:#}"))
+        );
         std::process::exit(1);
     }
 }

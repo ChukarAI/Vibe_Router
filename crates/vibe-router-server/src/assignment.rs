@@ -17,7 +17,12 @@
 //! `observed_success` with `last_success_age_secs: null` —
 //! aggregates carry no timestamp, so the age stays unknown
 //! rather than invented; a health-observed success keeps its
-//! real age and wins over the aggregate. There is
+//! real age and wins over the aggregate. When a combo is
+//! ready only through an untested member and the proven
+//! member is cooling / rate-limited, the basis is
+//! `observed_success_not_ready_member` with a null age: the
+//! route that would serve now is not the proven one, so it
+//! must not read as proven-ready (wave 86 batch C). There is
 //! no active probing behind it: evidence accrues from real
 //! traffic only, and `status` / `offline_fallback_recommended`
 //! semantics are unchanged by its presence. The operator
@@ -308,7 +313,12 @@ pub fn get_model_status(
 /// aggregates (`success_samples >= 1`, the same expansion
 /// `is_proven_model` uses: any floor-eligible member, or
 /// aggregates booked under the model's own name). Aggregate-only
-/// success grounds `observed_success` with a null age. A
+/// success grounds `observed_success` with a null age — but
+/// only when it belongs to a ready member (or the model's own
+/// name): success proven solely on a cooling / rate-limited
+/// member while the ready member is untested is
+/// `observed_success_not_ready_member` with a null age, never
+/// proven-ready (wave 86 batch C). A
 /// cooling / rate-limited combo reports
 /// the soonest member reopening as `retry_after_secs`. The last
 /// error is the freshest across resolvable members. Unknowns are
@@ -365,20 +375,37 @@ pub fn get_model_readiness(
         // never_observed for a route that demonstrably served.
         // Same expansion as `is_proven_model`: aggregates under
         // the model's own name, or any floor-eligible member.
-        let persisted_success = aggregates
+        // Wave 86 batch C: the expansion is split by readiness
+        // — an aggregate belonging only to a non-ready member
+        // does not prove the ready route.
+        let persisted_own = aggregates
             .get(model_str)
-            .is_some_and(|a| a.success_samples >= 1)
+            .is_some_and(|a| a.success_samples >= 1);
+        let persisted_ready = persisted_own
+            || members.iter().zip(&evidence).any(|(m, e)| {
+                matches!(e.usability, Usability::Ready)
+                    && aggregates.get(m).is_some_and(|a| a.success_samples >= 1)
+            });
+        let persisted_any = persisted_own
             || members
                 .iter()
                 .any(|m| aggregates.get(m).is_some_and(|a| a.success_samples >= 1));
         let (basis, age) = match (ready_success, any_success) {
             (Some(age), _) => ("observed_success", Some(age)),
             // No ready member has succeeded, but a non-ready one
-            // has: the combo has observed success, just not on a
-            // currently-ready route — that is not `never_observed`.
-            (None, Some(age)) => ("observed_success", Some(age)),
-            // Aggregate-only success: observed, age unknown.
-            (None, None) if persisted_success => ("observed_success", None),
+            // has: success was observed, just not on a
+            // currently-ready route. Distinct basis, and the age
+            // stays null — it is the ready members' age, and
+            // they have none (wave 86 batch C; this used to read
+            // proven-ready `observed_success` with the cooling
+            // member's age).
+            (None, Some(_)) => ("observed_success_not_ready_member", None),
+            // Aggregate-only success on a ready member (or the
+            // model's own name): observed, age unknown.
+            (None, None) if persisted_ready => ("observed_success", None),
+            // Aggregate-only success solely on a non-ready
+            // member: same not-ready-member basis.
+            (None, None) if persisted_any => ("observed_success_not_ready_member", None),
             (None, None) => ("never_observed", None),
         };
         return readiness_json(basis, age, last_error, None);
@@ -2283,6 +2310,50 @@ mod tests {
         assert_eq!(r["basis"], "cooling", "{r}");
         let retry = r["retry_after_secs"].as_u64().expect("retry-after");
         assert!((1..=5).contains(&retry), "soonest member reopening: {r}");
+    }
+
+    #[tokio::test]
+    async fn readiness_proven_member_cooling_ready_member_untested_wave86() {
+        // Wave 86 batch C: p/m proved itself, then cooled;
+        // q/m is ready but untested. The combo used to read
+        // proven-ready `observed_success` with p/m's age even
+        // though the route that would serve (q/m) never has.
+        let state = readiness_state().await;
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::fallback(503));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["debug"]["status"], "ready");
+        let r = &v["roles"]["debug"]["readiness"];
+        assert_eq!(r["basis"], "observed_success_not_ready_member", "{r}");
+        assert!(
+            r["last_success_age_secs"].is_null(),
+            "age is the ready members' (none), not the cooling member's: {r}"
+        );
+        assert!(r["retry_after_secs"].is_null(), "{r}");
+
+        // Persisted-only variant: aggregate success belongs
+        // solely to the cooling member.
+        let state = readiness_state().await;
+        state
+            .record_usage(vibe_router_storage::UsageRecord {
+                requested_model: "p/m".to_string(),
+                served_model: "p/m".to_string(),
+                provider: "p".to_string(),
+                status: 200,
+                ..Default::default()
+            })
+            .await;
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::fallback(503));
+        let v = assignment_json(&state).await;
+        let r = &v["roles"]["debug"]["readiness"];
+        assert_eq!(r["basis"], "observed_success_not_ready_member", "{r}");
+        assert!(r["last_success_age_secs"].is_null(), "{r}");
     }
 
     const FLOOR_TOML: &str = "[storage]\nsqlite_path = \"\"\n\

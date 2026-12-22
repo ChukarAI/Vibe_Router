@@ -1957,17 +1957,51 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                 {
                                                     warn_line(&warning);
                                                 }
+                                                // Wave 86 batch C: a reload
+                                                // introducing an ignored
+                                                // server.log_dir or a
+                                                // group/world-readable
+                                                // config / `file:` secret
+                                                // served silently, unlike
+                                                // startup. Same helpers,
+                                                // same wording, after the
+                                                // successful swap.
+                                                if let Some(warning) =
+                                                    vibe_router_config::log_dir_warning(&fresh)
+                                                {
+                                                    tracing::warn!("{warning}");
+                                                }
+                                                for warning in secret_permission_warnings(
+                                                    &fresh,
+                                                    Some(Path::new(&path)),
+                                                ) {
+                                                    tracing::warn!("{warning}");
+                                                    warn_line(&format!("warning: {warning}"));
+                                                }
                                             }
                                             Err(e) => {
                                                 if watcher.record_failure(stamp.clone()) {
-                                                    tracing::warn!("config reload rejected: {e}");
+                                                    // Sanitized (wave 86
+                                                    // batch C): the error
+                                                    // carries config-supplied
+                                                    // text whose escapes
+                                                    // reached the log raw.
+                                                    tracing::warn!(
+                                                        "config reload rejected: {}",
+                                                        sanitize_terminal_multiline(
+                                                            &e.to_string()
+                                                        )
+                                                    );
                                                 }
                                             }
                                         }
                                     }
                                     Err(e) => {
                                         if watcher.record_failure(stamp.clone()) {
-                                            tracing::warn!("config reload parse failed: {e}");
+                                            tracing::warn!(
+                                                "config reload parse failed: {}",
+                                                sanitize_terminal_multiline(&e.to_string())
+                                            );
                                         }
                                     }
                                 }
@@ -3022,15 +3056,20 @@ fn unresolvable_provider_secret_warnings(
 }
 
 /// Unix mode of `path` when it is group- or world-readable
-/// (`mode & 0o077 != 0`), else `None`. Non-unix platforms
-/// have no mode bits to judge (ACLs are out of scope), and a
-/// missing/unreadable path is some other check's error, so
-/// both stay silent here.
+/// (read bits `mode & 0o044 != 0`), else `None`. Wave 86
+/// batch C: the check used `0o077`, so an execute-only file
+/// (0701) was called "group/world-readable" when no local
+/// account could read a byte of it — 0700/0701 stay silent,
+/// 0740/0704 warn. Write/execute exposure is not claimed
+/// here; the warning wording is about reading keys. Non-unix
+/// platforms have no mode bits to judge (ACLs are out of
+/// scope), and a missing/unreadable path is some other
+/// check's error, so both stay silent here.
 #[cfg(unix)]
 fn group_or_world_readable_mode(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
-    (mode & 0o077 != 0).then_some(mode)
+    (mode & 0o044 != 0).then_some(mode)
 }
 
 #[cfg(not(unix))]
@@ -3214,8 +3253,20 @@ fn metadata_mode_allows(
     other_bits: u32,
 ) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let mode = meta.permissions().mode();
-    let euid = std::fs::read_to_string("/proc/self/status")
+    mode_allows(
+        meta.permissions().mode(),
+        meta.uid(),
+        current_euid(),
+        owner_bits,
+        group_bits,
+        other_bits,
+    )
+}
+
+/// Effective uid from `/proc/self/status` where available.
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
             status.lines().find_map(|line| {
@@ -3223,12 +3274,32 @@ fn metadata_mode_allows(
                 let rest = line.strip_prefix("Uid:")?;
                 rest.split_whitespace().nth(1)?.parse::<u32>().ok()
             })
-        });
+        })
+}
+
+/// Pure mode/owner/euid judgement behind
+/// `metadata_mode_allows` (split out wave 86 batch C so the
+/// root case is unit-testable with an injected euid):
+/// euid 0 bypasses write-permission bits, so a chmod-444
+/// database serve opens fine as root must not fail validate
+/// — validate judged the owner bits and refused what serve
+/// accepts. Still metadata only: nothing is opened or
+/// migrated here.
+#[cfg(unix)]
+fn mode_allows(
+    mode: u32,
+    owner_uid: u32,
+    euid: Option<u32>,
+    owner_bits: u32,
+    group_bits: u32,
+    other_bits: u32,
+) -> bool {
     // Group membership is not consulted (see above): for a
     // non-owner, either the group or the other class
     // carrying every bit passes.
     match euid {
-        Some(uid) if uid == meta.uid() => mode & owner_bits == owner_bits,
+        Some(0) => true,
+        Some(uid) if uid == owner_uid => mode & owner_bits == owner_bits,
         Some(_) => mode & group_bits == group_bits || mode & other_bits == other_bits,
         None => {
             mode & owner_bits == owner_bits
@@ -3562,10 +3633,69 @@ fn config_validate_warnings(
     warnings
 }
 
+/// `config validate` with no file at the default path
+/// (wave 86 batch C): serve starts there with the minimal
+/// empty configuration, but validate hard-failed — the two
+/// contradicted each other in an empty directory. Validate
+/// now judges that same minimal configuration (sqlite path
+/// and startability included, so an unwritable default
+/// database still fails) and reports it with warnings,
+/// exit 0. An explicitly named missing file (`-c other.toml`)
+/// stays a hard error in the caller, like serve.
+fn validate_missing_default_config(path: &Path) -> Result<String> {
+    let mut cfg = AppConfig::minimal();
+    let hardware = vibe_router_core::HardwareProfile::detect(None);
+    cfg.storage.sqlite_path = expand_config_path(&hardware, path, &cfg.storage.sqlite_path);
+    let context = || {
+        format!(
+            "no config file at {}; the minimal empty configuration \
+             serve would start with is not startable",
+            path.display()
+        )
+    };
+    validate_sqlite_path(&cfg.storage.sqlite_path).with_context(context)?;
+    validate_serve_startable(&cfg, |name| std::env::var(name).ok()).with_context(context)?;
+    let mut out = String::new();
+    out.push_str(&format!("{}\n", no_config_warning(path, None, None)));
+    out.push_str(&format!(
+        "✓ Minimal empty configuration is valid (no config file at {})\n",
+        sanitize_terminal(&path.display().to_string())
+    ));
+    out.push_str(&format!(
+        "  Effective bind:       {}:{}\n",
+        sanitize_terminal(&cfg.server.host),
+        cfg.server.port
+    ));
+    out.push_str("  Providers configured: 0\n");
+    out.push_str("  Combos configured:    0\n");
+    out.push_str(&format!(
+        "  Storage SQLite:       {}\n",
+        sanitize_terminal(&cfg.storage.sqlite_path)
+    ));
+    for warning in config_validate_warnings(&cfg, |name| std::env::var(name).ok()) {
+        out.push_str(&format!("warning: {warning}\n"));
+    }
+    Ok(out)
+}
+
 fn cmd_config_validate(args: ValidateArgs) -> Result<()> {
     reject_json(&args.args, "config validate")?;
     let strict = args.strict;
     let args = args.args;
+    // Missing file: default path mirrors serve's minimal
+    // start (wave 86 batch C); an explicitly named missing
+    // file is a hard error. Presence is judged by
+    // symlink_metadata so a broken symlink still errors in
+    // the load below instead of reading as "no config".
+    if matches!(
+        std::fs::symlink_metadata(&args.config),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        if args.config != Path::new(DEFAULT_CONFIG) {
+            anyhow::bail!("Config file not found: {}", args.config.display());
+        }
+        return emit(&validate_missing_default_config(&args.config)?);
+    }
     let mut cfg = AppConfig::load(config_path_str(&args.config)?)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
     // Same {{PORTABLE_ROOT}} expansion serve applies, so the
@@ -3761,9 +3891,28 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
 /// need this (serde escapes control characters), so JSON keeps
 /// the raw values as data.
 fn sanitize_terminal(text: &str) -> String {
+    sanitize_terminal_inner(text, false)
+}
+
+/// Multi-line variant for whole error messages (wave 86
+/// batch C): config-supplied escapes reached stderr raw
+/// through the top-level error print and the hot-reload
+/// rejection warnings, even though every name printed
+/// elsewhere was sanitized. Newlines and tabs survive (the
+/// message structure is ours); every other control and
+/// bidi/zero-width format character is replaced, exactly
+/// like [`sanitize_terminal`]. Public for the binary's
+/// error boundary in `main`.
+pub fn sanitize_terminal_multiline(text: &str) -> String {
+    sanitize_terminal_inner(text, true)
+}
+
+fn sanitize_terminal_inner(text: &str, keep_newlines_tabs: bool) -> String {
     text.chars()
         .map(|c| {
-            if c.is_control()
+            if keep_newlines_tabs && (c == '\n' || c == '\t') {
+                c
+            } else if c.is_control()
                 || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
             {
                 '?'
@@ -4347,13 +4496,38 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// Live `/v1/models` shape gate (wave 86 batch C): the
+/// extractor accepted any array, so `{"data":[1,2,"x"]}`
+/// from a non-Router server rendered `?` rows as live with
+/// exit 0. Every entry must be an object with a string
+/// `id`; anything else is the wrong shape (`None`: explicit
+/// endpoint errors, implicit falls back labelled).
+fn extract_live_models(body: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let entries = body["data"].as_array()?;
+    entries
+        .iter()
+        .all(|e| e.is_object() && e["id"].is_string())
+        .then(|| entries.clone())
+}
+
+/// Live `/api/combos` shape gate (wave 86 batch C): every
+/// entry must be an object with a string `name` and an
+/// array `models`, same wrong-shape handling as models.
+fn extract_live_combos(body: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let entries = body.as_array()?;
+    entries
+        .iter()
+        .all(|e| e.is_object() && e["name"].is_string() && e["models"].is_array())
+        .then(|| entries.clone())
+}
+
 fn cmd_models(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
     emit(&cmd_live_or_config(
         endpoint,
         &args,
         "/v1/models",
         "models",
-        |body| body["data"].as_array().cloned(),
+        extract_live_models,
         config_model_entries,
         render_models_table,
     )?)
@@ -4365,7 +4539,7 @@ fn cmd_combos(endpoint: Option<String>, args: CommonArgs) -> Result<()> {
         &args,
         "/api/combos",
         "combos",
-        |body| body.as_array().cloned(),
+        extract_live_combos,
         config_combo_entries,
         render_combos_table,
     )?)
@@ -9298,7 +9472,120 @@ id = "m"
             secret_permission_warnings(&cfg, Some(&config)).is_empty(),
             "mode 600 is silent"
         );
+
+        // Wave 86 batch C: execute-only is not readable —
+        // 0700/0701 silent, 0740/0704 warn (read bits only).
+        for (config_mode, key_mode, want) in [
+            (0o700, 0o701, 0),
+            (0o740, 0o700, 1),
+            (0o700, 0o704, 1),
+            (0o711, 0o711, 0),
+        ] {
+            std::fs::set_permissions(&config, std::fs::Permissions::from_mode(config_mode))
+                .unwrap();
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(key_mode)).unwrap();
+            let warnings = secret_permission_warnings(&cfg, Some(&config));
+            assert_eq!(
+                warnings.len(),
+                want,
+                "config {config_mode:04o} key {key_mode:04o}: {warnings:?}"
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wave86_batch_c_cli_regressions() {
+        // P7: injected euid — root passes a chmod-444
+        // database (serve opens it), the owner does not,
+        // a non-owner needs group/other write.
+        #[cfg(unix)]
+        {
+            assert!(mode_allows(0o444, 1000, Some(0), 0o200, 0o020, 0o002));
+            assert!(!mode_allows(0o444, 1000, Some(1000), 0o200, 0o020, 0o002));
+            assert!(mode_allows(0o600, 1000, Some(1000), 0o200, 0o020, 0o002));
+            assert!(!mode_allows(0o600, 1000, Some(1001), 0o200, 0o020, 0o002));
+            assert!(mode_allows(0o602, 1000, Some(1001), 0o200, 0o020, 0o002));
+            // Directory creation bits under root likewise.
+            assert!(mode_allows(0o555, 1000, Some(0), 0o300, 0o030, 0o003));
+        }
+
+        // P5: garbage live entries are the wrong shape, not
+        // `?` rows rendered live.
+        assert!(extract_live_models(&serde_json::json!({"data": [1, 2, "x"]})).is_none());
+        assert!(extract_live_models(&serde_json::json!({"data": [{"id": 7}]})).is_none());
+        assert!(extract_live_models(&serde_json::json!({"data": [{}]})).is_none());
+        assert!(extract_live_models(&serde_json::json!({"data": []})).is_some());
+        assert!(extract_live_models(&serde_json::json!({"data": [{"id": "a/m"}]})).is_some());
+        assert!(extract_live_combos(&serde_json::json!([1, "x"])).is_none());
+        assert!(extract_live_combos(&serde_json::json!([{"name": "c"}])).is_none());
+        assert!(
+            extract_live_combos(&serde_json::json!([{"name": "c", "models": "a/m"}])).is_none()
+        );
+        assert!(
+            extract_live_combos(&serde_json::json!([{"name": "c", "models": ["a/m"]}])).is_some()
+        );
+        assert!(extract_live_combos(&serde_json::json!([])).is_some());
+
+        // P6: multi-line sanitizing keeps structure, kills
+        // escapes/CR/bidi.
+        let dirty = "bad \u{1b}[31mred\u{1b}[0m\rnext\n\tindented \u{202e}evil\u{7}";
+        let clean = sanitize_terminal_multiline(dirty);
+        assert!(!clean.contains('\u{1b}'), "{clean:?}");
+        assert!(!clean.contains('\r'), "{clean:?}");
+        assert!(!clean.contains('\u{202e}'), "{clean:?}");
+        assert!(clean.contains("\n\tindented"), "{clean:?}");
+        // Single-line variant still strips newlines/tabs.
+        assert_eq!(sanitize_terminal("a\nb\tc"), "a?b?c");
+
+        // P11: missing default config validates the minimal
+        // configuration serve would start, naming the
+        // effective bind/database, with the no-providers
+        // warning. (Run from the crate dir: the default
+        // database path's parent is the CWD, writable.)
+        let report = validate_missing_default_config(Path::new(DEFAULT_CONFIG)).unwrap();
+        assert!(report.contains("no config file"), "{report}");
+        assert!(report.contains("minimal empty configuration"), "{report}");
+        assert!(report.contains("127.0.0.1:20128"), "{report}");
+        assert!(report.contains("vibe-router.db"), "{report}");
+        assert!(report.contains("Providers configured: 0"), "{report}");
+        assert!(report.contains("warning:"), "{report}");
+        // Explicitly named missing file stays a hard error.
+        let err = cmd_config_validate(ValidateArgs {
+            args: CommonArgs {
+                config: PathBuf::from("definitely-missing-wave86.toml"),
+                json: false,
+            },
+            strict: false,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Config file not found"),
+            "{err:#}"
+        );
+
+        // P3/P6 wiring (the reload loop and main boundary
+        // have no in-process harness): the successful-swap
+        // path re-runs both warning helpers and the error
+        // paths sanitize.
+        let src = include_str!("lib.rs");
+        assert!(
+            src.contains("log_dir_warning(&fresh)"),
+            "reload re-warns ignored log_dir"
+        );
+        assert!(
+            src.contains("secret_permission_warnings(\n                                                    &fresh,"),
+            "reload re-warns secret permissions"
+        );
+        assert!(
+            src.contains("sanitize_terminal_multiline(\n                                                            &e.to_string()"),
+            "reload rejection sanitized"
+        );
+        let main_src = include_str!("../../../src/main.rs");
+        assert!(
+            main_src.contains("sanitize_terminal_multiline"),
+            "main error boundary sanitized"
+        );
     }
 
     #[test]
@@ -9332,8 +9619,14 @@ id = "m"
             bytes.resize(100, 0);
             std::fs::write(&ro_db, &bytes).unwrap();
             std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o444)).unwrap();
-            let err = validate_sqlite_path(&ro_db.display().to_string()).unwrap_err();
-            assert!(format!("{err:#}").contains("not writable"), "{err:#}");
+            if current_euid() == Some(0) {
+                // Wave 86 batch C: root bypasses write bits and
+                // serve opens it, so validate passes it too.
+                validate_sqlite_path(&ro_db.display().to_string()).unwrap();
+            } else {
+                let err = validate_sqlite_path(&ro_db.display().to_string()).unwrap_err();
+                assert!(format!("{err:#}").contains("not writable"), "{err:#}");
+            }
             // Same file writable passes; zero-length passes.
             std::fs::set_permissions(&ro_db, std::fs::Permissions::from_mode(0o600)).unwrap();
             validate_sqlite_path(&ro_db.display().to_string()).unwrap();
@@ -9783,9 +10076,15 @@ id = "m"
         std::fs::create_dir_all(&ro).unwrap();
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
         let in_ro = ro.join("router.db");
-        let err = validate_sqlite_path(&in_ro.display().to_string())
-            .expect_err("missing DB in non-writable parent");
-        assert!(err.to_string().contains("storage.sqlite_path"), "{err}");
+        if current_euid() == Some(0) {
+            // Root creates through a 0555 parent; serve can
+            // too, so validate passes (wave 86 batch C).
+            validate_sqlite_path(&in_ro.display().to_string()).unwrap();
+        } else {
+            let err = validate_sqlite_path(&in_ro.display().to_string())
+                .expect_err("missing DB in non-writable parent");
+            assert!(err.to_string().contains("storage.sqlite_path"), "{err}");
+        }
         assert!(!in_ro.exists(), "validate creates nothing");
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
 

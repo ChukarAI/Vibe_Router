@@ -3885,6 +3885,21 @@ fn feed_timestamp_parsing_covers_feed_shapes() {
     );
     assert_eq!(parse_feed_timestamp(&serde_json::json!("not a date")), None);
     assert_eq!(parse_feed_timestamp(&serde_json::json!(null)), None);
+    // Wave 86 batch C: impossible calendar dates and offsets
+    // are unknown, never rolled into a neighbouring day.
+    for bad in [
+        "2023-02-31T00:00:00Z",
+        "2023-02-29T00:00:00Z", // 2023 is not a leap year
+        "2023-04-31T00:00:00Z",
+        "2023-11-14T22:13:20+99:99",
+        "2023-11-14T22:13:20+24:00",
+        "2023-11-14T22:13:20+05:60",
+        "2023-11-14T22x13x20Z",
+    ] {
+        assert_eq!(parse_feed_timestamp(&serde_json::json!(bad)), None, "{bad}");
+    }
+    // Leap day in a leap year still parses.
+    assert!(parse_feed_timestamp(&serde_json::json!("2024-02-29T00:00:00Z")).is_some());
 }
 
 // -- catalog snapshot persistence (replay) -----------------------------------

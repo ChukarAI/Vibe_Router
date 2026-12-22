@@ -3787,13 +3787,33 @@ pub(crate) fn parse_feed_timestamp(value: &serde_json::Value) -> Option<i64> {
 /// date crate for one comparison; invalid fields are `None`.
 fn parse_rfc3339(s: &str) -> Option<i64> {
     let b = s.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't') {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
     let num = |from: usize, len: usize| -> Option<i64> { s.get(from..from + len)?.parse().ok() };
     let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
     let (hour, min, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    // Real calendar dates only (wave 86 batch C): Feb 31 used
+    // to roll into March and ground a freshness comparison.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days_in_month).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&min)
+        || !(0..=60).contains(&sec)
+    {
         return None;
     }
     // Zone: Z, or ±HH:MM after optional fractional seconds.
@@ -3811,7 +3831,17 @@ fn parse_rfc3339(s: &str) -> Option<i64> {
             _ => return None,
         };
         let (oh, om) = rest[1..].split_once(':')?;
-        sign * (oh.parse::<i64>().ok()? * 3600 + om.parse::<i64>().ok()? * 60)
+        // Offset fields are two digits each and in range
+        // (wave 86 batch C): `+99:99` used to parse as a
+        // ~4-day shift.
+        if oh.len() != 2 || om.len() != 2 {
+            return None;
+        }
+        let (oh, om) = (oh.parse::<i64>().ok()?, om.parse::<i64>().ok()?);
+        if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
+            return None;
+        }
+        sign * (oh * 3600 + om * 60)
     };
     // Days from civil (Howard Hinnant's algorithm).
     let y = if month <= 2 { year - 1 } else { year };
