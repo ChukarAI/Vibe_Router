@@ -687,6 +687,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         price_ceiling: Default::default(),
         anthropic_beta: None,
         anthropic_version: None,
+        openai_beta: None,
         traceparent: None,
         tracestate: None,
         require_anthropic_format: false,

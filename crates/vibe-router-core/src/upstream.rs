@@ -430,6 +430,16 @@ pub struct UpstreamRequest {
     /// no unambiguous one). Never forwarded to
     /// OpenAI-shaped upstreams.
     pub anthropic_version: Option<String>,
+    /// The client's `openai-beta` header value, to forward
+    /// to OpenAI-shaped upstreams only (wave 87 batch A:
+    /// it was silently dropped on every surface). A
+    /// provider-config `openai-beta` header is the
+    /// operator's deliberate pin and wins; this client
+    /// value fills only when the config states none.
+    /// `None` when the client sent none. Never forwarded
+    /// to non-OpenAI-shaped upstreams; the drop signals
+    /// as `openai-beta` in `x-vibe-dropped-fields`.
+    pub openai_beta: Option<String>,
     /// W3C trace-context propagation (wave 71 batch B): the
     /// outbound `traceparent` for this attempt
     /// (`00-<trace-id>-<gateway-span-id>-<01|00>`), present

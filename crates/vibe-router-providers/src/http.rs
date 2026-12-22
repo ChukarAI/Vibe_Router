@@ -723,20 +723,45 @@ impl HttpUpstream {
         // config states none.
         match format {
             WireFormat::Anthropic => {
-                for (name, value) in [
-                    ("anthropic-beta", &req.anthropic_beta),
-                    ("anthropic-version", &req.anthropic_version),
-                ] {
-                    if let Some(value) = value {
-                        let configured =
-                            t.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name));
-                        if !configured {
-                            builder = set_header(builder, name, value)?;
-                        }
+                if let Some(value) = &req.anthropic_beta {
+                    let configured = t
+                        .headers
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case("anthropic-beta"));
+                    if !configured {
+                        builder = set_header(builder, "anthropic-beta", value)?;
+                    }
+                }
+                // `anthropic-version` precedence (wave 87
+                // batch A): config pin (set by the header
+                // loop below) > client value > the
+                // long-standing default `2023-06-01`, so an
+                // Anthropic-format upstream never receives
+                // a versionless request.
+                let configured = t
+                    .headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("anthropic-version"));
+                if !configured {
+                    let version = req.anthropic_version.as_deref().unwrap_or("2023-06-01");
+                    builder = set_header(builder, "anthropic-version", version)?;
+                }
+            }
+            WireFormat::OpenAi => {
+                // `openai-beta` (wave 87 batch A): forward
+                // to OpenAI-shaped upstreams only, config
+                // pin wins, exactly the anthropic-beta rule.
+                if let Some(value) = &req.openai_beta {
+                    let configured = t
+                        .headers
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case("openai-beta"));
+                    if !configured {
+                        builder = set_header(builder, "openai-beta", value)?;
                     }
                 }
             }
-            WireFormat::OpenAi | WireFormat::Gemini | WireFormat::Ollama => {}
+            WireFormat::Gemini | WireFormat::Ollama => {}
         }
         // W3C trace-context propagation (wave 71 batch B):
         // the client's validated trace rides every attempt
@@ -1966,6 +1991,78 @@ fn secret_identifier(secret: &SecretRef) -> String {
     }
 }
 
+/// Beta-header drops toward this candidate (wave 87
+/// batch A): `anthropic-beta` present but the format is
+/// not Anthropic, `openai-beta` present but the format
+/// is not OpenAI, or the format matches but a
+/// provider-config pin states a different flag set than
+/// the client's (the pin wins on the wire, so the
+/// client's flags are the drop). Flag sets compare
+/// order/spacing-insensitively; a pin stated as a secret
+/// reference resolves for the comparison only (the value
+/// is never logged or signalled), and an unresolvable
+/// pin counts as differing (the attempt itself fails in
+/// `build_request` before any success could signal).
+fn beta_dropped_fields(
+    format: WireFormat,
+    req: &UpstreamRequest,
+    provider: &ConfigProvider,
+) -> Vec<String> {
+    fn flag_set(value: &str) -> Vec<&str> {
+        let mut flags: Vec<&str> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|flag| !flag.is_empty())
+            .collect();
+        flags.sort_unstable();
+        flags.dedup();
+        flags
+    }
+    let mut dropped = Vec::new();
+    for (name, client, carries) in [
+        (
+            "anthropic-beta",
+            &req.anthropic_beta,
+            format == WireFormat::Anthropic,
+        ),
+        (
+            "openai-beta",
+            &req.openai_beta,
+            format == WireFormat::OpenAi,
+        ),
+    ] {
+        let Some(client) = client else { continue };
+        if !carries {
+            dropped.push(name.to_string());
+            continue;
+        }
+        let mut pinned: Vec<String> = Vec::new();
+        let mut unresolvable = false;
+        for (header_name, value) in &provider.transport.headers {
+            if !header_name.eq_ignore_ascii_case(name) {
+                continue;
+            }
+            match vibe_router_core::parse_secret_reference(value) {
+                Some(reference) => match resolve_secret(&reference) {
+                    Ok(resolved) => pinned.push(resolved),
+                    Err(_) => unresolvable = true,
+                },
+                None => pinned.push(value.clone()),
+            }
+        }
+        if unresolvable {
+            dropped.push(name.to_string());
+        } else if !pinned.is_empty() {
+            let pinned_joined = pinned.join(",");
+            let pinned_set = flag_set(&pinned_joined);
+            if pinned_set != flag_set(client) {
+                dropped.push(name.to_string());
+            }
+        }
+    }
+    dropped
+}
+
 #[async_trait]
 impl UpstreamClient for HttpUpstream {
     async fn execute(&self, mut req: UpstreamRequest) -> UpstreamResponse {
@@ -2260,6 +2357,15 @@ impl UpstreamClient for HttpUpstream {
                 }
             }
         }
+        // Beta headers the serving format cannot carry, or
+        // whose client value a differing config pin
+        // overrides, are drops and signal like any other
+        // (wave 87 batch A: `anthropic-beta` toward a
+        // non-Anthropic candidate silently disabled the
+        // feature the client opted into; `openai-beta`
+        // was dropped everywhere). Names only.
+        dropped_fields.extend(beta_dropped_fields(format, &req, &provider));
+        dropped_fields = vibe_router_translate::cap_dropped_fields(dropped_fields, false);
         let (body, base_url) = if req.operation != UpstreamOperation::Chat {
             let derived = if req.operation == UpstreamOperation::CountTokens {
                 count_tokens_url(&provider.transport.base_url)

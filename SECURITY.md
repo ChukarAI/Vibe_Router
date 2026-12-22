@@ -40,7 +40,9 @@ Deployment notes:
 - Client auth headers: `Authorization: Bearer <key>` takes precedence
   over `x-api-key` when both are sent. Duplicate `Authorization` or
   duplicate `x-api-key` headers are a loud `400` on every surface,
-  never first-wins. `OpenAI-Organization` / `OpenAI-Project` are
+  never first-wins, and a present `Authorization` without a
+  non-empty Bearer token is likewise a loud `400` (only an absent
+  `Authorization` falls through to `x-api-key`). `OpenAI-Organization` / `OpenAI-Project` are
   accepted and ignored (no organization/project scoping exists);
   both are CORS-allowlisted for SDK compatibility.
 - Env/file secret boundary: `env:`/`file:` references are trusted

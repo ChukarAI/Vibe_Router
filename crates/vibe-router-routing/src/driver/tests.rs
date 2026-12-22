@@ -6191,6 +6191,7 @@ async fn count_tokens_data_collection_deny_never_forwards_to_training() {
             input_tokens,
             native,
             candidate,
+            ..
         } => {
             assert_eq!(candidate, "b/y", "deny skips the training head");
             assert!(native);
@@ -8009,6 +8010,7 @@ async fn count_tokens_sort_and_require_parameters() {
             input_tokens,
             native,
             candidate,
+            ..
         } => {
             assert_eq!(candidate, "cheap/c", "sort picks the head");
             assert!(native);
@@ -8124,6 +8126,7 @@ async fn count_tokens_head_follows_combo_latency_ordering() {
             input_tokens,
             native,
             candidate,
+            ..
         } => {
             assert_eq!(candidate, "fast/f", "latency-ordered head counts");
             assert!(native);
@@ -10394,4 +10397,115 @@ async fn count_tokens_native_forward_strips_generation_fields_wave84() {
     assert_eq!(forward["system"], "sys");
     assert!(forward["tools"].is_array(), "{forward}");
     assert!(forward["messages"].is_array(), "{forward}");
+}
+
+#[tokio::test]
+async fn count_tokens_native_forward_strips_nested_vibe_markers_wave87() {
+    // Wave 87 batch A: only top-level `_vibe_*` markers
+    // were stripped before a native count forward, so a
+    // marker nested in a message, tool, or metadata
+    // object rode verbatim upstream. The forward strips
+    // recursively; `openai-beta` signals as dropped on
+    // the native count, and both betas signal on a
+    // local estimate.
+    use super::CountTokensOutcome;
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 7}))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "_vibe_top": 1,
+        "messages": [{"role": "user", "_vibe_turn": 0,
+                      "content": [{"type": "text", "text": "hello",
+                                   "_vibe_block": true}]}],
+        "tools": [{"name": "f", "_vibe_anthropic_tool": {"name": "f"},
+                   "input_schema": {"type": "object",
+                                    "properties": {"_vibe_prop": {"type": "string"}}}}],
+        "metadata": {"user_id": "u-1", "_vibe_tags": ["t"]}
+    });
+    let outcome = r
+        .count_tokens_traced(
+            body.clone(),
+            Some("flag-a-2025-01-01".to_string()),
+            None,
+            Some("assistants=v2".to_string()),
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            native,
+            dropped_fields,
+            ..
+        } => {
+            assert!(native);
+            assert_eq!(dropped_fields, ["openai-beta"]);
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    {
+        let bodies = upstream.seen_bodies.lock();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            !bodies[0].to_string().contains("_vibe_"),
+            "nested marker leaked: {}",
+            bodies[0]
+        );
+    }
+    // Guardrails applying (allow_native false): estimate,
+    // both betas signalled dropped, nobody contacted.
+    let outcome = r
+        .count_tokens_traced(
+            body,
+            Some("flag-a-2025-01-01".to_string()),
+            None,
+            Some("assistants=v2".to_string()),
+            vibe_router_core::DataPolicyRequirement::default(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            0,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            native,
+            dropped_fields,
+            ..
+        } => {
+            assert!(!native);
+            assert_eq!(dropped_fields, ["anthropic-beta", "openai-beta"]);
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(
+        upstream.seen_bodies.lock().len(),
+        1,
+        "estimate contacts nobody"
+    );
 }

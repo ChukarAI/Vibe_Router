@@ -60,7 +60,8 @@ use vibe_router_core::{
 /// excluded: a different fallback list is a different
 /// routing request, and its answer must not replay for
 /// another list (or a plain `model` request).
-/// `_vibe_anthropic_beta` / `_vibe_anthropic_version`
+/// `_vibe_anthropic_beta` / `_vibe_anthropic_version` /
+/// `_vibe_openai_beta` (wave 87 batch A)
 /// likewise stay IN: beta flags and the stated API
 /// version can shape an Anthropic upstream's answer
 /// (wave 83 batch A; a config pin overriding the client

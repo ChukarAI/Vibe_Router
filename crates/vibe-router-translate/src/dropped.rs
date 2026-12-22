@@ -1130,6 +1130,24 @@ pub fn dropped_fields(
     let Some(obj) = canonical.as_object() else {
         return Vec::new();
     };
+    // Beta-header markers (wave 87 batch A): the header
+    // value rides the canonical body as an internal
+    // marker before the cache key, so a cache HIT
+    // recomputes the drop for its own request here; the
+    // transport signals the same drop on the miss from
+    // the extracted request fields (the markers are
+    // stripped before it sees the body), and a differing
+    // config pin is transport-only knowledge kept in the
+    // stored list. A marker the format carries is not a
+    // drop.
+    let beta_dropped = |marker: &str, carries: bool| {
+        (!carries
+            && obj
+                .get(marker)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty()))
+        .then(|| marker.trim_start_matches("_vibe_").replace('_', "-"))
+    };
     if format == WireFormat::OpenAi {
         // Identity forwards everything else verbatim; only
         // the router-owned fields strip (see module doc).
@@ -1138,10 +1156,16 @@ pub fn dropped_fields(
             .filter(|name| obj.get(**name).is_some_and(|v| !v.is_null()))
             .map(|name| (*name).to_string())
             .collect();
+        dropped.extend(beta_dropped("_vibe_anthropic_beta", false));
         dropped.sort();
         return dropped;
     }
     let (mut dropped, mut omitted) = nested_dropped(format, canonical);
+    dropped.extend(beta_dropped(
+        "_vibe_anthropic_beta",
+        format == WireFormat::Anthropic,
+    ));
+    dropped.extend(beta_dropped("_vibe_openai_beta", false));
     if format == WireFormat::Anthropic && anthropic_effort_dropped(canonical) {
         dropped.push("reasoning_effort".to_string());
     }
@@ -2079,6 +2103,34 @@ mod tests {
                 "messages.vendor_msg",
                 "response_format.json_schema.name"
             ]
+        );
+    }
+
+    #[test]
+    fn beta_markers_signal_toward_non_carrying_format_wave87() {
+        // Wave 87 batch A: the cache-hit recomputation
+        // reads the beta markers on the current body; a
+        // marker the serving format carries is no drop.
+        let body = json!({
+            "model": "m", "messages": [],
+            "_vibe_anthropic_beta": "flag-a-2025-01-01",
+            "_vibe_openai_beta": "assistants=v2",
+        });
+        assert_eq!(
+            dropped_fields(WireFormat::OpenAi, &body, false),
+            ["anthropic-beta"]
+        );
+        assert_eq!(
+            dropped_fields(WireFormat::Anthropic, &body, false),
+            ["openai-beta"]
+        );
+        assert_eq!(
+            dropped_fields(WireFormat::Gemini, &body, false),
+            ["anthropic-beta", "openai-beta"]
+        );
+        assert_eq!(
+            dropped_fields(WireFormat::Ollama, &body, false),
+            ["anthropic-beta", "openai-beta"]
         );
     }
 }

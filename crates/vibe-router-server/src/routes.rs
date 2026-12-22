@@ -31,7 +31,8 @@ use vibe_router_core::{
 use crate::assignment::{augment_advertised_models, configured_role_model_names, get_assignment};
 use crate::guard::{
     self, admin_auth_failure, bearer_token, duplicate_auth_header, duplicate_auth_message,
-    is_forbidden_runtime_secret, validate_upstream_url, CSP,
+    is_forbidden_runtime_secret, malformed_authorization, malformed_authorization_message,
+    validate_upstream_url, CSP,
 };
 use crate::sse;
 use crate::sse::inject_usage_cost;
@@ -1563,8 +1564,8 @@ fn record_guardrails_stats(state: &AppState, stats: &vibe_router_translate::Guar
 /// list: comma-separated tokens of `[A-Za-z0-9._-]`, each
 /// starting alphanumeric, 1024 bytes at most (wave 34 audit
 /// M6). Anything else — an email, a phrase, a `+phone` — is
-/// not a beta flag and never forwards; a key-shaped token
-/// passes the charset and is left to guardrails scanning.
+/// not a beta flag; a key-shaped token passes the charset
+/// and is left to guardrails scanning.
 fn valid_anthropic_beta(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 1024
@@ -1580,87 +1581,37 @@ fn valid_anthropic_beta(value: &str) -> bool {
         })
 }
 
-/// The client's `anthropic-beta` flags, merged across
-/// every header line (wave 77 batch B: it is a list
-/// header, and first-wins silently dropped the flags a
-/// second line stated). Each line must pass
-/// [`valid_anthropic_beta`] on its own — an invalid line
-/// drops exactly as an invalid single header did — flags
-/// dedupe in first-stated order, and the merged list
-/// still respects the same length cap.
-fn merged_anthropic_beta(headers: &axum::http::HeaderMap) -> Option<String> {
-    let mut flags: Vec<&str> = Vec::new();
-    for value in headers.get_all("anthropic-beta") {
-        let Ok(raw) = value.to_str() else { continue };
-        let raw = raw.trim();
-        if !valid_anthropic_beta(raw) {
-            continue;
-        }
-        for flag in raw.split(',') {
-            let flag = flag.trim();
-            if !flags.contains(&flag) {
-                flags.push(flag);
-            }
-        }
-    }
-    if flags.is_empty() {
-        return None;
-    }
-    let merged = flags.join(",");
-    valid_anthropic_beta(&merged).then_some(merged)
-}
-
-/// Park the client's `anthropic-beta` header on the
-/// canonical body as the internal marker the driver
-/// extracts into the upstream request (transport forwards
-/// it to Anthropic-format upstreams only). Set only from
-/// the header, never a client body field (callers strip
-/// `_vibe_*` at ingress first), and set BEFORE guardrails
-/// so the value scans like every other forwarded carrier
-/// and BEFORE the cache key, because beta flags shape the
-/// response. Wave 80 batch C: chat and Responses dropped
-/// the header silently; all three generating surfaces now
-/// share this.
-fn inject_anthropic_beta(body: &mut Value, headers: &axum::http::HeaderMap) {
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("_vibe_anthropic_beta");
-    }
-    if let Some(beta) = merged_anthropic_beta(headers) {
-        body["_vibe_anthropic_beta"] = Value::String(beta);
-    }
-}
-
-/// A beta value guardrails redacted is no longer a beta
-/// flag list: drop the marker rather than forwarding it
-/// (and keep it out of the cache key computed after).
-fn drop_redacted_anthropic_beta(body: &mut Value) {
-    if body
-        .get("_vibe_anthropic_beta")
-        .and_then(Value::as_str)
-        .is_some_and(|beta| !valid_anthropic_beta(beta))
-    {
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("_vibe_anthropic_beta");
-        }
-    }
-    // Same rule for the version marker below.
-    if body
-        .get("_vibe_anthropic_version")
-        .and_then(Value::as_str)
-        .is_some_and(|version| !valid_anthropic_version(version))
-    {
-        if let Some(obj) = body.as_object_mut() {
-            obj.remove("_vibe_anthropic_version");
-        }
-    }
+/// Whether an `openai-beta` header value is a beta flag
+/// list (wave 87 batch A): comma-separated tokens of
+/// `[A-Za-z0-9._=-]`, each starting alphanumeric and
+/// carrying at most one `=` with a non-empty value side
+/// (`assistants=v2` is the documented spelling), 1024
+/// bytes at most. The anthropic-beta rule plus `=`.
+fn valid_openai_beta(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 1024
+        && value.split(',').all(|token| {
+            let token = token.trim();
+            token
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+                && token
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'='))
+                && match token.split_once('=') {
+                    None => true,
+                    Some((key, val)) => !key.is_empty() && !val.is_empty() && !val.contains('='),
+                }
+        })
 }
 
 /// Whether an `anthropic-version` header value is a
 /// version token (`2023-06-01` and its successors): one
 /// `[A-Za-z0-9._-]` token starting alphanumeric, 64
 /// bytes at most (wave 83 batch A). Anything else — an
-/// email, a phrase, a list — is not a version and never
-/// forwards, the beta-flag rule in single-token form.
+/// email, a phrase, a list — is not a version, the
+/// beta-flag rule in single-token form.
 fn valid_anthropic_version(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -1673,53 +1624,151 @@ fn valid_anthropic_version(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// The client's `anthropic-version`, when it states one
-/// unambiguously: identical duplicate lines collapse to
-/// the one value, conflicting lines state no single
-/// version and forward none (never first-wins silently),
-/// and an invalid line drops exactly as an invalid beta
-/// value does.
-fn client_anthropic_version(headers: &axum::http::HeaderMap) -> Option<String> {
-    let mut stated: Option<&str> = None;
-    for value in headers.get_all("anthropic-version") {
-        let Ok(raw) = value.to_str() else { continue };
-        let raw = raw.trim();
-        if !valid_anthropic_version(raw) {
-            continue;
-        }
-        match stated {
-            None => stated = Some(raw),
-            Some(previous) if previous == raw => {}
-            Some(_) => return None,
-        }
-    }
-    stated.map(str::to_string)
+/// The client's beta/version headers, validated loud
+/// (wave 87 batch A): a present-but-invalid
+/// `anthropic-beta` / `openai-beta` / `anthropic-version`
+/// value, a conflicting `anthropic-version` pair, or a
+/// conflicting `openai-beta` key (`assistants=v1` beside
+/// `assistants=v2`) used to drop silently, disabling
+/// the feature the client opted into with no signal.
+/// Now each is the surface's 400, before guardrails,
+/// cache, or upstream. Absent headers stay absent;
+/// beta flags merge across lines (wave 77 batch B) and
+/// dedupe in first-stated order; identical version
+/// duplicates collapse.
+#[derive(Debug, Default, Clone)]
+struct BetaHeaders {
+    anthropic_beta: Option<String>,
+    anthropic_version: Option<String>,
+    openai_beta: Option<String>,
 }
 
-/// Park the client's `anthropic-version` header on the
-/// canonical body as the internal marker the driver
-/// extracts into the upstream request (transport
-/// forwards it to Anthropic-format upstreams only, wave
-/// 83 batch A: Claude Code states its API version on
-/// every request and the gateway dropped it, so an
-/// Anthropic upstream without an operator-pinned version
-/// header received none). Precedence is the beta rule:
-/// a provider-config `anthropic-version` header is the
-/// operator's deliberate pin and wins; the client's
-/// value fills only when the config states none. Set
-/// only from the header, never a client body field, and
-/// set BEFORE guardrails (scanned) and BEFORE the cache
-/// key: the version can shape the upstream's answer, so
-/// it is part of the cached answer's identity — when a
-/// config pin overrides it the marker merely costs a
-/// cache miss between client versions, never a wrong
-/// replay.
-fn inject_anthropic_version(body: &mut Value, headers: &axum::http::HeaderMap) {
-    if let Some(obj) = body.as_object_mut() {
-        obj.remove("_vibe_anthropic_version");
+fn resolve_beta_headers(headers: &axum::http::HeaderMap) -> Result<BetaHeaders, String> {
+    fn merged_beta(
+        headers: &axum::http::HeaderMap,
+        name: &'static str,
+        valid: fn(&str) -> bool,
+    ) -> Result<Option<String>, String> {
+        let invalid = || {
+            format!(
+                "`{name}` header must be a comma-separated list of beta flags \
+                 (1024 bytes at most)"
+            )
+        };
+        let mut flags: Vec<String> = Vec::new();
+        for value in headers.get_all(name) {
+            let raw = value.to_str().map_err(|_| invalid())?.trim();
+            if !valid(raw) {
+                return Err(invalid());
+            }
+            for flag in raw.split(',') {
+                let flag = flag.trim();
+                // A conflicting `key=value` pair states two
+                // versions of one beta: loud, never
+                // first-wins (openai-beta spelling).
+                if let Some((key, _)) = flag.split_once('=') {
+                    if flags.iter().any(|stated: &String| {
+                        stated != flag
+                            && stated
+                                .split_once('=')
+                                .is_some_and(|(stated_key, _)| stated_key == key)
+                    }) {
+                        return Err(format!(
+                            "`{name}` header states conflicting values for beta `{key}`"
+                        ));
+                    }
+                }
+                if !flags.iter().any(|stated| stated == flag) {
+                    flags.push(flag.to_string());
+                }
+            }
+        }
+        if flags.is_empty() {
+            return Ok(None);
+        }
+        let merged = flags.join(",");
+        if !valid(&merged) {
+            return Err(invalid());
+        }
+        Ok(Some(merged))
     }
-    if let Some(version) = client_anthropic_version(headers) {
-        body["_vibe_anthropic_version"] = Value::String(version);
+
+    let anthropic_beta = merged_beta(headers, "anthropic-beta", valid_anthropic_beta)?;
+    let openai_beta = merged_beta(headers, "openai-beta", valid_openai_beta)?;
+    let mut anthropic_version: Option<String> = None;
+    for value in headers.get_all("anthropic-version") {
+        let raw = value
+            .to_str()
+            .map_err(|_| "`anthropic-version` header must be a version token".to_string())?
+            .trim();
+        if !valid_anthropic_version(raw) {
+            return Err("`anthropic-version` header must be a version token".to_string());
+        }
+        match &anthropic_version {
+            None => anthropic_version = Some(raw.to_string()),
+            Some(previous) if previous == raw => {}
+            Some(_) => {
+                return Err("`anthropic-version` header states conflicting versions".to_string())
+            }
+        }
+    }
+    Ok(BetaHeaders {
+        anthropic_beta,
+        anthropic_version,
+        openai_beta,
+    })
+}
+
+/// Park the validated beta/version headers on the
+/// canonical body as the internal markers the driver
+/// extracts into the upstream request (transport
+/// forwards each to its own wire format only, config
+/// pin winning; a drop signals in
+/// `x-vibe-dropped-fields`). Set only from the headers,
+/// never a client body field (callers strip `_vibe_*`
+/// at ingress first), and set BEFORE guardrails so the
+/// values scan like every other forwarded carrier and
+/// BEFORE the cache key, because beta flags and the
+/// stated version shape the response (waves 80/83/87).
+fn inject_beta_markers(body: &mut Value, beta: &BetaHeaders) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
+        obj.remove("_vibe_anthropic_version");
+        obj.remove("_vibe_openai_beta");
+    }
+    if let Some(value) = &beta.anthropic_beta {
+        body["_vibe_anthropic_beta"] = Value::String(value.clone());
+    }
+    if let Some(value) = &beta.anthropic_version {
+        body["_vibe_anthropic_version"] = Value::String(value.clone());
+    }
+    if let Some(value) = &beta.openai_beta {
+        body["_vibe_openai_beta"] = Value::String(value.clone());
+    }
+}
+
+/// A beta/version value guardrails redacted is no longer
+/// a valid flag list/token: drop the marker rather than
+/// forwarding it (and keep it out of the cache key
+/// computed after).
+fn drop_redacted_beta_markers(body: &mut Value) {
+    for (marker, valid) in [
+        (
+            "_vibe_anthropic_beta",
+            valid_anthropic_beta as fn(&str) -> bool,
+        ),
+        ("_vibe_anthropic_version", valid_anthropic_version),
+        ("_vibe_openai_beta", valid_openai_beta),
+    ] {
+        if body
+            .get(marker)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !valid(value))
+        {
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove(marker);
+            }
+        }
     }
 }
 
@@ -1730,6 +1779,20 @@ fn apply_guardrails_config(
 ) -> Option<vibe_router_translate::GuardrailsStats> {
     let cfg = cfg?;
     let stats = vibe_router_translate::apply_guardrails(body, &guardrails_params(cfg));
+    record_guardrails_stats(state, &stats);
+    Some(stats)
+}
+
+/// [`apply_guardrails_config`] over an Anthropic-shaped
+/// body (`count_tokens`, wave 87 batch A): same booking
+/// and logging, the Anthropic-shape scan.
+fn apply_guardrails_anthropic_config(
+    state: &AppState,
+    body: &mut Value,
+    cfg: Option<&vibe_router_config::GuardrailsConfig>,
+) -> Option<vibe_router_translate::GuardrailsStats> {
+    let cfg = cfg?;
+    let stats = vibe_router_translate::apply_guardrails_anthropic(body, &guardrails_params(cfg));
     record_guardrails_stats(state, &stats);
     Some(stats)
 }
@@ -1774,12 +1837,37 @@ fn apply_side_guardrails(
     body: &mut Value,
     operation: UpstreamOperation,
     multipart: Option<&mut Vec<MultipartPart>>,
-
+    beta: &mut BetaHeaders,
     cfg: Option<&vibe_router_config::GuardrailsConfig>,
 ) -> Option<vibe_router_translate::GuardrailsStats> {
     let cfg = cfg?;
     let params = guardrails_params(cfg);
     let mut stats = vibe_router_translate::apply_guardrails_side(body, &params);
+    // Beta/version header values scan like every
+    // forwarded carrier (wave 87 batch A), folded into
+    // this request's one booking: scanned as a
+    // marker-only body so the side body is not
+    // double-counted, a redacted value drops from
+    // `beta` instead of forwarding.
+    if beta.anthropic_beta.is_some()
+        || beta.anthropic_version.is_some()
+        || beta.openai_beta.is_some()
+    {
+        let mut marker_body = json!({});
+        inject_beta_markers(&mut marker_body, beta);
+        let beta_stats = vibe_router_translate::apply_guardrails(&mut marker_body, &params);
+        drop_redacted_beta_markers(&mut marker_body);
+        let marker_value = |marker: &str| {
+            marker_body
+                .get(marker)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        beta.anthropic_beta = marker_value("_vibe_anthropic_beta");
+        beta.anthropic_version = marker_value("_vibe_anthropic_version");
+        beta.openai_beta = marker_value("_vibe_openai_beta");
+        merge_guardrails_stats(&mut stats, beta_stats);
+    }
     if matches!(
         operation,
         UpstreamOperation::AudioTranscriptions
@@ -4695,13 +4783,26 @@ pub async fn chat_completions(
     if healing.enabled && body.get("stream").and_then(Value::as_bool) == Some(true) {
         return error_response(&RouterError::BadRequest(healing_stream_message(&healing)));
     }
-    // anthropic-beta from the header (wave 80 batch C):
-    // before guardrails (scanned) and the cache key
-    // (identity), exactly as on /v1/messages.
-    inject_anthropic_beta(&mut body, &headers);
-    inject_anthropic_version(&mut body, &headers);
+    // `x-vibe-role` validates BEFORE the guardrails scan
+    // (wave 87 batch A: chat resolved it after the scan,
+    // so a duplicate/empty/over-long role booked
+    // guardrails stats — and answered the guardrails
+    // block — for a request that 400s on the role alone,
+    // unlike every other surface).
+    let role = match capped_role(&headers) {
+        Ok(role) => role,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
+    // Beta/version headers (waves 80/83/87): validated
+    // loud, before guardrails (scanned) and the cache
+    // key (identity), exactly as on /v1/messages.
+    let beta_headers = match resolve_beta_headers(&headers) {
+        Ok(beta) => beta,
+        Err(message) => return error_response(&RouterError::BadRequest(message)),
+    };
+    inject_beta_markers(&mut body, &beta_headers);
     let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
-    drop_redacted_anthropic_beta(&mut body);
+    drop_redacted_beta_markers(&mut body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(
             &stats,
@@ -4717,11 +4818,6 @@ pub async fn chat_completions(
     let (cache_generation, router) =
         snapshot_router_with_cache_generation(|| state.cache.generation(), || state.router());
 
-    // Vibe-Link context headers
-    let role = match capped_role(&headers) {
-        Ok(role) => role,
-        Err(message) => return error_response(&RouterError::BadRequest(message)),
-    };
     // Judge retry (rotate candidates) and cache bypass are
     // separate signals: a retry also bypasses the cache, but
     // Cache-Control alone never rotates.
@@ -5684,20 +5780,18 @@ pub async fn anthropic_messages(
     // RTK compression on the canonical body (verbatim
     // tool_result blocks dual-written), before the cache key.
     let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
-    // Forward the client's `anthropic-beta` header to Anthropic
-    // upstreams (beta features are opt-in per request through
-    // it). It rides the canonical body as an internal marker —
-    // the driver extracts it into the upstream request and
-    // strips it from the body — and it is set only from the
-    // header, never from a client-supplied body field. It is
-    // set BEFORE guardrails so the value scans like every
-    // other forwarded carrier (wave 34 audit M6), and it
-    // stays in the cache key: beta flags shape the response.
-    // A value outside the beta token charset (comma-separated
-    // `[A-Za-z0-9._-]` tokens) is not a beta flag list and
-    // drops silently, as an overlong/non-printable value did.
-    inject_anthropic_beta(&mut routed_body, &headers);
-    inject_anthropic_version(&mut routed_body, &headers);
+    // Beta/version headers (waves 80/83/87): validated
+    // loud — an invalid or conflicting value is this
+    // surface's 400, never a silent drop — and parked on
+    // the canonical body as internal markers before
+    // guardrails (scanned) and the cache key (identity).
+    let beta_headers = match resolve_beta_headers(&headers) {
+        Ok(beta) => beta,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    inject_beta_markers(&mut routed_body, &beta_headers);
     // Guardrails on the canonical body (verbatim blocks
     // dual-redacted), before the cache key. A block refuses
     // locally in the Anthropic envelope.
@@ -5715,7 +5809,7 @@ pub async fn anthropic_messages(
         attach_healing_headers(&mut resp, healing_not_attempted(&healing).as_ref());
         return resp;
     }
-    drop_redacted_anthropic_beta(&mut routed_body);
+    drop_redacted_beta_markers(&mut routed_body);
     if effective_model != requested_model {
         routed_body["model"] = Value::String(effective_model.clone());
     }
@@ -6355,7 +6449,10 @@ pub async fn anthropic_messages(
 /// Anthropic's `{"input_tokens": N}` either way;
 /// `x-vibe-count-tokens: native|estimate` says which, and
 /// `x-vibe-router-served-model` names the selected candidate.
-/// Guardrails applying forces the local estimate — a native
+/// Guardrails scan before the estimate (wave 87 batch
+/// A: block is the Anthropic 400, warn/redact report
+/// headers and stats, the estimate reads the redacted
+/// body) and force the local estimate — a native
 /// forward must never send an unscanned prompt upstream.
 /// Caveman/RTK resolve and apply as on `/v1/messages`
 /// (wave 76 batch B), so the count matches the generating
@@ -6476,6 +6573,15 @@ pub async fn anthropic_count_tokens(
     if let Some(message) = validate_anthropic_shape(&body) {
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
+    // Translator tool validations (wave 87 batch A): tool
+    // name presence/uniqueness and a forced `tool_choice`
+    // naming a declared tool are the identical local 400
+    // `/v1/messages` answers, before any upstream contact
+    // or estimate — a count must not describe (or
+    // natively forward) a request that can never be sent.
+    if let Err(message) = vibe_router_translate::validate_anthropic_tool_declarations(&body) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     if let Some(obj) = body.as_object_mut() {
         // Wave 78 batch B extends the null strip to every
         // known field whose null now spells unset, so a
@@ -6587,6 +6693,53 @@ pub async fn anthropic_count_tokens(
             return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
         }
     };
+    // Beta/version headers validated loud (wave 87 batch
+    // A), exactly as on `/v1/messages`.
+    let beta_headers = match resolve_beta_headers(&headers) {
+        Ok(beta) => beta,
+        Err(message) => {
+            return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message)
+        }
+    };
+    // Guardrails parity (wave 87 batch A): scan before
+    // the estimate, as the generating request scans
+    // before routing — a block is the Anthropic 400, a
+    // warn/redact reports headers and stats, and the
+    // estimate reads the redacted body. The beta/version
+    // markers park on the body first so their values
+    // scan like every forwarded carrier; a redacted one
+    // drops instead of forwarding. While guardrails
+    // apply the count never forwards natively (below),
+    // so no unscanned or unredacted prompt leaves.
+    inject_beta_markers(&mut body, &beta_headers);
+    let guardrails_stats =
+        apply_guardrails_anthropic_config(&state, &mut body, guardrails.as_ref());
+    drop_redacted_beta_markers(&mut body);
+    if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
+        let mut resp = anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &guardrails_blocked_message(
+                &stats,
+                guardrails.as_ref().is_some_and(|c| c.allow_header_override),
+            ),
+        );
+        attach_guardrails_headers(&mut resp, guardrails_stats);
+        return resp;
+    }
+    // The markers' post-scan values ride the native
+    // forward as headers (config pin wins in transport);
+    // the markers themselves leave the body here.
+    let marker_value =
+        |body: &Value, marker: &str| body.get(marker).and_then(Value::as_str).map(str::to_string);
+    let anthropic_beta = marker_value(&body, "_vibe_anthropic_beta");
+    let anthropic_version = marker_value(&body, "_vibe_anthropic_version");
+    let openai_beta = marker_value(&body, "_vibe_openai_beta");
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("_vibe_anthropic_beta");
+        obj.remove("_vibe_anthropic_version");
+        obj.remove("_vibe_openai_beta");
+    }
     let router = state.router();
     let data_policy_marker =
         match resolve_data_policy_marker(&router.policy().data_policy_requirement, &headers) {
@@ -6599,11 +6752,6 @@ pub async fn anthropic_count_tokens(
         .as_deref()
         .and_then(vibe_router_core::DataPolicyRequirement::parse_canonical)
         .unwrap_or_default();
-    let anthropic_beta = merged_anthropic_beta(&headers);
-    // The client's API version rides a native count
-    // forward exactly as on a generating request
-    // (wave 83 batch A; config pin wins in transport).
-    let anthropic_version = client_anthropic_version(&headers);
     // Combo strategy header (wave 53 audit): a direct
     // round-robin combo count follows the rotation cursor,
     // so it states the strategy like a routed serve / cache
@@ -6618,6 +6766,7 @@ pub async fn anthropic_count_tokens(
             body,
             anthropic_beta,
             anthropic_version,
+            openai_beta,
             data_policy_requirement,
             guardrails.is_none(),
             provider_pref,
@@ -6632,6 +6781,7 @@ pub async fn anthropic_count_tokens(
             input_tokens,
             native,
             candidate,
+            dropped_fields,
         }) => {
             let mut resp =
                 (StatusCode::OK, Json(json!({"input_tokens": input_tokens}))).into_response();
@@ -6641,6 +6791,8 @@ pub async fn anthropic_count_tokens(
             );
             attach_caveman_headers(&mut resp, caveman);
             attach_rtk_headers(&mut resp, rtk_stats.saved_bytes);
+            attach_dropped_fields_header(&mut resp, &dropped_fields);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
             attach_route_headers(&mut resp, 0, Some(&candidate), count_combo_strategy);
             resp
         }
@@ -6648,7 +6800,7 @@ pub async fn anthropic_count_tokens(
             // The upstream's own Anthropic error, verbatim when
             // it carries that shape; otherwise the envelope
             // around its message.
-            if body.get("type").and_then(Value::as_str) == Some("error")
+            let mut resp = if body.get("type").and_then(Value::as_str) == Some("error")
                 && body.get("error").is_some_and(Value::is_object)
             {
                 (
@@ -6666,9 +6818,15 @@ pub async fn anthropic_count_tokens(
                     anthropic_error_type(status),
                     message,
                 )
-            }
+            };
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            resp
         }
-        Err(err) => anthropic_error_for(&err),
+        Err(err) => {
+            let mut resp = anthropic_error_for(&err);
+            attach_guardrails_headers(&mut resp, guardrails_stats);
+            resp
+        }
     }
 }
 
@@ -6853,15 +7011,18 @@ pub async fn responses(
     // RTK compression, before the cache key, as on the other
     // surfaces.
     let rtk_stats = apply_rtk_config(&state, &mut routed_body, rtk.as_ref());
-    // anthropic-beta from the header (wave 80 batch C):
-    // before guardrails (scanned) and the cache key
-    // (identity), exactly as on /v1/messages.
-    inject_anthropic_beta(&mut routed_body, &headers);
-    inject_anthropic_version(&mut routed_body, &headers);
+    // Beta/version headers (waves 80/83/87): validated
+    // loud, before guardrails (scanned) and the cache
+    // key (identity), exactly as on /v1/messages.
+    let beta_headers = match resolve_beta_headers(&headers) {
+        Ok(beta) => beta,
+        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+    };
+    inject_beta_markers(&mut routed_body, &beta_headers);
     // Guardrails, before the cache key, as on the other
     // surfaces. A block refuses locally.
     let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
-    drop_redacted_anthropic_beta(&mut routed_body);
+    drop_redacted_beta_markers(&mut routed_body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = responses_error(&vibe_router_translate::ResponsesError {
             message: guardrails_blocked_message(
@@ -8056,6 +8217,15 @@ async fn side_route(
     if let Err(message) = check_affinity_duplicates(headers) {
         return side_bad_request(message);
     }
+    // Beta/version headers validate loud here too (wave
+    // 87 batch A): `openai-beta` forwards to the
+    // OpenAI-format side upstream, `anthropic-beta`
+    // signals as dropped, and an invalid/conflicting
+    // value is the same 400 as on a generating surface.
+    let mut beta_headers = match resolve_beta_headers(headers) {
+        Ok(beta) => beta,
+        Err(message) => return side_bad_request(message),
+    };
     // PII-only guardrails over the outbound text, before
     // routing: a block refuses locally, no upstream contact.
     let guardrails_stats = apply_side_guardrails(
@@ -8063,6 +8233,7 @@ async fn side_route(
         &mut body,
         operation,
         multipart.as_mut(),
+        &mut beta_headers,
         guardrails.as_ref(),
     );
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
@@ -8099,6 +8270,12 @@ async fn side_route(
     if let Some(obj) = body.as_object_mut() {
         obj.retain(|key, _| !key.starts_with("_vibe_"));
     }
+    // Park the validated (and guardrails-scanned)
+    // beta/version markers after the forged-marker
+    // strip: the driver extracts them, the transport
+    // forwards each to its own format only and signals
+    // a drop in `x-vibe-dropped-fields`.
+    inject_beta_markers(&mut body, &beta_headers);
     // Data-policy requirement applies to side endpoints too:
     // resolve against the same router snapshot that routes
     // below, inject the marker after the forged-marker strip.
@@ -11367,21 +11544,22 @@ fn responses_committed_stream(
     resp
 }
 
-/// The presented API key, from `Authorization: Bearer …` or `X-API-Key`.
-/// Bearer takes precedence when both are sent (documented);
-/// duplicates of either are refused before this is read
-/// (see `duplicate_auth_header`).
+/// The presented API key, from the Authorization
+/// header or `X-API-Key`. The Authorization value wins
+/// when both are sent (documented); duplicates of
+/// either and a malformed present Authorization are
+/// refused before this is read (see
+/// `duplicate_auth_header` / `malformed_authorization`,
+/// wave 87 batch A) — only an absent Authorization
+/// falls through to `x-api-key`.
 fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(bearer)
-        .or_else(|| {
-            headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-        })
+    match headers.get(header::AUTHORIZATION) {
+        Some(value) => value.to_str().ok().and_then(bearer),
+        None => headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim),
+    }
 }
 
 pub(crate) fn check_auth(
@@ -11391,6 +11569,11 @@ pub(crate) fn check_auth(
     if let Some(name) = duplicate_auth_header(headers) {
         return Err(Box::new(error_response(&RouterError::BadRequest(
             duplicate_auth_message(name),
+        ))));
+    }
+    if malformed_authorization(headers) {
+        return Err(Box::new(error_response(&RouterError::BadRequest(
+            malformed_authorization_message(),
         ))));
     }
     let presented = presented_key(headers);
@@ -11441,6 +11624,19 @@ pub(crate) fn check_auth_readonly_surface(
             error_response(&RouterError::BadRequest(message))
         });
     }
+    if malformed_authorization(headers) {
+        let message = malformed_authorization_message();
+        return Some(if admin_surface {
+            admin_error(
+                StatusCode::BAD_REQUEST,
+                &message,
+                "invalid_request_error",
+                "invalid_request",
+            )
+        } else {
+            error_response(&RouterError::BadRequest(message))
+        });
+    }
     let presented = presented_key(headers);
     // Either key set, from one auth-pair snapshot.
     if state.verify_readonly_auth(presented) {
@@ -11475,6 +11671,13 @@ pub(crate) fn check_auth_anthropic(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             &duplicate_auth_message(name),
+        )));
+    }
+    if malformed_authorization(headers) {
+        return Err(Box::new(anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &malformed_authorization_message(),
         )));
     }
     let presented = presented_key(headers);
@@ -20483,40 +20686,91 @@ mod panic_guard_tests {
     }
 
     #[test]
-    fn anthropic_version_header_parsing_is_unambiguous_only() {
-        // Wave 83 batch A: one stated version forwards;
-        // identical duplicates collapse, conflicting or
-        // malformed values state nothing forwardable.
-        let headers = |values: &[&str]| {
+    fn beta_and_version_headers_validate_loud_wave87() {
+        // Wave 87 batch A: one stated version forwards and
+        // identical duplicates collapse; conflicting or
+        // malformed beta/version values are loud errors,
+        // never a silent drop. Beta flags merge across
+        // lines; a conflicting openai-beta key is loud.
+        let headers = |name: &'static str, values: &[&str]| {
             let mut headers = axum::http::HeaderMap::new();
             for value in values {
-                headers.append("anthropic-version", HeaderValue::from_str(value).unwrap());
+                headers.append(name, HeaderValue::from_str(value).unwrap());
             }
             headers
         };
-        assert_eq!(
-            client_anthropic_version(&headers(&["2023-06-01"])).as_deref(),
-            Some("2023-06-01")
-        );
-        assert_eq!(
-            client_anthropic_version(&headers(&["2023-06-01", "2023-06-01"])).as_deref(),
-            Some("2023-06-01")
-        );
-        assert_eq!(
-            client_anthropic_version(&headers(&["2023-06-01", "2024-01-01"])),
-            None,
+        let resolved = resolve_beta_headers(&headers("anthropic-version", &["2023-06-01"]))
+            .expect("one version");
+        assert_eq!(resolved.anthropic_version.as_deref(), Some("2023-06-01"));
+        let resolved =
+            resolve_beta_headers(&headers("anthropic-version", &["2023-06-01", "2023-06-01"]))
+                .expect("identical duplicates collapse");
+        assert_eq!(resolved.anthropic_version.as_deref(), Some("2023-06-01"));
+        assert!(
+            resolve_beta_headers(&headers("anthropic-version", &["2023-06-01", "2024-01-01"]))
+                .is_err(),
             "conflicting duplicates never first-win"
         );
         for bad in ["", "jane@company.com", "2023 06 01", "a,b", "-2023"] {
-            assert_eq!(client_anthropic_version(&headers(&[bad])), None, "{bad:?}");
+            assert!(
+                resolve_beta_headers(&headers("anthropic-version", &[bad])).is_err(),
+                "{bad:?}"
+            );
         }
-        assert_eq!(client_anthropic_version(&headers(&[])), None);
-        // The marker is set only from the header: a forged
-        // body field is replaced, never honoured.
-        let mut body = json!({"_vibe_anthropic_version": "1999-01-01"});
-        inject_anthropic_version(&mut body, &headers(&[]));
+        assert!(resolve_beta_headers(&headers("anthropic-version", &[]))
+            .expect("absent")
+            .anthropic_version
+            .is_none());
+        // Beta merge + dedupe, both spellings.
+        let resolved = resolve_beta_headers(&headers(
+            "anthropic-beta",
+            &["flag-a-2025-01-01, flag-b-2025-02-02", "flag-a-2025-01-01"],
+        ))
+        .expect("beta lines merge");
+        assert_eq!(
+            resolved.anthropic_beta.as_deref(),
+            Some("flag-a-2025-01-01,flag-b-2025-02-02")
+        );
+        let resolved =
+            resolve_beta_headers(&headers("openai-beta", &["assistants=v2", "realtime=v1"]))
+                .expect("openai beta lines merge");
+        assert_eq!(
+            resolved.openai_beta.as_deref(),
+            Some("assistants=v2,realtime=v1")
+        );
+        for (name, bad) in [
+            ("anthropic-beta", ""),
+            ("anthropic-beta", "jane@company.com"),
+            ("anthropic-beta", "flag a"),
+            ("anthropic-beta", "assistants=v2"),
+            ("openai-beta", ""),
+            ("openai-beta", "jane@company.com"),
+            ("openai-beta", "assistants="),
+            ("openai-beta", "=v2"),
+            ("openai-beta", "assistants=v2=v3"),
+        ] {
+            assert!(
+                resolve_beta_headers(&headers(name, &[bad])).is_err(),
+                "{name}: {bad:?}"
+            );
+        }
+        assert!(
+            resolve_beta_headers(&headers("openai-beta", &["assistants=v1,assistants=v2"]))
+                .is_err(),
+            "conflicting openai-beta key is loud"
+        );
+        // The markers are set only from the headers: forged
+        // body fields are replaced, never honoured.
+        let mut body = json!({
+            "_vibe_anthropic_version": "1999-01-01",
+            "_vibe_openai_beta": "forged=v9"
+        });
+        inject_beta_markers(&mut body, &BetaHeaders::default());
         assert!(body.get("_vibe_anthropic_version").is_none(), "{body}");
-        inject_anthropic_version(&mut body, &headers(&["2023-06-01"]));
+        assert!(body.get("_vibe_openai_beta").is_none(), "{body}");
+        let beta =
+            resolve_beta_headers(&headers("anthropic-version", &["2023-06-01"])).expect("version");
+        inject_beta_markers(&mut body, &beta);
         assert_eq!(body["_vibe_anthropic_version"], "2023-06-01");
     }
 

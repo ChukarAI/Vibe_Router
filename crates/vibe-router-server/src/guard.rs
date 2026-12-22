@@ -85,6 +85,31 @@ pub(crate) fn duplicate_auth_header(headers: &axum::http::HeaderMap) -> Option<&
         .find(|name| headers.get_all(*name).iter().count() > 1)
 }
 
+/// Whether a present `Authorization` header is malformed
+/// (wave 87 batch A): present means it must state a
+/// non-empty Bearer <redacted> — `Basic …`, a bare scheme, an
+/// empty value, or non-UTF-8 bytes are a loud 400 on
+/// every surface, never a silent fallthrough to
+/// `x-api-key` (a stated credential the gateway ignored
+/// while authenticating on another). Only an absent
+/// `Authorization` falls through to `x-api-key`.
+pub(crate) fn malformed_authorization(headers: &axum::http::HeaderMap) -> bool {
+    match headers.get(header::AUTHORIZATION) {
+        None => false,
+        Some(value) => value
+            .to_str()
+            .ok()
+            .and_then(bearer_token)
+            .is_none_or(|token| token.is_empty()),
+    }
+}
+
+/// The 400 message for [`malformed_authorization`],
+/// shared by every surface envelope.
+pub(crate) fn malformed_authorization_message() -> String {
+    "`Authorization` header must state a non-empty Bearer <redacted>".to_string()
+}
+
 /// The 400 message for [`duplicate_auth_header`], shared by
 /// every surface envelope.
 pub(crate) fn duplicate_auth_message(name: &str) -> String {
@@ -127,17 +152,30 @@ pub(crate) fn admin_auth_failure(
                 .into_response(),
         );
     }
-    // Bearer-first precedence over x-api-key (documented).
-    let presented = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(bearer_token)
-        .or_else(|| {
-            headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-        });
+    if malformed_authorization(headers) {
+        return Some(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": {
+                        "message": malformed_authorization_message(),
+                        "type": "invalid_request_error",
+                        "code": "invalid_request",
+                    }
+                })),
+            )
+                .into_response(),
+        );
+    }
+    // Bearer-first precedence over x-api-key (documented);
+    // only an absent Authorization falls through.
+    let presented = match headers.get(header::AUTHORIZATION) {
+        Some(value) => value.to_str().ok().and_then(bearer_token),
+        None => headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim),
+    };
 
     // Admin keys (`server.admin_keys`) when configured; otherwise the
     // inference keys, so the single-key dashboard keeps working.
@@ -804,6 +842,34 @@ mod tests {
         assert_eq!(bearer_token("bearer abc"), Some("abc"));
         assert_eq!(bearer_token("BEARER  abc "), Some("abc"));
         assert_eq!(bearer_token("Basic abc"), None);
+    }
+
+    #[test]
+    fn malformed_authorization_matrix_wave87() {
+        // Wave 87 batch A: present-but-malformed is loud;
+        // absent falls through; a stated token passes.
+        let headers = |value: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(
+                    header::AUTHORIZATION,
+                    axum::http::HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            headers
+        };
+        assert!(!malformed_authorization(&headers(None)));
+        assert!(!malformed_authorization(&headers(Some("Bearer abc"))));
+        assert!(!malformed_authorization(&headers(Some("bearer abc"))));
+        for bad in ["Basic abc", "Bearer", "Bearer ", "", "Token abc"] {
+            assert!(malformed_authorization(&headers(Some(bad))), "{bad:?}");
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap(),
+        );
+        assert!(malformed_authorization(&headers), "non-UTF-8 is malformed");
     }
 
     #[tokio::test]

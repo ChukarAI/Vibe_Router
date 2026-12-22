@@ -332,6 +332,73 @@ pub fn anthropic_prewarm_error(anthropic: &Value) -> Option<String> {
     None
 }
 
+/// The declared tool names of an Anthropic request, in
+/// stated order: every tool must state a non-empty
+/// `name`, and names must be unique. The exact errors
+/// [`anthropic_to_openai_request`] answers, shared with
+/// `count_tokens` (wave 87 batch A: a count described a
+/// request `/v1/messages` rejects locally, and a native
+/// count forwarded it upstream to be refused there).
+fn declared_anthropic_tools(anthropic: &Value) -> Result<Vec<String>, String> {
+    let mut declared: Vec<String> = Vec::new();
+    if let Some(tools) = anthropic.get("tools").filter(|v| !v.is_null()) {
+        let tools = tools
+            .as_array()
+            .ok_or_else(|| "`tools` must be an array".to_string())?;
+        for t in tools {
+            let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
+            if name.is_empty() {
+                return Err("tool without a `name` in Anthropic request".to_string());
+            }
+            if declared.iter().any(|n| n == name) {
+                return Err(format!("duplicate tool name `{name}` in Anthropic request"));
+            }
+            declared.push(name.to_string());
+        }
+    }
+    Ok(declared)
+}
+
+/// Tool-declaration parity for `count_tokens` (wave 87
+/// batch A): [`declared_anthropic_tools`] plus the
+/// forced-`tool_choice` rule — `any`/`required` with no
+/// declared tools and a named choice for an undeclared
+/// tool are the identical local errors
+/// [`anthropic_to_openai_request`] answers on
+/// `/v1/messages`, never a native forward or an estimate
+/// over a request that can never be sent. Shape errors
+/// in `tool_choice` itself stay the caller's shape
+/// check, exactly as on `/v1/messages`.
+pub fn validate_anthropic_tool_declarations(anthropic: &Value) -> Result<(), String> {
+    let declared_tools = declared_anthropic_tools(anthropic)?;
+    if let Some(choice) = anthropic.get("tool_choice").filter(|v| !v.is_null()) {
+        if let Some(mapped) = translate_tool_choice(choice) {
+            match &mapped {
+                Value::String(kind) if kind == "required" && declared_tools.is_empty() => {
+                    return Err(
+                        "`tool_choice: any` without declared tools cannot be honoured".to_string(),
+                    );
+                }
+                Value::Object(_) => {
+                    let name = mapped
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !declared_tools.iter().any(|n| n == name) {
+                        return Err(format!(
+                            "`tool_choice` names undeclared tool `{name}`; \
+                             a named choice is never silently downgraded to `auto`"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Convert an Anthropic `/v1/messages` request body to OpenAI chat completions.
 pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     let model = anthropic
@@ -763,7 +830,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         }
     }
 
-    let mut declared_tools: Vec<String> = Vec::new();
+    let declared_tools = declared_anthropic_tools(anthropic)?;
     if let Some(tools) = anthropic.get("tools").filter(|v| !v.is_null()) {
         let tools = tools
             .as_array()
@@ -771,13 +838,6 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         let mut openai_tools = Vec::new();
         for t in tools {
             let name = t.get("name").and_then(Value::as_str).unwrap_or_default();
-            if name.is_empty() {
-                return Err("tool without a `name` in Anthropic request".to_string());
-            }
-            if declared_tools.iter().any(|n| n == name) {
-                return Err(format!("duplicate tool name `{name}` in Anthropic request"));
-            }
-            declared_tools.push(name.to_string());
             let desc = t
                 .get("description")
                 .and_then(Value::as_str)
@@ -3581,6 +3641,64 @@ fn extract_text_content_inner(val: &Value, base64_documents_extracted: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_declarations_validate_for_count_parity_wave87() {
+        // Wave 87 batch A: count_tokens shares the
+        // translator's tool validations, exact messages.
+        let ok = json!({
+            "model": "m", "messages": [],
+            "tools": [{"name": "lookup"}],
+            "tool_choice": {"type": "tool", "name": "lookup"}
+        });
+        assert!(validate_anthropic_tool_declarations(&ok).is_ok());
+        for (body, message) in [
+            (
+                json!({"tools": [{"description": "no name"}]}),
+                "tool without a `name` in Anthropic request",
+            ),
+            (
+                json!({"tools": [{"name": ""}]}),
+                "tool without a `name` in Anthropic request",
+            ),
+            (
+                json!({"tools": [{"name": "a"}, {"name": "a"}]}),
+                "duplicate tool name `a` in Anthropic request",
+            ),
+            (
+                json!({"tool_choice": {"type": "any"}}),
+                "`tool_choice: any` without declared tools cannot be honoured",
+            ),
+            (
+                json!({"tool_choice": "required", "tools": []}),
+                "`tool_choice: any` without declared tools cannot be honoured",
+            ),
+            (
+                json!({
+                    "tools": [{"name": "lookup"}],
+                    "tool_choice": {"type": "tool", "name": "ghost"}
+                }),
+                "`tool_choice` names undeclared tool `ghost`; \
+                 a named choice is never silently downgraded to `auto`",
+            ),
+        ] {
+            assert_eq!(
+                validate_anthropic_tool_declarations(&body).unwrap_err(),
+                message,
+                "{body}"
+            );
+            // Identical to the generating translator.
+            let mut generating = body.clone();
+            generating["model"] = json!("m");
+            generating["max_tokens"] = json!(16);
+            generating["messages"] = json!([{"role": "user", "content": "hi"}]);
+            assert_eq!(
+                anthropic_to_openai_request(&generating).unwrap_err(),
+                message,
+                "{body}"
+            );
+        }
+    }
 
     #[test]
     fn request_translates_tools_and_tool_choice() {

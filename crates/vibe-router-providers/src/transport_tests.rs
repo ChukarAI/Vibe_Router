@@ -116,6 +116,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         price_ceiling: Default::default(),
         anthropic_beta: None,
         anthropic_version: None,
+        openai_beta: None,
         traceparent: None,
         tracestate: None,
         require_anthropic_format: false,
@@ -4336,6 +4337,116 @@ async fn anthropic_version_forwarded_config_pin_wins() {
     assert!(
         !text.to_ascii_lowercase().contains("anthropic-version"),
         "version header must not leak to OpenAI upstreams: {text}"
+    );
+}
+
+#[tokio::test]
+async fn beta_drops_signal_and_version_defaults_wave87() {
+    // Wave 87 batch A: a beta header the serving format
+    // cannot carry (or a differing config pin overrides)
+    // signals in dropped_fields instead of vanishing;
+    // anthropic-version defaults to 2023-06-01 toward
+    // Anthropic format (pin > client > default);
+    // openai-beta forwards only to OpenAI format.
+    let anthropic_ok = r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#;
+    let openai_ok = r#"{"choices":[{"message":{"content":"hi"}}]}"#;
+    let dropped_of = |resp: UpstreamResponse| match resp {
+        UpstreamResponse::Json {
+            status: 200,
+            dropped_fields,
+            ..
+        } => dropped_fields,
+        other => panic!("expected 200 Json, got {other:?}"),
+    };
+
+    // anthropic-beta toward OpenAI: not forwarded, signalled.
+    let mut mock = MockUpstream::json(200, "OK", openai_ok).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("flag-a-2025-01-01".into());
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(r)
+        .await;
+    assert_eq!(dropped_of(resp), ["anthropic-beta"]);
+    assert!(
+        !mock
+            .request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-beta"),
+        "beta must not leak to OpenAI upstreams"
+    );
+
+    // Differing config pin toward Anthropic: pin sent,
+    // client flags signalled dropped. Equal pin (order
+    // aside): no signal.
+    let mut mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut pinned = anthropic_provider(&mock.url());
+    pinned.headers = vec![("anthropic-beta".into(), "flag-pin-2025-03-03".into())];
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("flag-a-2025-01-01".into());
+    let resp = HttpUpstream::new(registry_for(pinned)).execute(r).await;
+    assert_eq!(dropped_of(resp), ["anthropic-beta"]);
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        text.contains("anthropic-beta: flag-pin-2025-03-03"),
+        "{text}"
+    );
+    // No client version stated: the default rides along.
+    assert!(text.contains("anthropic-version: 2023-06-01"), "{text}");
+
+    let mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut pinned = anthropic_provider(&mock.url());
+    pinned.headers = vec![(
+        "anthropic-beta".into(),
+        "flag-b-2025-02-02, flag-a-2025-01-01".into(),
+    )];
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_beta = Some("flag-a-2025-01-01,flag-b-2025-02-02".into());
+    let resp = HttpUpstream::new(registry_for(pinned)).execute(r).await;
+    assert!(dropped_of(resp).is_empty(), "equal pin is not a drop");
+
+    // openai-beta toward OpenAI forwards; toward
+    // Anthropic it drops and signals; a differing pin
+    // toward OpenAI signals too.
+    let mut mock = MockUpstream::json(200, "OK", openai_ok).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.openai_beta = Some("assistants=v2".into());
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(r)
+        .await;
+    assert!(dropped_of(resp).is_empty());
+    assert!(
+        mock.request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("openai-beta: assistants=v2"),
+        "openai-beta forwards to OpenAI format"
+    );
+
+    let mut mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.openai_beta = Some("assistants=v2".into());
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())))
+        .execute(r)
+        .await;
+    assert_eq!(dropped_of(resp), ["openai-beta"]);
+    let text = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(!text.contains("openai-beta"), "{text}");
+    assert!(text.contains("anthropic-version: 2023-06-01"), "{text}");
+
+    let mut mock = MockUpstream::json(200, "OK", openai_ok).await;
+    let mut pinned = provider("mock", &mock.url(), "");
+    pinned.headers = vec![("openai-beta".into(), "assistants=v1".into())];
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.openai_beta = Some("assistants=v2".into());
+    let resp = HttpUpstream::new(registry_for(pinned)).execute(r).await;
+    assert_eq!(dropped_of(resp), ["openai-beta"]);
+    assert!(
+        mock.request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("openai-beta: assistants=v1"),
+        "config pin wins on the wire"
     );
 }
 

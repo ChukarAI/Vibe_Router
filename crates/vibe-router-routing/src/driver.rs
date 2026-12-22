@@ -79,6 +79,15 @@ pub enum CountTokensOutcome {
         /// The selected candidate (`provider/model`) the
         /// count describes.
         candidate: String,
+        /// Beta headers this count did not carry
+        /// (wave 87 batch A): `anthropic-beta` on a
+        /// local estimate, `openai-beta` on every count
+        /// (a count never forwards to an OpenAI-format
+        /// upstream), or a client beta a differing
+        /// config pin overrode on the native forward.
+        /// The server signals them as
+        /// `x-vibe-dropped-fields`.
+        dropped_fields: Vec<String>,
     },
     UpstreamError {
         status: u16,
@@ -1186,6 +1195,7 @@ where
             body,
             anthropic_beta,
             None,
+            None,
             data_policy_requirement,
             allow_native,
             provider_pref,
@@ -1213,6 +1223,7 @@ where
         body: serde_json::Value,
         anthropic_beta: Option<String>,
         anthropic_version: Option<String>,
+        openai_beta: Option<String>,
         data_policy_requirement: vibe_router_core::DataPolicyRequirement,
         allow_native: bool,
         provider_pref: Option<vibe_router_core::ProviderPreference>,
@@ -1532,6 +1543,17 @@ where
             let shift = retry_ordinal % eligible.len();
             eligible.rotate_left(shift);
         }
+        // Beta drops on a local estimate (wave 87 batch
+        // A): neither beta header shapes the estimate,
+        // and `openai-beta` is dropped on a native count
+        // too (never an OpenAI-format forward).
+        let mut estimate_dropped: Vec<String> = Vec::new();
+        if anthropic_beta.is_some() {
+            estimate_dropped.push("anthropic-beta".to_string());
+        }
+        if openai_beta.is_some() {
+            estimate_dropped.push("openai-beta".to_string());
+        }
         let Some(selected) = eligible.into_iter().next() else {
             // No eligible candidate: estimate locally without
             // sending the prompt anywhere. The count still
@@ -1541,22 +1563,35 @@ where
                 input_tokens: estimate_count_tokens(&body),
                 native: false,
                 candidate: requested,
+                dropped_fields: estimate_dropped,
             });
         };
-        let estimate = |native_candidate: &Candidate| CountTokensOutcome::Counted {
-            input_tokens: estimate_count_tokens(&body),
-            native: false,
-            candidate: native_candidate.model.clone(),
-        };
+        let estimate =
+            |native_candidate: &Candidate, dropped_fields: Vec<String>| -> CountTokensOutcome {
+                CountTokensOutcome::Counted {
+                    input_tokens: estimate_count_tokens(&body),
+                    native: false,
+                    candidate: native_candidate.model.clone(),
+                    dropped_fields,
+                }
+            };
         if !allow_native
             || self.registry.candidate_format(&selected)
                 != Some(vibe_router_core::WireFormat::Anthropic)
         {
-            return Ok(estimate(&selected));
+            return Ok(estimate(&selected, estimate_dropped));
         }
         let (provider_id, upstream_model) =
             split_model(&selected.model).expect("selected candidate is concrete");
         let mut forward = body.clone();
+        // Router-internal `_vibe_*` markers never forward
+        // on a native count, at any depth (wave 87 batch
+        // A: only the top level was stripped at ingress,
+        // so a marker nested in a message, tool, or
+        // metadata object rode verbatim to the Anthropic
+        // upstream). The estimate still reads the
+        // client's body whole.
+        strip_vibe_markers(&mut forward);
         forward["model"] = serde_json::Value::String(upstream_model.to_string());
         // Wave 84 batch A: the count endpoint's schema has
         // no generation fields, and router metadata tags
@@ -1628,6 +1663,9 @@ where
                 price_ceiling: vibe_router_core::PriceCeiling::default(),
                 anthropic_beta,
                 anthropic_version,
+                // A count never forwards to an OpenAI-format
+                // upstream; the server signals the drop.
+                openai_beta: None,
                 traceparent: trace.as_ref().map(|t| t.outbound_traceparent()),
                 tracestate: trace
                     .as_ref()
@@ -1642,6 +1680,18 @@ where
                 send_budget: None,
             })
             .await;
+        // The transport's dropped list on the native
+        // attempt (a differing beta pin) plus the
+        // `openai-beta` a count never carries.
+        let mut native_dropped = match &response {
+            UpstreamResponse::Json { dropped_fields, .. }
+            | UpstreamResponse::Stream { dropped_fields, .. } => dropped_fields.clone(),
+            UpstreamResponse::Binary(_) | UpstreamResponse::Transport(_) => Vec::new(),
+        };
+        if openai_beta.is_some() && !native_dropped.iter().any(|f| f == "openai-beta") {
+            native_dropped.push("openai-beta".to_string());
+            native_dropped.sort();
+        }
         match response {
             UpstreamResponse::Json {
                 status, body: resp, ..
@@ -1651,10 +1701,11 @@ where
                         input_tokens,
                         native: true,
                         candidate: selected.model.clone(),
+                        dropped_fields: native_dropped,
                     }),
                     // A 2xx without a count is not a count:
                     // estimate rather than fabricate a zero.
-                    None => Ok(estimate(&selected)),
+                    None => Ok(estimate(&selected, native_dropped)),
                 }
             }
             UpstreamResponse::Json {
@@ -1666,7 +1717,7 @@ where
             // transport failure: the advisory count falls
             // back to the local estimate (documented), and
             // nothing was recorded against the candidate.
-            _ => Ok(estimate(&selected)),
+            _ => Ok(estimate(&selected, native_dropped)),
         }
     }
 
@@ -4194,6 +4245,14 @@ where
             .get("_vibe_anthropic_version")
             .and_then(|v| v.as_str())
             .map(str::to_string);
+        // The client's `openai-beta` rides the same marker
+        // channel (wave 87 batch A): extract and strip,
+        // transport forwards it to OpenAI-shaped upstreams
+        // unless the provider config pins its own.
+        let openai_beta = upstream_body
+            .get("_vibe_openai_beta")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
         // Anthropic-only features marker, set only by the Anthropic
         // translator (the OpenAI route strips client-supplied
         // `_vibe_*` fields at ingress): extract it into the request
@@ -4235,6 +4294,7 @@ where
             obj.remove("_vibe_models");
             obj.remove("_vibe_anthropic_beta");
             obj.remove("_vibe_anthropic_version");
+            obj.remove("_vibe_openai_beta");
             obj.remove("_vibe_require_anthropic_format");
             obj.remove("_vibe_require_anthropic_reason");
         }
@@ -4277,6 +4337,7 @@ where
             price_ceiling: gate.price_ceiling,
             anthropic_beta,
             anthropic_version,
+            openai_beta,
             // W3C trace context: the same outbound value on
             // every attempt of this client request.
             traceparent: trace.map(|t| t.outbound_traceparent()),
@@ -5261,6 +5322,28 @@ fn estimated_request_tokens(body: &serde_json::Value) -> u64 {
 /// estimate instead of a fabricated reported zero.
 pub fn estimated_input_tokens(body: &serde_json::Value) -> u64 {
     estimated_tokens(body, false)
+}
+
+/// Remove every `_vibe_*` key at any depth (wave 87
+/// batch A, count native forward): router-internal
+/// markers are set only by this server, so a nested one
+/// in a client body is forged and must not ride
+/// verbatim to an Anthropic upstream.
+fn strip_vibe_markers(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(obj) => {
+            obj.retain(|key, _| !key.starts_with("_vibe_"));
+            for child in obj.values_mut() {
+                strip_vibe_markers(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                strip_vibe_markers(child);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Local count_tokens estimate over the Anthropic body's

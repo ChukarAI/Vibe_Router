@@ -58,8 +58,8 @@
 //!   marks the request require-anthropic-format when non-empty,
 //!   as do non-standard `thinking` types (`between_tools`,
 //!   `compaction`, …);
-//! * `_vibe_anthropic_beta`
-//!   carries the client's `anthropic-beta` header value to the
+//! * `_vibe_anthropic_beta` / `_vibe_openai_beta`
+//!   carry the client's beta header values to the
 //!   transport (extracted by the routing driver, never sent in a
 //!   body);
 //! * `_vibe_prewarm` marks an Anthropic `max_tokens: 0` cache
@@ -119,7 +119,8 @@ pub use anthropic::{
     anthropic_prewarm_error, anthropic_response_to_stream_events, anthropic_stream_error_events,
     anthropic_stream_error_events_typed, anthropic_stream_finish_events,
     anthropic_to_openai_request, openai_chunk_to_anthropic_events, openai_to_anthropic_response,
-    openai_to_anthropic_response_with_stops, AnthropicStreamState,
+    openai_to_anthropic_response_with_stops, validate_anthropic_tool_declarations,
+    AnthropicStreamState,
 };
 pub use anthropic_upstream::{
     anthropic_to_openai_response, openai_to_anthropic_request, AnthropicToOpenAiStream,
@@ -141,8 +142,9 @@ pub use gemini_upstream::{
     gemini_to_openai_response, openai_to_gemini_request, GeminiToOpenAiStream,
 };
 pub use guardrails::{
-    apply_guardrails, apply_guardrails_bytes, apply_guardrails_side, apply_guardrails_text,
-    GuardrailKind, GuardrailsConfig, GuardrailsStats, InjectionAction, PiiAction,
+    apply_guardrails, apply_guardrails_anthropic, apply_guardrails_bytes, apply_guardrails_side,
+    apply_guardrails_text, GuardrailKind, GuardrailsConfig, GuardrailsStats, InjectionAction,
+    PiiAction,
 };
 pub use healing::{
     heal_canonical_response, heal_json_text, HealKind, HealOutcome, HealingContentMode,

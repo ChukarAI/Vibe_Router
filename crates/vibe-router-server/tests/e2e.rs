@@ -15080,9 +15080,10 @@ async fn guardrails_multipart_carriers_redact_and_duplicate_model_rejected() {
 #[tokio::test]
 async fn guardrails_anthropic_beta_header_scans_and_allowlist_drops() {
     // Wave 34 audit M6: anthropic-beta forwards to Anthropic
-    // upstreams; a key-shaped value must hit guardrails, a
-    // value outside the beta token charset drops silently,
-    // and a legit beta flag passes.
+    // upstreams; a key-shaped value must hit guardrails
+    // and a legit beta flag passes. Wave 87 batch A: a
+    // value outside the beta token charset is a loud 400,
+    // never a silent drop.
     let fake_key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
     let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
     let mut cfg = combo_cfg(&mock.url(), &mock.url());
@@ -15111,9 +15112,6 @@ async fn guardrails_anthropic_beta_header_scans_and_allowlist_drops() {
     for beta in [
         "interleaved-thinking-2025-05-14",
         "context-1m-2025-08-07, interleaved-thinking-2025-05-14",
-        // Outside the token charset: dropped, not forwarded,
-        // and not a guardrails block (it never goes upstream).
-        "jane.doe@company.co.uk",
     ] {
         let resp = client()
             .post(format!("{base}/v1/messages"))
@@ -15129,6 +15127,18 @@ async fn guardrails_anthropic_beta_header_scans_and_allowlist_drops() {
             "beta {beta}"
         );
     }
+    // Outside the token charset: loud 400, zero upstream
+    // contact, and not a guardrails block.
+    let resp = client()
+        .post(format!("{base}/v1/messages"))
+        .header("anthropic-beta", "jane.doe@company.co.uk")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "invalid beta is loud");
+    assert!(resp.headers().get("x-vibe-guardrails-action").is_none());
+    assert_eq!(mock.request_count(), 2, "invalid beta contacts nobody");
     let sent = mock.request_text(0).await;
     assert!(!sent.contains(&fake_key), "{sent}");
     assert!(!sent.contains("jane.doe@company.co.uk"), "{sent}");
@@ -24839,4 +24849,592 @@ async fn costs_latency_null_until_first_request_wave82_e2e() {
             "{field} numeric: {costs}"
         );
     }
+}
+
+// ---------------------------------------------------------------- wave 87 batch A
+
+#[tokio::test]
+async fn beta_dropped_fields_signal_and_cache_hit_wave87() {
+    // Wave 87 batch A: anthropic-beta toward a
+    // non-Anthropic candidate signals in
+    // x-vibe-dropped-fields (miss and cache HIT), a
+    // differing config pin signals too, and openai-beta
+    // forwards only to OpenAI format, keys the cache,
+    // and signals toward Anthropic format.
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let chat = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi beta dropped"}]
+    });
+    for expected_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("anthropic-beta", "flag-a-2025-01-01")
+            .json(&chat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-vr-cache").unwrap(), expected_cache);
+        assert_eq!(
+            resp.headers().get("x-vibe-dropped-fields").unwrap(),
+            "anthropic-beta",
+            "beta drop signals on {expected_cache}"
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 1);
+    assert!(
+        !mock
+            .request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-beta"),
+        "beta never leaks to a non-Anthropic upstream"
+    );
+
+    // openai-beta: cache identity + forwarding.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("openai-beta", "assistants=v2")
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vr-cache").unwrap(),
+        "MISS",
+        "openai-beta is part of cache identity"
+    );
+    assert!(resp.headers().get("x-vibe-dropped-fields").is_none());
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(mock.request_count() - 1).await;
+    assert!(
+        sent.to_ascii_lowercase()
+            .contains("openai-beta: assistants=v2"),
+        "{sent}"
+    );
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("openai-beta", "assistants=v2")
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "HIT");
+    let _ = resp.text().await.unwrap();
+
+    // Differing config pin toward Anthropic format: pin
+    // sent, client beta signals, cache HIT retains it.
+    let anthropic_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}"#;
+    let mut mock = MockUpstream::json(200, "OK", anthropic_body).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.providers[1].headers = vec![("anthropic-beta".into(), "flag-pin-2025-03-03".into())];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    for expected_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("anthropic-beta", "flag-a-2025-01-01")
+            .json(&chat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-vr-cache").unwrap(), expected_cache);
+        assert_eq!(
+            resp.headers().get("x-vibe-dropped-fields").unwrap(),
+            "anthropic-beta",
+            "pin override signals on {expected_cache}"
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        sent.contains("anthropic-beta: flag-pin-2025-03-03"),
+        "{sent}"
+    );
+    assert!(!sent.contains("flag-a-2025-01-01"), "{sent}");
+    // No client version: default anthropic-version rides.
+    assert!(sent.contains("anthropic-version: 2023-06-01"), "{sent}");
+
+    // openai-beta toward Anthropic format drops + signals.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("openai-beta", "assistants=v2")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi openai beta dropped"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-dropped-fields").unwrap(),
+        "openai-beta"
+    );
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(mock.request_count() - 1).await;
+    assert!(!sent.to_ascii_lowercase().contains("openai-beta"), "{sent}");
+}
+
+#[tokio::test]
+async fn invalid_beta_version_headers_are_loud_wave87() {
+    // Wave 87 batch A: invalid/conflicting beta/version
+    // headers are a loud 400 on every surface that
+    // captures them, zero upstream contact; side
+    // endpoints forward openai-beta and signal
+    // anthropic-beta as dropped.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],"data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":7,"completion_tokens":5}}"#,
+    )
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[0].models[0].capabilities = vec!["embeddings".to_string()];
+    cfg.providers[1].models[0].capabilities = vec!["embeddings".to_string()];
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let chat = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    let cases = vec![
+        (
+            "/v1/chat/completions",
+            vec![("openai-beta", "jane@company.com")],
+            chat.clone(),
+        ),
+        (
+            "/v1/chat/completions",
+            vec![("anthropic-beta", "")],
+            chat.clone(),
+        ),
+        (
+            "/v1/messages",
+            vec![
+                ("anthropic-version", "2023-06-01"),
+                ("anthropic-version", "2024-01-01"),
+            ],
+            serde_json::json!({
+                "model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ),
+        (
+            "/v1/responses",
+            vec![("openai-beta", "assistants=v1,assistants=v2")],
+            serde_json::json!({"model": "good/m", "input": "hi"}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            vec![("anthropic-beta", "flag a")],
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        ),
+        (
+            "/v1/embeddings",
+            vec![("openai-beta", "assistants=")],
+            serde_json::json!({"model": "good/m", "input": "hi"}),
+        ),
+    ];
+    for (path, headers, body) in cases {
+        let mut req = c.post(format!("{base}{path}"));
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let resp = req.json(&body).send().await.unwrap();
+        assert_eq!(resp.status(), 400, "{path}");
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 0, "invalid beta contacts nobody");
+
+    // Side surface: openai-beta forwards, anthropic-beta
+    // signals dropped.
+    let resp = c
+        .post(format!("{base}/v1/embeddings"))
+        .header("openai-beta", "assistants=v2")
+        .header("anthropic-beta", "flag-a-2025-01-01")
+        .json(&serde_json::json!({"model": "good/m", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-dropped-fields").unwrap(),
+        "anthropic-beta"
+    );
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(sent.contains("openai-beta: assistants=v2"), "{sent}");
+    assert!(!sent.contains("anthropic-beta"), "{sent}");
+}
+
+#[tokio::test]
+async fn malformed_authorization_never_falls_through_wave87() {
+    // Wave 87 batch A: a present Authorization must state
+    // a non-empty Bearer token or answer a loud 400 —
+    // inference, Anthropic, readonly, and admin alike.
+    // Only an absent Authorization falls to x-api-key.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-inference".into()];
+    cfg.server.admin_keys = vec!["sk-admin-only".into()];
+    cfg.router.server.api_keys = cfg.server.api_keys.clone();
+    cfg.router.server.admin_keys = cfg.server.admin_keys.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let chat = serde_json::json!({
+        "model": "good/m",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    for bad in ["Basic abc", "Bearer", "", "Token sk-inference"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("authorization", bad)
+            .header("x-api-key", "sk-inference")
+            .json(&chat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "chat authorization {bad:?}");
+        let _ = resp.text().await.unwrap();
+        let resp = c
+            .get(format!("{base}/v1/models"))
+            .header("authorization", bad)
+            .header("x-api-key", "sk-inference")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "readonly authorization {bad:?}");
+        let _ = resp.text().await.unwrap();
+        let resp = c
+            .get(format!("{base}/api/status"))
+            .header("authorization", bad)
+            .header("x-api-key", "sk-admin-only")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "admin authorization {bad:?}");
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 0, "malformed auth contacts nobody");
+    // Anthropic envelope on /v1/messages.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .header("authorization", "Basic abc")
+        .header("x-api-key", "sk-inference")
+        .json(&serde_json::json!({
+            "model": "good/m", "max_tokens": 16,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    // Absent Authorization: x-api-key still authenticates.
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-api-key", "sk-inference")
+        .json(&chat)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "absent Authorization falls through");
+    let _ = resp.text().await.unwrap();
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("x-api-key", "sk-admin-only")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+}
+
+#[tokio::test]
+async fn count_tokens_guardrails_and_tool_parity_wave87() {
+    // Wave 87 batch A: count_tokens scans guardrails
+    // before the estimate (block = Anthropic 400,
+    // warn/redact headers + stats, estimate from the
+    // redacted body, never native while guardrails
+    // apply) and shares the translator's tool
+    // validations with zero upstream contact.
+    let mock = MockUpstream::json(200, "OK", r#"{"input_tokens":42}"#).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let count = |content: &str| {
+        serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": content}]
+        })
+    };
+    // Block: Anthropic 400, guardrails headers, no native
+    // forward to the Anthropic candidate.
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&count("mail jane@company.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-action").unwrap(),
+        "block"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(mock.request_count(), 0);
+    assert_eq!(state.guardrails_counters().blocked_requests, 1);
+    assert_eq!(state.guardrails_counters().email, 1);
+
+    // Tool validations: identical local 400s, still no
+    // upstream contact (guardrails clean bodies).
+    for (body, message) in [
+        (
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"description": "no name"}]
+            }),
+            "tool without a `name` in Anthropic request",
+        ),
+        (
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "a"}, {"name": "a"}]
+            }),
+            "duplicate tool name `a` in Anthropic request",
+        ),
+        (
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": {"type": "any"}
+            }),
+            "`tool_choice: any` without declared tools cannot be honoured",
+        ),
+        (
+            serde_json::json!({
+                "model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"name": "lookup"}],
+                "tool_choice": {"type": "tool", "name": "ghost"}
+            }),
+            "names undeclared tool `ghost`",
+        ),
+    ] {
+        let resp = c
+            .post(format!("{base}/v1/messages/count_tokens"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains(message),
+            "{v}"
+        );
+    }
+    assert_eq!(mock.request_count(), 0, "tool parity contacts nobody");
+
+    // Warn: estimate (never native), headers + stats.
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Warn,
+        GuardrailsInjectionAction::Warn,
+    );
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let long = format!("mail {} please", "jane.doe@company.example.com ".repeat(40));
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&count(&long))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-count-tokens").unwrap(),
+        "estimate"
+    );
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-action").unwrap(),
+        "warn"
+    );
+    let warn_tokens = resp.json::<serde_json::Value>().await.unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(mock.request_count(), 0, "warn never forwards natively");
+    assert_eq!(state.guardrails_counters().requests_scanned, 1);
+
+    // Redact: estimate reads the redacted (shorter) body.
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Redact,
+        GuardrailsInjectionAction::Warn,
+    );
+    cfg.router.providers = cfg.providers.clone();
+    let (base, state) = spawn_server(&cfg).await;
+    let resp = c
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&count(&long))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-count-tokens").unwrap(),
+        "estimate"
+    );
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-action").unwrap(),
+        "redact"
+    );
+    let redact_tokens = resp.json::<serde_json::Value>().await.unwrap()["input_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        redact_tokens < warn_tokens,
+        "estimate from redacted body: {redact_tokens} !< {warn_tokens}"
+    );
+    assert_eq!(mock.request_count(), 0, "redact never forwards natively");
+    assert!(state.guardrails_counters().redacted_total > 0);
+}
+
+#[tokio::test]
+async fn count_tokens_native_strips_nested_vibe_and_defaults_version_wave87() {
+    // Wave 87 batch A: nested `_vibe_*` markers strip
+    // recursively on the native forward, the default
+    // anthropic-version rides, anthropic-beta forwards,
+    // and openai-beta signals as dropped.
+    let mut mock = MockUpstream::json(200, "OK", r#"{"input_tokens":42}"#).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .header("anthropic-beta", "token-counting-2024-11-01")
+        .header("openai-beta", "assistants=v2")
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "_vibe_turn": 0,
+                          "content": [{"type": "text", "text": "hi",
+                                       "_vibe_block": true}]}],
+            "tools": [{"name": "lookup", "_vibe_anthropic_tool": {"name": "lookup"},
+                       "input_schema": {"type": "object"}}],
+            "metadata": {"user_id": "u-1", "_vibe_tags": ["t"]}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vibe-count-tokens").unwrap(), "native");
+    assert_eq!(
+        resp.headers().get("x-vibe-dropped-fields").unwrap(),
+        "openai-beta"
+    );
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await;
+    assert!(!sent.contains("_vibe_"), "nested marker leaked: {sent}");
+    let lower = sent.to_ascii_lowercase();
+    assert!(
+        lower.contains("anthropic-beta: token-counting-2024-11-01"),
+        "{sent}"
+    );
+    assert!(lower.contains("anthropic-version: 2023-06-01"), "{sent}");
+    assert!(!lower.contains("openai-beta"), "{sent}");
+}
+
+#[tokio::test]
+async fn chat_role_validates_before_guardrails_scan_wave87() {
+    // Wave 87 batch A: chat resolved x-vibe-role after
+    // the guardrails scan, booking stats (and answering
+    // the block) for a request that 400s on the role
+    // alone. Role first now; openai-beta scans under
+    // guardrails like anthropic-beta.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-vibe-role", "boss")
+        .header("x-vibe-role", "code")
+        .json(&guardrails_chat_payload("mail jane@company.com"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert!(resp.headers().get("x-vibe-guardrails-action").is_none());
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v.to_string().contains("x-vibe-role"),
+        "role error wins: {v}"
+    );
+    assert_eq!(
+        state.guardrails_counters().requests_scanned,
+        0,
+        "no scan booked for a role-invalid request"
+    );
+    assert_eq!(mock.request_count(), 0);
+
+    // A key-shaped openai-beta value hits guardrails.
+    let fake_key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345_pqr678");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .header("openai-beta", &fake_key)
+        .json(&guardrails_chat_payload("hi"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "key-shaped openai-beta blocks");
+    assert_eq!(
+        resp.headers().get("x-vibe-guardrails-action").unwrap(),
+        "block"
+    );
+    assert_eq!(mock.request_count(), 0);
 }
