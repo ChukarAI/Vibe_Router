@@ -44,8 +44,11 @@ api_keys = []
 # Distinct admin keys for the `/api/*` dashboard surface. When set, the
 # dashboard key cannot spend inference quota (playground chat still
 # needs an inference key); it is accepted on the read-only
-# GET /v1/models and GET /v1/assignment. When unset, admin routes fall
-# back to the inference keys above.
+# GET /v1/models, GET /v1/models/{id}, and GET /v1/assignment. When
+# unset, admin routes fall back to the inference keys above.
+# NOTE: server.log_dir is accepted for compatibility but IGNORED:
+# no log files are written there (process logs go to stderr; usage
+# lives in the SQLite store below). Setting it warns at startup.
 # admin_keys = ["sk-admin-change-me"]
 # admin_key_env = ["VIBE_ROUTER_ADMIN_KEY"]
 # Allow runtime-authored providers/proxies (admin API, CLI, MCP) to
@@ -420,6 +423,17 @@ safety_margin_pct = 90
 scope = "RequestsPerMinute"
 limit = 60
 safety_margin_pct = 90
+
+# W3C trace-context propagation: on by default. A valid inbound
+# traceparent is forwarded to upstream attempts (gateway span id as
+# parent, tracestate verbatim when it validates), echoed on the
+# response (x-vibe-trace-id + traceparent), and the trace id is
+# stored on the usage row. Set enabled = false to strip
+# traceparent/tracestate/baggage at ingress and forward, echo, and
+# store nothing. baggage is never forwarded or stored either way.
+# Hot-reloadable.
+# [trace_context]
+# enabled = true
 
 [usage]
 # Client-stated request tags (x-vibe-tags header, x-litellm-tags

@@ -107,8 +107,13 @@ impl AppConfig {
         })
     }
 
-    /// Minimum viable config: one provider, one model, no auth. For the
-    /// `--no-config` path and for unit tests that only exercise routing.
+    /// Minimum viable config: zero providers, zero combos,
+    /// no auth, every section at its built-in default. This
+    /// is the missing-default-config shape (no
+    /// `./vibe-router.toml` found: serve starts empty and
+    /// the dashboard onboarding takes over) and the base
+    /// unit tests that only exercise routing build on.
+    /// There is no `--no-config` flag.
     pub fn minimal() -> Self {
         Self {
             server: ServerConfig::default(),

@@ -40,6 +40,37 @@ case "$arch" in
 esac
 target="${arch_part}-${os_part}"
 
+# Platform floor (wave 89 batch C): the Linux binaries are
+# built on ubuntu-24.04, so they need glibc >= 2.39; the
+# macOS binaries are built on macOS 15 runners. An older
+# system used to get a binary that died at exec with a
+# loader error and no remedy named. Check glibc up front
+# (before any download), and below, test-run the staged
+# binary before installing it, so a dead binary is never
+# left in place looking installed.
+if [ "$os" = "Linux" ]; then
+  glibc_version=""
+  if command -v getconf >/dev/null 2>&1; then
+    glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $NF}')" || glibc_version=""
+  fi
+  if [ -z "$glibc_version" ] && command -v ldd >/dev/null 2>&1; then
+    glibc_version="$(ldd --version 2>/dev/null | head -n 1 | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\)[^0-9.]*$/\1/p')" || glibc_version=""
+  fi
+  case "$glibc_version" in
+    [0-9]*.[0-9]*)
+      glibc_major="${glibc_version%%.*}"
+      glibc_minor="${glibc_version#*.}"
+      glibc_minor="${glibc_minor%%.*}"
+      if [ "$glibc_major" -lt 2 ] || { [ "$glibc_major" -eq 2 ] && [ "$glibc_minor" -lt 39 ]; }; then
+        fail "this prebuilt binary needs glibc >= 2.39 (built on ubuntu-24.04); this system has glibc ${glibc_version}. Build from source or use the Docker image instead (see README Install)"
+      fi
+      ;;
+    *)
+      echo "install: note: could not determine the glibc version; the prebuilt binary needs glibc >= 2.39 (built on ubuntu-24.04)" >&2
+      ;;
+  esac
+fi
+
 version="${VIBE_ROUTER_VERSION:-}"
 if [ -z "$version" ]; then
   # Resolve "latest" from the redirect GitHub serves for /releases/latest.
@@ -77,6 +108,16 @@ fi
   || fail "checksum mismatch for ${archive} (expected ${expected}, got ${actual}) — refusing to install"
 
 tar -xzf "${tmp}/${archive}" -C "$tmp"
+# Test-run the staged binary BEFORE installing: on a system
+# below the platform floor (glibc < 2.39 on Linux, older
+# than macOS 15 on macOS) it cannot exec, and installing it
+# anyway left a dead binary in place looking installed. A
+# failure here installs nothing and names the remedy; an
+# existing install is left untouched.
+chmod 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" 2>/dev/null || true
+if ! "${tmp}/vibe-router-${version}-${target}/vibe-router" --version >/dev/null 2>&1; then
+  fail "the downloaded binary does not run on this system (platform floor: glibc >= 2.39 on Linux, macOS 15 or newer on macOS). Nothing was installed; build from source or use the Docker image instead (see README Install)"
+fi
 mkdir -p "$INSTALL_DIR"
 install -m 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" \
   "${INSTALL_DIR}/vibe-router"

@@ -24,7 +24,79 @@ PORT="${VIBE_DEMO_PORT:-20150}"
 PRIMARY_PORT="${VIBE_DEMO_PRIMARY_PORT:-20151}"
 BACKUP_PORT="${VIBE_DEMO_BACKUP_PORT:-20152}"
 PEER_PORT="${VIBE_DEMO_PEER_PORT:-20153}"
+
+# Cleanup trap FIRST (wave 89 batch C): the temp dir and
+# the early validation exits used to precede the trap, so
+# a missing binary or a bad port leaked the temp dir (and
+# a Ctrl+C during startup leaked the children). Everything
+# the trap touches starts empty and is filled in below.
+TMP_DIR=""
+DB=""
+HDRS=""
+MOCK_PID=""
+ROUTER_PID=""
+cleanup() {
+    trap - EXIT INT TERM
+    if [ -n "$ROUTER_PID" ]; then
+        kill "$ROUTER_PID" 2>/dev/null || true
+        wait "$ROUTER_PID" 2>/dev/null || true
+        ROUTER_PID=""
+    fi
+    if [ -n "$MOCK_PID" ]; then
+        kill "$MOCK_PID" 2>/dev/null || true
+        wait "$MOCK_PID" 2>/dev/null || true
+        MOCK_PID=""
+    fi
+    [ -n "$HDRS" ] && rm -f "$HDRS"
+    if [ -n "$DB" ]; then
+        rm -f "$DB" "$DB-wal" "$DB-shm"
+    fi
+    [ -n "$TMP_DIR" ] && rm -rf "$TMP_DIR"
+    true
+}
+trap cleanup EXIT
+# INT/TERM clean up AND exit: a handler that only cleans
+# up lets bash resume the script with its children dead.
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+
+# Ports must be numbers in 1-65535, judged numerically:
+# 020150 is port 20150 (distinctness included), and a
+# non-numeric override gets a named error here instead of
+# a Python traceback from the bind preflight below.
+validate_port() { # $1 = value, $2 = override env var; echoes canonical port
+    case "$1" in
+        '' | *[!0-9]*)
+            echo "error: $2 must be a port number (1-65535), got '$1'." >&2
+            return 1
+            ;;
+    esac
+    _port="$1"
+    while [ "${#_port}" -gt 1 ]; do
+        case "$_port" in
+            0*) _port="${_port#0}" ;;
+            *) break ;;
+        esac
+    done
+    if [ "${#_port}" -gt 5 ] || [ "$_port" -lt 1 ] || [ "$_port" -gt 65535 ]; then
+        echo "error: $2 must be a port number (1-65535), got '$1'." >&2
+        return 1
+    fi
+    printf '%s' "$_port"
+}
+PORT="$(validate_port "$PORT" VIBE_DEMO_PORT)"
+PRIMARY_PORT="$(validate_port "$PRIMARY_PORT" VIBE_DEMO_PRIMARY_PORT)"
+BACKUP_PORT="$(validate_port "$BACKUP_PORT" VIBE_DEMO_BACKUP_PORT)"
+PEER_PORT="$(validate_port "$PEER_PORT" VIBE_DEMO_PEER_PORT)"
 BASE="http://127.0.0.1:$PORT"
+# Distinctness on the canonical numeric values above.
+if [ "$PORT" = "$PRIMARY_PORT" ] || [ "$PORT" = "$BACKUP_PORT" ] || \
+   [ "$PORT" = "$PEER_PORT" ] || [ "$PRIMARY_PORT" = "$BACKUP_PORT" ] || \
+   [ "$PRIMARY_PORT" = "$PEER_PORT" ] || [ "$BACKUP_PORT" = "$PEER_PORT" ]; then
+    echo "error: demo ports must be distinct (router $PORT, primary $PRIMARY_PORT, backup $BACKUP_PORT, peer $PEER_PORT)." >&2
+    echo "Override with VIBE_DEMO_PORT / VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT / VIBE_DEMO_PEER_PORT." >&2
+    exit 1
+fi
 # Generated config: the checked-in vibe-router.toml with the mock
 # ports rewritten to the (possibly overridden) values above. It
 # lives in a temp dir, so the demo database (relative sqlite_path,
@@ -53,16 +125,6 @@ command -v python3 >/dev/null || { echo "error: python3 is required (mock upstre
 export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
 export NO_PROXY="$no_proxy"
 
-MOCK_PID=""
-ROUTER_PID=""
-cleanup() {
-    [ -n "$ROUTER_PID" ] && kill "$ROUTER_PID" 2>/dev/null || true
-    [ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null || true
-    rm -f "$DB" "$DB-wal" "$DB-shm"
-    rm -rf "$TMP_DIR"
-}
-trap cleanup EXIT INT TERM
-
 beat() { printf '\n== %s ==\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
@@ -84,7 +146,7 @@ sock = socket.socket()
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 try:
     sock.bind(("127.0.0.1", int(sys.argv[1])))
-except OSError:
+except (OSError, ValueError, OverflowError):
     sys.exit(1)
 finally:
     sock.close()
@@ -97,13 +159,6 @@ check_port_free() { # $1 = port, $2 = override env var, $3 = what it is for
         exit 1
     fi
 }
-if [ "$PORT" = "$PRIMARY_PORT" ] || [ "$PORT" = "$BACKUP_PORT" ] || \
-   [ "$PORT" = "$PEER_PORT" ] || [ "$PRIMARY_PORT" = "$BACKUP_PORT" ] || \
-   [ "$PRIMARY_PORT" = "$PEER_PORT" ] || [ "$BACKUP_PORT" = "$PEER_PORT" ]; then
-    echo "error: demo ports must be distinct (router $PORT, primary $PRIMARY_PORT, backup $BACKUP_PORT, peer $PEER_PORT)." >&2
-    echo "Override with VIBE_DEMO_PORT / VIBE_DEMO_PRIMARY_PORT / VIBE_DEMO_BACKUP_PORT / VIBE_DEMO_PEER_PORT." >&2
-    exit 1
-fi
 check_port_free "$PORT" VIBE_DEMO_PORT "demo router"
 check_port_free "$PRIMARY_PORT" VIBE_DEMO_PRIMARY_PORT "mock primary upstream"
 check_port_free "$BACKUP_PORT" VIBE_DEMO_BACKUP_PORT "mock backup upstream"
@@ -188,7 +243,6 @@ print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 }
 
 HDRS="$(mktemp)"
-trap 'rm -f "$HDRS"; cleanup' EXIT INT TERM
 
 beat "5. Completion via combo \"demo\": primary 503s, backup answers (failover)"
 BODY="$(completion demo "$HDRS")"

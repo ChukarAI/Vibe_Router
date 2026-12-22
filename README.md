@@ -10,7 +10,7 @@ Vibe Router provides unified OpenAI (`/v1/chat/completions`), Anthropic (`/v1/me
 
 ## Try It With Zero Keys
 
-No provider account handy? [`examples/demo/`](examples/demo/) runs the
+No provider account handy? [`examples/demo/`](https://github.com/ChukarAI/Vibe_Router/tree/main/examples/demo) runs the
 whole story against three loopback mock upstreams — a primary that
 always answers 503, a healthy backup, and a healthy peer — so
 failover, cache behavior, streaming, round-robin rotation, and the
@@ -64,7 +64,7 @@ Then open the dashboard at <http://127.0.0.1:20150/>. Press **Ctrl+C**
 in the terminal running the script to stop the demo; that also cleans
 up the mock upstreams and the demo database.
 
-![Vibe Router dashboard on a phone-width viewport, demo instance](docs/assets/dashboard-portrait.png)
+![Vibe Router dashboard on a phone-width viewport, demo instance](https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/docs/assets/dashboard-portrait.png)
 
 ---
 
@@ -110,6 +110,16 @@ mount yourself gets no such default: it must set
 published port stays on loopback. The image `HEALTHCHECK` curls
 the unauthenticated readiness probe (`/health/ready`, see Health
 Probes below), so it keeps working when keys are set.
+
+**Platform floor for the prebuilt binaries:** Linux needs
+**glibc >= 2.39** (the binaries are built on ubuntu-24.04;
+`install.sh` checks before downloading and refuses with the
+remedy named rather than installing a binary that cannot
+exec), macOS needs **macOS 15 or newer** (built on macOS 15
+runners), and Windows is **x86_64 (AMD64) only** (`install.ps1`
+warns on other architectures, where emulation is untested).
+Below the floor, build from source (Quick Start) or use the
+Docker image above — both work on older systems.
 
 **One line (Linux/macOS, from 1.0.0)** — will download the prebuilt
 binary for your platform from GitHub Releases, verify its SHA-256
@@ -295,17 +305,18 @@ path will differ — `Providers: 2` below is the Groq + Ollama
 variant; the one-provider config prints `Providers: 1`):
 
 ```
-┌────────────────────────────────────────────────┐
-│                     VIBE ROUTER v0.1.0         │
-├────────────────────────────────────────────────┤
-│ Endpoint:  http://127.0.0.1:20128/v1           │
-│ Claude:    http://127.0.0.1:20128/v1/messages  │
-│ Dashboard: http://127.0.0.1:20128/             │
-│ Auth:      Open (no API key required)          │
-│ Profile:   workstation (RAM: 8192MB, Cores: 4) │
-│ Providers: 2                                   │
-│ Storage:   vibe-router.db                      │
-└────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────┐
+│                     VIBE ROUTER v0.1.0            │
+├───────────────────────────────────────────────────┤
+│ Endpoint:  http://127.0.0.1:20128/v1              │
+│ Claude:    http://127.0.0.1:20128/v1/messages     │
+│ Dashboard: http://127.0.0.1:20128/                │
+│ Auth:      inference open (no API key required)   │
+│            dashboard admin open (no key required) │
+│ Profile:   workstation (RAM: 8192MB, Cores: 4)    │
+│ Providers: 2                                      │
+│ Storage:   vibe-router.db                         │
+└───────────────────────────────────────────────────┘
 ```
 
 Open `http://localhost:20128` in your browser to access the dashboard.
@@ -342,9 +353,9 @@ environment and is never printed.
 ## Key Features
 
 - **Single Lightweight Binary**: One executable, 14.84 MB (14.15 MiB; 14,843,224 bytes) stripped on x86_64 Linux as measured on the current release build (wave 88, 2026-12-22) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
-- **Tiny Memory Footprint**: ~14 MiB RSS typical in our live local deployment (mean 15.09 MiB across 4750 live one-minute sampler samples with `GET /v1/assignment` answering 200, spanning redeploys (43 further rows sampled a redeploy/VM-restart moment, assignment not 200; 4793 samples in total); measure on your own workload, cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
+- **Tiny Memory Footprint**: ~15 MiB RSS typical in our live local deployment (mean 15.19 MiB across 5119 live one-minute sampler samples with `GET /v1/assignment` answering 200, spanning redeploys (47 further rows sampled a redeploy/VM-restart moment, assignment not 200; 5166 samples in total); measure on your own workload, cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
-  - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~14 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
+  - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~15 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
   - **RAM-First Portable Mode**: Hydrates SQLite into host memory (`:memory:`) with a periodic atomic flush back to disk (temp snapshot fsynced, then renamed over the database), providing zero flash wear on USB drives. Run only one portable process per database file: if the file changes under a running portable process (a second portable process, or a direct CLI write while it runs), its next flush refuses to overwrite that state instead of clobbering it — stop the other process and restart portable mode to re-hydrate.
   - **Drive-Letter Independence**: Normalizes paths with `{{PORTABLE_ROOT}}` so changing USB drive letters on Windows never breaks the configuration.
 - **Universal Client Compatibility**:

@@ -51,16 +51,17 @@
   the dashboard badge all say 1.0.0. (The CLI `--version` comes
   from `vibe-router-cli`'s manifest via clap, the root binary
   from the root manifest — both are in the list above.)
-- Pre-1.0 wording flips in the same bump commit (line numbers as
-  of wave 34 batch C; re-grep `pre-1.0` / `v0.1.0` before editing):
-  - `README.md:3` — "(pre-1.0, v0.1.0)" → "(v1.0.0)"; also the
-    Install section's honesty note flips to leading with the
-    one-line install, Quick Start step 1 stops saying the
-    installer has nothing to download, and the example startup
-    banner (`README.md:269`, `VIBE ROUTER v0.1.0`) → `v1.0.0`.
-  - `CONTRIBUTING.md:3` — "Thanks for helping with Vibe Router
-    (pre-1.0)." → drop "(pre-1.0)".
-  - `SECURITY.md:3` — "Vibe Router is pre-1.0 software." →
+- Pre-1.0 wording flips in the same bump commit (re-grep
+  `pre-1.0` / `v0.1.0` before editing; no line pointers,
+  they go stale every wave):
+  - `README.md` opening line — "(pre-1.0, v0.1.0)" → "(v1.0.0)";
+    also the Install section's honesty note flips to leading
+    with the one-line install, Quick Start step 1 stops saying
+    the installer has nothing to download, and the example
+    startup banner (`VIBE ROUTER v0.1.0`) → `v1.0.0`.
+  - `CONTRIBUTING.md` opening line — "Thanks for helping with
+    Vibe Router (pre-1.0)." → drop "(pre-1.0)".
+  - `SECURITY.md` opening line — "Vibe Router is pre-1.0 software." →
     state the supported-version policy for 1.x instead.
   - `CHANGELOG.md` preamble (see above) and
     `ARCHITECTURE.md` status line ("v0.1, pre-1.0; 1.0.0 in
@@ -78,7 +79,7 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (~14.2 MB, ~14 MiB RAM) that sits
+Vibe Router 1.0.0 — one small binary (~14.8 MB, ~15 MiB RAM) that sits
 between your AI tools and every model you can reach:
 
 - OpenAI + Anthropic + Responses client surfaces on one port, with

@@ -1,9 +1,42 @@
+# Build-context exclusions. The private entries mirror
+# .gitignore (wave 89 batch C): a Docker build must never
+# sweep operator secrets/state into the image layers just
+# because they sat beside the clone. Docker patterns do
+# not cross directories the way gitignore patterns do, so
+# the private names carry both root and **/ spellings.
 .git
 .github
 target
 dist
-*.db
-*.db-shm
-*.db-wal
-vibe-router.toml
 docs/assets
+# Private local state (mirrors .gitignore).
+.env
+**/.env
+.env.*
+**/.env.*
+vibe-router.local.toml
+**/vibe-router.local.toml
+vibe-router.toml
+**/vibe-router.toml
+.vibe_router_token
+**/.vibe_router_token
+*.vibe_router_token
+**/*.vibe_router_token
+portable_data/
+**/portable_data/
+*.db
+**/*.db
+*.sqlite
+**/*.sqlite
+*.db-wal
+**/*.db-wal
+*.db-shm
+**/*.db-shm
+*.log
+**/*.log
+*.zip
+**/*.zip
+9router-master/
+graphify-out/
+__pycache__/
+**/__pycache__/

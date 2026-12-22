@@ -10913,6 +10913,39 @@ id = "m"
             Some(0o600),
             "double-slash default path creates"
         );
+        // Wave 89 batch C: valid_host mirrors the binary's
+        // valid_bind_host — underscore labels and one
+        // trailing root dot are valid serve forms, and
+        // clap's -c=/-p= spellings name the same values.
+        for (name, argv) in [
+            (
+                "underscore-host",
+                vec!["serve", "--host", "my_host", "--config", "CONFIG"],
+            ),
+            (
+                "underscore-service-host",
+                vec!["serve", "--host", "_service.local", "--config", "CONFIG"],
+            ),
+            (
+                "trailing-dot-host",
+                vec!["serve", "--host", "localhost.", "--config", "CONFIG"],
+            ),
+            (
+                "ipv4-host",
+                vec!["serve", "--host", "192.168.1.20", "--config", "CONFIG"],
+            ),
+            (
+                "bracketed-ipv6-host",
+                vec!["serve", "--host", "[::1]", "--config", "CONFIG"],
+            ),
+            (
+                "ipv4-tail-ipv6-host",
+                vec!["serve", "--host", "::ffff:1.2.3.4", "--config", "CONFIG"],
+            ),
+            ("short-equals", vec!["serve", "-p=20128", "-c=CONFIG"]),
+        ] {
+            assert_eq!(run(name, &argv), Some(0o600), "{name} creates");
+        }
         // Non-serve commands naming the path create nothing.
         for (name, argv) in [
             ("validate", vec!["config", "validate", "--config", "CONFIG"]),
@@ -10993,6 +11026,53 @@ id = "m"
             (
                 "dotted-validate",
                 vec!["config", "validate", "--config", "DOTTEDCONFIG"],
+            ),
+            // Wave 89 batch C: host forms the binary refuses
+            // (empty labels, invalid numeric-dotted) and a
+            // bad -p= value must not plant the open default.
+            (
+                "empty-label-host",
+                vec!["serve", "--host", "a..b", "--config", "CONFIG"],
+            ),
+            (
+                "leading-dot-host",
+                vec!["serve", "--host", ".localhost", "--config", "CONFIG"],
+            ),
+            (
+                "double-trailing-dot-host",
+                vec!["serve", "--host", "localhost..", "--config", "CONFIG"],
+            ),
+            (
+                "bad-ipv4-host",
+                vec!["serve", "--host", "999.1.1.1", "--config", "CONFIG"],
+            ),
+            (
+                "short-numeric-host",
+                vec!["serve", "--host", "1.2.3", "--config", "CONFIG"],
+            ),
+            (
+                "trailing-dot-ipv4-host",
+                vec!["serve", "--host", "1.2.3.4.", "--config", "CONFIG"],
+            ),
+            (
+                "hyphen-edge-host",
+                vec!["serve", "--host", "bad-.example", "--config", "CONFIG"],
+            ),
+            (
+                "triple-colon-host",
+                vec!["serve", "--host", ":::", "--config", "CONFIG"],
+            ),
+            (
+                "nine-group-ipv6-host",
+                vec!["serve", "--host", "1:2:3:4:5:6:7:8:9", "--config", "CONFIG"],
+            ),
+            (
+                "bad-ipv4-tail-host",
+                vec!["serve", "--host", "::ffff:999.1.1.1", "--config", "CONFIG"],
+            ),
+            (
+                "short-equals-bad-port",
+                vec!["serve", "-p=abc", "-c=CONFIG"],
             ),
         ] {
             assert_eq!(run(name, &argv), None, "{name} must not create the config");
@@ -11206,6 +11286,184 @@ id = "m"
         assert!(
             readme_flat.contains("anyone who can reach the published port"),
             "README warns the published port is open until keys are set"
+        );
+    }
+
+    #[test]
+    fn first_touch_contracts_wave89() {
+        // Wave 89 batch C (first-touch audit): the private
+        // files .gitignore keeps out of git were not kept
+        // out of the Docker build context; the installers
+        // never stated the platform floor; proof.sh died on
+        // macOS bash 3.2 empty arrays under set -u and
+        // defaulted to a stale port; demo.sh set its trap
+        // after the temp dir and early exits and let a bad
+        // port reach a Python traceback; README relative
+        // links broke outside the repo (release tarball).
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+
+        // 1. .dockerignore mirrors the private .gitignore set.
+        let dockerignore = read(".dockerignore");
+        let lines: Vec<&str> = dockerignore.lines().map(str::trim).collect();
+        for required in [
+            ".env",
+            ".env.*",
+            "vibe-router.local.toml",
+            "vibe-router.toml",
+            ".vibe_router_token",
+            "*.vibe_router_token",
+            "portable_data/",
+            "*.sqlite",
+            "*.db",
+            "*.log",
+        ] {
+            assert!(
+                lines.contains(&required),
+                ".dockerignore must exclude {required}: {dockerignore}"
+            );
+        }
+
+        // 2. Installer platform floor, stated and enforced.
+        let install_sh = read("install.sh");
+        assert!(install_sh.contains("glibc >= 2.39"), "{install_sh}");
+        assert!(
+            install_sh.contains("getconf GNU_LIBC_VERSION") || install_sh.contains("ldd --version"),
+            "glibc preflight: {install_sh}"
+        );
+        let staged = install_sh
+            .find("--version >/dev/null")
+            .expect("staged binary test-run");
+        let installed = install_sh.find("install -m 0755").expect("install step");
+        assert!(
+            staged < installed,
+            "test-run before installing, so no dead binary is left in place"
+        );
+        assert!(
+            install_sh.contains("Nothing was installed")
+                && install_sh.contains("build from source"),
+            "failure names the remedy: {install_sh}"
+        );
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("PROCESSOR_ARCHITECTURE")
+                && install_ps1.contains("AMD64")
+                && install_ps1.contains("Write-Warning"),
+            "non-AMD64 warning: {install_ps1}"
+        );
+        let staged_ps1 = install_ps1
+            .find("--version")
+            .expect("staged binary test-run");
+        let copied_ps1 = install_ps1.find("Copy-Item").expect("install copy step");
+        assert!(
+            staged_ps1 < copied_ps1,
+            "ps1 test-runs the staged binary before overwriting any existing install"
+        );
+        let readme = read("README.md");
+        for needle in ["glibc >= 2.39", "macOS 15", "AMD64"] {
+            assert!(readme.contains(needle), "README floor states {needle}");
+        }
+
+        // 3. proof.sh: bash 3.2 empty-array idiom, port 20128.
+        let proof = read("scripts/proof.sh");
+        assert!(
+            proof.contains("http://127.0.0.1:20128"),
+            "default port aligned: {proof}"
+        );
+        assert!(!proof.contains("20140"), "stale port gone: {proof}");
+        for line in proof.lines() {
+            for array in ["AUTH[@]", "ADMIN_AUTH[@]"] {
+                if line.contains(array) {
+                    assert!(
+                        line.contains("[@]+"),
+                        "bare empty-array expansion breaks bash 3.2 set -u: {line}"
+                    );
+                }
+            }
+        }
+
+        // 5. demo.sh: trap before temp/exits, wait on
+        // cleanup, numeric port validation.
+        let demo = read("examples/demo/demo.sh");
+        let trap_at = demo.find("trap cleanup EXIT").expect("cleanup trap");
+        let temp_at = demo.find("mktemp").expect("temp dir creation");
+        assert!(trap_at < temp_at, "trap precedes the temp dir");
+        assert!(
+            demo.contains("wait \"$ROUTER_PID\"") && demo.contains("wait \"$MOCK_PID\""),
+            "cleanup waits after kill: {demo}"
+        );
+        assert!(
+            demo.contains("validate_port") && demo.contains("65535"),
+            "port range validation: {demo}"
+        );
+        assert!(
+            demo.contains("exit 130") && demo.contains("exit 143"),
+            "INT/TERM traps exit after cleanup, not resume: {demo}"
+        );
+        #[cfg(unix)]
+        for (name, port, needle) in [
+            ("non-numeric", "abc", "must be a port number"),
+            ("zero", "0", "must be a port number"),
+            ("too-big", "65536", "must be a port number"),
+            ("numeric-duplicate", "020151", "must be distinct"),
+        ] {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("examples/demo/demo.sh"))
+                .arg("/nonexistent-vibe-router")
+                .env("VIBE_DEMO_PORT", port)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{name} port refused: {stderr}");
+            assert!(stderr.contains(needle), "{name}: {stderr}");
+            assert!(
+                !stderr.contains("Traceback"),
+                "{name} must not traceback: {stderr}"
+            );
+        }
+
+        // 6. README links absolute (tarball-safe).
+        assert!(
+            !readme.contains("](examples/") && !readme.contains("](docs/"),
+            "no relative examples/docs links in README"
+        );
+        assert!(
+            readme.contains("https://github.com/ChukarAI/Vibe_Router/tree/main/examples/demo"),
+            "demo link absolute"
+        );
+        assert!(
+            readme.contains(
+                "https://raw.githubusercontent.com/ChukarAI/Vibe_Router/main/docs/assets/dashboard-portrait.png"
+            ),
+            "dashboard image absolute"
+        );
+
+        // 10. Banner two auth lines; RSS freeze agrees
+        // README/ARCHITECTURE; release draft current
+        // approx; no stale line pointers.
+        assert!(
+            readme.contains("Auth:      inference open (no API key required)")
+                && readme.contains("dashboard admin open (no key required)"),
+            "banner states inference and dashboard auth separately"
+        );
+        let architecture = read("ARCHITECTURE.md");
+        for needle in ["15.19 MiB", "5119", "5166"] {
+            assert!(readme.contains(needle), "README RSS freeze {needle}");
+            assert!(
+                architecture.contains(needle),
+                "ARCHITECTURE RSS freeze {needle}"
+            );
+        }
+        let release = read("docs/release-1.0.0.md");
+        assert!(
+            release.contains("~14.8 MB") && release.contains("~15 MiB RAM"),
+            "release draft size/RAM current approx: {release}"
+        );
+        assert!(
+            !release.contains("README.md:"),
+            "no stale README line pointers: {release}"
         );
     }
 

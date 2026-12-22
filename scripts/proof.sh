@@ -10,11 +10,11 @@
 #
 # Usage:
 #   scripts/proof.sh [model]
-#   VIBE_ROUTER_URL=http://127.0.0.1:20140 scripts/proof.sh daily-free
+#   VIBE_ROUTER_URL=http://127.0.0.1:20150 scripts/proof.sh demo
 #
 # Environment:
 #   VIBE_ROUTER_URL      base URL of the running router
-#                        (default http://127.0.0.1:20140)
+#                        (default http://127.0.0.1:20128)
 #   VIBE_ROUTER_API_KEY  client key if the router requires one.
 #                        Read from the environment only, sent as a
 #                        header, never printed.
@@ -36,7 +36,7 @@
 # one messages call, one stream. Never loops, never retries.
 set -u
 
-BASE="${VIBE_ROUTER_URL:-http://127.0.0.1:20140}"
+BASE="${VIBE_ROUTER_URL:-http://127.0.0.1:20128}"
 BASE="${BASE%/}"
 MODEL="${1:-${PROOF_MODEL:-daily-free}}"
 TIMEOUT="${PROOF_TIMEOUT:-120}"
@@ -68,7 +68,7 @@ STATUS=""
 req() {
   local method="$1" path="$2" body="${3:-}"
   local args=(-sS -m "$TIMEOUT" -X "$method" -D "$HDRS" -w $'\n%{http_code}'
-    "${AUTH[@]}" -H 'Content-Type: application/json')
+    ${AUTH[@]+"${AUTH[@]}"} -H 'Content-Type: application/json')
   [ -n "$body" ] && args+=(-d "$body")
   local out
   out="$(curl "${args[@]}" "$BASE$path" 2>/dev/null)" || out=$'\n000'
@@ -152,7 +152,7 @@ else
 fi
 
 # 7. Streaming: first content chunk arrives, stream terminates.
-STREAM_OUT="$(curl -sS -m "$TIMEOUT" -N "${AUTH[@]}" -H 'Content-Type: application/json' \
+STREAM_OUT="$(curl -sS -m "$TIMEOUT" -N ${AUTH[@]+"${AUTH[@]}"} -H 'Content-Type: application/json' \
   -d "{\"model\":\"$MODEL\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: OK\"}],\"max_tokens\":512}" \
   "$BASE/v1/chat/completions" 2>/dev/null | head -c 65536)"
 if printf '%s' "$STREAM_OUT" | grep -q '"content":"[^"]'; then
@@ -169,7 +169,7 @@ if [ -z "$REQ_ID" ]; then
 else
   ADMIN_AUTH=()
   [ -n "$ADMIN_KEY" ] && ADMIN_AUTH=(-H "Authorization: Bearer $ADMIN_KEY")
-  UOUT="$(curl -sS -m 10 "${ADMIN_AUTH[@]}" -w $'\n%{http_code}' \
+  UOUT="$(curl -sS -m 10 ${ADMIN_AUTH[@]+"${ADMIN_AUTH[@]}"} -w $'\n%{http_code}' \
     "$BASE/api/usage/recent?request_id=$REQ_ID" 2>/dev/null)" || UOUT=$'\n000'
   USTATUS="${UOUT##*$'\n'}"
   UBODY="${UOUT%$'\n'*}"

@@ -14,6 +14,13 @@ $InstallDir = if ($env:VIBE_ROUTER_INSTALL_DIR) { $env:VIBE_ROUTER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
               else { throw "install: LOCALAPPDATA is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install" }
 $Target = "x86_64-pc-windows-msvc"
+# Only an x86_64 (AMD64) Windows binary is published. On
+# ARM64 Windows it may run under emulation, but that is
+# untested; say so before downloading instead of letting
+# a loader failure be the first sign (wave 89 batch C).
+if ($env:PROCESSOR_ARCHITECTURE -and $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
+    Write-Warning "install: this system reports PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE, but only an x86_64 (AMD64) Windows binary is published; it may run under emulation or not at all. Building from source is the supported path on non-AMD64 Windows (see README Install)."
+}
 
 $Version = $env:VIBE_ROUTER_VERSION
 if (-not $Version) {
@@ -52,9 +59,17 @@ try {
     }
 
     Expand-Archive -Path (Join-Path $Tmp $Archive) -DestinationPath $Tmp
+    # Test-run the STAGED binary before installing (wave 89
+    # batch C): copying first and testing after would
+    # destroy a working existing install when the new
+    # binary cannot run here (non-AMD64 without emulation).
+    $Staged = Join-Path $Tmp "vibe-router-$Version-$Target\vibe-router.exe"
+    & $Staged --version | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "install: the downloaded binary does not run on this system (only x86_64/AMD64 Windows is published). Nothing was installed; any existing install is untouched. Build from source instead (see README Install)."
+    }
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
-    Copy-Item (Join-Path $Tmp "vibe-router-$Version-$Target\vibe-router.exe") `
-        (Join-Path $InstallDir "vibe-router.exe") -Force
+    Copy-Item $Staged (Join-Path $InstallDir "vibe-router.exe") -Force
 
     Write-Host "Installed: $InstallDir\vibe-router.exe"
     & (Join-Path $InstallDir "vibe-router.exe") --version

@@ -313,7 +313,20 @@ h3 {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  /* Wave 89 batch C: at 390px the label plus one or two
+     badges overflowed the card instead of wrapping. */
+  flex-wrap: wrap;
+  gap: 8px;
   margin-bottom: 12px;
+}
+
+.token-counter-header > * {
+  min-width: 0;
+}
+
+.token-counter-header .label-accent {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .label-accent {

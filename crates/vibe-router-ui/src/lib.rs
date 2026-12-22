@@ -1228,4 +1228,22 @@ mod tests {
             assert_eq!(js.matches(key).count(), 2, "{key} in both languages");
         }
     }
+
+    #[test]
+    fn token_counter_header_wraps_at_portrait_width_wave89() {
+        // Wave 89 batch C: at 390px the token-counter
+        // header (label plus badges) overflowed its card
+        // instead of wrapping.
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+        let start = css
+            .find(".token-counter-header {")
+            .expect("token-counter-header rule");
+        let rule = &css[start..css[start..].find('}').map(|end| start + end).unwrap()];
+        assert!(rule.contains("flex-wrap: wrap"), "{rule}");
+        assert!(rule.contains("gap:"), "{rule}");
+        assert!(
+            css.contains(".token-counter-header .label-accent") && css.contains("min-width: 0"),
+            "label may shrink/wrap instead of overflowing"
+        );
+    }
 }

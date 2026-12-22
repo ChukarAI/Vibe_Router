@@ -6263,6 +6263,40 @@ id = "gpt-x"
                 .contains_key("openrouter/meta-llama/llama-3.3-70b-instruct"),
             "rate-limit examples are part of the canonical example"
         );
+        // Wave 89 batch C: every top-level config section
+        // is documented in the example (live or commented),
+        // so a new section cannot ship undocumented. Keys
+        // come from the serialized default, not a hand list.
+        let default_value =
+            serde_json::to_value(RouterConfig::default()).expect("default serializes");
+        for key in default_value.as_object().expect("object").keys() {
+            let documented = raw.lines().any(|line| {
+                let line = line.trim();
+                line == format!("[{key}]")
+                    || line == format!("[[{key}]]")
+                    || line == format!("# [{key}]")
+                    || line.starts_with(&format!("[{key}."))
+                    || line.starts_with(&format!("# [{key}."))
+                    || line.starts_with(&format!("{key} ="))
+                    || line.starts_with(&format!("# {key} ="))
+            });
+            assert!(
+                documented,
+                "example config must document top-level section `{key}`"
+            );
+        }
+        assert!(
+            raw.contains("# [trace_context]"),
+            "trace_context documented commented (on by default)"
+        );
+        assert!(
+            raw.contains("log_dir is accepted for compatibility but IGNORED"),
+            "log_dir ignored note"
+        );
+        assert!(
+            raw.contains("GET /v1/models/{id}"),
+            "admin key read-only models/{{id}} stated"
+        );
         // 401/403 stay key faults in the example, never candidate cooldowns.
         for rule in &cfg.error_rules {
             if matches!(rule.match_, ErrorRuleMatch::Status(401 | 403)) {

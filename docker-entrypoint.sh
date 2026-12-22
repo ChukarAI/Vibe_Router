@@ -142,11 +142,178 @@ valid_profile() {
     esac
 }
 
-valid_host() {
+# Strict IPv4: four labels, 1-3 digits, no leading zeros,
+# each <= 255, matching the binary's IpAddr parse.
+valid_ipv4() {
+    _rest=$1
+    _labels=0
+    while :; do
+        _more=0
+        case "$_rest" in
+            *.*)
+                _label=${_rest%%.*}
+                _rest=${_rest#*.}
+                _more=1
+                ;;
+            *)
+                _label=$_rest
+                _rest=""
+                ;;
+        esac
+        _labels=$((_labels + 1))
+        case "$_label" in
+            '' | 0?* | *[!0-9]*) return 1 ;;
+        esac
+        [ "${#_label}" -le 3 ] && [ "$_label" -le 255 ] || return 1
+        [ "$_more" = 1 ] || break
+    done
+    [ "$_labels" -eq 4 ]
+}
+
+# Strict IPv6, matching the binary's Ipv6Addr parse: at
+# most one :: compression, 1-4 hex digits per group, an
+# optional strict-IPv4 tail counting as two groups, and
+# exactly 8 groups uncompressed (at most 7 written groups
+# with ::, which stands for at least one zero group).
+valid_ipv6() {
     case "$1" in
-        '' | -* | *[!A-Za-z0-9._:\[\]-]*) return 1 ;;
-        *) return 0 ;;
+        '' | *[!0-9A-Fa-f:.]* | *:::*) return 1 ;;
     esac
+    _double=0
+    case "$1" in
+        *::*)
+            _double=1
+            _after=${1#*::}
+            case "$_after" in
+                *::*) return 1 ;;
+            esac
+            ;;
+    esac
+    # A lone leading or trailing colon is not compression.
+    case "$1" in
+        :[!:]*) return 1 ;;
+        *[!:]:) return 1 ;;
+    esac
+    _rest=$1
+    _groups=0
+    while :; do
+        _more=0
+        case "$_rest" in
+            *:*)
+                _label=${_rest%%:*}
+                _rest=${_rest#*:}
+                _more=1
+                ;;
+            *)
+                _label=$_rest
+                _rest=""
+                ;;
+        esac
+        if [ -n "$_label" ]; then
+            case "$_label" in
+                *.*)
+                    # IPv4 tail only as the final group.
+                    [ "$_more" = 0 ] || return 1
+                    valid_ipv4 "$_label" || return 1
+                    _groups=$((_groups + 2))
+                    ;;
+                *)
+                    [ "${#_label}" -le 4 ] || return 1
+                    _groups=$((_groups + 1))
+                    ;;
+            esac
+        fi
+        [ "$_more" = 1 ] || break
+    done
+    if [ "$_double" = 1 ]; then
+        [ "$_groups" -le 7 ]
+    else
+        [ "$_groups" -eq 8 ]
+    fi
+}
+
+# Mirror the binary's valid_bind_host (wave 89 batch C):
+# underscore labels are valid LAN/hosts-file names
+# (my_host, _service.local) and one trailing root dot is
+# allowed (localhost.), but empty labels (a..b,
+# .localhost, localhost..), hyphen-edged labels, and
+# all-numeric dotted strings that are not a real IPv4
+# address (999.1.1.1, 1.2.3) are forms the binary refuses,
+# so they must not plant the open default either.
+valid_host() {
+    _host=$1
+    case "$_host" in
+        '' | -* | *[!A-Za-z0-9._:\[\]-]*) return 1 ;;
+    esac
+    # Bracketed form only as a whole, and only for IPv6.
+    case "$_host" in
+        \[*\])
+            _inner=${_host#\[}
+            _inner=${_inner%\]}
+            case "$_inner" in
+                *:*) ;;
+                *) return 1 ;;
+            esac
+            _host=$_inner
+            ;;
+        *\[* | *\]*)
+            return 1
+            ;;
+    esac
+    # Bare IPv6 literal: strict group rules, as the
+    # binary's Ipv6Addr parse (:::, nine groups, or a
+    # 5-hex-digit group must not plant the default).
+    case "$_host" in
+        *:*)
+            valid_ipv6 "$_host"
+            return
+            ;;
+    esac
+    [ "${#_host}" -le 254 ] || return 1
+    # All-numeric dotted: must be a real IPv4 address
+    # (four labels, 1-3 digits, no leading zeros, <= 255),
+    # matching the binary's IpAddr parse. Judged before
+    # the trailing-dot allowance below: the binary
+    # rejects 1.2.3.4. even though localhost. is fine.
+    case "$_host" in
+        *[!0-9.]*)
+            ;;
+        *)
+            valid_ipv4 "$_host"
+            return
+            ;;
+    esac
+    # One trailing root dot is allowed; a second one
+    # leaves an empty final label and fails.
+    case "$_host" in
+        *.) _host=${_host%.} ;;
+    esac
+    case "$_host" in
+        '' | *.) return 1 ;;
+    esac
+    # The binary caps the stripped hostname at 253.
+    [ "${#_host}" -le 253 ] || return 1
+    # Hostname: dot-joined labels, none empty, none
+    # hyphen-edged, each at most 63 characters.
+    _rest=$_host
+    while :; do
+        case "$_rest" in
+            *.*)
+                _label=${_rest%%.*}
+                _rest=${_rest#*.}
+                ;;
+            *)
+                _label=$_rest
+                _rest=""
+                ;;
+        esac
+        case "$_label" in
+            '' | -* | *-) return 1 ;;
+        esac
+        [ "${#_label}" -le 63 ] || return 1
+        [ -n "$_rest" ] || break
+    done
+    return 0
 }
 
 # Judge one flag value; $1 = flag kind, $2 = value.
@@ -202,7 +369,10 @@ for arg in "$@"; do
             check_value config "${arg#--config=}"
             ;;
         -c?*)
-            check_value config "${arg#-c}"
+            # Clap accepts -c=path as well as -cpath; the
+            # leading = is syntax, not part of the value.
+            _value=${arg#-c}
+            check_value config "${_value#=}"
             ;;
         --host)
             expect=host
@@ -217,7 +387,8 @@ for arg in "$@"; do
             check_value port "${arg#--port=}"
             ;;
         -p?*)
-            check_value port "${arg#-p}"
+            _value=${arg#-p}
+            check_value port "${_value#=}"
             ;;
         --profile)
             expect=profile
