@@ -1132,6 +1132,15 @@ const BUDGET_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(60);
 /// no timeout of their own: releasing them early would reopen
 /// the paid bypass the single flight exists to close.
 const BUDGET_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bound on one aggregates/costs/totals storage read (wave
+/// 88 batch C), the daily-budget refresh bound applied to
+/// the other single-flight caches: the cache mutex is held
+/// across the fetch, so a wedged store wedged every reader
+/// queued behind it forever. On expiry the read takes the
+/// storage-error arm — stale snapshot when one stands
+/// (re-stamped, so the next poll does not immediately
+/// re-wedge), a named timeout error otherwise.
+const STORAGE_READ_TIMEOUT: Duration = BUDGET_REFRESH_TIMEOUT;
 
 fn budget_error_backoff(consecutive_failures: u32) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(5);
@@ -2091,6 +2100,57 @@ fn admin_keys_removed_warning(inference_keyed: bool) -> &'static str {
     }
 }
 
+/// Storage-error arm of a bounded cached read (wave 88
+/// batch C): a stale snapshot stands, re-stamped to now so
+/// it serves for one more TTL as an error backoff instead
+/// of every poll re-entering a wedged store; without one
+/// the error surfaces.
+fn stale_or_error<T: Clone>(
+    slot: &mut Option<(Instant, T)>,
+    stale: Option<T>,
+    error: String,
+) -> Result<T, String> {
+    match stale {
+        Some(stale) => {
+            tracing::warn!("bounded storage read failed, serving stale snapshot: {error}");
+            *slot = Some((Instant::now(), stale.clone()));
+            Ok(stale)
+        }
+        None => Err(error),
+    }
+}
+
+fn stale_pair_or_error(
+    slot: &mut Option<(Instant, CostBreakdown, UsageMetricsSummary)>,
+    stale: Option<(CostBreakdown, UsageMetricsSummary)>,
+    error: String,
+) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
+    match stale {
+        Some((breakdown, metrics)) => {
+            tracing::warn!("bounded storage read failed, serving stale snapshot: {error}");
+            *slot = Some((Instant::now(), breakdown.clone(), metrics));
+            Ok((breakdown, metrics))
+        }
+        None => Err(error),
+    }
+}
+
+fn stale_totals_or_error(
+    slot: &mut Option<(Instant, u64, Totals)>,
+    stale: Option<Totals>,
+    generation: u64,
+    error: String,
+) -> Result<Totals, String> {
+    match stale {
+        Some(totals) => {
+            tracing::warn!("bounded storage read failed, serving stale snapshot: {error}");
+            *slot = Some((Instant::now(), generation, totals));
+            Ok(totals)
+        }
+        None => Err(error),
+    }
+}
+
 impl AppState {
     /// Build the whole stack from a loaded config, honoring an optional runtime
     /// profile override (the CLI `--profile` flag). Storage is constructed here
@@ -3030,10 +3090,24 @@ impl AppState {
     }
 
     /// Trailing-24h aggregates, TTL-cached and single-flight
-    /// (see `aggregates_cache`). Errors are not cached: a storage
-    /// failure surfaces and the next read retries.
+    /// (see `aggregates_cache`). The fetch is bounded
+    /// ([`STORAGE_READ_TIMEOUT`], wave 88 batch C): on a
+    /// storage error or timeout a stale snapshot stands
+    /// (re-stamped as an error backoff, so a wedged store
+    /// is retried at most once per TTL instead of pinning
+    /// every reader behind the cache mutex); with no stale
+    /// snapshot the error surfaces and the next read
+    /// retries, itself bounded.
     pub async fn model_aggregates_cached(
         &self,
+    ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
+        self.model_aggregates_cached_bounded(STORAGE_READ_TIMEOUT)
+            .await
+    }
+
+    async fn model_aggregates_cached_bounded(
+        &self,
+        timeout: Duration,
     ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
         let mut slot = self.aggregates_cache.lock().await;
         if let Some((at, cached)) = &*slot {
@@ -3041,18 +3115,26 @@ impl AppState {
                 return Ok(cached.clone());
             }
         }
-        // Expired: drop the retained map before fetching, so a
-        // storage error (or a feed that stops) does not keep the
-        // last snapshot's keys alive for the process lifetime.
-        *slot = None;
-        let fresh = self
-            .backend
-            .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
-            .await
-            .map_err(|e| e.to_string())?;
-        let fresh = Arc::new(fresh);
-        *slot = Some((Instant::now(), fresh.clone()));
-        Ok(fresh)
+        let stale = slot.take().map(|(_, cached)| cached);
+        let fetched = tokio::time::timeout(
+            timeout,
+            self.backend
+                .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW),
+        )
+        .await;
+        match fetched {
+            Ok(Ok(fresh)) => {
+                let fresh = Arc::new(fresh);
+                *slot = Some((Instant::now(), fresh.clone()));
+                Ok(fresh)
+            }
+            Ok(Err(e)) => stale_or_error(&mut slot, stale, e.to_string()),
+            Err(_) => stale_or_error(
+                &mut slot,
+                stale,
+                format!("model aggregates query timed out after {timeout:?}"),
+            ),
+        }
     }
 
     /// Drop the cached aggregates so the next read rescans.
@@ -3064,29 +3146,45 @@ impl AppState {
     }
 
     /// Cost breakdown + usage metrics, TTL-cached and
-    /// single-flight (see `costs_cache`).
+    /// single-flight (see `costs_cache`), bounded like
+    /// [`Self::model_aggregates_cached`]: the pair fetches
+    /// under one timeout, a stale pair stands on error.
     pub async fn costs_cached(&self) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
+        self.costs_cached_bounded(STORAGE_READ_TIMEOUT).await
+    }
+
+    async fn costs_cached_bounded(
+        &self,
+        timeout: Duration,
+    ) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
         let mut slot = self.costs_cache.lock().await;
         if let Some((at, breakdown, metrics)) = &*slot {
             if at.elapsed() < COSTS_CACHE_TTL {
                 return Ok((breakdown.clone(), *metrics));
             }
         }
-        // Expired: drop the retained breakdown before fetching
-        // (see `model_aggregates_cached`).
-        *slot = None;
-        let breakdown = self
-            .backend
-            .get_cost_breakdown()
-            .await
-            .map_err(|e| e.to_string())?;
-        let metrics = self
-            .backend
-            .get_usage_metrics()
-            .await
-            .map_err(|e| e.to_string())?;
-        *slot = Some((Instant::now(), breakdown.clone(), metrics));
-        Ok((breakdown, metrics))
+        let stale = slot
+            .take()
+            .map(|(_, breakdown, metrics)| (breakdown, metrics));
+        let backend = self.backend.clone();
+        let fetched = tokio::time::timeout(timeout, async move {
+            let breakdown = backend.get_cost_breakdown().await?;
+            let metrics = backend.get_usage_metrics().await?;
+            Ok::<_, vibe_router_storage::BackendError>((breakdown, metrics))
+        })
+        .await;
+        match fetched {
+            Ok(Ok((breakdown, metrics))) => {
+                *slot = Some((Instant::now(), breakdown.clone(), metrics));
+                Ok((breakdown, metrics))
+            }
+            Ok(Err(e)) => stale_pair_or_error(&mut slot, stale, e.to_string()),
+            Err(_) => stale_pair_or_error(
+                &mut slot,
+                stale,
+                format!("costs query timed out after {timeout:?}"),
+            ),
+        }
     }
 
     /// Usage totals, TTL-cached and single-flight (see
@@ -3097,8 +3195,17 @@ impl AppState {
     /// generation is read before the flush/scan, so a record
     /// landing mid-scan bumps it past the stored value and the
     /// next read rescans rather than serving a total that may
-    /// or may not include that row.
+    /// or may not include that row. Flush + scan are bounded
+    /// together ([`STORAGE_READ_TIMEOUT`], wave 88 batch C);
+    /// on error a stale total stands only when its
+    /// generation is still current (a bumped generation
+    /// means rows it cannot include were recorded, so the
+    /// error surfaces instead of a known-short total).
     pub async fn totals_cached(&self) -> Result<Totals, String> {
+        self.totals_cached_bounded(STORAGE_READ_TIMEOUT).await
+    }
+
+    async fn totals_cached_bounded(&self, timeout: Duration) -> Result<Totals, String> {
         let mut slot = self.totals_cache.lock().await;
         let generation = self.totals_generation.load(Ordering::Relaxed);
         if let Some((at, cached_generation, totals)) = &*slot {
@@ -3106,18 +3213,40 @@ impl AppState {
                 return Ok(*totals);
             }
         }
-        *slot = None;
-        self.sqlite.flush().await.map_err(|e| e.to_string())?;
+        let stale = slot
+            .take()
+            .filter(|(_, cached_generation, _)| *cached_generation == generation)
+            .map(|(_, _, totals)| totals);
+        let sqlite = self.sqlite.clone();
+        let store = self.store.clone();
         // The totals scan holds the connection mutex like the
         // other dashboard scans: run it on the blocking pool so
-        // a dashboard poll never stalls a tokio worker.
-        let store = self.store.clone();
-        let totals = tokio::task::spawn_blocking(move || store.totals())
-            .await
-            .map_err(|e| format!("usage totals scan task failed: {e}"))?
-            .map_err(|e| e.to_string())?;
-        *slot = Some((Instant::now(), generation, totals));
-        Ok(totals)
+        // a dashboard poll never stalls a tokio worker. A
+        // timeout abandons the wait, not the scan (a blocking
+        // task cannot be cancelled); the cache mutex still
+        // releases, so the next reader is bounded by its own
+        // timeout instead of wedging behind this one.
+        let fetched = tokio::time::timeout(timeout, async move {
+            sqlite.flush().await.map_err(|e| e.to_string())?;
+            tokio::task::spawn_blocking(move || store.totals())
+                .await
+                .map_err(|e| format!("usage totals scan task failed: {e}"))?
+                .map_err(|e| e.to_string())
+        })
+        .await;
+        match fetched {
+            Ok(Ok(totals)) => {
+                *slot = Some((Instant::now(), generation, totals));
+                Ok(totals)
+            }
+            Ok(Err(e)) => stale_totals_or_error(&mut slot, stale, generation, e),
+            Err(_) => stale_totals_or_error(
+                &mut slot,
+                stale,
+                generation,
+                format!("usage totals query timed out after {timeout:?}"),
+            ),
+        }
     }
 
     /// Periodic measured-stats refresh for the serve loop.
@@ -5149,6 +5278,11 @@ mod tests {
         record_released: AtomicBool,
         record_entered: AtomicBool,
         aggregates: Mutex<HashMap<String, ModelUsageAggregate>>,
+        /// While true, the aggregates/costs reads never
+        /// resolve (a wedged store, wave 88 batch C).
+        hang_aggregates: AtomicBool,
+        hang_costs: AtomicBool,
+        aggregates_calls: AtomicUsize,
     }
 
     impl StubBackend {
@@ -5162,6 +5296,9 @@ mod tests {
                 record_released: AtomicBool::new(true),
                 record_entered: AtomicBool::new(false),
                 aggregates: Mutex::new(HashMap::new()),
+                hang_aggregates: AtomicBool::new(false),
+                hang_costs: AtomicBool::new(false),
+                aggregates_calls: AtomicUsize::new(0),
             })
         }
 
@@ -5240,15 +5377,25 @@ mod tests {
         async fn get_usage_metrics(
             &self,
         ) -> BackendResult<vibe_router_storage::UsageMetricsSummary> {
+            if self.hang_costs.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await
+            }
             unimplemented!()
         }
         async fn get_model_usage_aggregates(
             &self,
             _window: Duration,
         ) -> BackendResult<HashMap<String, vibe_router_storage::ModelUsageAggregate>> {
+            self.aggregates_calls.fetch_add(1, Ordering::Relaxed);
+            if self.hang_aggregates.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await
+            }
             Ok(self.aggregates.lock().clone())
         }
         async fn get_cost_breakdown(&self) -> BackendResult<vibe_router_storage::CostBreakdown> {
+            if self.hang_costs.load(Ordering::Relaxed) {
+                std::future::pending::<()>().await
+            }
             unimplemented!()
         }
         async fn set_rate(&self, _model: &str, _rates: Rates) -> BackendResult<()> {
@@ -5795,6 +5942,76 @@ mod tests {
         let mut state = AppState::build(&cfg, None).await.expect("state builds");
         state.backend = stub.as_backend();
         Arc::new(state)
+    }
+
+    #[tokio::test]
+    async fn bounded_cached_reads_never_wedge_wave88() {
+        // Wave 88 batch C: aggregates/costs held their cache
+        // mutex across an unbounded storage fetch, so a
+        // wedged store wedged every reader behind it. The
+        // fetch is now bounded like the daily-budget
+        // refresh: a stale snapshot stands (re-stamped, so
+        // the second call answers immediately instead of
+        // re-wedging), and with no stale snapshot a named
+        // timeout error surfaces, itself bounded on retry.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+
+        // Seed a stale aggregates snapshot, then wedge the store.
+        let stale_at = Instant::now()
+            .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
+            .expect("monotonic clock past TTL");
+        *state.aggregates_cache.lock().await = Some((stale_at, Arc::new(HashMap::new())));
+        stub.hang_aggregates.store(true, Ordering::Relaxed);
+        let bound = Duration::from_millis(100);
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.model_aggregates_cached_bounded(bound),
+        )
+        .await
+        .expect("first read bounded")
+        .expect("stale snapshot stands");
+        assert!(first.is_empty());
+        assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
+        // Second call: re-stamped stale answers at once, no
+        // second wedged fetch.
+        let second = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.model_aggregates_cached_bounded(bound),
+        )
+        .await
+        .expect("second read not stuck")
+        .expect("stale snapshot stands");
+        assert!(second.is_empty());
+        assert_eq!(
+            stub.aggregates_calls.load(Ordering::Relaxed),
+            1,
+            "error backoff: no re-fetch inside the TTL"
+        );
+
+        // Costs with no stale snapshot: named timeout, and
+        // the retry is bounded too (not stuck behind the
+        // first call's mutex).
+        stub.hang_costs.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let err =
+                tokio::time::timeout(Duration::from_secs(5), state.costs_cached_bounded(bound))
+                    .await
+                    .expect("costs read bounded")
+                    .expect_err("no stale snapshot: timeout surfaces");
+            assert!(err.contains("timed out"), "{err}");
+        }
+
+        // Totals flush+scan under the same bound answers
+        // normally on a healthy store.
+        let totals = tokio::time::timeout(
+            Duration::from_secs(5),
+            state.totals_cached_bounded(Duration::from_secs(5)),
+        )
+        .await
+        .expect("totals read bounded")
+        .expect("totals on healthy store");
+        assert_eq!(totals.requests, 0);
     }
 
     #[tokio::test]

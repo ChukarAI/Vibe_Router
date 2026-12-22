@@ -1129,16 +1129,28 @@ impl HealthState {
     /// never probes the upstream, so a `Ready` usability with no
     /// last success means "not known to be down", not "proven".
     pub fn evidence(&self, model: &str) -> ReadinessEvidence {
-        let usability = self.peek(model);
+        // One lock pair for the whole snapshot (wave 88
+        // batch C): usability used to come from `peek`
+        // (circuits + inner), then last-success/last-error
+        // from a second inner read, so a verdict recorded
+        // between them tore the evidence — Ready beside the
+        // error that just cooled it, or cooling with no
+        // error on record. Lock order circuits before
+        // inner, as in `peek`.
+        let provider = provider_of(model);
+        let mut cg = self.circuits.write();
+        let circuit = cg.get_mut(provider).and_then(circuit_blocker);
+        let g = self.inner.read();
         let now = Instant::now();
+        let entry = g.get(model);
+        let (cooldown, rpm) = entry.map_or((None, None), |e| entry_blockers(e, now, true));
+        let usability = blocked_usability(circuit, cooldown, rpm).unwrap_or(Usability::Ready);
         let cooldown_remaining = match usability {
             Usability::Ready => None,
             Usability::Cooldown(until) | Usability::RateLimited(until) => {
                 Some(until.saturating_duration_since(now))
             }
         };
-        let g = self.inner.read();
-        let entry = g.get(model);
         ReadinessEvidence {
             usability,
             last_success_age: entry

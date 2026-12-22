@@ -692,6 +692,11 @@ pub(crate) async fn relay_with_heartbeat(
                                 outcome.client_disconnected = true;
                                 break 'relay;
                             }
+                            // The flushed frame was sent: it
+                            // resets the heartbeat. Holding the
+                            // new chunk below does not (wave 88
+                            // batch C).
+                            ticker.reset();
                         }
                         // Record pre-injection: the cache replay
                         // injects its own true 0.
@@ -708,7 +713,11 @@ pub(crate) async fn relay_with_heartbeat(
                         if saw_usable && choices.all_finished() && !saw_error {
                             complete_terminal_relayed = true;
                         }
-                        ticker.reset();
+                        // No ticker reset: the held chunk was
+                        // not sent, so the client's silence
+                        // clock keeps running from the last
+                        // sent frame (wave 88 batch C; wave 87
+                        // parity — only a sent frame resets).
                         continue 'relay;
                     }
                     // Unparseable despite the inspection (cannot
@@ -2637,6 +2646,66 @@ mod tests {
                 .iter()
                 .all(|f| !f.starts_with(b": keep-alive")),
             "keep-alives must never enter the stream cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn held_terminal_chunk_does_not_reset_heartbeat_wave88() {
+        // Wave 88 batch C: holding a terminal usage chunk
+        // reset the heartbeat ticker although nothing was
+        // sent to the client, delaying the keep-alive past
+        // a full interval of client-visible silence. Only a
+        // sent frame resets it (wave 87 parity).
+        let (etx, erx) = tokio::sync::mpsc::channel::<StreamEvent>(16);
+        tokio::spawn(async move {
+            let _ = etx.send(StreamEvent::Chunk(chunk("Hel"))).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            // Terminal usage chunk: held for cost, not sent.
+            let _ = etx
+                .send(StreamEvent::Chunk(
+                    r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#.into(),
+                ))
+                .await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = etx.send(StreamEvent::Chunk(DONE_TOKEN.into())).await;
+        });
+        let resp = UpstreamResponse::Stream {
+            status: 200,
+            events: erx,
+            dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let collector = tokio::spawn(async move {
+            let mut frames = Vec::new();
+            while let Some(bytes) = rx.recv().await {
+                frames.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            frames
+        });
+        let mut options = RelayOptions::new(Some(MAX_RECORDED_BYTES));
+        options.hold_usage_chunk = true;
+        let outcome = relay_with_heartbeat(
+            &Candidate::direct("a/x"),
+            resp,
+            "a/x",
+            tx,
+            options,
+            Duration::from_millis(200),
+        )
+        .await;
+        let frames = tokio::time::timeout(Duration::from_secs(5), collector)
+            .await
+            .expect("collector finished")
+            .expect("collector ok");
+        assert!(outcome.completed, "{frames:?}");
+        let keepalive_at = frames.iter().position(|f| f.as_str() == ": keep-alive\n\n");
+        let held_at = frames.iter().position(|f| f.contains("prompt_tokens"));
+        assert!(
+            matches!((keepalive_at, held_at), (Some(k), Some(h)) if k < h),
+            "keep-alive due 200ms after the sent content frame, \
+             before the held chunk releases: {frames:?}"
         );
     }
 

@@ -22,7 +22,10 @@
 //! member is cooling / rate-limited, the basis is
 //! `observed_success_not_ready_member` with a null age: the
 //! route that would serve now is not the proven one, so it
-//! must not read as proven-ready (wave 86 batch C). There is
+//! must not read as proven-ready (wave 86 batch C); a
+//! multi-member combo's own-name aggregate success reads
+//! the same way, since it may belong to any member (wave
+//! 88 batch C). There is
 //! no active probing behind it: evidence accrues from real
 //! traffic only, and `status` / `offline_fallback_recommended`
 //! semantics are unchanged by its presence. The operator
@@ -233,38 +236,190 @@ fn floor_eligible_model(
     !floor_members(model_str, state, floor, ceiling).1.is_empty()
 }
 
-/// True when a model or combo is *proven*: this router has
-/// observed it succeed, either as health evidence in this
-/// process (`last_success_age` present) or as usage
-/// aggregates (`success_samples >= 1`, no sample floor — one
-/// observed success proves the route serves; the floors in
-/// `ranked_pick` still govern success-*rate* and latency
-/// evidence). A combo is proven when any floor-eligible
-/// resolvable member is proven, or when aggregates booked
-/// under the combo's own name show a success and at least
-/// one eligible member can still serve. Evidence from
-/// floor-ineligible members does not count, exactly as in
-/// status/readiness: that route will never serve under the
-/// floor. An unresolvable or fully ineligible model is not
-/// proven, whatever its history.
-fn is_proven_model(
+/// One consistent assignment snapshot for a model/combo
+/// (wave 88 batch C): status, readiness, and the ranked-pick
+/// proven verdict all derive from the same per-member health
+/// evidence pass. They used to be three separate reads
+/// (status peeks, readiness evidence, proven evidence), so a
+/// member cooling or succeeding between them produced a torn
+/// payload — status `ready` beside a cooling readiness, or a
+/// ranked pick combining proven-from-one-member with
+/// ready-from-another.
+struct ModelSnapshot {
+    status: String,
+    readiness: serde_json::Value,
+    /// Ranked-pick proven class. A combo ranks proven only
+    /// when a *ready* eligible member is proven (health
+    /// success or member aggregate), or a single-resolvable-
+    /// member combo's own-name aggregate success stands
+    /// behind its ready member: a split combo (proven member
+    /// cooling, ready member untested) must not outrank a
+    /// proven+ready single (wave 88 batch C). A single model
+    /// keeps the historical rule — proven even while cooling,
+    /// with the ready key ordering it inside the class.
+    ranked_proven: bool,
+}
+
+fn model_snapshot(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
     aggregates: &HashMap<String, ModelUsageAggregate>,
-) -> bool {
-    let (_members, eligible, _policy_any) = floor_members(model_str, state, floor, ceiling);
+) -> ModelSnapshot {
+    let unavailable = |basis: &str| ModelSnapshot {
+        status: "unavailable".to_string(),
+        readiness: readiness_json(basis, None, None, None),
+        ranked_proven: false,
+    };
+    let (members, eligible, policy_any) = floor_members(model_str, state, floor, ceiling);
+    if members.is_empty() {
+        return unavailable("unavailable");
+    }
     if eligible.is_empty() {
-        return false;
+        // Resolvable but every member is excluded by an
+        // operator floor: a distinct honest basis naming the
+        // excluding floor, so an orchestrator can tell "fix
+        // the declaration/floor/ceiling" from "provider
+        // down". Evidence from ineligible members is not
+        // reported — that route will never serve under the
+        // floor. Data policy is judged first, like the
+        // driver gates.
+        return unavailable(if policy_any {
+            "price_ceiling_ineligible"
+        } else {
+            "data_policy_ineligible"
+        });
     }
-    let aggregate_proven = |id: &str| aggregates.get(id).is_some_and(|a| a.success_samples >= 1);
-    if aggregate_proven(model_str) {
-        return true;
-    }
-    eligible
+    let resolvable_len = members.len();
+    let members = eligible;
+    let evidence: Vec<ReadinessEvidence> =
+        members.iter().map(|m| state.health.evidence(m)).collect();
+    let is_ready = |e: &ReadinessEvidence| matches!(e.usability, Usability::Ready);
+    let status = if evidence.iter().any(is_ready) {
+        "ready"
+    } else if evidence
         .iter()
-        .any(|m| aggregate_proven(m) || state.health.evidence(m).last_success_age.is_some())
+        .any(|e| matches!(e.usability, Usability::RateLimited(_)))
+    {
+        "rate_limited"
+    } else if evidence
+        .iter()
+        .any(|e| matches!(e.usability, Usability::Cooldown(_)))
+    {
+        "cooling"
+    } else {
+        "unavailable"
+    }
+    .to_string();
+
+    let aggregate_proven = |id: &str| aggregates.get(id).is_some_and(|a| a.success_samples >= 1);
+    let persisted_own = aggregate_proven(model_str);
+    // Own-name aggregate success proves a ready member only
+    // when one resolvable member could have served it. A
+    // multi-member combo's own-name success may belong to
+    // any member, so after a restart it must not resurrect
+    // proven-ready for an untested ready member (wave 88
+    // batch C); it still counts as observed-somewhere for
+    // the not-ready-member basis.
+    let own_proves_ready = persisted_own && resolvable_len == 1;
+    let member_proven =
+        |m: &String, e: &ReadinessEvidence| aggregate_proven(m) || e.last_success_age.is_some();
+    let ready_member_proven = members
+        .iter()
+        .zip(&evidence)
+        .any(|(m, e)| is_ready(e) && member_proven(m, e));
+    let is_combo = state
+        .registry
+        .combo(&state.registry.resolve_alias(model_str))
+        .is_some();
+    let ranked_proven = if is_combo {
+        ready_member_proven || (own_proves_ready && evidence.iter().any(is_ready))
+    } else {
+        persisted_own
+            || members
+                .iter()
+                .zip(&evidence)
+                .any(|(m, e)| member_proven(m, e))
+    };
+
+    let ready: Vec<&ReadinessEvidence> = evidence.iter().filter(|e| is_ready(e)).collect();
+    let freshest_success =
+        |pool: &[&ReadinessEvidence]| pool.iter().filter_map(|e| e.last_success_age).min();
+    let last_error = evidence
+        .iter()
+        .filter_map(|e| e.last_error)
+        .min_by_key(|(_, age)| *age);
+    let readiness = if !ready.is_empty() {
+        // Ready now: no retry-after (a route can serve), and the
+        // basis distinguishes a proven route from an untested one.
+        let ready_success = freshest_success(&ready);
+        let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
+        // Persisted success (wave 78 batch E): after a restart
+        // health has observed nothing, but the usage aggregates
+        // remember successes — basis must not read
+        // never_observed for a route that demonstrably served.
+        // Wave 86 batch C: the expansion is split by readiness
+        // — an aggregate belonging only to a non-ready member
+        // does not prove the ready route. Wave 88 batch C:
+        // a multi-member combo's own-name aggregate does not
+        // either (see `own_proves_ready`).
+        let persisted_ready = own_proves_ready
+            || members
+                .iter()
+                .zip(&evidence)
+                .any(|(m, e)| is_ready(e) && aggregate_proven(m));
+        let persisted_any = persisted_own || members.iter().any(|m| aggregate_proven(m));
+        let (basis, age) = match ready_success {
+            Some(age) => ("observed_success", Some(age)),
+            // Aggregate-only success on a ready member (or a
+            // single-member model's own name): observed, age
+            // unknown. Judged before the not-ready-member
+            // arms: a ready member proven by aggregate is
+            // proven-ready even when a cooling member also
+            // has health success on record.
+            None if persisted_ready => ("observed_success", None),
+            // No ready member has succeeded, but a non-ready
+            // one has (health or aggregate, own-name
+            // included): success was observed, just not on a
+            // currently-ready route. Distinct basis, and the
+            // age stays null — it is the ready members' age,
+            // and they have none (wave 86 batch C).
+            None if any_success.is_some() || persisted_any => {
+                ("observed_success_not_ready_member", None)
+            }
+            None => ("never_observed", None),
+        };
+        readiness_json(basis, age, last_error, None)
+    } else {
+        // Nothing ready. Status precedence (rate_limited
+        // before cooling) mirrors the status above; the
+        // retry-after is the soonest reopening among members
+        // in that state.
+        let soonest = |want_rate_limited: bool| {
+            evidence
+                .iter()
+                .filter(|e| {
+                    matches!(e.usability, Usability::RateLimited(_)) == want_rate_limited
+                        && !is_ready(e)
+                })
+                .filter_map(|e| e.cooldown_remaining)
+                .min()
+        };
+        let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
+        if let Some(retry) = soonest(true) {
+            readiness_json("rate_limited", any_success, last_error, Some(retry))
+        } else if let Some(retry) = soonest(false) {
+            readiness_json("cooling", any_success, last_error, Some(retry))
+        } else {
+            readiness_json("unavailable", None, None, None)
+        }
+    };
+    ModelSnapshot {
+        status,
+        readiness,
+        ranked_proven,
+    }
 }
 
 /// Query the live health status of a model (either a combo or a single model)
@@ -285,23 +440,7 @@ pub fn get_model_status(
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
 ) -> String {
-    let (_members, eligible, _policy_any) = floor_members(model_str, state, floor, ceiling);
-    let mut any_rate_limited = false;
-    let mut any_cooling = false;
-    for m in &eligible {
-        match state.health.peek(m) {
-            Usability::Ready => return "ready".to_string(),
-            Usability::RateLimited(_) => any_rate_limited = true,
-            Usability::Cooldown(_) => any_cooling = true,
-        }
-    }
-    if any_rate_limited {
-        "rate_limited".to_string()
-    } else if any_cooling {
-        "cooling".to_string()
-    } else {
-        "unavailable".to_string()
-    }
+    model_snapshot(model_str, state, floor, ceiling, &HashMap::new()).status
 }
 
 /// Readiness evidence for a model or combo (see module docs):
@@ -310,16 +449,15 @@ pub fn get_model_status(
 /// members (the route that would actually serve); `never_observed`
 /// requires at least one ready member and no observed success on
 /// any eligible member — health evidence or persisted usage
-/// aggregates (`success_samples >= 1`, the same expansion
-/// `is_proven_model` uses: any floor-eligible member, or
-/// aggregates booked under the model's own name). Aggregate-only
+/// aggregates (`success_samples >= 1`). Aggregate-only
 /// success grounds `observed_success` with a null age — but
-/// only when it belongs to a ready member (or the model's own
-/// name): success proven solely on a cooling / rate-limited
-/// member while the ready member is untested is
-/// `observed_success_not_ready_member` with a null age, never
-/// proven-ready (wave 86 batch C). A
-/// cooling / rate-limited combo reports
+/// only when it belongs to a ready member (or a
+/// single-resolvable-member model's own name): success proven
+/// solely on a cooling / rate-limited member, or booked under
+/// a multi-member combo's own name, while the ready member is
+/// untested is `observed_success_not_ready_member` with a
+/// null age, never proven-ready (wave 86 batch C, wave 88
+/// batch C). A cooling / rate-limited combo reports
 /// the soonest member reopening as `retry_after_secs`. The last
 /// error is the freshest across resolvable members. Unknowns are
 /// null, never zero. An unresolvable model/combo is
@@ -331,106 +469,7 @@ pub fn get_model_readiness(
     ceiling: &PriceCeiling,
     aggregates: &HashMap<String, ModelUsageAggregate>,
 ) -> serde_json::Value {
-    let (members, eligible, policy_any) = floor_members(model_str, state, floor, ceiling);
-    if members.is_empty() {
-        return readiness_json("unavailable", None, None, None);
-    }
-    if eligible.is_empty() {
-        // Resolvable but every member is excluded by an
-        // operator floor: a distinct honest basis naming the
-        // excluding floor, so an orchestrator can tell "fix
-        // the declaration/floor/ceiling" from "provider
-        // down". Evidence from ineligible members is not
-        // reported — that route will never serve under the
-        // floor. Data policy is judged first, like the
-        // driver gates.
-        let basis = if policy_any {
-            "price_ceiling_ineligible"
-        } else {
-            "data_policy_ineligible"
-        };
-        return readiness_json(basis, None, None, None);
-    }
-    let members = eligible;
-    let evidence: Vec<ReadinessEvidence> =
-        members.iter().map(|m| state.health.evidence(m)).collect();
-    let ready: Vec<&ReadinessEvidence> = evidence
-        .iter()
-        .filter(|e| matches!(e.usability, Usability::Ready))
-        .collect();
-    let freshest_success =
-        |pool: &[&ReadinessEvidence]| pool.iter().filter_map(|e| e.last_success_age).min();
-    let last_error = evidence
-        .iter()
-        .filter_map(|e| e.last_error)
-        .min_by_key(|(_, age)| *age);
-    if !ready.is_empty() {
-        // Ready now: no retry-after (a route can serve), and the
-        // basis distinguishes a proven route from an untested one.
-        let ready_success = freshest_success(&ready);
-        let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
-        // Persisted success (wave 78 batch E): after a restart
-        // health has observed nothing, but the usage aggregates
-        // remember successes — basis must not read
-        // never_observed for a route that demonstrably served.
-        // Same expansion as `is_proven_model`: aggregates under
-        // the model's own name, or any floor-eligible member.
-        // Wave 86 batch C: the expansion is split by readiness
-        // — an aggregate belonging only to a non-ready member
-        // does not prove the ready route.
-        let persisted_own = aggregates
-            .get(model_str)
-            .is_some_and(|a| a.success_samples >= 1);
-        let persisted_ready = persisted_own
-            || members.iter().zip(&evidence).any(|(m, e)| {
-                matches!(e.usability, Usability::Ready)
-                    && aggregates.get(m).is_some_and(|a| a.success_samples >= 1)
-            });
-        let persisted_any = persisted_own
-            || members
-                .iter()
-                .any(|m| aggregates.get(m).is_some_and(|a| a.success_samples >= 1));
-        let (basis, age) = match (ready_success, any_success) {
-            (Some(age), _) => ("observed_success", Some(age)),
-            // No ready member has succeeded, but a non-ready one
-            // has: success was observed, just not on a
-            // currently-ready route. Distinct basis, and the age
-            // stays null — it is the ready members' age, and
-            // they have none (wave 86 batch C; this used to read
-            // proven-ready `observed_success` with the cooling
-            // member's age).
-            (None, Some(_)) => ("observed_success_not_ready_member", None),
-            // Aggregate-only success on a ready member (or the
-            // model's own name): observed, age unknown.
-            (None, None) if persisted_ready => ("observed_success", None),
-            // Aggregate-only success solely on a non-ready
-            // member: same not-ready-member basis.
-            (None, None) if persisted_any => ("observed_success_not_ready_member", None),
-            (None, None) => ("never_observed", None),
-        };
-        return readiness_json(basis, age, last_error, None);
-    }
-    // Nothing ready. Status precedence (rate_limited before
-    // cooling) mirrors `get_model_status`; the retry-after is
-    // the soonest reopening among members in that state.
-    let soonest = |want_rate_limited: bool| {
-        evidence
-            .iter()
-            .filter(|e| {
-                matches!(e.usability, Usability::RateLimited(_)) == want_rate_limited
-                    && !matches!(e.usability, Usability::Ready)
-            })
-            .filter_map(|e| e.cooldown_remaining)
-            .min()
-    };
-    let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
-    if let Some(retry) = soonest(true) {
-        readiness_json("rate_limited", any_success, last_error, Some(retry))
-    } else if let Some(retry) = soonest(false) {
-        readiness_json("cooling", any_success, last_error, Some(retry))
-    } else {
-        readiness_json("unavailable", None, None, None)
-    }
+    model_snapshot(model_str, state, floor, ceiling, aggregates).readiness
 }
 
 /// Assemble the `readiness` object. Ages floor to whole seconds
@@ -454,39 +493,38 @@ fn readiness_json(
 /// Resolve context window for a model, combo, or alias. Aliases
 /// resolve to their target first — exactly as status/readiness
 /// do — so an alias role reports the target's stated window
-/// instead of the boss/code default (or null). An alias onto a
-/// combo, and combo members that are themselves aliases, resolve
-/// the same way. A combo's context is the minimum over members
-/// with a known context (min-known): failover may land on any
-/// member, so the first member's window overstates what the
-/// combo can guarantee — the old first-known rule did exactly
-/// that. Members with unknown context do not lower the figure
-/// (unknown is not zero), so this is a lower bound over known
-/// members, not a guarantee over all of them; `None` when no
-/// member is known.
+/// instead of the boss/code default (or null). A combo's
+/// context is the minimum over its *eligible* members with a
+/// known context (min-known): failover may land on any member
+/// that can actually serve, so the first member's window
+/// overstates what the combo can guarantee — the old
+/// first-known rule did exactly that. Members the driver
+/// drops (malformed, alias/combo members, duplicates,
+/// absent providers) and floor/ceiling-ineligible members
+/// never serve, so they must not lower the figure either
+/// (wave 88 batch C: recursion through an alias member's
+/// small window understated the combo). Members with unknown
+/// context do not lower the figure (unknown is not zero), so
+/// this is a lower bound over known eligible members, not a
+/// guarantee over all of them; `None` when no eligible
+/// member is known (or none is eligible).
 pub fn resolve_context_window(model_str: &str, state: &AppState) -> Option<u32> {
-    resolve_context_window_depth(model_str, state, 0)
+    resolve_context_window_eligible(
+        model_str,
+        state,
+        &DataPolicyRequirement::default(),
+        &PriceCeiling::default(),
+    )
 }
 
-fn resolve_context_window_depth(model_str: &str, state: &AppState, depth: u32) -> Option<u32> {
-    // Depth bound: alias chains are hop-bounded in the registry
-    // and combos are validated acyclic, but a self-referential
-    // combo registered around validation must not recurse
-    // forever on a polled endpoint.
-    if depth > 8 {
-        return None;
-    }
-    let resolved = state.registry.resolve_alias(model_str);
-    if let Some(combo) = state.registry.combo(&resolved) {
-        combo_context_min(
-            combo
-                .models
-                .iter()
-                .map(|m| resolve_context_window_depth(m, state, depth + 1)),
-        )
-    } else {
-        resolve_model_context(&resolved, state)
-    }
+fn resolve_context_window_eligible(
+    model_str: &str,
+    state: &AppState,
+    floor: &DataPolicyRequirement,
+    ceiling: &PriceCeiling,
+) -> Option<u32> {
+    let (_members, eligible, _policy_any) = floor_members(model_str, state, floor, ceiling);
+    combo_context_min(eligible.iter().map(|m| resolve_model_context(m, state)))
 }
 
 /// Minimum of the known values, `None` when none are known.
@@ -747,58 +785,37 @@ pub async fn get_assignment(
     };
     let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
 
-    // Snapshot health once per assignment call: the ranked-pick
-    // comparator used to re-read live health on every comparison,
-    // so a model cooling mid-scan compared as ready against one
-    // neighbour and cooling against another — the pick depended
-    // on comparison order, not on a consistent state. First read
-    // per id wins for the whole call, role statuses included.
-    let status_snapshot: std::cell::RefCell<HashMap<String, String>> =
+    // Snapshot each model once per assignment call (wave 88
+    // batch C): status, readiness, and the ranked-pick
+    // proven verdict derive from one per-member evidence
+    // pass (`model_snapshot`), cached per id, so a member
+    // cooling or succeeding mid-scan cannot tear the payload
+    // (status ready beside a cooling readiness) or make the
+    // pick depend on comparison order. First read per id
+    // wins for the whole call, role statuses included.
+    let snapshot_cache: std::cell::RefCell<HashMap<String, std::rc::Rc<ModelSnapshot>>> =
         std::cell::RefCell::new(HashMap::new());
-    let status_of = |id: &str| -> String {
-        if let Some(cached) = status_snapshot.borrow().get(id) {
+    let snapshot_of = |id: &str| -> std::rc::Rc<ModelSnapshot> {
+        if let Some(cached) = snapshot_cache.borrow().get(id) {
             return cached.clone();
         }
-        let status = get_model_status(id, &state, &floor, &ceiling);
-        status_snapshot
+        let snapshot = std::rc::Rc::new(model_snapshot(id, &state, &floor, &ceiling, &aggregates));
+        snapshot_cache
             .borrow_mut()
-            .insert(id.to_string(), status.clone());
-        status
+            .insert(id.to_string(), snapshot.clone());
+        snapshot
     };
+    let status_of = |id: &str| -> String { snapshot_of(id).status.clone() };
     let ready = |id: &str| status_of(id) == "ready";
-    // Proven evidence (observed success), snapshotted per id
-    // for the same consistency reason as statuses: a success
-    // landing mid-scan must not make the pick depend on
-    // comparison order. Health evidence plus the aggregates
-    // fetched above; a combo is proven through any eligible
-    // member (see `is_proven_model`).
-    let proven_snapshot: std::cell::RefCell<HashMap<String, bool>> =
-        std::cell::RefCell::new(HashMap::new());
-    let proven = |id: &str| -> bool {
-        if let Some(cached) = proven_snapshot.borrow().get(id) {
-            return *cached;
-        }
-        let proven = is_proven_model(id, &state, &floor, &ceiling, &aggregates);
-        proven_snapshot.borrow_mut().insert(id.to_string(), proven);
-        proven
-    };
-    // Readiness evidence, cached per id for the same consistency
-    // reason as statuses: roles sharing a model report identical
-    // evidence within one assignment read.
-    let readiness_snapshot: std::cell::RefCell<HashMap<String, serde_json::Value>> =
-        std::cell::RefCell::new(HashMap::new());
+    // Ranked-pick proven class from the same snapshot: a
+    // combo only when a ready member is proven (see
+    // `ModelSnapshot::ranked_proven`).
+    let proven = |id: &str| -> bool { snapshot_of(id).ranked_proven };
     let readiness_of = |present: &Option<String>, model: &str| -> serde_json::Value {
         if present.is_none() {
             return readiness_json("unavailable", None, None, None);
         }
-        if let Some(cached) = readiness_snapshot.borrow().get(model) {
-            return cached.clone();
-        }
-        let readiness = get_model_readiness(model, &state, &floor, &ceiling, &aggregates);
-        readiness_snapshot
-            .borrow_mut()
-            .insert(model.to_string(), readiness.clone());
-        readiness
+        snapshot_of(model).readiness.clone()
     };
     // Unconfigured pick: ranked over floor-eligible entries;
     // the name heuristic only when it is itself floor-eligible
@@ -840,7 +857,7 @@ pub async fn get_assignment(
     let boss_context_known = boss_cfg
         .as_ref()
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&boss_model, &state));
+        .or_else(|| resolve_context_window_eligible(&boss_model, &state, &floor, &ceiling));
     let boss_context = boss_context_known.unwrap_or(131072);
     let boss_status = status_of(&boss_model);
 
@@ -859,7 +876,7 @@ pub async fn get_assignment(
     let code_context_known = code_cfg
         .as_ref()
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&code_model, &state));
+        .or_else(|| resolve_context_window_eligible(&code_model, &state, &floor, &ceiling));
     let code_context = code_context_known.unwrap_or(65536);
     let code_ticket = code_cfg
         .as_ref()
@@ -991,7 +1008,7 @@ pub async fn get_assignment(
     });
     let debug_context = debug_cfg
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&debug_model, &state));
+        .or_else(|| resolve_context_window_eligible(&debug_model, &state, &floor, &ceiling));
     let debug_obj = json!({
         "model": debug_present,
         "name": display_name(&debug_present),
@@ -1005,7 +1022,7 @@ pub async fn get_assignment(
     });
     let chat_context = chat_cfg
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window(&chat_model, &state));
+        .or_else(|| resolve_context_window_eligible(&chat_model, &state, &floor, &ceiling));
     let chat_obj = json!({
         "model": chat_present,
         "name": display_name(&chat_present),
@@ -1175,10 +1192,16 @@ fn ranked_pick(
     let candidates: Vec<(&ModelInfo, bool)> = candidates
         .into_iter()
         .map(|m| {
+            // A combo's own-name aggregate never proves it
+            // here (wave 88 batch C): the predicate decides
+            // combos from ready-member evidence, and the
+            // own-name success may belong to a cooling
+            // member. Single models keep the aggregate proof.
             let proven = proven(&m.id)
-                || aggregates
-                    .get(&m.id)
-                    .is_some_and(|a| a.success_samples >= 1);
+                || (m.owned_by != "combo"
+                    && aggregates
+                        .get(&m.id)
+                        .is_some_and(|a| a.success_samples >= 1));
             (m, proven)
         })
         .collect();
@@ -2356,6 +2379,115 @@ mod tests {
         assert!(r["last_success_age_secs"].is_null(), "{r}");
     }
 
+    #[tokio::test]
+    async fn split_combo_does_not_outrank_proven_ready_single_wave88() {
+        // Wave 88 batch C: the combo's proven member is
+        // cooling and its ready member is untested, but the
+        // ranked pick combined proven-from-one with
+        // ready-from-another and beat a proven+ready single.
+        // A combo ranks proven only when a ready member is
+        // proven.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\nsupports_tools = true\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\nsupports_tools = true\n\
+             [[providers]]\nid = \"r\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"standard\"\nquality_score = 0.4\nsupports_tools = true\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::fallback(503));
+        state
+            .health
+            .record("r/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["model"], "r/m", "{role}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn combo_own_name_aggregate_does_not_prove_ready_member_wave88() {
+        // Wave 88 batch C: after a restart, a multi-member
+        // combo's own-name aggregate success resurfaced as
+        // proven-ready although no ready member is proven
+        // (the success may belong to any member). A
+        // single-member combo keeps the proof: its only
+        // member must have served.
+        let cfg = vibe_router_config::AppConfig::parse_str(&format!(
+            "{READINESS_TOML}\
+             [[combos]]\nname = \"solo\"\nmodels = [\"p/m\"]\n"
+        ))
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let floor = DataPolicyRequirement::default();
+        let ceiling = PriceCeiling::default();
+        let mut aggregates = HashMap::new();
+        for id in ["chain", "solo"] {
+            aggregates.insert(
+                id.to_string(),
+                ModelUsageAggregate {
+                    model: id.into(),
+                    latency_p50_ms: None,
+                    success_rate: 1.0,
+                    samples: 1,
+                    success_samples: 1,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
+                },
+            );
+        }
+        let chain = get_model_readiness("chain", &state, &floor, &ceiling, &aggregates);
+        assert_eq!(
+            chain["basis"], "observed_success_not_ready_member",
+            "{chain}"
+        );
+        assert!(chain["last_success_age_secs"].is_null(), "{chain}");
+        let solo = get_model_readiness("solo", &state, &floor, &ceiling, &aggregates);
+        assert_eq!(solo["basis"], "observed_success", "{solo}");
+    }
+
+    #[tokio::test]
+    async fn combo_context_ignores_ineligible_members_wave88() {
+        // Wave 88 batch C: a combo member the driver drops
+        // (here an alias member, and a nested combo member)
+        // still lowered the reported context window through
+        // recursion, although it can never serve.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"big\"\ncontext = 200000\n\
+             [[providers.models]]\nid = \"small\"\ncontext = 8000\n\
+             [[combos]]\nname = \"inner\"\nmodels = [\"p/small\"]\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_alias("small-alias", "p/small");
+        // Stored combo bypassing write-time validation, as a
+        // hand-edited store can carry.
+        state
+            .registry
+            .set_runtime_combo(vibe_router_core::Combo::new(
+                "chain",
+                vec![
+                    "p/big".to_string(),
+                    "small-alias".to_string(),
+                    "inner".to_string(),
+                ],
+            ));
+        assert_eq!(resolve_context_window("chain", &state), Some(200000));
+    }
+
     const FLOOR_TOML: &str = "[storage]\nsqlite_path = \"\"\n\
         [strategy.data_policy]\nrequire_no_training = true\n\
         [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
@@ -2653,9 +2785,9 @@ mod tests {
 
     #[tokio::test]
     async fn proven_combo_through_any_eligible_member() {
-        // is_proven_model expansion: a combo is proven when any
-        // resolvable member has observed success (health
-        // evidence or aggregates), and not before.
+        // Ranked-proven expansion: a combo is proven when a
+        // ready resolvable member has observed success
+        // (health evidence or aggregates), and not before.
         let cfg = vibe_router_config::AppConfig::parse_str(&format!(
             "{PROVEN_TOML}\
              [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"q/m\"]\n"
@@ -2666,7 +2798,7 @@ mod tests {
         let ceiling = PriceCeiling::default();
         let aggregates: HashMap<String, ModelUsageAggregate> = HashMap::new();
         let proven = |id: &str, aggregates: &HashMap<String, ModelUsageAggregate>| {
-            is_proven_model(id, &state, &floor, &ceiling, aggregates)
+            model_snapshot(id, &state, &floor, &ceiling, aggregates).ranked_proven
         };
         assert!(!proven("chain", &aggregates), "no success observed yet");
         assert!(!proven("q/m", &aggregates));

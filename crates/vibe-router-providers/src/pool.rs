@@ -458,7 +458,22 @@ impl ProviderKeyPool {
     /// dead) rather than exponential backoff. Cleared on successful use or when
     /// the pool is rebuilt on config reload.
     pub fn mark_auth_fault(&self, idx: usize) {
-        let auth_cooldown = *self.auth_cooldown.lock();
+        self.mark_auth_fault_capped(idx, None);
+    }
+
+    /// [`Self::mark_auth_fault`] bounded by the operator
+    /// cooldown ceiling (`limits.cooldown.max_ms`, "never
+    /// longer" — wave 88 batch C: auth retirement was the
+    /// one key cooldown that ignored it, so a small operator
+    /// max still benched a key for the full auth cooldown).
+    /// The ceiling wins over an explicit
+    /// `auth.auth_cooldown_ms` above it, exactly as it wins
+    /// over a provider's stated wait: the schema states the
+    /// max as an absolute bound, not a default. `None`
+    /// (standalone transport, no health wired) keeps the
+    /// configured/default auth cooldown as before.
+    pub fn mark_auth_fault_capped(&self, idx: usize, operator_max: Option<Duration>) {
+        let auth_cooldown = (*self.auth_cooldown.lock()).min(operator_max.unwrap_or(Duration::MAX));
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             extend_cooldown(slot, Instant::now() + auth_cooldown);
@@ -749,6 +764,40 @@ mod tests {
             cd <= Duration::from_secs(2),
             "proactive {cd:?} over operator max"
         );
+    }
+
+    #[test]
+    fn operator_max_caps_auth_fault_retirement_wave88() {
+        // Wave 88 batch C: hinted/proactive cooldowns were
+        // capped at `limits.cooldown.max_ms` (wave 80) but
+        // auth-fault retirement was not, even when the
+        // operator explicitly configured a longer
+        // auth_cooldown_ms — the ceiling ("never longer")
+        // wins over both the default and the explicit value.
+        for auth_cooldown in [None, Some(Duration::from_secs(3600))] {
+            let mut pool = ProviderKeyPool::new(
+                vec![SecretRef::Literal("k".into())],
+                KeySelectionStrategy::RoundRobin,
+            );
+            if let Some(auth_cooldown) = auth_cooldown {
+                pool = pool.with_auth_cooldown(auth_cooldown);
+            }
+            pool.mark_auth_fault_capped(0, Some(Duration::from_secs(2)));
+            let cd = pool.earliest_cooldown().unwrap();
+            assert!(
+                cd <= Duration::from_secs(2),
+                "auth retirement {cd:?} over operator max (explicit {auth_cooldown:?})"
+            );
+            assert!(cd > Duration::from_secs(1), "still retired: {cd:?}");
+        }
+        // No ceiling wired: the configured auth cooldown stands.
+        let pool = ProviderKeyPool::new(
+            vec![SecretRef::Literal("k".into())],
+            KeySelectionStrategy::RoundRobin,
+        )
+        .with_auth_cooldown(Duration::from_secs(3600));
+        pool.mark_auth_fault_capped(0, None);
+        assert!(pool.earliest_cooldown().unwrap() > Duration::from_secs(3500));
     }
 
     #[test]

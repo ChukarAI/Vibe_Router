@@ -2352,6 +2352,9 @@ mod tests {
             serde_json::json!({"choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]}),
             serde_json::json!({"choices": [{"message": {"role": "assistant"}, "finish_reason": null}]}),
             serde_json::json!({"choices": [{"text": "", "finish_reason": "stop"}]}),
+            // Wave 88 batch C: an id-only tool call is the
+            // streaming header, not a completed call.
+            serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "t1"}]}, "finish_reason": "tool_calls"}]}),
         ];
         for (i, body) in weak.into_iter().enumerate() {
             let key = format!("weak-{i}");
@@ -2370,7 +2373,7 @@ mod tests {
         assert!(cache.put("mixed".into(), mixed, None));
         assert!(cache.get("mixed").is_some());
         // Tool calls with empty content are a real answer.
-        let tool = serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "t1"}]}, "finish_reason": "tool_calls"}]});
+        let tool = serde_json::json!({"choices": [{"message": {"content": null, "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}, "finish_reason": "tool_calls"}]});
         assert!(cache.put("tool".into(), tool, None));
         assert!(cache.get("tool").is_some());
         // A weak fresh answer must not leave a stale good one serving.

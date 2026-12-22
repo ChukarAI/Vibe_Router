@@ -17,7 +17,12 @@
 //! actual data. Envelope alone is not payload: a role delta, an
 //! empty delta, a bare `finish_reason`, a usage-only chunk, a
 //! nameless tool call, or `{"choices":[{}]}` delivered no
-//! completion, however clean the HTTP status looked. A model that
+//! completion, however clean the HTTP status looked. An
+//! id-only tool call is not usable (wave 88 batch C): it is
+//! the streaming id-before-name header, and a stream ending
+//! there booked terminal success for a call that never
+//! completed. The chunk carrying the name (or argument
+//! content) is the commit point. A model that
 //! truly returns only a finish reason with empty content is
 //! therefore a failure here, consistent with the terminal-only
 //! (`[DONE]` / `message_stop` with nothing before it) precedent:
@@ -83,14 +88,15 @@ fn content_part_usable(part: &Value) -> bool {
     anthropic_block_usable(part)
 }
 
-/// A tool/function call entry: usable when it names the function,
-/// carries an id, or carries argument text. An entry with only an
-/// index/type is a header the provider may still fill in — on its
-/// own it is not a call.
+/// A tool/function call entry: usable when it names the
+/// function or carries argument content. An id-only entry
+/// is the streaming id-before-name header the provider may
+/// still fill in (wave 88 batch C): a stream ending there
+/// must not book terminal success for a call that never
+/// completed. Argument fragments stay usable — they are
+/// generated content, like an Anthropic input_json_delta,
+/// and stamp TTFT as such.
 fn tool_call_usable(call: &Value) -> bool {
-    if non_empty_str(call.get("id")) {
-        return true;
-    }
     for carrier in ["function", "custom"] {
         if let Some(inner) = call.get(carrier) {
             if non_empty_str(inner.get("name"))
@@ -307,13 +313,9 @@ fn gemini_part_usable(part: &Value) -> bool {
         return true;
     }
     if let Some(call) = part.get("functionCall") {
-        if non_empty_str(call.get("name"))
-            || non_empty_str(call.get("id"))
-            || call
-                .get("args")
-                .and_then(Value::as_object)
-                .is_some_and(|args| !args.is_empty())
-        {
+        // Name only, like the OpenAI spelling (wave 88
+        // batch C): id/args without a name execute nothing.
+        if non_empty_str(call.get("name")) {
             return true;
         }
     }
@@ -366,7 +368,7 @@ pub fn gemini_body_usable(body: &Value) -> bool {
 
 /// An Ollama `/api/chat` body (or one NDJSON stream line): the
 /// `message` carries non-empty content, thinking, or a tool call
-/// naming its function (or carrying arguments). An `error` line,
+/// naming its function. An `error` line,
 /// a `done: true` envelope with an empty message, and a
 /// usage-only terminal line are not usable.
 pub fn ollama_body_usable(body: &Value) -> bool {
@@ -390,15 +392,11 @@ pub fn ollama_body_usable(body: &Value) -> bool {
         .and_then(Value::as_array)
         .is_some_and(|calls| {
             calls.iter().any(|call| {
-                non_empty_str(call.get("id"))
-                    || call.get("function").is_some_and(|function| {
-                        non_empty_str(function.get("name"))
-                            || function
-                                .get("arguments")
-                                .and_then(Value::as_object)
-                                .is_some_and(|args| !args.is_empty())
-                            || non_empty_str(function.get("arguments"))
-                    })
+                // Name only (wave 88 batch C), flattened or nested.
+                non_empty_str(call.get("name"))
+                    || call
+                        .get("function")
+                        .is_some_and(|function| non_empty_str(function.get("name")))
             })
         })
 }
@@ -1185,33 +1183,134 @@ pub fn read_canonical_usage(usage: &Value) -> CanonicalUsage {
 /// 0, and a duplicate non-canonical spelling
 /// (`input_tokens` beside a readable `prompt_tokens`)
 /// drops rather than disagreeing in the same object.
-/// Returns false when the bill is unreadable or absurd:
-/// the caller strips the whole object (booking already
-/// treats the same bill as unpriced — the canonical
-/// internal form keeps the unreadable spelling for that
-/// verdict; only the emitted copy strips). Unknown fields
-/// (`seconds`, `search_units`, cost, tier extras) ride
-/// untouched.
+/// An unreadable or absurd field drops alone (wave 88
+/// batch C): the readable side and unit quantities
+/// (`seconds`, `search_units`) beside it stay, instead of
+/// the whole object stripping and discarding them. A total
+/// beside a dropped side drops too — it no longer states
+/// the sum of what remains. Returns false only when
+/// nothing readable remains (no token side, cache count,
+/// or unit quantity): the caller strips the whole object.
+/// Booking still treats the same bill as unpriced — the
+/// canonical internal form keeps the unreadable spelling
+/// for that verdict; only the emitted copy salvages.
+/// Unknown fields (cost, tier extras) ride untouched.
 pub fn normalize_usage_object(usage: &mut Value) -> bool {
     if !usage.is_object() {
         return false;
     }
-    let canonical = read_canonical_usage(usage);
-    let obj = usage.as_object().expect("checked above");
-    if canonical.unreadable || canonical.absurd {
-        return false;
-    }
-    // Anthropic cache-creation breakdown counts are token
-    // fields too: unreadable there strips like any other.
-    if let Some(breakdown) = obj.get("cache_creation").filter(|v| !v.is_null()) {
-        if !breakdown.is_object()
-            || ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"]
-                .iter()
-                .any(|field| token_field_unreadable(breakdown.get(field)))
-        {
+    // Salvage pass: drop every stated token field that is
+    // unreadable or absurd, detail leaves included, before
+    // the clamp/recompute pass below judges what remains.
+    {
+        let bad = |value: Option<&Value>| {
+            token_field_unreadable(value)
+                || value
+                    .and_then(Value::as_u64)
+                    .is_some_and(|v| v > MAX_SANE_TOKEN_COUNT)
+        };
+        let obj = usage.as_object_mut().expect("checked above");
+        let mut side_dropped = false;
+        for field in [
+            "prompt_tokens",
+            "input_tokens",
+            "completion_tokens",
+            "output_tokens",
+            "total_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+        ] {
+            if bad(obj.get(field)) {
+                obj.remove(field);
+                if matches!(
+                    field,
+                    "prompt_tokens" | "input_tokens" | "completion_tokens" | "output_tokens"
+                ) {
+                    side_dropped = true;
+                }
+            }
+        }
+        if side_dropped {
+            obj.remove("total_tokens");
+        }
+        for details in [
+            "prompt_tokens_details",
+            "input_tokens_details",
+            "completion_tokens_details",
+            "output_tokens_details",
+        ] {
+            match obj.get_mut(details) {
+                Some(Value::Object(detail)) => {
+                    for field in [
+                        "cached_tokens",
+                        "cache_write_tokens",
+                        "audio_tokens",
+                        "text_tokens",
+                        "reasoning_tokens",
+                        "accepted_prediction_tokens",
+                        "rejected_prediction_tokens",
+                    ] {
+                        if bad(detail.get(field)) {
+                            detail.remove(field);
+                        }
+                    }
+                }
+                Some(value) if !value.is_null() => {
+                    obj.remove(details);
+                }
+                _ => {}
+            }
+        }
+        // Anthropic cache-creation breakdown counts are
+        // token fields too: unreadable leaves drop alone.
+        match obj.get_mut("cache_creation") {
+            Some(Value::Object(breakdown)) => {
+                for field in ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"] {
+                    if bad(breakdown.get(field)) {
+                        breakdown.remove(field);
+                    }
+                }
+            }
+            Some(value) if !value.is_null() => {
+                obj.remove("cache_creation");
+            }
+            _ => {}
+        }
+        // Nothing readable remains: no token side/cache
+        // count and no unit quantity. Extras alone (tier,
+        // cost) state no bill.
+        let readable = [
+            "prompt_tokens",
+            "input_tokens",
+            "completion_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "cache_write_tokens",
+            "seconds",
+            "search_units",
+        ]
+        .iter()
+        .any(|field| obj.get(*field).is_some_and(|v| !v.is_null()))
+            || [
+                "prompt_tokens_details",
+                "input_tokens_details",
+                "completion_tokens_details",
+                "output_tokens_details",
+                "cache_creation",
+            ]
+            .iter()
+            .any(|details| {
+                obj.get(*details)
+                    .and_then(Value::as_object)
+                    .is_some_and(|detail| !detail.is_empty())
+            });
+        if !readable {
             return false;
         }
     }
+    let canonical = read_canonical_usage(usage);
     let obj = usage.as_object_mut().expect("checked above");
     // Provably-zero spellings become integer 0.
     for field in [
@@ -1379,8 +1478,9 @@ pub fn normalize_usage_object(usage: &mut Value) -> bool {
 }
 
 /// Normalize a body's emitted `usage` (see
-/// [`normalize_usage_object`]): an unreadable/absurd or
-/// non-object usage strips whole; `usage: null` (the
+/// [`normalize_usage_object`]): unreadable/absurd fields
+/// drop alone, a usage with nothing readable (or a
+/// non-object usage) strips whole; `usage: null` (the
 /// streaming no-usage spelling) and an absent usage stay.
 pub fn normalize_body_usage(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else {
@@ -1430,9 +1530,9 @@ mod tests {
             json!({"choices": [{"delta": {"reasoning": "thinking"}}]}),
             json!({"choices": [{"message": {"refusal": "no"}}]}),
             json!({"choices": [{"delta": {"tool_calls": [
-                {"index": 0, "function": {"arguments": "{\"x\":1}"}}]}}]}),
+                {"index": 0, "function": {"name": "f", "arguments": "{\"x\":1}"}}]}}]}),
             json!({"choices": [{"delta": {"tool_calls": [
-                {"index": 0, "id": "call_1"}]}}]}),
+                {"index": 0, "id": "call_1", "function": {"name": "f"}}]}}]}),
             json!({"choices": [{"message": {"function_call": {"name": "f"}}}]}),
             json!({"choices": [{"text": "legacy"}]}),
             json!({"choices": [{"delta": {"redacted_thinking": "opaque"}}]}),
@@ -1442,6 +1542,57 @@ mod tests {
         ] {
             assert!(openai_body_usable(&body), "{body}");
         }
+    }
+
+    #[test]
+    fn id_or_arguments_only_tool_call_is_not_usable_wave88() {
+        // Wave 88 batch C: an id-only tool call (the
+        // streaming id-before-name header) counted as usable
+        // payload, so a stream ending there booked terminal
+        // success for a call no client can execute. A usable
+        // call names its function; the name chunk that
+        // follows an id header still commits.
+        for body in [
+            json!({"choices": [{"delta": {"tool_calls": [
+                {"index": 0, "id": "call_1", "type": "function",
+                 "function": {"name": "", "arguments": ""}}]},
+                "finish_reason": "tool_calls"}]}),
+            json!({"choices": [{"message": {"tool_calls": [
+                {"id": "call_1", "type": "function"}]},
+                "finish_reason": "tool_calls"}]}),
+        ] {
+            assert!(!openai_body_usable(&body), "{body}");
+        }
+        // Argument content is generated payload and commits;
+        // name arriving in a later chunk (no id repeated)
+        // is the commit point too.
+        assert!(openai_body_usable(&json!({"choices": [{"delta": {
+            "tool_calls": [{"index": 0, "function": {"name": "f"}}]}}]})));
+        assert!(openai_body_usable(&json!({"choices": [{"delta": {
+            "tool_calls": [{"index": 0,
+                            "function": {"arguments": "{\"x\":1}"}}]}}]})));
+        assert!(openai_body_usable(&json!({"choices": [{"message": {
+            "tool_calls": [{"id": "call_1", "type": "function",
+                            "function": {"name": "f", "arguments": "{}"}}]},
+            "finish_reason": "tool_calls"}]})));
+    }
+
+    #[test]
+    fn unreadable_usage_keeps_readable_side_wave88() {
+        // Wave 88 batch C: one unreadable side stripped the
+        // whole emitted usage object, discarding the
+        // readable side (and unit quantities beside it).
+        // The unreadable field drops; the readable side and
+        // unit fields stay.
+        let mut body = json!({"usage": {
+            "prompt_tokens": "40", "completion_tokens": 5,
+            "total_tokens": 45, "seconds": 2.5
+        }});
+        normalize_body_usage(&mut body);
+        assert_eq!(body["usage"]["completion_tokens"], 5, "{body}");
+        assert!(body["usage"].get("prompt_tokens").is_none(), "{body}");
+        assert!(body["usage"].get("total_tokens").is_none(), "{body}");
+        assert_eq!(body["usage"]["seconds"], 2.5, "{body}");
     }
 
     #[test]
@@ -1913,7 +2064,7 @@ mod tests {
     }
 
     #[test]
-    fn impossible_usage_normalizes_and_unreadable_strips() {
+    fn impossible_usage_normalizes_and_unreadable_salvages() {
         // Wave 83 batch D audit case: cached 100 beside
         // prompt 10, reasoning 100 beside completion 5,
         // total 999 beside 15.
@@ -1942,17 +2093,35 @@ mod tests {
         assert_eq!(canonical.cache_read_input_tokens, 10);
         assert_eq!(canonical.reasoning_tokens, Some(5));
 
-        // Float/string counts: unreadable, stripped whole.
+        // Float/string counts: the unreadable field drops
+        // alone (wave 88 batch C), the readable side stays.
         for usage in [
             json!({"prompt_tokens": 10.5, "completion_tokens": 5}),
             json!({"prompt_tokens": "10", "completion_tokens": 5}),
-            json!({"prompt_tokens": 10, "completion_tokens_details": "x"}),
         ] {
             let mut body = json!({"usage": usage});
             assert!(read_canonical_usage(&body["usage"]).unreadable);
             normalize_body_usage(&mut body);
-            assert!(body.get("usage").is_none(), "{body}");
+            assert_eq!(body["usage"]["completion_tokens"], 5, "{body}");
+            assert!(body["usage"].get("prompt_tokens").is_none(), "{body}");
         }
+        // A wrong-typed detail container drops; its side stays.
+        let mut body = json!({"usage": {
+            "prompt_tokens": 10, "completion_tokens_details": "x"
+        }});
+        assert!(read_canonical_usage(&body["usage"]).unreadable);
+        normalize_body_usage(&mut body);
+        assert_eq!(body["usage"]["prompt_tokens"], 10, "{body}");
+        assert!(
+            body["usage"].get("completion_tokens_details").is_none(),
+            "{body}"
+        );
+        // Nothing readable: strips whole.
+        let mut body = json!({"usage": {
+            "prompt_tokens": 10.5, "completion_tokens": "5", "total_tokens": 15
+        }});
+        normalize_body_usage(&mut body);
+        assert!(body.get("usage").is_none(), "{body}");
 
         // Provably-zero spellings normalize to integer 0.
         let mut body = json!({"usage": {

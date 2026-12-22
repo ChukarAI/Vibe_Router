@@ -4127,7 +4127,10 @@ pub struct AuthConfig {
     #[serde(default)]
     pub strategy: Option<String>,
     /// Cooldown (ms) applied to a key that returns 401/403. Defaults to
-    /// 1_800_000 (30 minutes) when unset.
+    /// 1_800_000 (30 minutes) when unset. Capped at
+    /// `limits.cooldown.max_ms` like every other cooldown:
+    /// the operator ceiling ("never longer") wins over an
+    /// explicit value above it.
     #[serde(default)]
     pub auth_cooldown_ms: Option<u64>,
 }

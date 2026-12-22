@@ -2881,7 +2881,9 @@ impl UpstreamClient for HttpUpstream {
                 // Key fault: retire this key (long cooldown) and rotate. Log
                 // only the key index — never the key material.
                 if record_key_state {
-                    provider.key_pool.mark_auth_fault(idx);
+                    provider
+                        .key_pool
+                        .mark_auth_fault_capped(idx, self.operator_cooldown_max());
                     self.emit_after_mark(&provider, response_status(&resp), true);
                 }
                 tracing::warn!(
@@ -4591,6 +4593,11 @@ struct UnitQuantities {
     /// the bill is unreadable and books unpriced, never
     /// priced at the clamp.
     absurd: bool,
+    /// A stated unit quantity in an unreadable spelling
+    /// (wave 88 batch C): the quantity itself is unknown,
+    /// but a readable token bill beside it is kept and
+    /// flagged unreadable instead of discarded whole.
+    unreadable: bool,
 }
 
 impl UnitQuantities {
@@ -4604,7 +4611,7 @@ impl UnitQuantities {
         usage.images_returned = self.images_returned;
         usage.transcription_millis = self.transcription_millis;
         usage.search_units_micro = self.search_units_micro;
-        if self.absurd {
+        if self.absurd || self.unreadable {
             usage.estimated = true;
             usage.unreadable = true;
         }
@@ -4653,12 +4660,13 @@ fn parse_unit_quantity(
 /// `usage.seconds` (millis internally); rerank prices stated
 /// `search_units` — Cohere-shape `meta.billed_units` first
 /// (authoritative), else a top-level `usage.search_units`.
-/// `Err` = a stated unit bill in an unreadable spelling:
-/// the whole row stays unpriced.
+/// A stated unit bill in an unreadable spelling sets
+/// `unreadable` (wave 88 batch C): the row stays unpriced,
+/// but a readable token bill beside it is kept.
 fn extract_unit_quantities(
     operation: UpstreamOperation,
     body: &serde_json::Value,
-) -> Result<UnitQuantities, ()> {
+) -> UnitQuantities {
     // ~10 years of audio / 1e9 search units: far above any
     // real bill, far below overflow in pricing arithmetic.
     const MAX_TRANSCRIPTION_MILLIS: u64 = 315_576_000_000;
@@ -4672,11 +4680,17 @@ fn extract_unit_quantities(
                 .map(|data| u32::try_from(data.len()).unwrap_or(u32::MAX));
         }
         UpstreamOperation::AudioTranscriptions | UpstreamOperation::AudioTranslations => {
-            (unit.transcription_millis, unit.absurd) = parse_unit_quantity(
+            match parse_unit_quantity(
                 body.get("usage").and_then(|usage| usage.get("seconds")),
                 1_000.0,
                 MAX_TRANSCRIPTION_MILLIS,
-            )?;
+            ) {
+                Ok((millis, absurd)) => {
+                    unit.transcription_millis = millis;
+                    unit.absurd = absurd;
+                }
+                Err(()) => unit.unreadable = true,
+            }
         }
         UpstreamOperation::Rerank => {
             // A `null` billed value states nothing (wave 61
@@ -4693,12 +4707,17 @@ fn extract_unit_quantities(
                     .get("usage")
                     .and_then(|usage| usage.get("search_units")),
             };
-            (unit.search_units_micro, unit.absurd) =
-                parse_unit_quantity(field, 1_000_000.0, MAX_SEARCH_UNITS_MICRO)?;
+            match parse_unit_quantity(field, 1_000_000.0, MAX_SEARCH_UNITS_MICRO) {
+                Ok((micro, absurd)) => {
+                    unit.search_units_micro = micro;
+                    unit.absurd = absurd;
+                }
+                Err(()) => unit.unreadable = true,
+            }
         }
         _ => {}
     }
-    Ok(unit)
+    unit
 }
 
 // Stated-but-unreadable token fields (wave 55/56 audit)
@@ -4751,60 +4770,51 @@ fn rerank_billed_units_authoritative(units: &serde_json::Value) -> bool {
 /// 58 batch B a stated `search_units` bill is a priced
 /// component beside any billed tokens (summed in storage,
 /// unpriced when no search-unit rate is stated) instead of
-/// forcing the whole row unpriced. `Err` = a
-/// stated-but-unreadable token bill: the whole row stays
-/// unpriced, unit component included.
-fn extract_rerank_meta_usage(body: &serde_json::Value) -> Result<Option<Usage>, ()> {
-    let Some(meta) = body.get("meta") else {
-        return Ok(None);
-    };
+/// forcing the whole row unpriced. A stated-but-unreadable
+/// token side keeps the readable side, flagged unreadable
+/// so the row stays unpriced, unit component included
+/// (wave 88 batch C).
+fn extract_rerank_meta_usage(body: &serde_json::Value) -> Option<Usage> {
+    let meta = body.get("meta")?;
     let sat = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
     if let Some(units) = meta
         .get("billed_units")
         .filter(|units| rerank_billed_units_authoritative(units))
     {
-        if token_field_unreadable(units.get("input_tokens"))
-            || token_field_unreadable(units.get("output_tokens"))
-        {
-            return Err(());
-        }
+        let unreadable = token_field_unreadable(units.get("input_tokens"))
+            || token_field_unreadable(units.get("output_tokens"));
         let p = units
             .get("input_tokens")
             .and_then(serde_json::Value::as_u64);
         let c = units
             .get("output_tokens")
             .and_then(serde_json::Value::as_u64);
-        if p.is_none() && c.is_none() {
-            return Ok(None);
+        if p.is_none() && c.is_none() && !unreadable {
+            return None;
         }
         let mut usage = Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0)));
-        if p.is_some_and(token_count_absurd) || c.is_some_and(token_count_absurd) {
+        if unreadable || p.is_some_and(token_count_absurd) || c.is_some_and(token_count_absurd) {
             mark_absurd(&mut usage);
         }
-        return Ok(Some(usage));
+        return Some(usage);
     }
-    let Some(units) = meta.get("tokens") else {
-        return Ok(None);
-    };
-    if token_field_unreadable(units.get("input_tokens"))
-        || token_field_unreadable(units.get("output_tokens"))
-    {
-        return Err(());
-    }
+    let units = meta.get("tokens")?;
+    let unreadable = token_field_unreadable(units.get("input_tokens"))
+        || token_field_unreadable(units.get("output_tokens"));
     let p = units
         .get("input_tokens")
         .and_then(serde_json::Value::as_u64);
     let c = units
         .get("output_tokens")
         .and_then(serde_json::Value::as_u64);
-    if p.is_none() && c.is_none() {
-        return Ok(None);
+    if p.is_none() && c.is_none() && !unreadable {
+        return None;
     }
     let mut usage = Usage::reported(sat(p.unwrap_or(0)), sat(c.unwrap_or(0)));
-    if p.is_some_and(token_count_absurd) || c.is_some_and(token_count_absurd) {
+    if unreadable || p.is_some_and(token_count_absurd) || c.is_some_and(token_count_absurd) {
         mark_absurd(&mut usage);
     }
-    Ok(Some(usage))
+    Some(usage)
 }
 
 fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> Option<Usage> {
@@ -4816,11 +4826,14 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
     // Wave 58 batch B: the stated unit quantity (returned
     // images, transcription seconds, rerank search units)
     // rides beside any stated token bill and storage sums
-    // the components. A stated unit bill in an unreadable
-    // spelling is unpriced whole, never priced tokens-only
-    // with the unit charge dropped.
-    let unit = extract_unit_quantities(operation, body).ok()?;
-    let token_usage = extract_token_usage_for(operation, body).ok()?;
+    // the components. Wave 88 batch C: an unreadable unit
+    // or token spelling no longer discards the readable
+    // remainder — it is kept and flagged unreadable, so
+    // the row books unpriced, never priced tokens-only
+    // with the unit charge dropped, and never priced on
+    // a partial token bill.
+    let unit = extract_unit_quantities(operation, body);
+    let token_usage = extract_token_usage_for(operation, body);
     match token_usage {
         Some(mut usage) => {
             unit.attach(&mut usage);
@@ -4832,7 +4845,7 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
         // a reported zero); pricing prices the unit component
         // beside a stated unit rate and books unpriced
         // without one.
-        None if unit.any() => {
+        None if unit.any() || unit.unreadable => {
             let mut usage = Usage::estimated(0, 0);
             unit.attach(&mut usage);
             Some(usage)
@@ -4842,26 +4855,24 @@ fn extract_usage_for(operation: UpstreamOperation, body: &serde_json::Value) -> 
 }
 
 /// The stated token bill alone (see `extract_usage_for` for
-/// the unit component). `Err` = a stated-but-unreadable token
-/// bill, which makes the whole row unpriced.
+/// the unit component). A stated-but-unreadable token field
+/// keeps the readable side, flagged unreadable so the row
+/// books unpriced (wave 88 batch C; wave 55/56 made it
+/// unpriced by discarding the whole extraction).
 fn extract_token_usage_for(
     operation: UpstreamOperation,
     body: &serde_json::Value,
-) -> Result<Option<Usage>, ()> {
+) -> Option<Usage> {
     // Wave 55 audit R1, widened wave 56 to every operation: a
     // stated-but-unreadable token field in the top-level
     // `usage` object (float/string/negative/boolean spelling)
     // is the same mixed bill on every operation, chat
-    // included — unpriced, never the readable side alone with
-    // the stated side zeroed. Provably-zero spellings
-    // (`0.0`, `"0"`) and `null` are not unreadable (see
-    // `token_field_unreadable`).
-    if body
-        .get("usage")
-        .is_some_and(|u| read_canonical_usage(u).unreadable)
-    {
-        return Err(());
-    }
+    // included — unpriced, never the readable side alone
+    // priced with the stated side zeroed. Provably-zero
+    // spellings (`0.0`, `"0"`) and `null` are not unreadable
+    // (see `token_field_unreadable`). The canonical reader
+    // below still reads the readable fields; the unreadable
+    // verdict flags the result at the end.
     // Rerank upstreams in the Cohere shape state usage only
     // under `meta` (see `extract_rerank_meta_usage`); a stated
     // nonzero `usage` object (the Jina/OpenAI-compatible
@@ -4873,7 +4884,7 @@ fn extract_token_usage_for(
         return if operation == UpstreamOperation::Rerank {
             extract_rerank_meta_usage(body)
         } else {
-            Ok(None)
+            None
         };
     };
     // Partial usage is real usage: the old code required *both* token
@@ -4902,19 +4913,37 @@ fn extract_token_usage_for(
     let total = (operation != UpstreamOperation::Chat)
         .then(|| u.get("total_tokens").and_then(serde_json::Value::as_u64))
         .flatten();
+    // A side stated in an unreadable spelling is not
+    // "missing": deriving it from the total would invent
+    // the very count that could not be read (wave 88
+    // batch C). Derivation fills only an unstated side.
     let (p, c) = match (stated_p, stated_c, total) {
-        (Some(p), None, Some(total)) => (Some(p), Some(total.saturating_sub(p))),
-        (None, Some(c), Some(total)) => (Some(total.saturating_sub(c)), Some(c)),
-        (None, None, Some(total)) => (Some(total), None),
+        (Some(p), None, Some(total)) if !canonical.completion_stated => {
+            (Some(p), Some(total.saturating_sub(p)))
+        }
+        (None, Some(c), Some(total)) if !canonical.prompt_stated => {
+            (Some(total.saturating_sub(c)), Some(c))
+        }
+        (None, None, Some(total)) if !canonical.prompt_stated && !canonical.completion_stated => {
+            (Some(total), None)
+        }
         (p, c, _) => (p, c),
     };
     let creation = canonical.cache_creation_input_tokens;
     let read = canonical.cache_read_input_tokens;
     if p.is_none() && c.is_none() && creation == 0 && read == 0 {
+        if canonical.unreadable {
+            // A stated bill nothing could be read from:
+            // flagged estimated-zero, unpriced — not absent
+            // usage, and no meta fallback pricing around it.
+            let mut usage = Usage::estimated(0, 0);
+            usage.unreadable = true;
+            return Some(usage);
+        }
         return if operation == UpstreamOperation::Rerank {
             extract_rerank_meta_usage(body)
         } else {
-            Ok(None)
+            None
         };
     }
     // Explicit-zero rerank usage beside a stated meta bill:
@@ -4927,6 +4956,7 @@ fn extract_token_usage_for(
     // nothing either. Without a meta bill the stated zero
     // stands as reported.
     if operation == UpstreamOperation::Rerank
+        && !canonical.unreadable
         && p.unwrap_or(0) == 0
         && c.unwrap_or(0) == 0
         && creation == 0
@@ -4974,6 +5004,7 @@ fn extract_token_usage_for(
     // estimated + unreadable books the row unpriced
     // instead of pricing the saturation.
     if canonical.absurd
+        || canonical.unreadable
         || p.is_some_and(token_count_absurd)
         || c.is_some_and(token_count_absurd)
         || token_count_absurd(creation)
@@ -4981,7 +5012,7 @@ fn extract_token_usage_for(
     {
         mark_absurd(&mut usage);
     }
-    Ok(Some(usage))
+    Some(usage)
 }
 
 /// A typed in-stream error payload's classification: the
@@ -5188,7 +5219,10 @@ impl StreamCompletion {
                     // the long auth cooldown exactly as a
                     // pre-stream 401/403 rotation does, or the
                     // dead key keeps winning selection.
-                    guard.pool().mark_auth_fault(guard.idx());
+                    guard.pool().mark_auth_fault_capped(
+                        guard.idx(),
+                        self.health.as_ref().map(|h| h.cooldown_bounds().1),
+                    );
                 }
                 KeyAction::RateLimited(hint) => {
                     // The 429 key path, stated wait honoured,
@@ -6372,8 +6406,9 @@ mod tests {
         let usage = extract_usage_for(UpstreamOperation::AudioTranslations, &body).unwrap();
         assert_eq!(usage.transcription_millis, Some(10_000));
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (40, 2));
-        // Unreadable stated seconds: whole bill unpriced,
-        // tokens included.
+        // Unreadable stated seconds: readable tokens kept,
+        // flagged unreadable so the row books unpriced
+        // (wave 88 batch C).
         for seconds in [
             serde_json::json!(-3),
             serde_json::json!("soon"),
@@ -6383,9 +6418,12 @@ mod tests {
                 "text": "hi",
                 "usage": {"seconds": seconds, "input_tokens": 40}
             });
+            let usage = extract_usage_for(UpstreamOperation::AudioTranscriptions, &body)
+                .expect("readable tokens kept");
+            assert_eq!(usage.prompt_tokens, 40, "seconds {seconds}");
             assert!(
-                extract_usage_for(UpstreamOperation::AudioTranscriptions, &body).is_none(),
-                "seconds {seconds} unpriced"
+                usage.estimated && usage.unreadable,
+                "seconds {seconds} unpriced: {usage:?}"
             );
         }
         // usage.search_units spelling (no meta bill).
@@ -6409,13 +6447,17 @@ mod tests {
         let usage = extract_usage_for(UpstreamOperation::Rerank, &body).unwrap();
         assert_eq!(usage.search_units_micro, Some(2_000_000));
         // Unreadable search units beside readable tokens:
-        // unpriced whole.
+        // tokens kept, flagged unreadable/unpriced (wave 88
+        // batch C; previously discarded whole).
         let body = serde_json::json!({
             "results": [{"index": 0}],
             "usage": {"prompt_tokens": 40},
             "meta": {"billed_units": {"search_units": "many", "input_tokens": 40}}
         });
-        assert!(extract_usage_for(UpstreamOperation::Rerank, &body).is_none());
+        let usage =
+            extract_usage_for(UpstreamOperation::Rerank, &body).expect("readable tokens kept");
+        assert_eq!(usage.prompt_tokens, 40);
+        assert!(usage.estimated && usage.unreadable, "{usage:?}");
         // Chat never gains a unit quantity from these shapes.
         assert!(extract_usage_for(UpstreamOperation::Chat, &images).is_none());
     }
@@ -6458,9 +6500,11 @@ mod tests {
                     "usage": {"prompt_tokens": 40, "total_tokens": spelled}
                 }),
             ] {
+                let usage = extract_usage_for(UpstreamOperation::Rerank, &body)
+                    .expect("readable side kept, flagged");
                 assert!(
-                    extract_usage_for(UpstreamOperation::Rerank, &body).is_none(),
-                    "spelling {spelled} unpriced: {body}"
+                    usage.estimated && usage.unreadable,
+                    "spelling {spelled} unpriced: {body} -> {usage:?}"
                 );
             }
         }
@@ -6575,9 +6619,11 @@ mod tests {
                 }),
             ] {
                 for op in ops {
+                    let booked = extract_usage_for(op, &serde_json::json!({"usage": usage}))
+                        .expect("readable side kept, flagged");
                     assert!(
-                        extract_usage_for(op, &serde_json::json!({"usage": usage})).is_none(),
-                        "{op:?} spelling {spelled} unpriced: {usage}"
+                        booked.estimated && booked.unreadable,
+                        "{op:?} spelling {spelled} unpriced: {usage} -> {booked:?}"
                     );
                 }
             }
@@ -6735,6 +6781,51 @@ mod tests {
             (2_000_000, 2_000_000)
         );
         assert!(!sane.estimated && !sane.unreadable, "{sane:?}");
+    }
+
+    #[test]
+    fn unreadable_usage_keeps_readable_side_and_unit_quantity_wave88() {
+        // Wave 88 batch C: a stated-but-unreadable token
+        // side discarded the whole extraction, including
+        // the readable side and the returned-image
+        // quantity. Keep both, flag unreadable so the row
+        // books unpriced, never priced on the partial.
+        let images = extract_usage_for(
+            UpstreamOperation::ImagesGenerations,
+            &serde_json::json!({
+                "data": [{"url": "https://example.invalid/a.png"},
+                         {"url": "https://example.invalid/b.png"}],
+                "usage": {"input_tokens": "40", "output_tokens": 5}
+            }),
+        )
+        .expect("readable side + image quantity kept");
+        assert_eq!(images.images_returned, Some(2), "{images:?}");
+        assert_eq!(images.completion_tokens, 5, "{images:?}");
+        assert!(images.estimated && images.unreadable, "{images:?}");
+
+        let chat = extract_usage_for(
+            UpstreamOperation::Chat,
+            &serde_json::json!({"usage": {
+                "prompt_tokens": 40, "completion_tokens": "5"
+            }}),
+        )
+        .expect("readable prompt side kept");
+        assert_eq!(chat.prompt_tokens, 40, "{chat:?}");
+        assert!(chat.estimated && chat.unreadable, "{chat:?}");
+
+        // Unreadable unit quantity beside a readable token
+        // bill: tokens kept, row unreadable/unpriced.
+        let rerank = extract_usage_for(
+            UpstreamOperation::Rerank,
+            &serde_json::json!({
+                "results": [{"index": 0}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 2,
+                          "search_units": "many"}
+            }),
+        )
+        .expect("readable token bill kept");
+        assert_eq!((rerank.prompt_tokens, rerank.completion_tokens), (40, 2));
+        assert!(rerank.estimated && rerank.unreadable, "{rerank:?}");
     }
 
     #[test]

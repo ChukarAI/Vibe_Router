@@ -2283,15 +2283,14 @@ pub fn openai_to_anthropic_response_with_stops(
     // omits unknown sides the same way (`message_start`
     // carries no usage, `message_delta` only stated
     // sides). Stated zeros stay reported zeros.
-    // Unreadable/absurd bill (wave 83 batch D): strip
-    // the emitted usage whole, extras included — booking
-    // already treats the same bill as unpriced, and the
-    // readable side alone is a fabrication.
-    let usage_unreadable = canonical.is_some_and(|u| u.unreadable || u.absurd);
+    // Unreadable/absurd bill (wave 83 batch D, wave 88
+    // batch C): booking treats it as unpriced, but the
+    // readable side still emits — the canonical reader
+    // only surfaces readable counts, and normalize drops
+    // any absurd field it constructed. Nothing readable
+    // leaves the empty object below.
     let mut usage = json!({});
-    if usage_unreadable {
-        // fall through with the empty object
-    } else if let Some(prompt_tokens) = prompt_tokens {
+    if let Some(prompt_tokens) = prompt_tokens {
         usage["input_tokens"] = json!(prompt_tokens.saturating_sub(read).saturating_sub(creation));
     }
     if let Some(completion_tokens) = completion_tokens {
@@ -2318,7 +2317,7 @@ pub fn openai_to_anthropic_response_with_stops(
         }
     }
 
-    if usage_unreadable || !vibe_router_core::normalize_usage_object(&mut usage) {
+    if !vibe_router_core::normalize_usage_object(&mut usage) {
         usage = json!({});
     }
     let mut response = json!({
