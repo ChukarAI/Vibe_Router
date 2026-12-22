@@ -6,6 +6,31 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 90 quota/key class + count/assignment honesty +
+  incident single-flight + first-touch** (batches A, B,
+  D, C, E). Content-filter 401/403 is not a key fault
+  (no rotation or retirement; generic 403 unchanged),
+  content-filter wording on 400/409/422 fails over,
+  single-key pools are single-account for provider-scope
+  quota cooling, and body stated-wait fields
+  (retry_after variants, Gemini retryDelay, reset
+  timestamps) floor cooldowns pre-stream and in-stream.
+  `count_tokens` skips known-dead heads with zero
+  contact when all are blocked; assignment readiness is
+  credential-aware (dead key pool reads cooling or
+  unavailable, never ready). Incident fix: aggregates,
+  costs, and totals reads are single-flight with bounded
+  waiters and shared failure backoff, models degrade to
+  a 200 listing with measured fields null on stats
+  failure, assignment reports `evidence_unavailable`
+  instead of a false `never_observed`, runtime worker
+  count is explicit, and tracing writes are non-blocking.
+  First-touch: typeless Anthropic/chat blocks are loud,
+  bare `/v1` base URLs derive the chat endpoint, runtime
+  provider URL validation matches config, alias-to-combo
+  RPM reads null, count-tokens error relay is a clean
+  envelope, proof.sh stream verdict is honest, dashboard
+  wraps at 390px, whitespace image prompt parity.
 - **Wave 89 provider-scope quota + audit + first-touch +
   VM deploy** (batches B, A, C, B2, D). Batch B (owner
   priority): clear account-quota wording cools at
@@ -45,14 +70,14 @@ such change is called out below.
   because every free candidate was genuinely
   dead/quota at that moment, stated honestly, with no
   sibling attempt burn. Numbers (wave 89): binary
-  14,916,280 bytes (14.92 MB / 14.23 MiB, sha256
-  `01800c0e...73490d0`), 2527 tests (2526 pass, 1
-  expected sandbox UDP fail), 89 waves, sampler 5395
-  one-minute samples (5345 assignment 200, 50 non-200
-  rows), RSS mean 15.32 MiB, catalog 62 entries (25
-  stated tier, 49 latency), Rust 228,889 lines (crates
+  15,024,280 bytes (15.02 MB / 14.33 MiB, sha256
+  `f4e55371...f2598b`), 2560 tests (2558 pass, 1 timing flake isolated pass, 1
+  expected sandbox UDP fail), 90 waves, sampler 5542
+  one-minute samples (5514 assignment 200, 28 non-200
+  rows), RSS mean 15.36 MiB, catalog 62 entries (25
+  stated tier, 49 latency), Rust 232,167 lines (crates
   .rs), zero-key demo 12 beats exit 0. External VM
-  `vibe-router1`: wave-89 binary deployed 2026-12-22
+  `vibe-router1`: wave-90 binary deployed 2026-12-22
   (sha256 verified), assignment with key `200` with
   tier ready, `401` without key, completions through
   the VM Router via groq and via `mistral-5-0-nano`
