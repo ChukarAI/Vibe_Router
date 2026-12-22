@@ -15,9 +15,12 @@
 //!     worst case);
 //!   * streaming: `connect_timeout` covers headers (and a pre-stream
 //!     error body), `first_chunk_timeout` covers time from request
-//!     start to the first SSE byte — the header wait is charged
-//!     against it, not added before it — and `chunk_stall_timeout`
-//!     the gap between subsequent chunks;
+//!     start to the first usable converted chunk — the header wait
+//!     is charged against it, not added before it — and
+//!     `chunk_stall_timeout` the gap between usable converted
+//!     chunks. Comments, envelope frames, and partial lines are
+//!     transport bytes, not output, and move neither deadline
+//!     (wave 87 batch B);
 //!   * when the request carries a deadline (the client request
 //!     budget), every phase above and every key-rotation attempt is
 //!     additionally capped at the time remaining until it, so one
@@ -3873,7 +3876,17 @@ async fn pump_stream_inner(
     let mut decoder = PumpDecoder::new(format);
     let mut converter = UpstreamStream::new(format, model);
     let mut verdict = StreamVerdict::default();
-    let mut first = true;
+    // Phase deadline anchored to meaningful output
+    // (wave 87 batch B): the first-chunk budget runs
+    // until the first usable converted chunk, then the
+    // stall budget runs from each usable converted
+    // chunk. Transport bytes that convert to nothing
+    // usable — SSE comments, envelope/role/usage frames,
+    // a partial line trickling in pieces — never move
+    // it; each used to reset the per-read timeout, so a
+    // comment-only stream held the commit gate (and the
+    // key slot) forever and never failed over.
+    let mut phase_deadline = Instant::now().checked_add(first_chunk_timeout);
     // Post-terminal pin bound (wave 83 batch B),
     // choice-scoped like the chat relay: once every seen
     // converted choice has finished, ignored/no-output
@@ -3896,14 +3909,20 @@ async fn pump_stream_inner(
     // EOF flush alike, so a terminal frame in the trailing bytes
     // terminates exactly like one mid-stream.
     'read: loop {
-        // Per-chunk wait is the phase timeout capped at the
-        // total deadline's remainder: a trickling stream that
-        // never stalls still dies at the cap.
-        let budget = deadline.cap(if first {
-            first_chunk_timeout
-        } else {
-            stall_timeout
-        });
+        // Wait only until the phase deadline (anchored to
+        // usable output, above), capped at the total
+        // deadline's remainder: a trickling stream that
+        // never produces content still dies at the phase
+        // deadline, and one that never stalls still dies
+        // at the total cap. A phase budget beyond
+        // `Instant`'s range is indistinguishable from no
+        // phase deadline; the wait is still bounded to a
+        // sane timer span.
+        let phase_budget = match phase_deadline {
+            Some(at) => at.saturating_duration_since(Instant::now()),
+            None => Duration::from_secs(30 * 24 * 3600),
+        };
+        let budget = deadline.cap(phase_budget);
         // A dropped receiver (client disconnect, gate cut)
         // tears the upstream down at once instead of at the
         // next chunk or stall timeout: the neutral release
@@ -3927,8 +3946,8 @@ async fn pump_stream_inner(
                 }
                 send_terminal(
                     &tx,
-                    StreamEvent::Error(if first {
-                        "upstream sent no data before the first-chunk timeout".to_string()
+                    StreamEvent::Error(if verdict.usable_chunks == 0 {
+                        "upstream sent no usable content before the first-chunk timeout".to_string()
                     } else {
                         "upstream stream stalled past the chunk timeout".to_string()
                     }),
@@ -3955,10 +3974,7 @@ async fn pump_stream_inner(
                 };
             }
             Ok(Ok(None)) => (decoder.finish(), true),
-            Ok(Ok(Some(bytes))) => {
-                first = false;
-                (decoder.push(&bytes), false)
-            }
+            Ok(Ok(Some(bytes))) => (decoder.push(&bytes), false),
         };
         for (event, data) in frames {
             let terminal = frame_terminal(format, event.as_deref(), &data);
@@ -4033,6 +4049,7 @@ async fn pump_stream_inner(
             // counts toward the ignored-frame bound, so
             // post-finish junk beside a live sibling
             // cannot pin the pump either).
+            let usable_before = verdict.usable_chunks;
             let mut forwarded: Vec<String> = Vec::with_capacity(converted.len());
             for chunk in &converted {
                 match verdict.process_converted(chunk) {
@@ -4106,6 +4123,13 @@ async fn pump_stream_inner(
                         .await;
                     }
                 }
+            }
+            if verdict.usable_chunks > usable_before {
+                // Meaningful converted output reached the
+                // client channel: the stall budget re-anchors
+                // here (wave 87 batch B). Envelope, comment,
+                // and partial-line bytes never reach this.
+                phase_deadline = Instant::now().checked_add(stall_timeout);
             }
             if verdict.choices.all_finished() {
                 post_terminal.observe_terminal(Instant::now());

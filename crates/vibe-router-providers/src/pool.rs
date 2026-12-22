@@ -238,12 +238,25 @@ impl ProviderKeyPool {
     /// truthful, and it recovers by itself if the secret
     /// becomes resolvable (a file appearing, say).
     pub fn healthy_keys(&self) -> usize {
+        // Snapshot the unblocked secret refs under the
+        // lock, resolve them after dropping it (wave 87
+        // batch B): resolving a `file:` secret is blocking
+        // filesystem I/O, and holding the pool lock across
+        // it stalled every selection/release behind a slow
+        // filesystem on a dashboard/readiness read. The
+        // blocked verdict is the snapshot's; a cooldown
+        // recorded during resolution applies to the next
+        // read, exactly as one recorded a moment after
+        // this call returned always did.
         let now = Instant::now();
-        self.slots
+        let candidates: Vec<SecretRef> = self
+            .slots
             .lock()
             .iter()
-            .filter(|s| !s.is_blocked(now) && secret_resolvable(&s.secret_ref))
-            .count()
+            .filter(|s| !s.is_blocked(now))
+            .map(|s| s.secret_ref.clone())
+            .collect();
+        candidates.iter().filter(|s| secret_resolvable(s)).count()
     }
 
     /// Select the next healthy key according to strategy, excluding already-attempted keys.

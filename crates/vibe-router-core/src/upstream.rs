@@ -334,9 +334,12 @@ pub struct UpstreamRequest {
     pub multipart: Option<Vec<MultipartPart>>,
     /// Abort if upstream response headers do not arrive in time.
     pub connect_timeout: Duration,
-    /// Abort if the first streamed chunk does not arrive in time.
+    /// Abort if the first usable converted chunk does not
+    /// arrive in time (comments/envelope/partial lines do
+    /// not count, wave 87 batch B).
     pub first_chunk_timeout: Duration,
-    /// Abort if chunks stall mid-stream for longer than this.
+    /// Abort if usable converted chunks stall mid-stream
+    /// for longer than this.
     pub chunk_stall_timeout: Duration,
     /// Absolute end of the client request's total budget, when the
     /// caller enforces one. The transport caps every phase (each key

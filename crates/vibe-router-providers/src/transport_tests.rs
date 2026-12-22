@@ -2669,6 +2669,146 @@ async fn header_wait_charged_against_first_chunk_budget() {
     );
 }
 
+/// Wave 87 batch B: SSE comments, envelope frames, and a
+/// partial line trickling inside the stall window used to
+/// reset the pump's per-read timeout forever, so a stream
+/// that never produced usable content never hit the
+/// first-chunk budget and the commit gate never failed
+/// over. The deadline anchors to usable converted output:
+/// transport bytes that convert to nothing usable do not
+/// move it.
+#[tokio::test]
+async fn comment_envelope_partial_trickle_hits_first_chunk_timeout_wave87() {
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        ("comments", vec![": keep-alive\n\n".to_string(); 20]),
+        (
+            "envelope",
+            vec![
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+                    .to_string();
+                20
+            ],
+        ),
+        // One SSE line that never completes: each piece is
+        // a transport chunk, none is a frame.
+        ("partial", vec!["data: {\"choices\":".to_string(); 20]),
+    ];
+    for (name, chunks) in cases {
+        let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(50)).await;
+        let upstream = upstream_for(&mock);
+        let mut r = req("mock", true, Duration::from_secs(5));
+        r.first_chunk_timeout = Duration::from_millis(400);
+        r.chunk_stall_timeout = Duration::from_millis(400);
+        let started = std::time::Instant::now();
+        let resp = tokio::time::timeout(Duration::from_secs(5), upstream.execute(r))
+            .await
+            .unwrap_or_else(|_| panic!("{name}: gate never timed out"));
+        // Gate failure is the ordinary transport timeout
+        // the driver fails over on, at the first-chunk
+        // budget, not after the whole trickle + a stall.
+        assert!(
+            matches!(
+                resp,
+                UpstreamResponse::Transport(ref e) if e.kind == TransportErrorKind::Timeout
+            ),
+            "{name}: expected gate Timeout, got {resp:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{name}: {name} trickle reset the first-chunk deadline: {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// Wave 87 batch B: after usable content, comment trickle
+/// must not reset the stall deadline either; usable
+/// deltas arriving inside the stall window still survive
+/// past one whole window (the anchor moves on content,
+/// not on bytes).
+#[tokio::test]
+async fn comment_trickle_after_content_stalls_but_usable_deltas_survive_wave87() {
+    // Usable content, then comments only: stall fires at
+    // the stall budget after the content, not after the
+    // last comment.
+    let mut chunks = vec![
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n"
+            .to_string(),
+    ];
+    chunks.extend(vec![": keep-alive\n\n".to_string(); 30]);
+    let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(50)).await;
+    let upstream = upstream_for(&mock);
+    let mut r = req("mock", true, Duration::from_secs(5));
+    r.chunk_stall_timeout = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let resp = upstream.execute(r).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let drained = tokio::time::timeout(Duration::from_secs(5), drain_stream(&mut events))
+        .await
+        .expect("stall ends the stream");
+    assert!(
+        drained
+            .iter()
+            .any(|e| matches!(e, StreamEvent::Chunk(c) if c.contains("hi"))),
+        "{drained:?}"
+    );
+    assert!(
+        matches!(drained.last(), Some(StreamEvent::Error(m)) if m.contains("stalled")),
+        "{drained:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "comment trickle reset the stall deadline: {:?}",
+        started.elapsed()
+    );
+
+    // Usable deltas every 120ms under a 400ms stall: the
+    // stream lives well past one stall window and ends
+    // clean.
+    let mut chunks: Vec<String> = (0..6)
+        .map(|i| {
+            format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"c{i}\"}},\"finish_reason\":null}}]}}\n\n"
+            )
+        })
+        .collect();
+    chunks.push(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n".into(),
+    );
+    chunks.push("data: [DONE]\n\n".into());
+    let mock = MockUpstream::sse_trickle(chunks, Duration::from_millis(120)).await;
+    let upstream = upstream_for(&mock);
+    let mut r = req("mock", true, Duration::from_secs(5));
+    r.chunk_stall_timeout = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let resp = upstream.execute(r).await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    let drained = tokio::time::timeout(Duration::from_secs(5), drain_stream(&mut events))
+        .await
+        .expect("stream ends");
+    assert!(
+        started.elapsed() > Duration::from_millis(600),
+        "deltas really spanned multiple stall windows: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(drained.last(), Some(StreamEvent::Done)),
+        "{drained:?}"
+    );
+    for i in 0..6 {
+        assert!(
+            drained
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Chunk(c) if c.contains(&format!("c{i}")))),
+            "c{i} missing: {drained:?}"
+        );
+    }
+}
+
 /// H4: redirects are not followed — a 307 surfaces as a response
 /// (failover-eligible), and the target never sees the request.
 #[tokio::test]

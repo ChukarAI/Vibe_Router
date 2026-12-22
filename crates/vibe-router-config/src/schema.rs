@@ -3430,10 +3430,12 @@ pub struct StrategyConfig {
     /// Time-to-first-byte budget per candidate.
     #[serde(default = "default_connect_timeout_ms")]
     pub connect_timeout_ms: u64,
-    /// Budget for the first streamed chunk (prefill / time-to-first-token).
+    /// Budget for the first usable streamed chunk (prefill /
+    /// time-to-first-token; comments/envelope do not count).
     #[serde(default = "default_first_chunk_timeout_ms")]
     pub first_chunk_timeout_ms: u64,
-    /// Once tokens are flowing, how long a stall is tolerated.
+    /// Once tokens are flowing, how long a gap between usable
+    /// chunks is tolerated (comments/envelope do not reset it).
     #[serde(default = "default_stall_timeout_ms")]
     pub stall_timeout_ms: u64,
     /// Opt-in cap on a single stream's total lifetime, from when

@@ -12519,7 +12519,12 @@ fn inject_terminal_cost(ev: &str, cost: Option<u64>, responses: bool) -> String 
 /// Send synthesized events, holding the terminal usage event (and
 /// everything after it, preserving order) when `hold` is set so
 /// the recorded cost can be injected before the client sees it.
-/// Returns true when the client disconnected.
+/// Returns `(client_disconnected, sent_any)`: `sent_any` is
+/// true only when at least one frame actually reached the
+/// client channel, so callers reset the heartbeat ticker
+/// only then (wave 87 batch B: a chunk converting to no
+/// events, or only to held terminal events, used to reset
+/// it and starve the client of keep-alives).
 async fn send_stream_events(
     tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
     events: Vec<String>,
@@ -12527,7 +12532,8 @@ async fn send_stream_events(
     held: &mut Vec<String>,
     hold: bool,
     responses: bool,
-) -> bool {
+) -> (bool, bool) {
+    let mut sent_any = false;
     for ev in events {
         let terminal = if responses {
             responses_terminal_usage(&ev)
@@ -12542,10 +12548,11 @@ async fn send_stream_events(
             .await
             .is_err()
         {
-            return true;
+            return (true, sent_any);
         }
+        sent_any = true;
     }
-    false
+    (false, sent_any)
 }
 
 /// Resolve + flush held terminal events at stream end. Books the
@@ -13052,7 +13059,10 @@ pub(crate) async fn anthropic_stream_task(
                     }
                 }
                 if !saw_usable && !is_error {
-                    ticker.reset();
+                    // Withheld envelope: no client frame,
+                    // so no heartbeat reset (wave 87
+                    // batch B) — keep-alives keep flowing
+                    // while the gate waits for content.
                     continue 'stream;
                 }
                 if let Some((message, err_type, _code, _param)) = &typed_error {
@@ -13072,7 +13082,7 @@ pub(crate) async fn anthropic_stream_task(
                             message,
                             err_type,
                         );
-                        if send_stream_events(
+                        let (disconnected, sent) = send_stream_events(
                             &tx,
                             error_evs,
                             deadline,
@@ -13080,12 +13090,14 @@ pub(crate) async fn anthropic_stream_task(
                             hold_terminal,
                             false,
                         )
-                        .await
-                        {
+                        .await;
+                        if disconnected {
                             client_disconnected = true;
                             break 'stream;
                         }
-                        ticker.reset();
+                        if sent {
+                            ticker.reset();
+                        }
                         continue 'stream;
                     }
                 }
@@ -13096,7 +13108,7 @@ pub(crate) async fn anthropic_stream_task(
                 // Client disconnected: stop at once. Breaking
                 // drops `events`, tearing the upstream
                 // connection down instead of draining it.
-                if send_stream_events(
+                let (disconnected, sent) = send_stream_events(
                     &tx,
                     anthropic_events,
                     deadline,
@@ -13104,12 +13116,19 @@ pub(crate) async fn anthropic_stream_task(
                     hold_terminal,
                     false,
                 )
-                .await
-                {
+                .await;
+                if disconnected {
                     client_disconnected = true;
                     break 'stream;
                 }
-                ticker.reset();
+                // Only a frame actually sent resets the
+                // heartbeat (wave 87 batch B): a chunk
+                // converting to no events, or only to
+                // held terminal events, must not starve
+                // the client of keep-alives.
+                if sent {
+                    ticker.reset();
+                }
             }
             vibe_router_core::StreamEvent::Done => {
                 terminal_known = true;
@@ -13184,6 +13203,7 @@ pub(crate) async fn anthropic_stream_task(
                     false,
                 )
                 .await
+                .0
                 {
                     client_disconnected = true;
                     break 'stream;
@@ -13203,6 +13223,7 @@ pub(crate) async fn anthropic_stream_task(
                     false,
                 )
                 .await
+                .0
                 {
                     client_disconnected = true;
                     break 'stream;
@@ -13224,6 +13245,7 @@ pub(crate) async fn anthropic_stream_task(
                     false,
                 )
                 .await
+                .0
                 {
                     client_disconnected = true;
                     break 'stream;
@@ -13289,6 +13311,7 @@ pub(crate) async fn anthropic_stream_task(
             false,
         )
         .await
+        .0
         {
             client_disconnected = true;
         }
@@ -13617,7 +13640,10 @@ pub(crate) async fn responses_stream_task(
                     }
                 }
                 if !saw_usable && !is_error {
-                    ticker.reset();
+                    // Withheld envelope: no client frame,
+                    // so no heartbeat reset (wave 87
+                    // batch B) — keep-alives keep flowing
+                    // while the gate waits for content.
                     continue 'stream;
                 }
                 if let Some((message, _err_type, code, param)) = &typed_error {
@@ -13634,7 +13660,7 @@ pub(crate) async fn responses_stream_task(
                             code,
                             param.as_deref(),
                         );
-                        if send_stream_events(
+                        let (disconnected, sent) = send_stream_events(
                             &tx,
                             error_evs,
                             deadline,
@@ -13642,12 +13668,14 @@ pub(crate) async fn responses_stream_task(
                             hold_terminal,
                             true,
                         )
-                        .await
-                        {
+                        .await;
+                        if disconnected {
                             client_disconnected = true;
                             break 'stream;
                         }
-                        ticker.reset();
+                        if sent {
+                            ticker.reset();
+                        }
                         continue 'stream;
                     }
                 }
@@ -13655,7 +13683,7 @@ pub(crate) async fn responses_stream_task(
                     &chunk_data,
                     &mut stream_state,
                 );
-                if send_stream_events(
+                let (disconnected, sent) = send_stream_events(
                     &tx,
                     responses_events,
                     deadline,
@@ -13663,12 +13691,17 @@ pub(crate) async fn responses_stream_task(
                     hold_terminal,
                     true,
                 )
-                .await
-                {
+                .await;
+                if disconnected {
                     client_disconnected = true;
                     break 'stream;
                 }
-                ticker.reset();
+                // Only a frame actually sent resets the
+                // heartbeat (wave 87 batch B), as on the
+                // Anthropic relay.
+                if sent {
+                    ticker.reset();
+                }
             }
             vibe_router_core::StreamEvent::Done => {
                 terminal_known = true;
@@ -13738,6 +13771,7 @@ pub(crate) async fn responses_stream_task(
                     true,
                 )
                 .await
+                .0
                 {
                     client_disconnected = true;
                     break 'stream;
@@ -13757,6 +13791,7 @@ pub(crate) async fn responses_stream_task(
                     true,
                 )
                 .await
+                .0
                 {
                     client_disconnected = true;
                     break 'stream;
@@ -13775,6 +13810,7 @@ pub(crate) async fn responses_stream_task(
                     true,
                 )
                 .await
+                .0
                 {
                     client_disconnected = true;
                     break 'stream;
@@ -13834,6 +13870,7 @@ pub(crate) async fn responses_stream_task(
             true,
         )
         .await
+        .0
         {
             client_disconnected = true;
         }
@@ -23254,6 +23291,92 @@ mod batch3_tests {
             !frames.iter().any(|f| f.contains("event: ping")),
             "no synthetic ping events: {frames:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn no_output_chunks_do_not_reset_heartbeat_anthropic_and_responses_wave87() {
+        // Wave 87 batch B: both relays reset the heartbeat
+        // ticker on every upstream chunk, including
+        // withheld envelope (before first usable) and
+        // chunks converting to no client frame, so a
+        // trickle of either starved the client of
+        // keep-alives indefinitely. Only a frame actually
+        // sent to the client resets the ticker now.
+        let envelope = r#"{"id":"c1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}"#;
+        let content =
+            r#"{"id":"c1","choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":null}]}"#;
+        let empty = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":null}]}"#;
+        let finish = r#"{"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#;
+        let usage = r#"{"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":1}}"#;
+        // (name, scheduled chunks, keep-alives must precede
+        // the first real frame)
+        let scenarios: Vec<(&str, Vec<&str>, bool)> = vec![
+            (
+                "withheld envelope",
+                [vec![envelope; 12], vec![content, finish, usage]].concat(),
+                true,
+            ),
+            (
+                "no-output after content",
+                [vec![content], vec![empty; 12], vec![finish, usage]].concat(),
+                false,
+            ),
+        ];
+        for responses in [false, true] {
+            for (name, chunks, keepalive_first) in &scenarios {
+                let (etx, erx) = tokio::sync::mpsc::channel::<vibe_router_core::StreamEvent>(16);
+                let owned: Vec<String> = chunks.iter().map(|c| c.to_string()).collect();
+                tokio::spawn(async move {
+                    for chunk in owned {
+                        let _ = etx.send(vibe_router_core::StreamEvent::Chunk(chunk)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let _ = etx.send(vibe_router_core::StreamEvent::Done).await;
+                });
+                let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+                let collector = tokio::spawn(async move {
+                    let mut frames = Vec::new();
+                    while let Some(bytes) = rx.recv().await {
+                        frames.push(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                    frames
+                });
+                let heartbeat = std::time::Duration::from_millis(60);
+                let (completed, disconnected, ..) = if responses {
+                    let (_body, ctx) = vibe_router_translate::responses_to_openai_request(
+                        &serde_json::json!({"model": "m", "input": "hi", "stream": true}),
+                    )
+                    .expect("responses request translates");
+                    responses_stream_task(erx, ctx, tx, heartbeat, None, 0).await
+                } else {
+                    anthropic_stream_task(erx, "claude-test", Vec::new(), tx, heartbeat, None, 0)
+                        .await
+                };
+                let frames = collector.await.expect("collector ok");
+                assert!(
+                    completed && !disconnected,
+                    "responses={responses} {name}: {frames:?}"
+                );
+                let keepalives = frames
+                    .iter()
+                    .filter(|f| f.as_str() == ": keep-alive\n\n")
+                    .count();
+                assert!(
+                    keepalives >= 2,
+                    "responses={responses} {name}: no-output trickle reset the heartbeat: {frames:?}"
+                );
+                if *keepalive_first {
+                    let first_real = frames
+                        .iter()
+                        .position(|f| f.as_str() != ": keep-alive\n\n")
+                        .expect("a real frame eventually flows");
+                    assert!(
+                        first_real >= 2,
+                        "responses={responses} {name}: keep-alives precede first content: {frames:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

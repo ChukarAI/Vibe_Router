@@ -474,9 +474,11 @@ max_attempts = 16
 # max_member_attempts = 2
 # Connection / time-to-first-byte timeout per upstream attempt.
 connect_timeout_ms = 60000
-# First streamed chunk timeout (prompt prefill).
+# First usable streamed chunk timeout (prompt prefill;
+# comments/envelope frames do not count).
 first_chunk_timeout_ms = 200000
-# Allowed idle time between subsequent streaming chunks before aborting.
+# Allowed idle time between subsequent usable streaming chunks
+# before aborting (comments/envelope do not reset it).
 stall_timeout_ms = 360000
 # Opt-in cap on one stream's total lifetime from open (ms). Omit = no
 # cap: a trickling stream inside the stall timeout may run

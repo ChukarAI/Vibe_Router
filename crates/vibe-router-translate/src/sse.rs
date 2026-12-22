@@ -432,6 +432,43 @@ pub struct UsageAccumulator {
     reasoning_chars: usize,
 }
 
+/// Characters in a string field, zero when absent or not
+/// a string.
+fn str_chars(value: Option<&Value>) -> usize {
+    value
+        .and_then(Value::as_str)
+        .map_or(0, |text| text.chars().count())
+}
+
+/// Counted characters in a content/refusal value: a plain
+/// string, or a parts array's text/refusal/transcript
+/// fields (a nested `audio.transcript` counts only when
+/// the part states no top-level transcript, so a mirrored
+/// transcript counts once). Media `data`/URL payloads are
+/// never counted (wave 87 batch B).
+fn content_value_chars(value: Option<&Value>) -> usize {
+    match value {
+        Some(Value::String(text)) => text.chars().count(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .map(|part| {
+                let transcript = str_chars(part.get("transcript"));
+                let nested_transcript = if transcript == 0 {
+                    part.get("audio")
+                        .map_or(0, |audio| str_chars(audio.get("transcript")))
+                } else {
+                    0
+                };
+                str_chars(part.get("text"))
+                    + str_chars(part.get("refusal"))
+                    + transcript
+                    + nested_transcript
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
 impl UsageAccumulator {
     pub fn new() -> Self {
         Self::default()
@@ -446,50 +483,25 @@ impl UsageAccumulator {
             return;
         };
         // All choices count: a multi-choice stream (`n > 1`) used to be
-        // estimated from `choices[0]` alone.
+        // estimated from `choices[0]` alone. Every output
+        // carrier the usable predicate recognises counts
+        // toward the estimate (wave 87 batch B): a reply
+        // delivered only as a legacy `function_call`, a
+        // custom/flattened tool call, an audio transcript,
+        // a refusal/transcript content part, or a
+        // message-shaped (non-delta) chunk used to estimate
+        // as zero. Base64/media `data` payloads never
+        // count: they are not text output, and counting
+        // them would bill a blob as thousands of tokens.
         if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
             for choice in choices {
-                if let Some(text) = choice.pointer("/delta/content").and_then(|t| t.as_str()) {
+                if let Some(text) = choice.get("text").and_then(Value::as_str) {
                     self.content_chars += text.chars().count();
                 }
-                if let Some(parts) = choice.pointer("/delta/content").and_then(|c| c.as_array()) {
-                    for part in parts {
-                        if let Some(text) = part.get("text").and_then(Value::as_str) {
-                            self.content_chars += text.chars().count();
-                        }
+                for carrier in ["delta", "message"] {
+                    if let Some(msg) = choice.get(carrier) {
+                        self.observe_message_like(msg);
                     }
-                }
-                if let Some(text) = choice.pointer("/delta/refusal").and_then(|t| t.as_str()) {
-                    self.content_chars += text.chars().count();
-                }
-                // Tool-call argument text is output too: a tool-only
-                // reply used to estimate as zero completion tokens.
-                if let Some(calls) = choice
-                    .pointer("/delta/tool_calls")
-                    .and_then(|c| c.as_array())
-                {
-                    for call in calls {
-                        if let Some(args) =
-                            call.pointer("/function/arguments").and_then(Value::as_str)
-                        {
-                            self.content_chars += args.chars().count();
-                        }
-                        if let Some(name) = call.pointer("/function/name").and_then(Value::as_str) {
-                            self.content_chars += name.chars().count();
-                        }
-                    }
-                }
-                // Reasoning summaries are billed as output on several
-                // providers. When a provider sends the same text as
-                // both `reasoning_content` and `reasoning`, count it
-                // once: prefer `reasoning_content`.
-                let reasoning = choice
-                    .pointer("/delta/reasoning_content")
-                    .and_then(|t| t.as_str())
-                    .filter(|t| !t.is_empty())
-                    .or_else(|| choice.pointer("/delta/reasoning").and_then(|t| t.as_str()));
-                if let Some(text) = reasoning {
-                    self.reasoning_chars += text.chars().count();
                 }
             }
         }
@@ -506,6 +518,67 @@ impl UsageAccumulator {
         // state it.
         if let Some(u) = value.get("_vibe_stated_prompt") {
             self.observe_usage_value(u, true);
+        }
+    }
+
+    /// Count one delta/message object's output carriers
+    /// toward the fallback estimate (see `observe`).
+    fn observe_message_like(&mut self, msg: &Value) {
+        self.content_chars += content_value_chars(msg.get("content"));
+        self.content_chars += content_value_chars(msg.get("refusal"));
+        // Tool-call name/argument text is output too: a
+        // tool-only reply used to estimate as zero
+        // completion tokens. Nested `function`/`custom`
+        // carriers win; the flattened name/arguments/input
+        // spelling counts only when the nested carriers
+        // stated nothing, so a mirrored call counts once.
+        let mut tool_chars = 0usize;
+        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let nested = ["function", "custom"]
+                    .iter()
+                    .filter_map(|carrier| call.get(carrier))
+                    .map(|inner| {
+                        str_chars(inner.get("name"))
+                            + str_chars(inner.get("arguments"))
+                            + str_chars(inner.get("input"))
+                    })
+                    .sum::<usize>();
+                tool_chars += if nested > 0 {
+                    nested
+                } else {
+                    str_chars(call.get("name"))
+                        + str_chars(call.get("arguments"))
+                        + str_chars(call.get("input"))
+                };
+            }
+        }
+        // Legacy `function_call`, unless `tool_calls`
+        // already carried the call (the mirrored spelling
+        // counts once).
+        if tool_chars == 0 {
+            if let Some(fc) = msg.get("function_call") {
+                tool_chars += str_chars(fc.get("name")) + str_chars(fc.get("arguments"));
+            }
+        }
+        self.content_chars += tool_chars;
+        // Audio output counts by its transcript, never by
+        // its base64 `data`.
+        if let Some(audio) = msg.get("audio") {
+            self.content_chars += str_chars(audio.get("transcript"));
+        }
+        // Reasoning summaries are billed as output on
+        // several providers. When a provider sends the
+        // same text as both `reasoning_content` and
+        // `reasoning`, count it once: prefer
+        // `reasoning_content`.
+        let reasoning = msg
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .or_else(|| msg.get("reasoning").and_then(Value::as_str));
+        if let Some(text) = reasoning {
+            self.reasoning_chars += text.chars().count();
         }
     }
 
@@ -887,6 +960,108 @@ mod tests {
         );
         // 32 argument chars + 1 name char = 33 / 4 = 8.
         assert_eq!(u.finish().completion_tokens, 8);
+    }
+
+    #[test]
+    fn usage_estimate_counts_every_output_carrier_wave87() {
+        // Wave 87 batch B: the fallback estimate ignored
+        // whole output carriers, so a reply delivered only
+        // through one of them estimated as zero completion
+        // tokens. Each case carries exactly 32 counted
+        // chars (8 estimated tokens); base64 `data`
+        // payloads beside them must not count.
+        let a28 = "a".repeat(28);
+        let a32 = "a".repeat(32);
+        let b64 = "A".repeat(400);
+        let cases: Vec<(&str, serde_json::Value)> = vec![
+            (
+                "legacy function_call",
+                json!({"choices":[{"delta":{"function_call":{"name":"func","arguments":a28}}}]}),
+            ),
+            (
+                "custom tool input",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":"custom","custom":{"name":"func","input":a28}}]}}]}),
+            ),
+            (
+                "flattened tool name/arguments",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"name":"func","arguments":a28}]}}]}),
+            ),
+            (
+                "flattened tool name/input",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"name":"func","input":a28}]}}]}),
+            ),
+            (
+                "audio transcript, not audio data",
+                json!({"choices":[{"delta":{"audio":{"transcript":a32,"data":b64}}}]}),
+            ),
+            (
+                "content-part refusal",
+                json!({"choices":[{"delta":{"content":[{"type":"refusal","refusal":a32}]}}]}),
+            ),
+            (
+                "content-part transcript, not part data",
+                json!({"choices":[{"delta":{"content":[{"type":"audio","transcript":a32,"data":b64}]}}]}),
+            ),
+            (
+                "nested audio-part transcript, not data",
+                json!({"choices":[{"delta":{"content":[{"type":"audio","audio":{"transcript":a32,"data":b64}}]}}]}),
+            ),
+            (
+                "refusal parts array",
+                json!({"choices":[{"delta":{"refusal":[{"type":"refusal","refusal":a32}]}}]}),
+            ),
+            (
+                "message-shaped content",
+                json!({"choices":[{"message":{"role":"assistant","content":a32},"finish_reason":"stop"}]}),
+            ),
+            (
+                "message-shaped tool call",
+                json!({"choices":[{"message":{"tool_calls":[{"function":{"name":"func","arguments":a28}}]},"finish_reason":"tool_calls"}]}),
+            ),
+            (
+                "message-shaped refusal",
+                json!({"choices":[{"message":{"refusal":a32},"finish_reason":"stop"}]}),
+            ),
+            (
+                "message-shaped audio transcript",
+                json!({"choices":[{"message":{"audio":{"transcript":a32,"data":b64}},"finish_reason":"stop"}]}),
+            ),
+            (
+                "legacy text choice",
+                json!({"choices":[{"text":a32,"finish_reason":"stop"}]}),
+            ),
+        ];
+        for (name, chunk) in cases {
+            let mut u = UsageAccumulator::new();
+            u.observe(&chunk.to_string());
+            assert_eq!(
+                u.finish().completion_tokens,
+                8,
+                "{name}: 32 counted chars = 8 estimated tokens"
+            );
+            assert!(u.finish().estimated, "{name}");
+        }
+        // Base64/media payloads alone are not text output:
+        // counting them would bill an image/audio blob as
+        // thousands of completion tokens.
+        for (name, chunk) in [
+            (
+                "audio data only",
+                json!({"choices":[{"delta":{"audio":{"data":b64}}}]}),
+            ),
+            (
+                "content-part data only",
+                json!({"choices":[{"delta":{"content":[{"type":"audio","data":b64}]}}]}),
+            ),
+            (
+                "image url only",
+                json!({"choices":[{"delta":{"content":[{"type":"image_url","image_url":{"url":b64}}]}}]}),
+            ),
+        ] {
+            let mut u = UsageAccumulator::new();
+            u.observe(&chunk.to_string());
+            assert_eq!(u.finish().completion_tokens, 0, "{name}");
+        }
     }
 
     #[test]
