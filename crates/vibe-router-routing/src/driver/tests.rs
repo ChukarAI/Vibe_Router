@@ -11140,3 +11140,133 @@ async fn count_tokens_native_forward_strips_nested_vibe_markers_wave87() {
         "estimate contacts nobody"
     );
 }
+
+#[tokio::test]
+async fn single_account_402_sibling_not_contacted_wave90() {
+    // Wave 90 batch A (F3): a single-account provider
+    // (pool-less, or a one-key pool — resolve stamps both
+    // `provider_pool_less`) stating a 402 billing fault
+    // has no second key/account for a sibling to serve
+    // on: the sibling is skipped without a send or cap
+    // charge and a distinct provider serves. The pooled
+    // multi-key twin stays `pooled_402_sibling_still_contacted`.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(402, err_body("insufficient credits"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(1800),
+    ));
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) =
+        explained(&r, serde_json::json!({"model": "chain", "messages": []})).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "single-account 402 sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+    assert!(
+        !health.peek("a/y").is_ready(),
+        "provider cooling blocks the sibling next request too"
+    );
+}
+
+#[tokio::test]
+async fn body_only_stated_wait_survives_terminal_wave90() {
+    // Wave 90 batch A (F4): a 429 stating its wait only in
+    // the body (`error.retry_after`, no header/field on
+    // the response) keeps it as the terminal Retry-After;
+    // a later generic 503 does not mask it.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            serde_json::json!({"error": {
+                "message": "slow down",
+                "type": "rate_limit_error",
+                "retry_after": 3600
+            }}),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let err = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 429, "got {}: {}", err.status(), err.message());
+    let retry = err.retry_after_secs().expect("body-stated wait advertised");
+    assert!((3500..=3600).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn all_error_finished_keeps_typed_retry_after_wave90() {
+    // Wave 90 batch A (F4): a 2xx whose choices all
+    // finished in a typed rate-limit error stating
+    // `retry_after` in the choice error keeps that wait
+    // through the driver's all-error-finished verdict.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            200,
+            serde_json::json!({"choices": [{
+                "message": {"content": ""},
+                "finish_reason": "error",
+                "error": {
+                    "message": "slow down",
+                    "type": "rate_limit_error",
+                    "retry_after": 3600
+                }
+            }]}),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(503, err_body("down"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let err = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), 429, "got {}: {}", err.status(), err.message());
+    let retry = err.retry_after_secs().expect("typed wait advertised");
+    assert!((3500..=3600).contains(&retry), "retry-after {retry}");
+}

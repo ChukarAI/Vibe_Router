@@ -30,9 +30,13 @@
 //!      context-window overflow ("context_length_exceeded",
 //!      "prompt is too long", …) is candidate-scoped too: fall
 //!      over preferring a larger stated window, without cooling
-//!      (the candidate is healthy for smaller requests). Any
-//!      other 400 is the client's and stops the chain. An
-//!      explicit operator rule still wins.
+//!      (the candidate is healthy for smaller requests). A
+//!      400/409/422 whose wording/code clearly names a
+//!      content-filter refusal is the same candidate-scoped
+//!      verdict as a content-filter 403: fail over without
+//!      cooling (wave 90 batch A). Any other 400 is the
+//!      client's and stops the chain. An explicit operator
+//!      rule still wins.
 //!
 //! The classifier returns an [`Outcome`] carrying the cooldown and backoff
 //! level it decided, so the routing loop passes one value to health accounting
@@ -41,8 +45,8 @@
 use std::time::Duration;
 
 use vibe_router_core::{
-    floor_fallback_cooldown, parse_stated_wait, CooldownScope, ErrorClassifier, Fallback, Outcome,
-    RetryHint,
+    floor_fallback_cooldown, is_content_filter_wording, parse_stated_wait, CooldownScope,
+    ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -331,6 +335,20 @@ impl ConfigClassifier {
         // oversized request retry pointlessly.
         if matches!(status, 400 | 409 | 413 | 422) && is_context_overflow_wording(lower) {
             return Outcome::ContextOverflow { status };
+        }
+        // Content-filter wording on 400/409/422 is the
+        // same candidate-scoped refusal a content-filter
+        // 403 states (wave 90 batch A): another chain
+        // member may serve the content, and this candidate
+        // is healthy for other requests, so fail over
+        // without cooling instead of stopping the chain
+        // as a terminal client error. Narrow wording/code
+        // only (shared core verdict); account/quota
+        // wording above still wins when both are stated,
+        // and an explicit operator rule was checked
+        // earlier.
+        if matches!(status, 400 | 409 | 422) && is_content_filter_wording(lower) {
+            return Outcome::FailoverNoCooldown { status };
         }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
             return Outcome::ClientError { status };
@@ -1792,6 +1810,75 @@ mod tests {
         assert_eq!(
             c.classify(409, "bad params", 0),
             Outcome::ClientError { status: 409 }
+        );
+    }
+
+    #[test]
+    fn content_filter_wording_fails_over_without_cooldown_wave90() {
+        // Wave 90 batch A (F2): the same content block was
+        // FailoverNoCooldown on 403 but a terminal
+        // ClientError on 400/409/422, stopping the chain on
+        // a candidate-scoped refusal another member may
+        // serve. Narrow wording/code only; a generic bad
+        // request on the same statuses stays terminal, and
+        // an explicit operator rule still wins.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for status in [400, 409, 422] {
+            for body in [
+                "blocked (code: content_filter)",
+                "request failed (code: content_policy_violation)",
+                "your prompt was flagged by the content policy",
+                "content_filter: flagged",
+                "blocked by the content filter",
+                "moderation_blocked: flagged by moderation",
+            ] {
+                assert_eq!(
+                    c.classify(status, body, 0),
+                    Outcome::FailoverNoCooldown { status },
+                    "{status} {body}"
+                );
+            }
+            for body in [
+                "invalid parameter: temperature",
+                "content filter parameter is invalid",
+                "request failed (code: content_filter_parameter)",
+                "account flagged for review",
+                "bad params",
+                "",
+            ] {
+                assert_eq!(
+                    c.classify(status, body, 0),
+                    Outcome::ClientError { status },
+                    "generic stays terminal: {status} {body}"
+                );
+            }
+        }
+        // 401/403 content wording keeps the same verdict.
+        for status in [401, 403] {
+            assert_eq!(
+                c.classify(status, "content_filter: flagged by the content policy", 0),
+                Outcome::FailoverNoCooldown { status }
+            );
+        }
+        // Defaults replaced: the builtin agrees.
+        let c = classifier(vec![]);
+        assert_eq!(
+            c.classify(422, "blocked (code: content_policy_violation)", 0),
+            Outcome::FailoverNoCooldown { status: 422 }
+        );
+        // An explicit operator status rule still wins.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(400),
+            fallback: false,
+            backoff: false,
+            cooldown_ms: None,
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            c.classify(400, "blocked (code: content_filter)", 0),
+            Outcome::ClientError { status: 400 },
+            "operator rule wins over the content-filter verdict"
         );
     }
 }

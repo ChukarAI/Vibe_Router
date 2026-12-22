@@ -1935,11 +1935,14 @@ impl ModelRegistry for Registry {
                     let provider_policy = provider.and_then(|p| p.data_policy.clone());
                     let subscription =
                         provider.is_some_and(|p| p.billing == Some(ProviderBilling::Subscription));
-                    // Pool-less = no key pool to rotate (wave
-                    // 89 batch B): provider-scope quota cooling
-                    // gates on this. An absent provider is not
-                    // pool-less (unknown = pooled = model scope).
-                    let pool_less = provider.is_some_and(|p| p.key_pool.is_empty());
+                    // Single-account = no key pool, or a
+                    // one-key pool with nothing to rotate to
+                    // (wave 89 batch B; one-key joined wave
+                    // 90 batch A): provider-scope quota/402
+                    // cooling gates on this. An absent
+                    // provider is not single-account
+                    // (unknown = pooled = model scope).
+                    let pool_less = provider.is_some_and(|p| p.key_pool.total_keys() <= 1);
                     // The persisted operator rate rides every
                     // candidate too (declared or passthrough):
                     // the ceiling judges declared + persisted.
@@ -1995,7 +1998,7 @@ impl ModelRegistry for Registry {
             let subscription = p.billing == Some(ProviderBilling::Subscription);
             let cand = Candidate::direct(target)
                 .with_data_policy(p.data_policy.clone())
-                .with_provider_pool_less(p.key_pool.is_empty())
+                .with_provider_pool_less(p.key_pool.total_keys() <= 1)
                 .with_persisted_rate(self.persisted_rate(provider_id, target));
             let cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand
@@ -4408,6 +4411,51 @@ mod tests {
         for fp in [&ab, &ba] {
             assert!(!fp.contains("tenant-alpha"), "header value in fingerprint");
             assert!(!fp.contains("tenant-beta"), "header value in fingerprint");
+        }
+    }
+
+    #[test]
+    fn single_key_provider_resolves_single_account_wave90() {
+        // Wave 90 batch A (F3): a one-key pool has exactly
+        // one account state, like a pool-less provider, so
+        // provider-scope quota/402 cooling gates on it;
+        // a multi-key pool does not (its other keys are
+        // untested on a non-rotating 402). Both resolve
+        // sites (combo member and direct) agree.
+        let mut multi = provider("multi", vec!["x"], false);
+        multi.auth.secret = String::new();
+        multi.auth.secrets = vec!["k1".into(), "k2".into()];
+        let mut keyless = provider("keyless", vec!["x"], false);
+        keyless.auth.secret = String::new();
+        let r = Registry::from_config(&cfg(
+            vec![provider("single", vec!["x"], false), multi, keyless],
+            vec![ComboConfig {
+                name: "chain".into(),
+                description: None,
+                models: vec!["single/x".into(), "multi/x".into(), "keyless/x".into()],
+                ..Default::default()
+            }],
+        ));
+        let flags: Vec<(String, bool)> = match r.resolve("chain").unwrap() {
+            Resolution::Chain(cs) => cs
+                .iter()
+                .map(|c| (c.model.clone(), c.provider_pool_less))
+                .collect(),
+            Resolution::Single(c) => vec![(c.model, c.provider_pool_less)],
+        };
+        assert_eq!(
+            flags,
+            vec![
+                ("single/x".to_string(), true),
+                ("multi/x".to_string(), false),
+                ("keyless/x".to_string(), true),
+            ]
+        );
+        for (model, want) in [("single/x", true), ("multi/x", false), ("keyless/x", true)] {
+            match r.resolve(model).unwrap() {
+                Resolution::Single(c) => assert_eq!(c.provider_pool_less, want, "{model}"),
+                Resolution::Chain(_) => panic!("{model} resolves single"),
+            }
         }
     }
 }

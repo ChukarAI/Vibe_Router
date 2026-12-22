@@ -49,8 +49,9 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
-    anthropic_body_usable, body_has_top_level_error, gemini_body_usable, in_stream_error_detail,
-    in_stream_error_status, ollama_body_usable, openai_body_usable, openai_choice_error,
+    anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, gemini_body_usable,
+    in_stream_error_detail, in_stream_error_status, is_content_filter_error,
+    is_content_filter_wording, ollama_body_usable, openai_body_usable, openai_choice_error,
     openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
     token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
     HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
@@ -1057,10 +1058,10 @@ impl HttpUpstream {
                 // classifies by that error, never as success
                 // (wave 75 batch A; the stream gate already
                 // checked error first).
-                if let Some(error) = top_level_error_response(&body, dropped_fields) {
+                if let Some(error) = top_level_error_response(&body, dropped_fields, stated_wait) {
                     return (error, observed);
                 }
-                if let Some(error) = error_finished_response(&body, dropped_fields) {
+                if let Some(error) = error_finished_response(&body, dropped_fields, stated_wait) {
                     return (error, observed);
                 }
                 if !usable_json_completion(format, &body, &req.model)
@@ -1101,9 +1102,12 @@ impl HttpUpstream {
         (
             UpstreamResponse::Json {
                 status,
-                body,
+                body: body.clone(),
                 usage,
-                retry_after: stated_wait,
+                // Header/observed stated wait and the wait
+                // stated in the error body itself (wave 90
+                // batch A): the longer stated wait wins.
+                retry_after: stated_wait.max(body_stated_wait_at(&body, now_ms() / 1000)),
                 dropped_fields: dropped_fields.to_vec(),
                 served_format: None,
                 served_allow_ollama_client_options: false,
@@ -1174,9 +1178,11 @@ impl HttpUpstream {
             return (
                 UpstreamResponse::Json {
                     status,
-                    body,
+                    body: body.clone(),
                     usage: None,
-                    retry_after: stated_wait,
+                    // Header/observed and body-stated waits,
+                    // longer wins (wave 90 batch A).
+                    retry_after: stated_wait.max(body_stated_wait_at(&body, now_ms() / 1000)),
                     dropped_fields: dropped_fields.to_vec(),
                     served_format: None,
                     served_allow_ollama_client_options: false,
@@ -1237,10 +1243,10 @@ impl HttpUpstream {
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
             if req.operation == UpstreamOperation::Chat {
-                if let Some(error) = top_level_error_response(&body, dropped_fields) {
+                if let Some(error) = top_level_error_response(&body, dropped_fields, stated_wait) {
                     return (error, observed);
                 }
-                if let Some(error) = error_finished_response(&body, dropped_fields) {
+                if let Some(error) = error_finished_response(&body, dropped_fields, stated_wait) {
                     return (error, observed);
                 }
                 if !usable_json_completion(format, &body, &req.model)
@@ -1418,7 +1424,7 @@ async fn gate_stream(
         choices
             .typed_choice_error()
             .or_else(|| choices.stated_typed_error())
-            .map(|error| Box::new(typed_choice_error_response(error, dropped_fields)))
+            .map(|error| Box::new(typed_choice_error_response(error, dropped_fields, None)))
     };
     loop {
         let next = match deadline {
@@ -1473,7 +1479,7 @@ async fn gate_stream(
                     // fails the gate like the JSON path, and
                     // `error: false` beside usable content
                     // releases it.
-                    if let Some(error) = top_level_error_response(value, dropped_fields) {
+                    if let Some(error) = top_level_error_response(value, dropped_fields, None) {
                         return Err(Box::new(error));
                     }
                     let mut tracked = value.clone();
@@ -1638,6 +1644,7 @@ fn usable_json_completion(format: WireFormat, body: &serde_json::Value, model: &
 fn error_finished_response(
     body: &serde_json::Value,
     dropped_fields: &[String],
+    stated_wait: Option<Duration>,
 ) -> Option<UpstreamResponse> {
     let choices = body.get("choices").and_then(serde_json::Value::as_array)?;
     if choices.is_empty()
@@ -1648,7 +1655,11 @@ fn error_finished_response(
         return None;
     }
     let error = openai_choice_error(body)?;
-    Some(typed_choice_error_response(error, dropped_fields))
+    Some(typed_choice_error_response(
+        error,
+        dropped_fields,
+        stated_wait,
+    ))
 }
 
 /// The classified JSON failure for one typed choice
@@ -1658,8 +1669,10 @@ fn error_finished_response(
 fn typed_choice_error_response(
     error: serde_json::Value,
     dropped_fields: &[String],
+    stated_wait: Option<Duration>,
 ) -> UpstreamResponse {
     let (status, retry_after) = in_stream_error_status(&error);
+    let retry_after = retry_after.max(stated_wait);
     let mut error = error;
     if error.get("code").is_none() {
         if let Some(err_type) = error.get("type").and_then(serde_json::Value::as_str) {
@@ -1691,6 +1704,7 @@ fn typed_choice_error_response(
 fn top_level_error_response(
     body: &serde_json::Value,
     dropped_fields: &[String],
+    stated_wait: Option<Duration>,
 ) -> Option<UpstreamResponse> {
     if !body_has_top_level_error(body) {
         return None;
@@ -1711,6 +1725,7 @@ fn top_level_error_response(
     }
     let error = body.get("error").cloned().unwrap_or_default();
     let (status, retry_after) = in_stream_error_status(&error);
+    let retry_after = retry_after.max(stated_wait);
     if body.pointer("/error/code").is_none() {
         if let Some(err_type) = error.get("type").and_then(serde_json::Value::as_str) {
             body["error"]["code"] = serde_json::Value::String(err_type.to_string());
@@ -1886,31 +1901,33 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// HTTP 401/403 is a *key* fault (a dead/invalid credential), not a request
-/// fault: retire that key for the long auth cooldown and rotate to the next
-/// healthy key. Like 429, pre-SSE streaming errors arrive as `Json`, so both
-/// paths are covered. Request-scoped errors (400/404/422) are neither key
-/// faults nor rate limits — they fail fast without rotating keys.
-/// The wait an error body states in its message text
-/// (wave 88 quota-failover), from the same message shapes
-/// the driver extracts for the classifier.
+/// The wait an error body states in its own fields or
+/// message text (wave 88 quota-failover message shapes;
+/// wave 90 batch A field shapes), shared core verdict.
 fn stated_wait_in_body(body: &serde_json::Value) -> Option<Duration> {
-    let message = body
-        .pointer("/error/message")
-        .and_then(|m| m.as_str())
-        .or_else(|| body.get("message").and_then(|m| m.as_str()))
-        .or_else(|| body.get("error").and_then(|m| m.as_str()))
-        .or_else(|| body.as_str())?;
-    vibe_router_core::parse_stated_wait(message)
+    body_stated_wait_at(body, now_ms() / 1000)
 }
 
+/// HTTP 401/403 is a *key* fault (a dead/invalid
+/// credential), not a request fault: retire that key for
+/// the long auth cooldown and rotate to the next healthy
+/// key. Like 429, pre-SSE streaming errors arrive as
+/// `Json`, so both paths are covered. Request-scoped
+/// errors (400/404/422) are neither key faults nor rate
+/// limits — they fail fast without rotating keys. A
+/// content-filter 401/403 is a content fault, not a key
+/// fault (wave 90 batch A): it returns immediately for
+/// driver failover with every key untouched, instead of
+/// rotating through and retiring the whole pool on a
+/// refusal every key would state identically.
 fn is_key_fault(resp: &UpstreamResponse) -> bool {
     matches!(
         resp,
         UpstreamResponse::Json {
             status: 401 | 403,
+            body,
             ..
-        }
+        } if !is_content_filter_error(body)
     )
 }
 
@@ -5201,6 +5218,9 @@ impl StreamCompletion {
                 other => other,
             };
             let key_action = match typed.status {
+                // A content-filter verdict retires no key
+                // (wave 90 batch A, pre-stream parity).
+                401 | 403 if is_content_filter_wording(&typed.detail) => KeyAction::None,
                 401 | 403 => KeyAction::Auth,
                 429 => KeyAction::RateLimited(typed.retry_after),
                 _ => KeyAction::None,
@@ -5218,12 +5238,18 @@ impl StreamCompletion {
             };
             (outcome, KeyAction::None)
         };
-        // Provider-scope quota cooling is pool-less only
-        // (wave 89 batch B): `guard.is_none()` is the
-        // pool-less signal — a pooled stream's key verdict
-        // downgrades to model scope so other keys/accounts
-        // are not cooled by one key's dead allowance.
-        let outcome = if self.guard.is_none() {
+        // Provider-scope quota cooling is single-account
+        // only (wave 89 batch B; one-key pools joined wave
+        // 90 batch A): no guard (pool-less) or a one-key
+        // guard is the single-account signal — a multi-key
+        // pooled stream's key verdict downgrades to model
+        // scope so other keys/accounts are not cooled by
+        // one key's dead allowance.
+        let single_account = self
+            .guard
+            .as_ref()
+            .is_none_or(|guard| guard.pool().total_keys() <= 1);
+        let outcome = if single_account {
             outcome
         } else {
             outcome.downgrade_to_model_scope()

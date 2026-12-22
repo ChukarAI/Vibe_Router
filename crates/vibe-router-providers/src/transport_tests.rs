@@ -6025,3 +6025,293 @@ async fn anthropic_converter_refusal_is_format_mismatch_uncontacted() {
     }
     assert_eq!(mock.request_count(), 0, "never contacted");
 }
+
+/// Wave 90 batch A (F1): a content-filter 401/403 is a
+/// request/content fault, not a key fault. It must return
+/// immediately for driver failover: exactly one send, no
+/// key retired, however many healthy keys sit behind it.
+/// A generic invalid-key 403 still rotates and retires.
+#[tokio::test]
+async fn content_filter_auth_status_does_not_rotate_or_retire_keys_wave90() {
+    for (status, body, stream) in [
+        (
+            403u16,
+            r#"{"error":{"message":"blocked","code":"content_policy_violation"}}"#,
+            false,
+        ),
+        (
+            401,
+            r#"{"error":{"message":"your prompt was flagged by the content policy","type":"content_filter"}}"#,
+            false,
+        ),
+        (
+            403,
+            r#"{"error":{"message":"content_filter: flagged","code":"content_filter"}}"#,
+            true,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+        let upstream = HttpUpstream::new(registry.clone());
+        let resp = upstream
+            .execute(req("mock", stream, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+            "content-filter {status} surfaces for failover: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(1).await, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "content-filter {status} must not rotate keys"
+        );
+        assert_eq!(
+            registry.provider("mock").unwrap().key_pool.healthy_keys(),
+            3,
+            "content-filter {status} must not retire any key"
+        );
+    }
+    // Counter-test: a generic invalid-key 403 is a key fault.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            403,
+            r#"{"error":{"message":"invalid api key","code":"invalid_api_key"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let resp = HttpUpstream::new(registry.clone())
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.wait_for_requests(2).await, 2, "generic 403 rotates");
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        1,
+        "generic 403 retires exactly the dead key"
+    );
+}
+
+/// Wave 90 batch A (F2): a typed in-stream content_filter
+/// before first content gates as the same 403 failover
+/// verdict a pre-stream content-filter 403 carries, with
+/// keys untouched.
+#[tokio::test]
+async fn gate_typed_content_filter_is_403_failover_keys_untouched_wave90() {
+    let mock = MockUpstream::sse(vec![
+        "data: {\"error\":{\"message\":\"blocked\",\"type\":\"content_filter\"}}\n\n".into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+    let resp = HttpUpstream::new(registry.clone())
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 403, .. }),
+        "typed content_filter gates as 403: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(1).await, 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mock.request_count(), 1);
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        3
+    );
+}
+
+/// Wave 90 batch A (F1/F2): a typed content_filter after
+/// first content books FailoverNoCooldown (403, no model
+/// cooldown) and retires no key.
+#[tokio::test]
+async fn mid_stream_content_filter_no_model_or_key_cooldown_wave90() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        "data: {\"error\":{\"message\":\"blocked by the content policy\",\"type\":\"content_filter\"}}\n\n"
+            .into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Done) => break,
+            other => panic!("expected Done after error chunk, got {other:?}"),
+        }
+    }
+    let mut entry = None;
+    for _ in 0..200 {
+        entry = health
+            .snapshot()
+            .into_iter()
+            .find(|m| m.model == "mock/m1" && m.last_error.is_some());
+        if entry.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let entry = entry.expect("health entry");
+    assert_eq!(
+        entry.last_error.as_ref().map(|e| e.status),
+        Some(403),
+        "typed content_filter books as 403"
+    );
+    assert!(!entry.is_cooling(), "content_filter cools no model");
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        2,
+        "content_filter retires no key"
+    );
+}
+
+/// Wave 90 batch A (F3): a single-key pool is a single
+/// account, so a mid-stream provider-scope quota verdict
+/// cools the provider (siblings blocked) exactly like a
+/// pool-less provider; a multi-key pool still downgrades
+/// to model scope.
+#[tokio::test]
+async fn mid_stream_quota_provider_scope_single_key_only_wave90() {
+    use vibe_router_health::HealthState;
+    for (keys, sibling_ready) in [(vec!["k1"], false), (vec!["k1", "k2"], true)] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30 * 60),
+        ));
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            "data: {\"error\":{\"message\":\"daily free allowance exhausted\",\"type\":\"rate_limit_error\"}}\n\n"
+                .into(),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), keys.clone()));
+        let upstream = HttpUpstream::new(registry).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(_)) => {}
+                Some(StreamEvent::Done) => break,
+                other => panic!("expected Done after error chunk, got {other:?}"),
+            }
+        }
+        for _ in 0..200 {
+            if health
+                .snapshot()
+                .iter()
+                .any(|m| m.model == "mock/m1" && m.last_error.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            health.peek("mock/other").is_ready(),
+            sibling_ready,
+            "{}-key pool sibling readiness",
+            keys.len()
+        );
+    }
+}
+
+/// Wave 90 batch A (F4): a wait stated only in the error
+/// body (no Retry-After header) rides the response on
+/// both the JSON and pre-stream error paths.
+#[tokio::test]
+async fn body_stated_wait_rides_error_response_wave90() {
+    for (body, want_secs) in [
+        (
+            r#"{"error":{"message":"slow down","type":"rate_limit_error","retry_after":3600}}"#,
+            3600u64,
+        ),
+        (
+            r#"{"error":{"message":"slow down","retryAfter":"120"}}"#,
+            120,
+        ),
+        (r#"{"retry_after":90,"error":{"message":"slow down"}}"#, 90),
+        (
+            r#"{"error":{"message":"slow down","retry_after_ms":45000}}"#,
+            45,
+        ),
+        (
+            r#"{"error":{"code":429,"message":"quota","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"57s"}]}}"#,
+            57,
+        ),
+    ] {
+        for stream in [false, true] {
+            let mock = MockUpstream::json(429, "Too Many Requests", body).await;
+            let resp = upstream_for(&mock)
+                .execute(req("mock", stream, Duration::from_secs(5)))
+                .await;
+            match resp {
+                UpstreamResponse::Json {
+                    status,
+                    retry_after,
+                    ..
+                } => {
+                    assert_eq!(status, 429);
+                    assert_eq!(
+                        retry_after,
+                        Some(Duration::from_secs(want_secs)),
+                        "stream={stream} body={body}"
+                    );
+                }
+                other => panic!("expected Json, got {other:?}"),
+            }
+        }
+    }
+}
+
+/// Wave 90 batch A (F4): the 429 key hint honours a
+/// body-only stated wait, so the limited key does not
+/// reopen inside it (hint capped at the observed ceiling).
+#[tokio::test]
+async fn body_stated_wait_cools_429_key_wave90() {
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            429,
+            r#"{"error":{"message":"slow down","retry_after":3600}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health);
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    assert_eq!(pool.healthy_keys(), 1);
+    let cooldown = pool.earliest_cooldown().expect("key cooling");
+    assert!(
+        cooldown > Duration::from_secs(300),
+        "body-stated 3600s hint cools the key (capped), got {cooldown:?}"
+    );
+}

@@ -189,6 +189,477 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
     }
     best
 }
+/// Narrow content-filter wording (wave 90 batch A): the
+/// upstream refused this request's content — a
+/// candidate-scoped fault another chain member may serve,
+/// never a key fault (rotating/retiring every pooled key
+/// on it was the bug) and never a model cooldown. Shared
+/// by the transport rotation loop, the stream pump, the
+/// config classifier, and the in-stream status verdict so
+/// every layer judges the same evidence the same way.
+/// Phrase/code-shaped and token-bounded: a parameter
+/// continuation (`content filter parameter`,
+/// `content_filter_parameter`) is a client parameter
+/// error, and a bare `flagged` (account flagged for
+/// review) states no content verdict.
+pub fn is_content_filter_wording(text: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "content_filter_error",
+        "content_filter_result",
+        "content_filter",
+        "content-filter-error",
+        "content-filter",
+        "content_policy_violation",
+        "content-policy-violation",
+        "content policy violation",
+        "content_policy",
+        "content policy",
+        "content management policy",
+        "content filtering",
+        "content filter",
+        "content moderation",
+        "responsibleaipolicyviolation",
+        "responsible_ai_policy",
+        "responsible ai policy",
+        "moderation_blocked",
+        "blocked by moderation",
+        "flagged by moderation",
+        "flagged by our moderation",
+        "safety_filter",
+        "safety filter",
+        "blocked by safety",
+        "safety policy violation",
+        "rejected as a result of our safety system",
+        "prohibited_content",
+        "prohibited content",
+        "disallowed content",
+        "content is disallowed",
+        "usage policy violation",
+        "violates our usage policy",
+        "violates the usage policy",
+        "blocked by guardrail",
+        "guardrail intervention",
+        "prompt was blocked",
+        "prompt blocked",
+        "blocked prompt",
+        "was filtered due to",
+        "flagged by the content",
+        "flagged by content",
+        "flagged for content",
+        "content was flagged",
+        "prompt was flagged",
+        "input was flagged",
+        "message was flagged",
+        "request was flagged",
+        "flagged as unsafe",
+        "flagged as harmful",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
+}
+
+/// `needle` occurs in `lower` at a token boundary (no word
+/// byte directly before or after it) and is not followed
+/// by a parameter-shaped word.
+fn bounded_needle(lower: &str, needle: &str) -> bool {
+    fn is_word_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(needle) {
+        let start = from + pos;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            let rest = &lower[end..];
+            let trimmed = rest.trim_start_matches([' ', '\t']);
+            let parameter_continuation = trimmed.len() != rest.len() && {
+                let word: String = trimmed
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                matches!(
+                    word.as_str(),
+                    "parameter" | "param" | "field" | "property" | "option" | "setting"
+                )
+            };
+            if !parameter_continuation {
+                return true;
+            }
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Whether an upstream error body states a content-filter
+/// refusal (wave 90 batch A), judged on the error fields
+/// only — message/code/type/status of the top level and
+/// the `error` object (or a string error/body), Google
+/// `error.details[]` reason/message, choice-level errors,
+/// and a Gemini `promptFeedback.blockReason` safety
+/// verdict. The whole body is never scanned: an echoed
+/// prompt mentioning a content policy must not turn a
+/// dead-key 403 into a content verdict.
+pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
+    fn push_fields<'a>(texts: &mut Vec<&'a str>, value: &'a serde_json::Value) {
+        for field in ["message", "code", "type", "status", "reason"] {
+            if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
+                texts.push(text);
+            }
+        }
+        if let Some(details) = value.get("details").and_then(serde_json::Value::as_array) {
+            for detail in details {
+                for field in ["message", "reason", "code", "type"] {
+                    if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
+                        texts.push(text);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(text) = body.as_str() {
+        return is_content_filter_wording(text);
+    }
+    if let Some(reason) = body
+        .pointer("/promptFeedback/blockReason")
+        .and_then(serde_json::Value::as_str)
+    {
+        if matches!(
+            reason.trim().to_ascii_uppercase().as_str(),
+            "SAFETY"
+                | "PROHIBITED_CONTENT"
+                | "BLOCKLIST"
+                | "IMAGE_SAFETY"
+                | "IMAGE_PROHIBITED_CONTENT"
+                | "RECITATION"
+        ) {
+            return true;
+        }
+    }
+    let mut texts: Vec<&str> = Vec::new();
+    push_fields(&mut texts, body);
+    match body.get("error") {
+        Some(error @ serde_json::Value::Object(_)) => push_fields(&mut texts, error),
+        Some(serde_json::Value::String(text)) => texts.push(text),
+        _ => {}
+    }
+    if let Some(choices) = body.get("choices").and_then(serde_json::Value::as_array) {
+        for choice in choices {
+            match choice.get("error") {
+                Some(error @ serde_json::Value::Object(_)) => push_fields(&mut texts, error),
+                Some(serde_json::Value::String(text)) => texts.push(text),
+                _ => {}
+            }
+        }
+    }
+    texts.iter().any(|text| is_content_filter_wording(text))
+}
+
+/// The longest wait an error body states in its own
+/// fields (wave 90 batch A), capped at one day — the
+/// error layer's advertised-wait ceiling, and the clamp
+/// the in-stream `retry_after` already carried. Covers
+/// `error.retry_after` / `retryAfter` and the top-level
+/// spellings (seconds, number or string),
+/// `retry_after_ms` / `retryAfterMs` (milliseconds),
+/// Gemini `error.details[].retryDelay` duration strings
+/// (`"57s"`), and `reset_at` / `resets_at` / `retry_at`
+/// instants (epoch seconds/milliseconds or RFC 3339,
+/// sanity-windowed to the next 7 days) at either level,
+/// plus a wait stated in the message text itself
+/// ([`parse_stated_wait`]). A bare `reset` is ambiguous
+/// (duration or instant, in unknown units) and is
+/// deliberately not read. Negative, zero, garbage, and
+/// absurd-instant values state no wait; a garbage field
+/// beside a valid one does not poison it, and the
+/// longest valid stated wait wins. Pre-stream bodies
+/// used to drop every one of these: only a `Retry-After`
+/// header or an in-stream `retry_after` counted, so a
+/// body-only 429 cooled the key/model for the short
+/// rule window and reopened inside the stated wait.
+pub fn body_stated_wait(body: &serde_json::Value) -> Option<Duration> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    body_stated_wait_at(body, now)
+}
+
+/// [`body_stated_wait`] against an explicit `now` (Unix
+/// epoch seconds), for callers that already hold a clock
+/// reading and for tests.
+pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Option<Duration> {
+    const MAX_SECS: f64 = 86_400.0;
+    fn clamped(secs: f64) -> Option<Duration> {
+        (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs.min(MAX_SECS)))
+    }
+    /// A compound duration string (`"57s"`, `"1.5s"`,
+    /// `"1m30s"`, `"250ms"`): the whole string must be
+    /// `<number><unit>` components.
+    fn duration_string(raw: &str) -> Option<Duration> {
+        let v = raw.trim();
+        let bytes = v.as_bytes();
+        let mut i = 0;
+        let mut total_secs = 0.0f64;
+        let mut components = 0u32;
+        while i < bytes.len() {
+            let start = i;
+            let mut seen_digit = false;
+            let mut seen_dot = false;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'0'..=b'9' => {
+                        seen_digit = true;
+                        i += 1;
+                    }
+                    b'.' if !seen_dot => {
+                        seen_dot = true;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !seen_digit {
+                return None;
+            }
+            let num: f64 = v[start..i].parse().ok()?;
+            let (unit_secs, len) = if v[i..].starts_with("ms") {
+                (0.001, 2)
+            } else if v[i..].starts_with('s') {
+                (1.0, 1)
+            } else if v[i..].starts_with('m') {
+                (60.0, 1)
+            } else if v[i..].starts_with('h') {
+                (3_600.0, 1)
+            } else if v[i..].starts_with('d') {
+                (86_400.0, 1)
+            } else {
+                return None;
+            };
+            i += len;
+            total_secs += num * unit_secs;
+            components += 1;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+        }
+        if components == 0 {
+            return None;
+        }
+        clamped(total_secs)
+    }
+    fn seconds_value(value: &serde_json::Value) -> Option<Duration> {
+        match value {
+            serde_json::Value::Number(n) => clamped(n.as_f64()?),
+            serde_json::Value::String(s) => {
+                let s = s.trim();
+                s.parse::<f64>()
+                    .ok()
+                    .and_then(clamped)
+                    .or_else(|| duration_string(s))
+            }
+            _ => None,
+        }
+    }
+    fn millis_value(value: &serde_json::Value) -> Option<Duration> {
+        let ms = match value {
+            serde_json::Value::Number(n) => n.as_f64()?,
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+            _ => return None,
+        };
+        clamped(ms / 1000.0)
+    }
+    fn instant_value(value: &serde_json::Value, now_unix_secs: u64) -> Option<Duration> {
+        let epoch_secs = match value {
+            serde_json::Value::Number(n) => epoch_number(n.as_f64()?)?,
+            serde_json::Value::String(s) => {
+                let s = s.trim();
+                match s.parse::<f64>() {
+                    Ok(n) => epoch_number(n)?,
+                    Err(_) => parse_rfc3339_epoch_secs(s)?,
+                }
+            }
+            _ => return None,
+        };
+        let wait = epoch_secs - now_unix_secs as f64;
+        // Sanity window: a reset in the past, or more
+        // than 7 days out, is garbage/clock skew, not a
+        // stated wait to cool on.
+        if wait <= 0.0 || wait > 7.0 * 86_400.0 {
+            return None;
+        }
+        clamped(wait)
+    }
+    /// Epoch seconds vs milliseconds by magnitude; a
+    /// small number is neither (it is not an instant).
+    fn epoch_number(n: f64) -> Option<f64> {
+        if !n.is_finite() || n < 1_000_000_000.0 {
+            None
+        } else if n >= 1_000_000_000_000.0 {
+            Some(n / 1000.0)
+        } else {
+            Some(n)
+        }
+    }
+    let mut best: Option<Duration> = None;
+    let mut consider = |candidate: Option<Duration>| {
+        if let Some(candidate) = candidate {
+            best = Some(best.map_or(candidate, |b: Duration| b.max(candidate)));
+        }
+    };
+    if let Some(text) = body.as_str() {
+        consider(parse_stated_wait(text).and_then(|d| clamped(d.as_secs_f64())));
+        return best;
+    }
+    let mut containers: Vec<&serde_json::Value> = vec![body];
+    match body.get("error") {
+        Some(error @ serde_json::Value::Object(_)) => containers.push(error),
+        Some(serde_json::Value::String(text)) => {
+            consider(parse_stated_wait(text).and_then(|d| clamped(d.as_secs_f64())));
+        }
+        _ => {}
+    }
+    for container in containers {
+        for field in ["retry_after", "retryAfter"] {
+            if let Some(value) = container.get(field) {
+                consider(seconds_value(value));
+            }
+        }
+        for field in ["retry_after_ms", "retryAfterMs"] {
+            if let Some(value) = container.get(field) {
+                consider(millis_value(value));
+            }
+        }
+        for field in ["reset_at", "resets_at", "retry_at"] {
+            if let Some(value) = container.get(field) {
+                consider(instant_value(value, now_unix_secs));
+            }
+        }
+        if let Some(details) = container
+            .get("details")
+            .and_then(serde_json::Value::as_array)
+        {
+            for detail in details {
+                for field in ["retryDelay", "retry_delay"] {
+                    match detail.get(field) {
+                        Some(serde_json::Value::String(s)) => consider(duration_string(s)),
+                        Some(value) => consider(seconds_value(value)),
+                        None => {}
+                    }
+                }
+            }
+        }
+        if let Some(message) = container.get("message").and_then(serde_json::Value::as_str) {
+            consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+        }
+    }
+    best
+}
+
+/// Parse an RFC 3339 timestamp (`2026-11-27T12:01:05Z`,
+/// optional fractional seconds, `Z` or `±HH:MM` offset)
+/// into Unix epoch seconds. Pure arithmetic
+/// (days-from-civil); no date crate. The day must exist
+/// in the month, leap years included.
+fn parse_rfc3339_epoch_secs(v: &str) -> Option<f64> {
+    let b = v.as_bytes();
+    if b.len() < 20 {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { v.get(from..from + len)?.parse().ok() };
+    let year = num(0, 4)?;
+    if b.get(4) != Some(&b'-') || b.get(7) != Some(&b'-') {
+        return None;
+    }
+    let month = num(5, 2)?;
+    let day = num(8, 2)?;
+    if b.get(10) != Some(&b'T') && b.get(10) != Some(&b' ') {
+        return None;
+    }
+    let hour = num(11, 2)?;
+    if b.get(13) != Some(&b':') || b.get(16) != Some(&b':') {
+        return None;
+    }
+    let minute = num(14, 2)?;
+    let second = num(17, 2)?;
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut idx = 19;
+    let mut frac_secs = 0.0f64;
+    if b.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        let mut scale = 0.1f64;
+        while let Some(c) = b.get(idx) {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            frac_secs += f64::from(c - b'0') * scale;
+            scale /= 10.0;
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+    }
+    let offset_secs: i64 = match b.get(idx) {
+        Some(b'Z') | Some(b'z') => {
+            idx += 1;
+            0
+        }
+        Some(sign @ (b'+' | b'-')) => {
+            let oh = num(idx + 1, 2)?;
+            if b.get(idx + 3) != Some(&b':') {
+                return None;
+            }
+            let om = num(idx + 4, 2)?;
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            idx += 6;
+            let mag = oh * 3600 + om * 60;
+            if *sign == b'+' {
+                mag
+            } else {
+                -mag
+            }
+        }
+        _ => return None,
+    };
+    if idx != b.len() {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let epoch = (((days * 24 + hour) * 60 + minute) * 60 + second) - offset_secs;
+    if epoch < 0 {
+        return None;
+    }
+    Some(epoch as f64 + frac_secs)
+}
 
 /// The HTTP status an in-stream error payload stands for, so
 /// the driver's classifier (text rules, retry table, terminal
@@ -202,30 +673,44 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
 /// overflow / invalid model, not a generic 502),
 /// is 529, Gemini `RESOURCE_EXHAUSTED` is 429, …), then the
 /// message's own rate-limit/overload wording, else 502. A
-/// stated `retry_after` (seconds) rides along for the retry
+/// typed/message content-filter verdict is 403 (wave 90
+/// batch A: the classifier's failover-without-cooldown
+/// verdict, not a generic 502 model cooldown). The wait
+/// the error body states in its own fields
+/// ([`body_stated_wait`]) rides along for the retry
 /// floor / terminal `Retry-After`. One shared verdict for
 /// every layer that meets the payload (commit gate, stream
 /// pump health/key accounting, client-surface usage rows),
 /// so a typed error cannot classify one way pre-content
 /// and as a generic 502 after it (wave 76 audit).
 pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duration>) {
-    let retry_after = error
-        .get("retry_after")
-        .and_then(|v| {
-            v.as_f64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-        })
-        .filter(|secs| secs.is_finite() && *secs > 0.0)
-        // Clamp before converting: `from_secs_f64` panics on
-        // an absurd stated wait (1e300), and the error layer
-        // caps the advertised wait at one day anyway.
-        .map(|secs| Duration::from_secs_f64(secs.min(86_400.0)));
+    // Every body-stated wait shape, clamped inside the
+    // helper (an absurd 1e300 must not panic a conversion,
+    // and the error layer caps the advertised wait at one
+    // day anyway).
+    let retry_after = body_stated_wait(error);
     let vocabulary = ["type", "code", "status"]
         .iter()
         .filter_map(|field| error.get(field).and_then(serde_json::Value::as_str))
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
+    // A string-shaped error (the Ollama spelling, and some
+    // OpenAI-shaped gateways) states no type/code: its own
+    // wording is the message evidence, exactly as the
+    // top-level-error normalizer treats it.
+    let message = error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| error.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // Typed content-filter vocabulary is the 403
+    // failover-without-cooldown verdict whatever generic
+    // numeric rides beside it (wave 90 batch A).
+    if is_content_filter_wording(&vocabulary) {
+        return (403, retry_after);
+    }
     for field in ["code", "status"] {
         let numeric = error.get(field).and_then(|v| {
             v.as_u64()
@@ -252,20 +737,18 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                         return (402, retry_after);
                     }
                 }
+                // A generic 502 stating a content block in
+                // its message is that content verdict, not
+                // a provider-fault cooldown (wave 90 batch
+                // A); a 400/409/422 keeps its own status,
+                // which the classifier judges the same way.
+                if code == 502 && is_content_filter_wording(&message) {
+                    return (403, retry_after);
+                }
                 return (code as u16, retry_after);
             }
         }
     }
-    // A string-shaped error (the Ollama spelling, and some
-    // OpenAI-shaped gateways) states no type/code: its own
-    // wording is the message evidence, exactly as the
-    // top-level-error normalizer treats it.
-    let message = error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| error.as_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
     let status = if vocabulary.contains("rate_limit")
         || vocabulary.contains("too_many_requests")
         || vocabulary.contains("resource_exhausted")
@@ -298,6 +781,10 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         400
     } else if vocabulary.contains("not_found") {
         404
+    } else if is_content_filter_wording(&message) {
+        // Message-only content block: the same 403
+        // failover verdict as the typed spelling.
+        403
     } else if vocabulary.contains("invalid_request") || vocabulary.contains("invalid_argument") {
         400
     } else if vocabulary.contains("unavailable") {
@@ -312,8 +799,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     } else if message.contains("overloaded") {
         529
     } else {
-        // Includes `api_error`/`server_error`/`internal` and a
-        // provider content block (`content_filter`): a
+        // `api_error`/`server_error`/`internal`: a
         // candidate-scoped 502 the chain can fail over from,
         // never a client-error verdict on the request itself.
         502
@@ -780,5 +1266,167 @@ mod in_stream_error_status_tests {
         ] {
             assert_eq!(secs(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn typed_content_filter_and_body_wait_in_stream_wave90() {
+        // Wave 90 batch A (F2/F4): a typed content_filter
+        // is the 403 failover verdict (not a generic 502
+        // model cooldown), and a wait stated in the error
+        // object's own fields rides along like retry_after.
+        assert_eq!(
+            in_stream_error_status(&json!({"type": "content_filter", "message": "blocked"})),
+            (403, None)
+        );
+        assert_eq!(
+            in_stream_error_status(&json!({"code": 400, "type": "content_policy_violation"})),
+            (403, None)
+        );
+        assert_eq!(
+            in_stream_error_status(
+                &json!({"message": "your prompt was flagged by the content policy"})
+            ),
+            (403, None)
+        );
+        assert_eq!(
+            in_stream_error_status(&json!({"type": "rate_limit_error", "retry_after_ms": 45_000})),
+            (429, Some(Duration::from_secs(45)))
+        );
+        assert_eq!(
+            in_stream_error_status(&json!({
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [{"retryDelay": "57s"}]
+            })),
+            (429, Some(Duration::from_secs(57)))
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (status, wait) = in_stream_error_status(&json!({
+            "type": "rate_limit_error",
+            "reset_at": now + 3600
+        }));
+        assert_eq!(status, 429);
+        let wait = wait.expect("reset_at stated wait");
+        assert!(
+            wait > Duration::from_secs(3500) && wait <= Duration::from_secs(3600),
+            "{wait:?}"
+        );
+    }
+
+    #[test]
+    fn body_stated_wait_parser_table_wave90() {
+        // Wave 90 batch A (F4): every body-stated wait
+        // shape, against a fixed clock
+        // (2026-11-27T12:00:00Z).
+        use super::body_stated_wait_at;
+        const NOW: u64 = 1_795_780_800;
+        let secs =
+            |body: serde_json::Value| body_stated_wait_at(&body, NOW).map(|d| d.as_secs_f64());
+        for (body, want) in [
+            (json!({"error": {"retry_after": 3600}}), 3600.0),
+            (json!({"error": {"retryAfter": "120"}}), 120.0),
+            (json!({"retry_after": 90}), 90.0),
+            (json!({"retryAfter": "45.5"}), 45.5),
+            (json!({"error": {"retry_after_ms": 45_000}}), 45.0),
+            (json!({"retryAfterMs": "1500"}), 1.5),
+            (json!({"error": {"details": [{"retryDelay": "57s"}]}}), 57.0),
+            (json!({"error": {"details": [{"retryDelay": "1.5s"}]}}), 1.5),
+            (json!({"details": [{"retry_delay": "2m"}]}), 120.0),
+            (json!({"error": {"reset_at": NOW + 600}}), 600.0),
+            (json!({"resets_at": (NOW + 600) * 1000}), 600.0),
+            (
+                json!({"error": {"retry_at": (NOW + 600).to_string()}}),
+                600.0,
+            ),
+            (
+                json!({"error": {"reset_at": "2026-11-27T13:00:00Z"}}),
+                3600.0,
+            ),
+            (
+                json!({"error": {"reset_at": "2026-11-27T14:00:00+01:00"}}),
+                3600.0,
+            ),
+            (
+                json!({"error": {"message": "quota, retry in 5 minutes"}}),
+                300.0,
+            ),
+            // Longest valid stated wait wins; garbage
+            // beside it does not poison it.
+            (
+                json!({"error": {"retry_after": "soon", "retry_after_ms": 30_000, "reset_at": NOW + 600}}),
+                600.0,
+            ),
+            // Absurd durations clamp at one day.
+            (json!({"error": {"retry_after": 1e300}}), 86_400.0),
+            (json!({"error": {"retry_after_ms": 1e300}}), 86_400.0),
+        ] {
+            assert_eq!(secs(body.clone()), Some(want), "{body}");
+        }
+        for body in [
+            json!({"error": {"retry_after": -5}}),
+            json!({"error": {"retry_after": 0}}),
+            json!({"error": {"retry_after": "soon"}}),
+            json!({"error": {"retry_after": true}}),
+            json!({"error": {"retry_after_ms": -1000}}),
+            json!({"error": {"details": [{"retryDelay": "-5s"}]}}),
+            json!({"error": {"details": [{"retryDelay": "soon"}]}}),
+            json!({"error": {"details": [{"retryDelay": "57"}]}}),
+            // A bare `reset` is ambiguous: never read.
+            json!({"reset": NOW + 600}),
+            json!({"error": {"reset": NOW + 600}}),
+            // Instants outside the sanity window.
+            json!({"error": {"reset_at": NOW - 600}}),
+            json!({"error": {"reset_at": NOW + 30 * 86_400}}),
+            json!({"error": {"reset_at": 3600}}),
+            json!({"error": {"reset_at": "tomorrow"}}),
+            json!({"error": {"reset_at": "2026-02-31T12:00:00Z"}}),
+            json!({"error": {"message": "slow down"}}),
+            json!({}),
+        ] {
+            assert_eq!(secs(body.clone()), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn content_filter_wording_narrow_wave90() {
+        use super::{is_content_filter_error, is_content_filter_wording};
+        for text in [
+            "content_filter",
+            "blocked (code: content_policy_violation)",
+            "your prompt was flagged by the content policy",
+            "blocked by the content filter",
+            "moderation_blocked",
+            "The response was filtered due to the prompt triggering the content management policy",
+        ] {
+            assert!(is_content_filter_wording(text), "{text}");
+        }
+        for text in [
+            "invalid api key",
+            "content filter parameter is invalid",
+            "request failed (code: content_filter_parameter)",
+            "account flagged for review",
+            "forbidden",
+            "",
+        ] {
+            assert!(!is_content_filter_wording(text), "{text}");
+        }
+        // Error fields only: an echoed prompt beside a
+        // dead-key verdict is not a content verdict.
+        assert!(!is_content_filter_error(&json!({
+            "error": {"message": "invalid api key"},
+            "prompt": "explain the content policy"
+        })));
+        assert!(is_content_filter_error(&json!({
+            "choices": [{"error": {"code": "content_filter"}}]
+        })));
+        assert!(is_content_filter_error(&json!({
+            "promptFeedback": {"blockReason": "SAFETY"}
+        })));
+        assert!(!is_content_filter_error(&json!({
+            "promptFeedback": {"blockReason": "OTHER"}
+        })));
     }
 }

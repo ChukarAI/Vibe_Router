@@ -36,7 +36,8 @@ pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
 pub use classify::{
-    floor_fallback_cooldown, in_stream_error_detail, in_stream_error_status, parse_stated_wait,
+    body_stated_wait, body_stated_wait_at, floor_fallback_cooldown, in_stream_error_detail,
+    in_stream_error_status, is_content_filter_error, is_content_filter_wording, parse_stated_wait,
     scrub_upstream_error_message, ErrorClassifier, RetryHint,
 };
 pub use client_deadline::{

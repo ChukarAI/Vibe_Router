@@ -4993,9 +4993,10 @@ where
         // remember it before the pooled gate downgrades the
         // health record to model scope. The provider is
         // quota-dead for this walk when the candidate is
-        // pool-less (one account state, siblings share it)
-        // or a pooled 429/403 surfaced only after key
-        // rotation exhausted every healthy key. A pooled
+        // single-account (pool-less or one key: one account
+        // state, siblings share it; wave 90 batch A) or a
+        // pooled 429/403 surfaced only after key rotation
+        // exhausted every healthy key. A multi-key pooled
         // 402/400/5xx does not rotate, so its other keys are
         // untested and siblings still get their attempt.
         let quota_dead_reopen = match &outcome {
@@ -5011,8 +5012,9 @@ where
             }
             _ => None,
         };
-        // Health provider cooling is pool-less only: a pooled
-        // provider's other keys/accounts may still serve.
+        // Health provider cooling is single-account only: a
+        // multi-key pooled provider's other keys/accounts
+        // may still serve.
         let recorded = if cand.provider_pool_less {
             outcome.clone()
         } else {
@@ -6070,15 +6072,26 @@ enum ResponseClass {
     },
 }
 
-/// The upstream's stated wait: the header/field value, or
+/// The upstream's stated wait: the header/field value,
+/// the wait stated in the error body's own fields (wave
+/// 90 batch A — `error.retry_after`, Gemini
+/// `retryDelay`, reset instants; the transport already
+/// folds these into the response, and reading the body
+/// here keeps a scripted/other upstream honest too), or
 /// the wait stated in the error message text itself
 /// ("retry in 19618 seconds", wave 88 quota-failover —
 /// some quota upstreams state it nowhere else). The
 /// longer stated wait wins, so the cooldown floor, the
 /// same-candidate retry floor and the terminal
 /// `Retry-After` all honour the same number.
-fn stated_wait(header: Option<std::time::Duration>, message: &str) -> Option<std::time::Duration> {
-    header.max(vibe_router_core::parse_stated_wait(message))
+fn stated_wait(
+    header: Option<std::time::Duration>,
+    message: &str,
+    body: &serde_json::Value,
+) -> Option<std::time::Duration> {
+    header
+        .max(vibe_router_core::body_stated_wait(body))
+        .max(vibe_router_core::parse_stated_wait(message))
 }
 
 fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
@@ -6098,10 +6111,15 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // A typed choice-level error classifies as
                 // itself; otherwise the generic 502. Mixed
                 // good+error bodies serve (the good choice).
-                if let Some((status, message, fields)) = all_error_finished(body) {
+                if let Some((status, message, fields, typed_retry_after)) = all_error_finished(body)
+                {
                     return ResponseClass::Fail {
                         status,
-                        retry_after: stated_wait(*retry_after, &message),
+                        retry_after: stated_wait(
+                            (*retry_after).max(typed_retry_after),
+                            &message,
+                            body,
+                        ),
                         body: message.clone(),
                         client_body: message,
                         fields,
@@ -6122,7 +6140,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 };
                 ResponseClass::Fail {
                     status: *status,
-                    retry_after: stated_wait(*retry_after, &message),
+                    retry_after: stated_wait(*retry_after, &message, body),
                     body: message,
                     client_body,
                     fields,
@@ -6168,12 +6186,20 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
     }
 }
 
-/// `(status, message, fields)` when a 2xx body's choices
+/// `(status, message, fields, retry_after)` when a 2xx
+/// body's choices
 /// all finished in error with no non-error usable choice
 /// (wave 83 batch B, see `classify_response`); `None`
 /// otherwise, including bodies with no `choices` array
 /// (side-endpoint shapes are not judged here).
-fn all_error_finished(body: &serde_json::Value) -> Option<(u16, String, UpstreamErrorFields)> {
+fn all_error_finished(
+    body: &serde_json::Value,
+) -> Option<(
+    u16,
+    String,
+    UpstreamErrorFields,
+    Option<std::time::Duration>,
+)> {
     let choices = body.get("choices").and_then(serde_json::Value::as_array)?;
     if choices.is_empty()
         || !choices
@@ -6200,16 +6226,21 @@ fn all_error_finished(body: &serde_json::Value) -> Option<(u16, String, Upstream
         });
     match typed {
         Some(error) => {
-            let status = vibe_router_core::in_stream_error_status(&error).0;
+            // Keep the typed error's stated wait (wave 90
+            // batch A): dropping it here lost the terminal
+            // Retry-After and the cooldown floor for a
+            // choice-level rate limit.
+            let (status, retry_after) = vibe_router_core::in_stream_error_status(&error);
             let wrapped = serde_json::json!({"error": error});
             let message = extract_error_message(&wrapped, status);
             let fields = UpstreamErrorFields::from_body(&wrapped);
-            Some((status, message, fields))
+            Some((status, message, fields, retry_after))
         }
         None => Some((
             502,
             "upstream returned a 2xx response whose choices all finished in error".to_string(),
             UpstreamErrorFields::default(),
+            None,
         )),
     }
 }
