@@ -44,7 +44,10 @@ EXPOSE 20128
 # Readiness, not /v1/models: the probe is unauthenticated, so the
 # healthcheck keeps working when server.api_keys/admin_keys are set
 # (the keyed listing 401'd forever and restart-looped a healthy
-# gateway). Readiness = process + storage + not draining only.
+# gateway). Readiness = process + storage + not draining only:
+# a green HEALTHCHECK does NOT mean inference can serve (zero
+# providers configured, a catalog replay still pending, or dead
+# upstreams all stay green by design).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:20128/health/ready >/dev/null || exit 1
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]

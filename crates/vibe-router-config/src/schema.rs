@@ -434,7 +434,21 @@ fn merge_error_rules(custom: Vec<ErrorRule>, replace: bool) -> Vec<ErrorRule> {
 /// current CWD when the config path itself is relative (so a later
 /// open cannot drift if the process working directory differs from
 /// load time). `None` only when the path has no parent at all.
+///
+/// The config path is canonicalized first (wave 87 batch
+/// C): a symlinked config anchored relative paths to the
+/// link's directory instead of the target file's, opening
+/// a different (empty) database than the config's own
+/// directory names. Canonicalization also resolves
+/// symlinked parent components. If it fails (the file was
+/// deleted between load and anchoring) the lexical parent
+/// below is the fallback, as before.
 fn config_dir(config_path: &str) -> Option<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(config_path) {
+        if let Some(parent) = canonical.parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
     let parent = Path::new(config_path).parent()?;
     if parent.as_os_str().is_empty() {
         // Bare filename: the config sits in the CWD, which is also
@@ -526,24 +540,29 @@ fn resolve_secret_ref(value: &mut String, dir: &Path) {
 
 impl RouterConfig {
     pub fn load(path: &str) -> ConfigResult<Self> {
-        // Metadata length gate first (wave 39 audit L3): an
-        // over-cap file is refused without reading it. The
-        // read is capped at cap+1 as the second lock, so a
-        // file growing between metadata and read still
-        // cannot be slurped unbounded.
-        let metadata = std::fs::metadata(path).map_err(|e| ConfigError::read(path, e))?;
-        // A FIFO / device / socket as the config path blocks
-        // forever on open/read with no message (wave 78 batch
-        // C). Require a regular file (symlinks to one are
-        // fine: metadata follows them); `/dev/stdin`-style
-        // piping is refused loudly instead of hanging.
-        if !metadata.is_file() {
-            return Err(ConfigError::invalid(format!(
-                "config `{path}` is not a regular file; a regular file is required \
-                 (a FIFO, device, or directory cannot be loaded as config)"
-            )));
-        }
-        let len = metadata.len();
+        // Open through the shared regular-file opener
+        // (wave 87 batch C): metadata-check-then-open left
+        // a TOCTOU window where a config path swapped for
+        // a FIFO blocked forever on open. O_NONBLOCK +
+        // handle re-check makes it a fast refusal;
+        // `/dev/stdin`-style piping stays refused loudly.
+        // The length gate reads the opened handle's
+        // metadata (wave 39 audit L3): an over-cap file is
+        // refused without reading it, and the read is
+        // capped at cap+1 as the second lock, so a file
+        // growing after the gate still cannot be slurped
+        // unbounded.
+        let file = vibe_router_core::open_regular_file(Path::new(path)).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                ConfigError::invalid(format!(
+                    "config `{path}` is not a regular file; a regular file is required \
+                     (a FIFO, device, or directory cannot be loaded as config)"
+                ))
+            } else {
+                ConfigError::read(path, e)
+            }
+        })?;
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         if len > MAX_CONFIG_BYTES {
             return Err(ConfigError::invalid(format!(
                 "config `{path}` is {len} bytes, over the 4 MiB cap"
@@ -551,7 +570,6 @@ impl RouterConfig {
         }
         let raw = {
             use std::io::Read;
-            let file = std::fs::File::open(path).map_err(|e| ConfigError::read(path, e))?;
             let mut raw = String::new();
             file.take(MAX_CONFIG_BYTES + 1)
                 .read_to_string(&mut raw)
@@ -6172,7 +6190,10 @@ id = "gpt-x"
         )
         .unwrap();
         let cfg = RouterConfig::load(cfg_path.to_str().unwrap()).unwrap();
-        let expect = |rel: &str| cfg_dir.join(rel).to_string_lossy().into_owned();
+        // Anchoring canonicalizes the config path (wave 87
+        // batch C), so expectations use the canonical dir.
+        let canon_dir = std::fs::canonicalize(&cfg_dir).unwrap();
+        let expect = |rel: &str| canon_dir.join(rel).to_string_lossy().into_owned();
         assert_eq!(cfg.storage.sqlite_path, expect("data/router.db"));
         let p = &cfg.providers[0];
         assert_eq!(p.auth.secret, format!("file:{}", expect("keys/main.key")));
@@ -6261,6 +6282,48 @@ id = "gpt-x"
             assert!(err.to_string().contains("regular file"), "{err}");
             assert!(err.to_string().contains("config.fifo"), "{err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_config_anchors_relative_paths_to_target_dir_wave87() {
+        // Wave 87 batch C: `--config link/vibe-router.toml`
+        // where the file is a symlink into another directory
+        // anchored relative sqlite/secret paths to the
+        // link's directory, opening a different (empty)
+        // database than the config's own directory names.
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-cfg-symlink-anchor-{}",
+            std::process::id()
+        ));
+        let real_dir = dir.join("real");
+        let link_dir = dir.join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let real = real_dir.join("vibe-router.toml");
+        std::fs::write(
+            &real,
+            "[storage]\nsqlite_path = \"data/router.db\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:keys/p.key\"]\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .unwrap();
+        let link = link_dir.join("vibe-router.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let cfg = RouterConfig::load(link.to_str().unwrap()).unwrap();
+        let canon = std::fs::canonicalize(&real_dir).unwrap();
+        assert_eq!(
+            cfg.storage.sqlite_path,
+            canon.join("data/router.db").to_string_lossy(),
+            "sqlite anchors to the target dir, not the link dir"
+        );
+        assert_eq!(
+            cfg.providers[0].api_keys[0],
+            format!("file:{}", canon.join("keys/p.key").to_string_lossy()),
+            "secret anchors to the target dir, not the link dir"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

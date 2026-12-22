@@ -53,10 +53,16 @@ pub trait StorageBackend: Send + Sync {
     /// answer now. The default delegates to
     /// [`Self::get_rates`], a small read every backend
     /// implements; the SQLite backend overrides it with a
-    /// writer-liveness check plus `SELECT 1` under a
-    /// fail-fast lock attempt, so a long scan holding the
-    /// connection mutex makes readiness fail fast instead
-    /// of queueing behind it. Never a scan, never a write.
+    /// writer-liveness check, a database-file identity
+    /// check (deleted/replaced file is not ready), and a
+    /// `sqlite_master` read through a dedicated read-only
+    /// connection on disk stores, so a long scan holding
+    /// the main connection mutex does not false-red
+    /// readiness. Never a scan, never a write. Green here
+    /// means storage answers only — never that inference
+    /// can serve (zero providers, a catalog replay still
+    /// pending, or dead upstreams are routing facts the
+    /// probe deliberately does not judge).
     async fn ping(&self) -> BackendResult<()> {
         self.get_rates().await.map(|_| ())
     }

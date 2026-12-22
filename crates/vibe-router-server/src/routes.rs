@@ -15334,7 +15334,9 @@ const READINESS_PING_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// (`storage_unavailable` / `draining`). No auth, same
 /// reasoning and same Host guard as liveness. Readiness
 /// means process + storage + not-draining only — it never
-/// claims any upstream or provider is healthy.
+/// claims any upstream or provider is healthy, and green
+/// does not mean inference can serve (zero providers, a
+/// catalog replay still pending, dead upstreams).
 pub async fn health_ready(State(state): State<Arc<AppState>>) -> Response {
     // Drain first: a leaving process answers without
     // touching storage at all.

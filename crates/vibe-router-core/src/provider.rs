@@ -264,6 +264,80 @@ pub fn expand_tilde_home(raw: &str, home: Option<&str>) -> Result<String, String
     }
 }
 
+/// Open `path` only if it is a regular file, without ever
+/// blocking on a FIFO/device/socket (wave 87 batch C).
+///
+/// The old shape everywhere was metadata-check-then-open:
+/// a path swapped for a FIFO between the check and the
+/// open blocked forever in `open(2)` (a FIFO open for
+/// reading waits for a writer), hanging config load,
+/// secret reads, the hot-reload watcher, and validate.
+/// On Unix the open itself is `O_NONBLOCK`, so a FIFO
+/// opens instantly and the handle re-check then refuses
+/// it; for a regular file `O_NONBLOCK` is inert. The
+/// metadata judged is the opened handle's, so the file
+/// checked is the file read — no TOCTOU window remains.
+/// Symlinks to a regular file are fine. A non-regular
+/// file is `ErrorKind::InvalidData`; other failures keep
+/// their OS kind. Callers add their own path/field
+/// wording. Shared by config load, secret reads, the
+/// watcher stamp, sqlite-header validate, and the
+/// instance-lock read so no surface reintroduces the hang.
+pub fn open_regular_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK, spelled per platform (std exposes
+        // custom_flags but no constant, and this crate
+        // takes no libc dependency for one flag). Unknown
+        // Unixes fall back to a plain open plus the handle
+        // re-check below.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+        const O_NONBLOCK: i32 = 0o200;
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "solaris",
+            target_os = "illumos"
+        )))]
+        const O_NONBLOCK: i32 = 0;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
 /// Largest `file:` secret [`read_secret_file`] will read.
 /// Real keys are well under 1 KiB; the cap keeps a stray
 /// huge file at a secret path from being slurped whole on
@@ -272,11 +346,11 @@ pub const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
 
 /// Read a `file:` secret: regular files only, capped at
 /// [`MAX_SECRET_FILE_BYTES`], UTF-8, returned untrimmed
-/// (callers trim). The regular-file check runs on metadata
-/// BEFORE open (wave 80 batch C): a FIFO/device/socket at a
-/// secret path blocked validate, startup, and requests
-/// forever on open with no message. Symlinks to a regular
-/// file are fine (metadata follows them). Every secret-file
+/// (callers trim). The open goes through
+/// [`open_regular_file`] (wave 87 batch C): the previous
+/// metadata-check-then-open left a TOCTOU window where a
+/// path swapped for a FIFO blocked forever on open.
+/// Symlinks to a regular file are fine. Every secret-file
 /// reader shares this helper so no surface can reintroduce
 /// the hang. Errors name the path, never the contents.
 pub fn read_secret_file(path: &str) -> std::io::Result<String> {
@@ -288,36 +362,26 @@ pub fn read_secret_file(path: &str) -> std::io::Result<String> {
     let expanded = expand_tilde_home(path, home_dir().as_deref())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let path = expanded.as_str();
-    let metadata = std::fs::metadata(path).map_err(|e| {
-        std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
+    let file = open_regular_file(std::path::Path::new(path)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "secret file `{path}` is not a regular file; a regular file is \
+                     required (a FIFO, device, or directory cannot be read as a secret)"
+                ),
+            )
+        } else {
+            std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
+        }
     })?;
-    if !metadata.is_file() {
+    // Length from the opened handle: the file judged is
+    // the file read, even if the path was swapped since.
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if len > MAX_SECRET_FILE_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            format!(
-                "secret file `{path}` is not a regular file; a regular file is \
-                 required (a FIFO, device, or directory cannot be read as a secret)"
-            ),
-        ));
-    }
-    if metadata.len() > MAX_SECRET_FILE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "secret file `{path}` is {} bytes, over the 64 KiB cap",
-                metadata.len()
-            ),
-        ));
-    }
-    let file = std::fs::File::open(path).map_err(|e| {
-        std::io::Error::new(e.kind(), format!("cannot read secret file `{path}`: {e}"))
-    })?;
-    // Re-check the opened handle: the path may have been
-    // swapped between metadata and open.
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("secret file `{path}` is not a regular file"),
+            format!("secret file `{path}` is {len} bytes, over the 64 KiB cap"),
         ));
     }
     let mut raw = String::new();
@@ -534,6 +598,55 @@ mod tests {
         let err = read_secret_file("~").expect_err("home dir is not a secret file");
         assert!(err.to_string().contains(&home), "{err}");
         std::fs::remove_file(&path).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_refuses_fifo_fast_wave87() {
+        // Wave 87 batch C: metadata-check-then-open hung
+        // forever when the path was swapped for a FIFO
+        // between check and open. The shared opener is
+        // O_NONBLOCK + handle re-check: a FIFO is a fast
+        // InvalidData, never a hang (thread + timeout so a
+        // regression fails instead of wedging the suite).
+        let dir = std::env::temp_dir().join(format!("vr-core-fifo-wave87-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("secret.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_thread = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                open_regular_file(&fifo_thread)
+                    .map(|_| ())
+                    .map_err(|e| e.kind()),
+            );
+            let _ = tx.send(
+                read_secret_file(&fifo_thread.to_string_lossy())
+                    .map(|_| ())
+                    .map_err(|e| e.kind()),
+            );
+        });
+        for _ in 0..2 {
+            let verdict = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FIFO open must return fast, not hang");
+            assert_eq!(verdict, Err(std::io::ErrorKind::InvalidData));
+        }
+        // A regular file (and a symlink to one) still opens.
+        let real = dir.join("real.key");
+        std::fs::write(&real, "sk-x").unwrap();
+        assert!(open_regular_file(&real).is_ok());
+        let link = dir.join("link.key");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_regular_file(&link).is_ok());
+        assert!(open_regular_file(&dir).is_err(), "directory refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1194,4 +1194,38 @@ mod tests {
         assert!(body.contains("inline: \"nearest\""), "{body}");
         assert!(body.contains("block: \"nearest\""), "{body}");
     }
+
+    #[test]
+    fn header_api_key_bar_scoped_and_page_updated_label_wave87() {
+        // Wave 87 batch C: at 390px the header measured
+        // 202px tall — the global `input { width: 100% }`
+        // and `.btn-primary { margin-top }` rules stacked
+        // the admin-key input over the Unlock button inside
+        // the header bar. Scoped rules keep them on one row.
+        // Non-status pages also sat stale with no age: an
+        // updated/opened label now names when the showing
+        // page's data was loaded.
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+        assert!(
+            css.contains(".api-key-bar input"),
+            "scoped api-key input rule"
+        );
+        assert!(
+            css.contains(".api-key-bar .btn-primary"),
+            "scoped api-key button rule"
+        );
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        let html = String::from_utf8_lossy(&get("index.html").unwrap().data).into_owned();
+        assert!(
+            html.contains("id=\"page-updated\""),
+            "updated label element"
+        );
+        assert!(
+            js.contains("function renderPageUpdated()"),
+            "updated label renderer"
+        );
+        for key in ["page_updated_status:", "page_opened_static:"] {
+            assert_eq!(js.matches(key).count(), 2, "{key} in both languages");
+        }
+    }
 }

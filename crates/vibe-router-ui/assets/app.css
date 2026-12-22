@@ -926,6 +926,40 @@ select:focus {
   flex-wrap: wrap;
 }
 
+/* Scoped header controls (wave 87 batch C): the global
+   form rules (`input { width: 100%; margin-top: 5px }`,
+   `.btn-primary { margin-top: 12px }`) stacked the
+   admin-key input over the Unlock button inside the
+   header, measuring a 202px header at 390px wide. The
+   bar's own controls sit on one row at header size. */
+.api-key-bar input {
+  width: 150px;
+  max-width: 44vw;
+  margin: 0;
+  padding: 6px 8px;
+}
+.api-key-bar .btn-primary {
+  margin: 0;
+  padding: 7px 10px;
+  white-space: nowrap;
+}
+.header-right {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+#open-auth-badge { white-space: nowrap; }
+
+/* Page-age label (wave 87 batch C): non-status pages do
+   not auto-refresh, so the label names when the showing
+   page was opened instead of presenting old data as
+   current. */
+.page-updated { margin-bottom: 10px; }
+
+@media (max-width: 640px) {
+  .header-right { gap: 8px; }
+  .api-key-bar { flex-wrap: nowrap; }
+}
+
 [lang="fa"] body {
   font-family: Tahoma, "Noto Naskh Arabic", "Segoe UI", sans-serif;
   line-height: 1.7;

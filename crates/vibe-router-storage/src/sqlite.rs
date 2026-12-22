@@ -751,6 +751,29 @@ pub struct SqliteStore {
     /// to a different path is an export copy, not a snapshot
     /// over the hydrated state).
     portable_path: Arc<Mutex<Option<PathBuf>>>,
+    /// Disk-backed readiness identity (wave 87 batch C):
+    /// the database path as opened and, on Unix, its
+    /// `(dev, ino)` captured after the schema applied.
+    /// `ping` re-stats the path and refuses green when the
+    /// file was deleted or replaced under the open
+    /// connection (which would keep answering on the old
+    /// inode). `None` for `:memory:` and portable
+    /// (RAM-first) stores, whose disk file may legitimately
+    /// not exist yet.
+    ping_path: Option<PathBuf>,
+    #[cfg(unix)]
+    ping_identity: Option<(u64, u64)>,
+    /// Dedicated read-only connection for `ping` on disk
+    /// stores (wave 87 batch C): a dashboard scan holding
+    /// the main connection mutex flipped readiness red
+    /// even though storage was healthy (false-red). The
+    /// ping connection only ever reads `sqlite_master`.
+    /// `None` for memory/portable stores (a second
+    /// `:memory:` connection would be a different, empty
+    /// database) and when the read-only open failed at
+    /// startup; ping then uses the main connection with a
+    /// bounded async retry.
+    ping_conn: Option<Mutex<rusqlite::Connection>>,
 }
 
 /// Whether a `PRAGMA journal_mode` result reports WAL. SQLite
@@ -1316,6 +1339,45 @@ impl SqliteStore {
             // incompatible table) leaves the file exactly as found.
             restrict_database_files(path);
         }
+        // Readiness identity + dedicated ping connection
+        // (wave 87 batch C, see the field docs). The ping
+        // connection is best-effort: a read-only open that
+        // fails here (checkpointed WAL in an unwritable
+        // directory) must not refuse a store the main
+        // connection opened fine — ping falls back to the
+        // main connection with a bounded async retry.
+        let (ping_path, ping_conn) = if is_memory {
+            (None, None)
+        } else {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let ping_conn = rusqlite::Connection::open_with_flags(path, flags)
+                .and_then(|ping| {
+                    ping.busy_timeout(Duration::from_millis(50))?;
+                    ping.pragma_update(None, "query_only", "ON")?;
+                    Ok(ping)
+                })
+                .map(Mutex::new)
+                .map_err(|e| {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "readiness ping connection could not open read-only ({e}); \
+                         ping will use the main connection"
+                    );
+                    e
+                })
+                .ok();
+            // The ping connection may have created WAL
+            // sidecars after the restrict above; restrict
+            // again so they do not sit group/world-readable.
+            restrict_database_files(path);
+            (Some(path.to_path_buf()), ping_conn)
+        };
+        #[cfg(unix)]
+        let ping_identity = ping_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.dev(), m.ino()));
 
         let persisted_rates = load_persisted_rates(&conn)?;
         // Seed the prune clock from the stored rows before the
@@ -1351,6 +1413,10 @@ impl SqliteStore {
             path: path_str,
             portable_stamp: Arc::new(Mutex::new(None)),
             portable_path: Arc::new(Mutex::new(None)),
+            ping_path,
+            #[cfg(unix)]
+            ping_identity,
+            ping_conn,
         })
     }
 
@@ -3573,26 +3639,92 @@ impl ProviderStore for SqliteStore {
 
 #[async_trait]
 impl StorageBackend for SqliteStore {
-    /// Readiness ping: the writer must be alive (a dead
-    /// writer means accepted usage rows may not commit) and
-    /// the connection must answer `SELECT 1` without
-    /// waiting for its mutex. `try_lock`, never a timed
-    /// wait (wave 63 audit): this runs on a tokio worker
-    /// behind the unauthenticated `/health/ready`, so
-    /// blocking on the lock — even bounded — is a
-    /// worker-exhaustion lever a handler timeout cannot
-    /// undo. A dashboard scan holding the connection mutex
-    /// makes the probe fail fast (storage not answering
-    /// cheaply right now) rather than queue behind it.
+    /// Readiness ping (wave 87 batch C): the writer must
+    /// be alive (a dead writer means accepted usage rows
+    /// may not commit); on a disk store the database path
+    /// must still exist and still be the file that was
+    /// opened (same dev/ino on Unix — a deleted/replaced
+    /// file kept pinging green on the old inode); and a
+    /// connection must answer a `sqlite_master` read (not
+    /// bare `SELECT 1`, which answers even with the schema
+    /// dropped). Disk stores answer through a dedicated
+    /// read-only connection, so a dashboard scan holding
+    /// the main mutex no longer flips readiness red
+    /// (false-red). Where the main connection is the only
+    /// path (memory/portable, or the ping connection
+    /// failed to open), the lock attempt retries
+    /// asynchronously for a bounded 500 ms: the wait
+    /// sleeps the task, never blocks a tokio worker (the
+    /// wave 63 worker-exhaustion concern), and the route's
+    /// 2 s timeout still bounds the probe.
     async fn ping(&self) -> BackendResult<()> {
         self.check_writer_alive()?;
-        let conn = self
-            .conn
-            .try_lock()
-            .ok_or_else(|| BackendError::Unavailable("storage connection busy".into()))?;
-        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        Ok(())
+        if let Some(path) = &self.ping_path {
+            let metadata = std::fs::metadata(path).map_err(|e| {
+                BackendError::Unavailable(format!(
+                    "database file {} is missing or unreadable: {e}",
+                    path.display()
+                ))
+            })?;
+            if !metadata.is_file() {
+                return Err(BackendError::Unavailable(format!(
+                    "database path {} is no longer a regular file",
+                    path.display()
+                )));
+            }
+            #[cfg(unix)]
+            {
+                match self.ping_identity {
+                    Some((dev, ino)) if metadata.dev() == dev && metadata.ino() == ino => {}
+                    Some(_) => {
+                        return Err(BackendError::Unavailable(format!(
+                            "database file {} was replaced since it was opened",
+                            path.display()
+                        )));
+                    }
+                    None => {
+                        return Err(BackendError::Unavailable(format!(
+                            "database file {} identity could not be captured at open",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+        let query = |conn: &rusqlite::Connection| -> BackendResult<()> {
+            let tables: i64 = conn
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            if tables == 0 {
+                return Err(BackendError::Unavailable(
+                    "database schema is missing (sqlite_master is empty)".into(),
+                ));
+            }
+            Ok(())
+        };
+        // One lock attempt per call; `None` = busy, retry.
+        let mut attempt: Box<dyn FnMut() -> Option<BackendResult<()>> + Send + '_> =
+            if let Some(ping_conn) = &self.ping_conn {
+                Box::new(move || {
+                    let conn = ping_conn.try_lock()?;
+                    Some(query(&conn))
+                })
+            } else {
+                Box::new(move || {
+                    let conn = self.conn.try_lock()?;
+                    Some(query(&conn))
+                })
+            };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            if let Some(verdict) = attempt() {
+                return verdict;
+            }
+            if Instant::now() >= deadline {
+                return Err(BackendError::Unavailable("storage connection busy".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn get_providers(&self) -> BackendResult<Vec<Provider>> {
@@ -5916,16 +6048,23 @@ mod tests {
         assert_eq!(store.totals().unwrap().requests, 0, "ping wrote nothing");
     }
 
-    /// Wave 63 audit: the readiness ping must fail fast
-    /// when the connection mutex is held, never block a
-    /// tokio worker waiting for it — `/health/ready` is
-    /// unauthenticated, so a bounded wait there is a
-    /// worker-exhaustion lever.
-    // Multi-thread: on a current-thread runtime the
-    // pre-fix blocking wait would stall the timeout timer
-    // itself and hide the block.
+    /// Wave 63 audit, revised wave 87 batch C: the
+    /// readiness ping must never block a tokio worker
+    /// waiting for the connection mutex — `/health/ready`
+    /// is unauthenticated, so a blocking wait there is a
+    /// worker-exhaustion lever. But failing instantly
+    /// false-redded readiness behind every dashboard scan
+    /// (memory/portable stores have no ping connection).
+    /// The wait is now a bounded async retry: the task
+    /// sleeps, the worker stays free, a scan that finishes
+    /// inside the bound pings green, and a lock held past
+    /// the bound still answers red inside the route's
+    /// 2 s timeout.
+    // Multi-thread: on a current-thread runtime a blocking
+    // wait would stall the timeout timer itself and hide
+    // the block.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn ping_fails_fast_while_connection_lock_held() {
+    async fn ping_waits_bounded_async_while_connection_lock_held_wave87() {
         let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
         // Hold the connection mutex on a side thread (never
         // across an await in this task) until released.
@@ -5939,18 +6078,115 @@ mod tests {
         });
         held_rx.recv().unwrap();
         let ping_store = store.clone();
-        let ping = tokio::spawn(async move { ping_store.ping().await });
-        let verdict = tokio::time::timeout(Duration::from_millis(100), ping).await;
+        let mut ping = tokio::spawn(async move { ping_store.ping().await });
+        // Still waiting (async) after 50 ms, not failed fast
+        // and not blocking: the timeout timer itself runs.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut ping)
+                .await
+                .is_err(),
+            "ping retries asynchronously instead of failing fast"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let verdict = tokio::time::timeout(Duration::from_secs(2), ping)
+            .await
+            .expect("ping answers once the lock frees")
+            .expect("ping task completes");
+        assert!(
+            verdict.is_ok(),
+            "a scan finishing inside the bound pings green: {verdict:?}"
+        );
+        // Held past the bound: red, but bounded.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let ping_store = store.clone();
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move { ping_store.ping().await }),
+        )
+        .await
+        .expect("ping answers inside the route bound even when wedged")
+        .expect("ping task completes");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert!(
+            verdict.is_err(),
+            "a lock held past the bound is not ready: {verdict:?}"
+        );
+        store.ping().await.expect("ping recovers once released");
+    }
+
+    /// Wave 87 batch C: readiness must not stay green when
+    /// the database file was replaced under the open
+    /// connection (the path now names a different inode
+    /// than the one opened), nor when it was deleted.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ping_fails_when_database_file_replaced_or_deleted_wave87() {
+        let (path, dir) = temp_db("ping-replaced");
+        let store = SqliteStore::open_sync(&path).unwrap();
+        store.ping().await.expect("live disk store pings");
+        // Rename a different file over the database path:
+        // the open connection still answers SELECT 1 on the
+        // old inode, so only an identity check catches it.
+        let replacement = dir.join("replacement.db");
+        std::fs::write(&replacement, b"not the opened database").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        assert!(
+            store.ping().await.is_err(),
+            "replaced database file must not ping green"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            store.ping().await.is_err(),
+            "deleted database file must not ping green"
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 87 batch C: a dashboard scan holding the main
+    /// connection mutex must not flip readiness red for a
+    /// disk store (false-red): ping answers through its
+    /// own read path while the lock is held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ping_disk_store_answers_while_main_lock_held_wave87() {
+        let (path, dir) = temp_db("ping-lock-held-disk");
+        let store = Arc::new(SqliteStore::open_sync(&path).unwrap());
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let ping_store = store.clone();
+        let verdict = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio::spawn(async move { ping_store.ping().await }),
+        )
+        .await;
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         let verdict = verdict
-            .expect("ping answers promptly while the lock is held")
+            .expect("ping answers while the main lock is held")
             .expect("ping task completes");
         assert!(
-            verdict.is_err(),
-            "busy connection is not ready: {verdict:?}"
+            verdict.is_ok(),
+            "disk ping must not false-red behind the main lock: {verdict:?}"
         );
-        store.ping().await.expect("ping recovers once released");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

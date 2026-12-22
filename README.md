@@ -1138,7 +1138,11 @@ unauthenticated on every configuration, including a keyed server:
   `{"status":"not_ready","reason":"draining"}`. Readiness means
   process + storage + not-draining only. It never claims any
   upstream or provider is healthy; a dead provider is a routing
-  fact, not a reason to pull the gateway out of rotation.
+  fact, not a reason to pull the gateway out of rotation. A
+  green probe (including the Docker `HEALTHCHECK`) does not
+  mean inference can serve: zero providers configured, a
+  remote-catalog replay still pending, or every upstream down
+  all stay green by design.
 
 On a loopback bind the probes keep the DNS-rebinding Host guard
 (only loopback `Host` values are served), exactly because they

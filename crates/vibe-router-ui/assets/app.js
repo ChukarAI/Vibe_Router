@@ -463,6 +463,8 @@ const I18N_EN = {
   unavailable_stale_cap: "Unavailable (stale)",
   page_stale_banner: "Connection lost — this page may be stale (last successful status update {when})",
   page_stale_banner_never: "Connection lost — this page may be stale (no successful status update yet)",
+  page_updated_status: "Updated {when} · Status auto-refreshes every 5 seconds",
+  page_opened_static: "Opened {when} · this page refreshes when reopened (Status auto-refreshes)",
   assignment_refresh_failed: "Assignment refresh failed — assignments unavailable",
   could_not_assignments: "Could not load assignments: {msg}",
   roles_unavailable_stale: "Roles unavailable (stale): {msg}",
@@ -975,6 +977,8 @@ const I18N_FA = {
   unavailable_stale_cap: "در دسترس نیست (قدیمی)",
   page_stale_banner: "اتصال قطع شد — این صفحه ممکن است قدیمی باشد (آخرین به‌روزرسانی موفق وضعیت {when})",
   page_stale_banner_never: "اتصال قطع شد — این صفحه ممکن است قدیمی باشد (هنوز به‌روزرسانی موفق وضعیتی نبوده است)",
+  page_updated_status: "به‌روزرسانی {when} · وضعیت هر 5 ثانیه خودکار تازه می‌شود",
+  page_opened_static: "باز شده در {when} · این صفحه هنگام باز شدن دوباره تازه می‌شود (وضعیت خودکار تازه می‌شود)",
   assignment_refresh_failed: "تازه‌سازی تخصیص ناموفق بود — تخصیص‌ها در دسترس نیستند",
   could_not_assignments: "تخصیص‌ها بارگذاری نشدند: {msg}",
   roles_unavailable_stale: "نقش‌ها در دسترس نیستند (قدیمی): {msg}",
@@ -1209,6 +1213,7 @@ function isCurrentPageLoad(name, gen) {
 }
 
 function reloadCurrentView() {
+  markPageLoaded(currentPage);
   loadStatus(true);
   const loaders = {
     connect: loadConnect,
@@ -1445,6 +1450,7 @@ function showPage(name) {
   if (name === "proxies") loadProxies();
   if (name === "costs") loadCosts();
   if (name === "usage") loadUsage();
+  markPageLoaded(name);
 }
 
 // ---------------------------------------------------------------- API
@@ -1601,6 +1607,33 @@ let statusReloadQueued = false;
 // status update time; the next successful poll clears it.
 let lastStatusOkAt = null;
 let statusPollFailed = false;
+
+// Page-age label (wave 87 batch C): the 5s poll refreshes
+// only the status page, so Providers/Combos/etc. sat
+// stale with no age while looking current. The label
+// names when the showing page was opened (status: when
+// it last updated), so old data never presents as fresh.
+// Reloading every page on the poll instead would rebuild
+// editor forms under the operator's hands.
+const pageLoadedAt = {};
+function markPageLoaded(name) {
+  pageLoadedAt[name] = Date.now();
+  renderPageUpdated();
+}
+function renderPageUpdated() {
+  const node = $("page-updated");
+  if (!node) return;
+  const at = pageLoadedAt[currentPage];
+  if (at == null) {
+    node.hidden = true;
+    return;
+  }
+  node.hidden = false;
+  node.textContent =
+    currentPage === "status"
+      ? t("page_updated_status", { when: ltr(fmtTime(at)) })
+      : t("page_opened_static", { when: ltr(fmtTime(at)) });
+}
 function renderPageStaleBanner() {
   const banner = $("page-stale-banner");
   if (!banner) return;
@@ -1829,6 +1862,8 @@ async function loadStatus(force = false) {
     lastStatusOkAt = Date.now();
     statusPollFailed = false;
     renderPageStaleBanner();
+    pageLoadedAt.status = lastStatusOkAt;
+    renderPageUpdated();
     // "Unlocked" is earned here (wave 83 batch C): the
     // authenticated poll succeeded AND the server actually
     // required admin auth — with an open admin surface the

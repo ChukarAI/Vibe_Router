@@ -1244,18 +1244,49 @@ fn parse_profile_override(raw: Option<&str>) -> Result<Option<vibe_router_core::
     }
 }
 
-/// Identity of the config file at a moment: mtime, length, and
-/// a content hash. Mtime alone misses edits that preserve the
-/// timestamp (touch -r, some editors, coarse filesystem ticks,
-/// a same-tick rewrite), so the watcher compares content.
+/// Identity of the config file at a moment: mtime, length,
+/// a content hash, and (wave 87 batch C) mode, dev/ino,
+/// and ctime. Mtime alone misses edits that preserve the
+/// timestamp (touch -r, some editors, coarse filesystem
+/// ticks, a same-tick rewrite), so the watcher compares
+/// content; content alone missed a chmod 600 -> 644 (the
+/// config became world-readable and nobody re-warned) and
+/// a same-content replacement. Mode/identity/ctime are
+/// Unix-only (`None` elsewhere, where content+mtime still
+/// judge).
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct ConfigStamp {
     modified: Option<std::time::SystemTime>,
     len: u64,
     hash: u64,
+    mode: Option<u32>,
+    dev_ino: Option<(u64, u64)>,
+    ctime: Option<(i64, i64)>,
 }
 
 impl ConfigStamp {
+    fn from_metadata(metadata: &std::fs::Metadata, len: u64, hash: u64) -> Self {
+        #[cfg(unix)]
+        let (mode, dev_ino, ctime) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (
+                Some(metadata.permissions().mode() & 0o7777),
+                Some((metadata.dev(), metadata.ino())),
+                Some((metadata.ctime(), metadata.ctime_nsec())),
+            )
+        };
+        #[cfg(not(unix))]
+        let (mode, dev_ino, ctime) = (None, None, None);
+        Self {
+            modified: metadata.modified().ok(),
+            len,
+            hash,
+            mode,
+            dev_ino,
+            ctime,
+        }
+    }
+
     /// Stamp the file as it is now; `None` when it cannot be
     /// read (absent/unreadable is itself a state to compare).
     /// An over-cap file stamps from metadata alone (wave 39
@@ -1263,54 +1294,47 @@ impl ConfigStamp {
     /// — the watcher still attempts it and the load refuses
     /// it at the same cap.
     fn read(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        // A FIFO/device stamps as absent (wave 78 batch C):
-        // opening it to hash would block the watcher forever.
-        // The stamp then differs from the live one, the reload
+        // Open through the shared regular-file opener
+        // (wave 87 batch C): metadata-check-then-open let a
+        // path swapped for a FIFO block the watcher forever
+        // in open. A FIFO/device stamps as absent; the
+        // stamp then differs from the live one, the reload
         // attempt runs, and `AppConfig::load` refuses it
-        // loudly naming the path.
-        if !metadata.is_file() {
-            return None;
-        }
-        let modified = metadata.modified().ok();
+        // loudly naming the path. Metadata judged is the
+        // opened handle's.
+        let file = vibe_router_core::open_regular_file(path).ok()?;
+        let metadata = file.metadata().ok()?;
         if metadata.len() > vibe_router_config::MAX_CONFIG_BYTES {
-            return Some(Self {
-                modified,
-                len: metadata.len(),
-                hash: 0,
-            });
+            return Some(Self::from_metadata(&metadata, metadata.len(), 0));
         }
-        // Capped read (wave 40 audit A2): the metadata gate
-        // above is a TOCTOU — a file growing past the cap
-        // between metadata and read was slurped unbounded
-        // every poll. Read at most cap+1; over-cap (grown
-        // since the metadata) stamps from a fresh metadata
-        // alone, exactly like the static over-cap case.
+        // Capped read (wave 40 audit A2): read at most
+        // cap+1; a file growing past the cap after the
+        // metadata gate stamps from the handle's fresh
+        // metadata alone, exactly like the static over-cap
+        // case.
         let bytes = {
             use std::io::Read;
-            let file = std::fs::File::open(path).ok()?;
             let mut bytes = Vec::new();
-            file.take(vibe_router_config::MAX_CONFIG_BYTES + 1)
+            (&file)
+                .take(vibe_router_config::MAX_CONFIG_BYTES + 1)
                 .read_to_end(&mut bytes)
                 .ok()?;
             bytes
         };
         if bytes.len() as u64 > vibe_router_config::MAX_CONFIG_BYTES {
-            let metadata = std::fs::metadata(path).ok()?;
-            return Some(Self {
-                modified: metadata.modified().ok(),
-                len: metadata.len(),
-                hash: 0,
-            });
+            // Fresh metadata from the same handle, not the
+            // path (which may name a different file now).
+            let metadata = file.metadata().ok()?;
+            return Some(Self::from_metadata(&metadata, metadata.len(), 0));
         }
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
-        Some(Self {
-            modified,
-            len: bytes.len() as u64,
-            hash: hasher.finish(),
-        })
+        Some(Self::from_metadata(
+            &metadata,
+            bytes.len() as u64,
+            hasher.finish(),
+        ))
     }
 }
 
@@ -1443,14 +1467,27 @@ fn banner_base_url(bound: std::net::SocketAddr) -> String {
 /// Outcome of the serve-time instance lock (wave 78 batch
 /// C): two instances on one database split-brain silently
 /// (separate in-memory health/cache/registry over shared
-/// rows). A pid lockfile (`<db>.lock`, `create_new`) beside
-/// the database: `File::try_lock` needs Rust 1.89, above
-/// this workspace's 1.85 MSRV, so the lockfile is the
-/// mechanism. A lockfile naming a dead pid is stale and
-/// reclaimed; one naming a live pid warns loudly but never
-/// refuses — an existing two-instance setup must not break.
-/// (A recycled pid can false-positive the warning; it is
-/// warn-only by design.)
+/// rows). A pid lockfile (`<db>.lock`) beside the
+/// canonical database path: `File::try_lock` needs Rust
+/// 1.89, above this workspace's 1.85 MSRV, so the
+/// lockfile is the mechanism. A lockfile naming a dead
+/// pid is stale and reclaimed; one naming a live pid
+/// warns loudly but never refuses — an existing
+/// two-instance setup must not break. (A recycled pid can
+/// false-positive the warning; it is warn-only by design.)
+///
+/// Race hardening (wave 87 batch C): the pid is written
+/// to a temp file and hard-linked into place, so the
+/// lockfile never exists empty (a peer observing the old
+/// create-then-write window judged it stale garbage,
+/// deleted it, and both processes held the lock). Stale
+/// reclaim renames to a unique trash name and verifies
+/// the renamed file is the one observed before deleting
+/// it (a plain remove could delete a peer's fresh lock).
+/// Holder reads are bounded regular-file reads (a FIFO
+/// lockfile hung startup). The lock anchors to the
+/// canonical database path, so symlinked/relative
+/// spellings of one database share one lock.
 enum InstanceLock {
     /// Lock held; keep the guard alive for the whole serve.
     Held(InstanceLockGuard),
@@ -1463,19 +1500,17 @@ enum InstanceLock {
 }
 
 /// Removes the lockfile on drop, only if it still names
-/// this process (a reclaimer may have replaced it).
+/// this process and is still the file that was linked in
+/// (a reclaimer may have replaced it).
 struct InstanceLockGuard {
     lock_path: String,
     pid: u32,
+    identity: Option<(u64, u64)>,
 }
 
 impl Drop for InstanceLockGuard {
     fn drop(&mut self) {
-        if let Ok(text) = std::fs::read_to_string(&self.lock_path) {
-            if text.trim() == self.pid.to_string() {
-                let _ = std::fs::remove_file(&self.lock_path);
-            }
-        }
+        remove_lock_if_matches(&self.lock_path, self.pid, self.identity);
     }
 }
 
@@ -1487,13 +1522,177 @@ fn pid_is_alive(pid: u32) -> bool {
     vibe_router_core::pid_is_alive(pid)
 }
 
+/// `(dev, ino)` of `path` on Unix; `None` elsewhere or
+/// when it cannot be stat'ed.
+fn lock_identity(path: &str) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// What a lockfile currently says: the holder pid when
+/// the bounded regular-file read yields digits, the raw
+/// trimmed content (for reclaim verification), and the
+/// file identity. A FIFO/oversized/unreadable lockfile
+/// reads as no pid and no raw content — never a hang.
+struct ObservedLock {
+    pid: Option<String>,
+    raw: Option<String>,
+    identity: Option<(u64, u64)>,
+}
+
+fn observe_lock(lock_path: &str) -> ObservedLock {
+    use std::io::Read;
+    let identity = lock_identity(lock_path);
+    let raw = vibe_router_core::open_regular_file(Path::new(lock_path))
+        .ok()
+        .and_then(|file| {
+            let mut text = String::new();
+            file.take(65).read_to_string(&mut text).ok()?;
+            (text.len() <= 64).then(|| text.trim().to_string())
+        });
+    let pid = raw
+        .clone()
+        .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+    ObservedLock { pid, raw, identity }
+}
+
+/// Unique sidecar name beside the lockfile (temp/trash):
+/// pid plus a process counter, so concurrent reclaimers
+/// and same-process contenders never share a name.
+fn unique_lock_sidecar(lock_path: &str, kind: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{lock_path}.{kind}.{}.{n}", std::process::id())
+}
+
+/// Create the lockfile with the pid already in it:
+/// write a temp file, then hard-link it into place
+/// (atomic create-or-AlreadyExists with complete
+/// content). Filesystems without hard links (FAT
+/// portable media) fall back to create_new + write,
+/// which reopens the empty-file window on those
+/// filesystems only.
+fn create_lock_atomically(lock_path: &str, pid: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut temp = None;
+    for _ in 0..4 {
+        let candidate = unique_lock_sidecar(lock_path, "tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                write!(file, "{pid}")?;
+                drop(file);
+                temp = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some(temp) = temp else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "lock temp name kept colliding",
+        ));
+    };
+    match std::fs::hard_link(&temp, lock_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
+        }
+        Err(_) => {
+            // No hard links here: fall back to the plain
+            // create_new shape.
+            let _ = std::fs::remove_file(&temp);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)?;
+            write!(file, "{pid}")
+        }
+    }
+}
+
+/// Remove the lockfile only if it is still the observed
+/// holder's file: rename to trash, verify, delete — or
+/// restore by hard link when the renamed file turns out
+/// to be a newer lock that landed in the race window.
+fn remove_lock_if_matches(lock_path: &str, pid: u32, identity: Option<(u64, u64)>) {
+    let observed = observe_lock(lock_path);
+    if observed.pid.as_deref() != Some(pid.to_string().as_str()) {
+        return;
+    }
+    if identity.is_some() && observed.identity != identity {
+        return;
+    }
+    let trash = unique_lock_sidecar(lock_path, "trash");
+    if std::fs::rename(lock_path, &trash).is_err() {
+        return;
+    }
+    let trashed = observe_lock(&trash);
+    let same = trashed.pid == observed.pid
+        && trashed.raw == observed.raw
+        && (identity.is_none() || trashed.identity == identity);
+    if same || std::fs::hard_link(&trash, lock_path).is_ok() {
+        let _ = std::fs::remove_file(&trash);
+    } else {
+        tracing::warn!(
+            lock = %lock_path,
+            trash = %trash,
+            "instance lock changed during release and could not be restored; \
+             leaving the renamed lockfile in place"
+        );
+    }
+}
+
+/// The lockfile path for a database path: beside the
+/// canonical database file, so a symlinked database, a
+/// symlinked parent directory, and `./` spellings all
+/// share one lock. A not-yet-created database
+/// canonicalizes through its parent directory.
+fn canonical_lock_path(sqlite_path: &str) -> String {
+    let db = Path::new(sqlite_path);
+    let canonical_db = std::fs::canonicalize(db).ok().or_else(|| {
+        let parent = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let file_name = db.file_name()?;
+        std::fs::canonicalize(parent)
+            .ok()
+            .map(|dir| dir.join(file_name))
+    });
+    match canonical_db {
+        Some(db) => format!("{}.lock", db.display()),
+        None => format!("{sqlite_path}.lock"),
+    }
+}
+
 fn acquire_instance_lock(sqlite_path: &str) -> InstanceLock {
     let path = sqlite_path.trim();
     if path.is_empty() || path == ":memory:" {
         return InstanceLock::Ephemeral;
     }
-    let lock_path = format!("{path}.lock");
-    if let Some(parent) = Path::new(&lock_path).parent() {
+    if let Some(parent) = Path::new(path).parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             if let Err(e) = std::fs::create_dir_all(parent) {
                 return InstanceLock::Unavailable {
@@ -1507,47 +1706,77 @@ fn acquire_instance_lock(sqlite_path: &str) -> InstanceLock {
             );
         }
     }
+    let lock_path = canonical_lock_path(path);
     let pid = std::process::id();
-    // Two attempts: the second after reclaiming a stale
-    // (dead-pid) lockfile.
-    for attempt in 0..2 {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-        {
-            Ok(mut file) => {
-                use std::io::Write as _;
-                let _ = write!(file, "{pid}");
-                return InstanceLock::Held(InstanceLockGuard { lock_path, pid });
+    // Bounded attempts: create, or observe + reclaim a
+    // stale lock and retry. A peer winning any race turns
+    // the next attempt into a live-holder contention.
+    for attempt in 0..4 {
+        match create_lock_atomically(&lock_path, pid) {
+            Ok(()) => {
+                return InstanceLock::Held(InstanceLockGuard {
+                    identity: lock_identity(&lock_path),
+                    lock_path,
+                    pid,
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let holder = std::fs::read_to_string(&lock_path)
-                    .ok()
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()));
+                let observed = observe_lock(&lock_path);
+                let holder = observed.pid.clone();
                 let holder_alive = holder
                     .as_deref()
                     .and_then(|t| t.parse::<u32>().ok())
                     .is_some_and(pid_is_alive);
-                if holder_alive || attempt == 1 {
+                if holder_alive || attempt == 3 {
                     return InstanceLock::Contended { holder_pid: holder };
                 }
                 // Stale: holder is gone (or the file is
-                // unreadable garbage). Reclaim and retry; if
-                // a peer wins the race, the retry reports
-                // contention against it.
-                tracing::warn!(
-                    lock = %lock_path,
-                    holder_pid = holder.as_deref().unwrap_or("unknown"),
-                    "reclaiming stale instance lock (holder not running)"
-                );
-                let _ = std::fs::remove_file(&lock_path);
+                // unreadable garbage). Rename to trash and
+                // verify it is the file observed before
+                // deleting: a peer may have reclaimed first
+                // and linked its own fresh lock, which a
+                // plain remove would delete under it.
+                let trash = unique_lock_sidecar(&lock_path, "trash");
+                match std::fs::rename(&lock_path, &trash) {
+                    Ok(()) => {
+                        let trashed = observe_lock(&trash);
+                        if trashed.raw == observed.raw && trashed.identity == observed.identity {
+                            tracing::warn!(
+                                lock = %lock_path,
+                                holder_pid = holder.as_deref().unwrap_or("unknown"),
+                                "reclaiming stale instance lock (holder not running)"
+                            );
+                            let _ = std::fs::remove_file(&trash);
+                        } else if std::fs::hard_link(&trash, &lock_path).is_ok() {
+                            // Stole a newer lock: put it back
+                            // and let the next attempt judge
+                            // its (live) holder.
+                            let _ = std::fs::remove_file(&trash);
+                        } else {
+                            tracing::warn!(
+                                lock = %lock_path,
+                                trash = %trash,
+                                "instance lock changed during stale reclaim and \
+                                 could not be restored; leaving the renamed \
+                                 lockfile in place"
+                            );
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // A peer reclaimed/removed it first;
+                        // retry the create.
+                    }
+                    Err(e) => {
+                        return InstanceLock::Unavailable {
+                            reason: format!("cannot reclaim stale lock {lock_path}: {e}"),
+                        };
+                    }
+                }
             }
             Err(e) => {
                 return InstanceLock::Unavailable {
                     reason: format!("cannot create {lock_path}: {e}"),
-                }
+                };
             }
         }
     }
@@ -1886,6 +2115,16 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
             let reload_state = state.clone();
             let reload_host = serve_host.clone();
             let reload_port = serve_port;
+            // Secret-mode poll state (wave 87 batch C): a
+            // chmod loosening a `file:` secret (or its
+            // parent directory) between config edits warned
+            // about nothing until the next reload/restart.
+            // The watcher polls the modes each tick and
+            // warns once per new warning; seeded with the
+            // startup warnings so they do not repeat.
+            let mut secret_refs = file_secret_refs(&cfg);
+            let mut warned_secret_warnings =
+                secret_permission_warnings(&cfg, Some(Path::new(&path)));
             background_tasks.push(tokio::spawn(async move {
                 let mut watcher = ReloadWatcher::new(initial_config_stamp);
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
@@ -1971,13 +2210,22 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                 {
                                                     tracing::warn!("{warning}");
                                                 }
-                                                for warning in secret_permission_warnings(
+                                                let warnings = secret_permission_warnings(
                                                     &fresh,
                                                     Some(Path::new(&path)),
-                                                ) {
+                                                );
+                                                for warning in &warnings {
                                                     tracing::warn!("{warning}");
                                                     warn_line(&format!("warning: {warning}"));
                                                 }
+                                                // The secret-mode poll
+                                                // below judges the new
+                                                // config's references
+                                                // and does not re-warn
+                                                // what this reload just
+                                                // named.
+                                                secret_refs = file_secret_refs(&fresh);
+                                                warned_secret_warnings = warnings;
                                             }
                                             Err(e) => {
                                                 if watcher.record_failure(stamp.clone()) {
@@ -2005,6 +2253,21 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                         }
                                     }
                                 }
+                            }
+                            // Secret-mode poll (wave 87 batch
+                            // C): every tick, whether or not
+                            // the config changed, judge the
+                            // config/secret file modes and
+                            // warn once per new exposure.
+                            let current = secret_permission_warnings_for_refs(
+                                &secret_refs,
+                                Some(Path::new(&path)),
+                            );
+                            for warning in
+                                new_secret_warnings(&mut warned_secret_warnings, current)
+                            {
+                                tracing::warn!("{warning}");
+                                warn_line(&format!("warning: {warning}"));
                             }
                         },
                     )
@@ -2107,6 +2370,16 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // Remote model catalog (Vibe_Radar): an initial non-fatal sync on
         // startup, then a periodic refresh that merges advertised models,
         // registers new public providers, and rebuilds the `daily-free` combo.
+        // The snapshot replay stays in this background loop
+        // rather than before `serve_many` (wave 87 batch C,
+        // deferred deliberately): replay runs the catalog
+        // SSRF prevalidation, which resolves provider
+        // hostnames over DNS, so replaying synchronously
+        // could stall the bind on a slow resolver. Readiness
+        // can therefore go green before catalog providers
+        // register; gating readiness on that is an owner
+        // decision, and the probe docs say green is not
+        // inference-ready.
         if let Some(url) = cfg.server.remote_catalog_url.clone() {
             let cat_state = state.clone();
             let interval = cfg.server.remote_catalog_interval_secs.max(30);
@@ -2605,6 +2878,7 @@ enum SecretSource {
 /// the index into `cfg.providers` for provider auth/header
 /// references (pool state decides the warning wording),
 /// `None` for server/webhook references.
+#[derive(Clone)]
 struct SecretReference {
     where_: String,
     named: String,
@@ -3083,24 +3357,44 @@ fn group_or_world_readable_mode(_path: &Path) -> Option<u32> {
 /// were accepted at mode 0644 with no hint that every local
 /// account could read the keys. Warning only — serving and
 /// validate still succeed; the fix (`chmod 600`) is the
-/// operator's. Shared by `config validate` and serve
-/// startup so both name it identically. Paths are
+/// operator's. Shared by `config validate`, serve
+/// startup, hot reload, and the watcher's secret-mode
+/// poll so all name it identically. Paths are
 /// config-supplied: sanitized before the terminal.
+///
+/// Wording is exact about who can read (wave 87 batch C):
+/// a group-only-readable file (0640) was called
+/// "group/world-readable ... every local account can
+/// read", which is false. A world-writable non-sticky
+/// parent directory also warns: any local account can
+/// rename/replace the secret file itself there, however
+/// tight the file's own mode is (a sticky parent, like
+/// /tmp, bars renaming others' files and stays silent).
 fn secret_permission_warnings(cfg: &AppConfig, config_path: Option<&Path>) -> Vec<String> {
-    let mut warnings = Vec::new();
+    secret_permission_warnings_for_refs(&file_secret_refs(cfg), config_path)
+}
+
+/// [`secret_permission_warnings`] over pre-collected
+/// references, so the hot-reload watcher can poll secret
+/// file modes between config edits without retaining the
+/// whole config.
+fn secret_permission_warnings_for_refs(
+    refs: &[SecretReference],
+    config_path: Option<&Path>,
+) -> Vec<String> {
+    // (subject, path) pairs: the config file, then each
+    // deduped secret file.
+    let mut targets: Vec<(String, String, &'static str)> = Vec::new();
     if let Some(path) = config_path {
-        if let Some(mode) = group_or_world_readable_mode(path) {
-            warnings.push(format!(
-                "config file `{}` is group/world-readable (mode {mode:04o}); \
-                 it may contain literal keys every local account can read — \
-                 restrict it with `chmod 600 {}`",
-                sanitize_terminal(&path.display().to_string()),
-                sanitize_terminal(&path.display().to_string())
-            ));
-        }
+        let shown = path.display().to_string();
+        targets.push((
+            format!("config file `{}`", sanitize_terminal(&shown)),
+            shown,
+            "literal keys it may contain",
+        ));
     }
     let mut seen: Vec<String> = Vec::new();
-    for reference in file_secret_refs(cfg) {
+    for reference in refs {
         if seen.contains(&reference.named) {
             continue;
         }
@@ -3112,18 +3406,94 @@ fn secret_permission_warnings(cfg: &AppConfig, config_path: Option<&Path>) -> Ve
             vibe_router_core::home_dir().as_deref(),
         )
         .unwrap_or_else(|_| reference.named.clone());
-        if let Some(mode) = group_or_world_readable_mode(Path::new(&named)) {
-            warnings.push(format!(
-                "secret file `{}` ({}) is group/world-readable (mode {mode:04o}); \
-                 every local account can read the key — restrict it with \
-                 `chmod 600 {}`",
+        targets.push((
+            format!(
+                "secret file `{}` ({})",
                 sanitize_terminal(&named),
-                sanitize_terminal(&reference.where_),
-                sanitize_terminal(&named)
-            ));
+                sanitize_terminal(&reference.where_)
+            ),
+            named,
+            "the key",
+        ));
+    }
+    let mut warnings = Vec::new();
+    let mut warned_parents: Vec<String> = Vec::new();
+    for (subject, path, what) in &targets {
+        if let Some(mode) = group_or_world_readable_mode(Path::new(path)) {
+            let shown = sanitize_terminal(path);
+            if mode & 0o004 != 0 {
+                warnings.push(format!(
+                    "{subject} is world-readable (mode {mode:04o}); \
+                     every local account can read {what} — restrict it with \
+                     `chmod 600 {shown}`"
+                ));
+            } else {
+                warnings.push(format!(
+                    "{subject} is group-readable (mode {mode:04o}); \
+                     members of its group can read {what} — restrict it with \
+                     `chmod 600 {shown}`"
+                ));
+            }
+        }
+        if let Some((parent, warning)) = parent_dir_world_writable_warning(Path::new(path)) {
+            if !warned_parents.contains(&parent) {
+                warned_parents.push(parent);
+                warnings.push(warning);
+            }
         }
     }
     warnings
+}
+
+/// The world-writable-parent warning for `path`, with the
+/// parent spelling for dedupe. `None` on non-Unix (no mode
+/// bits to judge), a missing parent, a non-directory, or a
+/// sticky parent.
+#[cfg(unix)]
+fn parent_dir_world_writable_warning(path: &Path) -> Option<(String, String)> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.to_path_buf(),
+        None => PathBuf::from("."),
+    };
+    let metadata = std::fs::metadata(&parent).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    let mode = metadata.permissions().mode() & 0o7777;
+    if mode & 0o002 == 0 || mode & 0o1000 != 0 {
+        return None;
+    }
+    let shown_parent = sanitize_terminal(&parent.display().to_string());
+    let shown_file = sanitize_terminal(&path.display().to_string());
+    Some((
+        parent.display().to_string(),
+        format!(
+            "parent directory `{shown_parent}` is world-writable (mode {mode:04o}) \
+             without the sticky bit; any local account can rename or replace \
+             `{shown_file}` — restrict it with `chmod o-w {shown_parent}`"
+        ),
+    ))
+}
+
+#[cfg(not(unix))]
+fn parent_dir_world_writable_warning(_path: &Path) -> Option<(String, String)> {
+    None
+}
+
+/// Warnings in `current` that were not already warned
+/// about; replaces `warned` with `current` so a warning
+/// that clears (chmod back to 600) and later returns
+/// warns again. The watcher's secret-mode poll dedupe
+/// (wave 87 batch C).
+fn new_secret_warnings(warned: &mut Vec<String>, current: Vec<String>) -> Vec<String> {
+    let fresh: Vec<String> = current
+        .iter()
+        .filter(|w| !warned.contains(w))
+        .cloned()
+        .collect();
+    *warned = current;
+    fresh
 }
 
 /// True when a bind host is loopback-only for the open-auth
@@ -3363,7 +3733,12 @@ fn validate_sqlite_path(sqlite_path: &str) -> Result<()> {
         if meta.len() > 0 {
             use std::io::Read;
             let mut header = [0u8; 16];
-            let read = std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut header));
+            // Shared regular-file opener (wave 87 batch C):
+            // the metadata check above is a TOCTOU — a path
+            // swapped for a FIFO before this open blocked
+            // validate forever.
+            let read = vibe_router_core::open_regular_file(Path::new(path))
+                .and_then(|mut file| file.read_exact(&mut header));
             match read {
                 Ok(()) if &header == b"SQLite format 3\0" => {}
                 Ok(()) => anyhow::bail!(
@@ -7733,6 +8108,9 @@ mod tests {
                 modified: Some(t0 + std::time::Duration::from_secs(secs)),
                 len: 10,
                 hash,
+                mode: None,
+                dev_ino: None,
+                ctime: None,
             })
         };
         let mut watcher = ReloadWatcher::new(stamp(0, 1));
@@ -7783,6 +8161,9 @@ mod tests {
             modified: Some(std::time::SystemTime::UNIX_EPOCH),
             len: 10,
             hash: 1,
+            mode: None,
+            dev_ino: None,
+            ctime: None,
         });
         let mut watcher = ReloadWatcher::new(stamp.clone());
         assert!(watcher.record_failure(None), "first deletion failure warns");
@@ -7833,6 +8214,34 @@ mod tests {
         let second = ConfigStamp::read(&path).expect("stamp");
         assert_ne!(first, second, "content change must change the stamp");
         assert_eq!(ConfigStamp::read(&dir.join("missing.toml")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_stamp_tracks_chmod_and_replacement_wave87() {
+        // Wave 87 batch C: chmod 600 -> 644 changed neither
+        // content, length, nor (reliably) mtime, so the
+        // watcher never reloaded and never re-warned about
+        // the now-readable config. Mode + identity are part
+        // of the stamp; a same-content replacement (new
+        // inode) is a change too.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("stamp-chmod-wave87");
+        let path = dir.join("vibe-router.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let first = ConfigStamp::read(&path).expect("stamp");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let second = ConfigStamp::read(&path).expect("stamp");
+        assert_ne!(first, second, "chmod must change the stamp");
+        // Same content, same mode, new inode via rename.
+        let replacement = dir.join("replacement.toml");
+        std::fs::write(&replacement, "a = 1\n").unwrap();
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        let third = ConfigStamp::read(&path).expect("stamp");
+        assert_ne!(second, third, "replacement must change the stamp");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8116,7 +8525,9 @@ mod tests {
         // A lockfile naming a dead pid is stale and reclaimed
         // (crash without cleanup must not warn forever).
         {
-            std::fs::write(format!("{db}.lock"), "999999999").unwrap();
+            // The lock anchors to the canonical DB path
+            // (wave 87 batch C); write the stale lock there.
+            std::fs::write(canonical_lock_path(&db), "999999999").unwrap();
             assert!(matches!(acquire_instance_lock(&db), InstanceLock::Held(_)));
         }
         assert!(matches!(
@@ -8124,6 +8535,98 @@ mod tests {
             InstanceLock::Ephemeral
         ));
         assert!(matches!(acquire_instance_lock(""), InstanceLock::Ephemeral));
+    }
+
+    #[test]
+    fn instance_lock_concurrent_acquire_one_holder_wave87() {
+        // Wave 87 batch C: create_new + write-pid-after let
+        // a peer observe the empty lockfile, judge it stale
+        // garbage, delete it, and take its own lock — two
+        // holders. Concurrent acquires must yield exactly
+        // one Held, the rest Contended.
+        let dir = temp_dir("instance-lock-concurrent-wave87");
+        let db = dir.join("router.db").to_string_lossy().into_owned();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let db = db.clone();
+            let barrier = barrier.clone();
+            let tx = tx.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                let lock = acquire_instance_lock(&db);
+                let held = matches!(lock, InstanceLock::Held(_));
+                tx.send(held).unwrap();
+                // Keep the guard alive until every contender
+                // has judged, or a latecomer could legitimately
+                // take the released lock.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(lock);
+            }));
+        }
+        drop(tx);
+        let held_count = rx.iter().filter(|held| *held).count();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(held_count, 1, "exactly one concurrent holder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_canonical_db_path_wave87() {
+        // Wave 87 batch C: the same database reached via a
+        // symlinked path got a different lockfile than via
+        // its real path, so two instances split-brained
+        // with no warning. The lock anchors to the
+        // canonical database path.
+        let dir = temp_dir("instance-lock-canonical-wave87");
+        let real = dir.join("real.db");
+        std::fs::write(&real, b"db").unwrap();
+        let link = dir.join("link.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let first = acquire_instance_lock(&link.to_string_lossy());
+        assert!(matches!(first, InstanceLock::Held(_)), "first holds");
+        match acquire_instance_lock(&real.to_string_lossy()) {
+            InstanceLock::Contended { .. } => {}
+            _ => panic!("real path must contend with the link path's lock"),
+        }
+        drop(first);
+        // After release the real path can take it.
+        assert!(matches!(
+            acquire_instance_lock(&real.to_string_lossy()),
+            InstanceLock::Held(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn instance_lock_fifo_lockfile_does_not_hang_wave87() {
+        // Wave 87 batch C: the holder read was
+        // read_to_string on the lockfile — a FIFO there
+        // hung startup forever. Bounded regular-file read
+        // judges it garbage, reclaims, and holds.
+        let dir = temp_dir("instance-lock-fifo-wave87");
+        let db = dir.join("router.db").to_string_lossy().into_owned();
+        let lock = canonical_lock_path(&db);
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&lock)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(matches!(acquire_instance_lock(&db), InstanceLock::Held(_)));
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("FIFO lockfile must not hang acquire"),
+            "FIFO lockfile is reclaimed as garbage"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -9494,6 +9997,115 @@ id = "m"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn secret_permission_wording_and_parent_dir_wave87() {
+        // Wave 87 batch C: a 0640 file was called
+        // "group/world-readable ... every local account can
+        // read" (false for group-only), and a world-writable
+        // non-sticky parent directory — where any local
+        // account can rename/replace the secret file itself
+        // — warned about nothing.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("secret-perms-wave87");
+        let config = dir.join("vibe-router.toml");
+        let key_file = dir.join("provider.key");
+        std::fs::write(&key_file, "sk-fake").unwrap();
+        std::fs::write(&config, "[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\n",
+            key_file.display()
+        ))
+        .unwrap();
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // Group-only read: wording must not claim world.
+        set(&config, 0o640);
+        set(&key_file, 0o600);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("group-readable"), "{warnings:?}");
+        assert!(!warnings[0].contains("world"), "{warnings:?}");
+        assert!(!warnings[0].contains("every local account"), "{warnings:?}");
+        // World read: wording says world.
+        set(&config, 0o604);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("world-readable"), "{warnings:?}");
+        // Files locked down but parent world-writable
+        // without sticky: one deduped parent warning.
+        set(&config, 0o600);
+        set(&dir, 0o777);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(warnings.len(), 1, "deduped parent warning: {warnings:?}");
+        assert!(warnings[0].contains("world-writable"), "{warnings:?}");
+        assert!(warnings[0].contains("parent directory"), "{warnings:?}");
+        // Sticky world-writable (like /tmp): rename of
+        // others' files is barred, so no warning.
+        set(&dir, 0o1777);
+        assert!(
+            secret_permission_warnings(&cfg, Some(&config)).is_empty(),
+            "sticky parent is silent"
+        );
+        set(&dir, 0o755);
+        assert!(secret_permission_warnings(&cfg, Some(&config)).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_mode_poll_warns_once_per_exposure_wave87() {
+        // Wave 87 batch C: the watcher polls secret modes
+        // between config edits. A chmod loosening warns
+        // once, repeats stay silent, tightening clears the
+        // record, and loosening again warns again.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("secret-poll-wave87");
+        let key_file = dir.join("provider.key");
+        std::fs::write(&key_file, "sk-fake").unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\n",
+            key_file.display()
+        ))
+        .unwrap();
+        let refs = file_secret_refs(&cfg);
+        let set = |mode: u32| {
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set(0o600);
+        let mut warned = secret_permission_warnings_for_refs(&refs, None);
+        assert!(warned.is_empty(), "{warned:?}");
+        set(0o644);
+        let fresh = new_secret_warnings(
+            &mut warned,
+            secret_permission_warnings_for_refs(&refs, None),
+        );
+        assert_eq!(fresh.len(), 1, "loosening warns: {fresh:?}");
+        assert!(fresh[0].contains("world-readable"), "{fresh:?}");
+        let fresh = new_secret_warnings(
+            &mut warned,
+            secret_permission_warnings_for_refs(&refs, None),
+        );
+        assert!(fresh.is_empty(), "repeat poll is silent: {fresh:?}");
+        set(0o600);
+        let fresh = new_secret_warnings(
+            &mut warned,
+            secret_permission_warnings_for_refs(&refs, None),
+        );
+        assert!(fresh.is_empty(), "tightening is silent: {fresh:?}");
+        set(0o640);
+        let fresh = new_secret_warnings(
+            &mut warned,
+            secret_permission_warnings_for_refs(&refs, None),
+        );
+        assert_eq!(fresh.len(), 1, "loosening again warns again: {fresh:?}");
+        assert!(fresh[0].contains("group-readable"), "{fresh:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn wave86_batch_c_cli_regressions() {
         // P7: injected euid — root passes a chmod-444
@@ -10051,6 +10663,89 @@ id = "m"
         ] {
             assert_eq!(run(name, &argv), None, "{name} must not create the config");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_entrypoint_noclobber_creation_wave87() {
+        // Wave 87 batch C: check-then-`cat >` truncated a
+        // config that appeared in the race window (second
+        // container on the volume). Creation is noclobber
+        // (`set -C`) and an existing file means continue
+        // untouched. Two concurrent entrypoints on one
+        // fresh volume both succeed, the default config
+        // lands intact at mode 600, and an operator config
+        // is never overwritten.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = std::fs::read_to_string(root.join("docker-entrypoint.sh")).unwrap();
+        assert!(script.contains("set -C"), "noclobber creation: {script}");
+        assert!(
+            script.contains("appeared while starting"),
+            "exists means continue: {script}"
+        );
+        let dir = temp_dir("entrypoint-noclobber-wave87");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("vibe-router");
+        std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let config = dir.join("vibe-router.toml");
+        let entry = dir.join("entrypoint.sh");
+        std::fs::write(
+            &entry,
+            script.replace("/data/vibe-router.toml", &config.display().to_string()),
+        )
+        .unwrap();
+        let spawn = || {
+            std::process::Command::new("sh")
+                .arg(&entry)
+                .args([
+                    "serve",
+                    "--host",
+                    "0.0.0.0",
+                    "--port",
+                    "20128",
+                    "--config",
+                    &config.display().to_string(),
+                ])
+                .env("PATH", &path_env)
+                .spawn()
+                .unwrap()
+        };
+        let mut first = spawn();
+        let mut second = spawn();
+        assert!(first.wait().unwrap().success(), "first entrypoint");
+        assert!(second.wait().unwrap().success(), "second entrypoint");
+        let created = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            created.contains("allow_open_non_loopback = true"),
+            "default config intact: {created}"
+        );
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // An operator config (and its mode) is left alone.
+        std::fs::write(&config, "[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(spawn().wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "[server]\nhost = \"127.0.0.1\"\n",
+            "operator config untouched"
+        );
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "operator config mode untouched"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -185,7 +185,17 @@ if [ "$is_serve" = 1 ] && [ "$want_default" = 1 ] && [ ! -e "$config" ] && [ ! -
     echo "vibe-router: container bind; anyone who can reach the published" >&2
     echo "vibe-router: port can use it until server.api_keys is set in" >&2
     echo "vibe-router: $config. Keep the published port on loopback." >&2
-    if ! (
+    # Noclobber creation (wave 87 batch C): the existence
+    # check above is a TOCTOU — a config appearing between
+    # it and the redirect (a second container sharing the
+    # volume, an operator mounting one) was truncated and
+    # replaced with the open default. `set -C` makes the
+    # redirect fail instead; a file that now exists is
+    # left exactly as found (no chmod either) and serve
+    # continues with it.
+    created=0
+    if (
+        set -C
         umask 077
         cat > "$config" <<'EOF_CONFIG'
 # Created by docker-entrypoint.sh on first start because no
@@ -212,10 +222,14 @@ allow_open_non_loopback = true
 sqlite_path = "/data/vibe-router.db"
 EOF_CONFIG
     ); then
+        created=1
+    elif [ -e "$config" ] || [ -L "$config" ]; then
+        echo "vibe-router: $config appeared while starting; leaving it as found" >&2
+    else
         echo "vibe-router: cannot create $config (is /data writable?)" >&2
         exit 1
     fi
-    if ! chmod 600 "$config"; then
+    if [ "$created" = 1 ] && ! chmod 600 "$config"; then
         echo "vibe-router: cannot restrict $config to mode 600" >&2
         exit 1
     fi
