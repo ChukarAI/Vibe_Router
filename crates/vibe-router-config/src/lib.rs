@@ -227,6 +227,14 @@ pub fn key_hygiene_warnings(
             .filter(|k| !k.is_empty())
             .collect();
         for name in env_names {
+            // Never look up an invalid name (wave 88 batch
+            // A): a code-built config naming `A=B` reached
+            // `std::env::var` through the injected lookup.
+            // Config load rejects such names; hygiene stays
+            // warning-only and simply skips them.
+            if !vibe_router_core::valid_env_name(name) {
+                continue;
+            }
             if let Some(value) = env_lookup(name) {
                 let value = value.trim().to_string();
                 if !value.is_empty() {
@@ -391,6 +399,19 @@ mod tests {
         )
         .unwrap();
         assert!(key_hygiene_warnings(&cfg, |_| None).is_empty());
+    }
+
+    #[test]
+    fn key_hygiene_never_looks_up_invalid_env_names_wave88() {
+        // Wave 88 batch A: a code-built config naming `A=B`
+        // reached `std::env::var` via the hygiene scan with
+        // a name it rejects. Invalid names are never
+        // looked up.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.api_key_env = vec!["A=B".into(), "A\0B".into()];
+        cfg.server.admin_key_env = vec!["MY-KEY".into()];
+        let warnings = key_hygiene_warnings(&cfg, |name| std::env::var(name).ok());
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

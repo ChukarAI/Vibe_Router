@@ -122,9 +122,12 @@ pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 /// blocks.
 fn secret_resolvable(secret: &SecretRef) -> bool {
     match secret {
-        SecretRef::Env(name) => {
-            std::env::var(name).is_ok_and(|v| vibe_router_config::presentable_server_key(&v))
-        }
+        // The safe lookup: an invalid name (`env:A=B` in a
+        // stored/code-built pool) is unresolvable, never a
+        // `std::env::var` call with a name it rejects
+        // (wave 88 batch A).
+        SecretRef::Env(name) => vibe_router_core::lookup_env_var(name)
+            .is_some_and(|v| vibe_router_config::presentable_server_key(&v)),
         SecretRef::File(path) => vibe_router_core::read_secret_file(path)
             .is_ok_and(|contents| vibe_router_config::presentable_server_key(&contents)),
         SecretRef::Literal(value) => vibe_router_config::presentable_server_key(value),
@@ -568,6 +571,14 @@ mod tests {
         );
         assert_eq!(pool.total_keys(), 3);
         assert_eq!(pool.healthy_keys(), 1);
+    }
+
+    #[test]
+    fn invalid_env_secret_name_is_unhealthy_not_panic_wave88() {
+        // Wave 88 batch A: the health probe looked up a
+        // stored/code-built `env:A=B` by its rejected name.
+        assert!(!secret_resolvable(&SecretRef::Env("A=B".into())));
+        assert!(!secret_resolvable(&SecretRef::Env("A\0B".into())));
     }
 
     #[test]

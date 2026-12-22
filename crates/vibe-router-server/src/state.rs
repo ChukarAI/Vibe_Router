@@ -1626,48 +1626,12 @@ impl Auth {
     /// silent hole in the auth check. Only explicitly configured sources are
     /// accepted — no implicit environment variables, no token-file fallback.
     pub fn from_config(cfg: &AppConfig) -> Result<Self, String> {
-        let mut keys: Vec<String> = cfg
-            .server
-            .api_keys
-            .iter()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty())
-            .collect();
-        // A key that can never be presented in a header
-        // (non-visible-ASCII, controls, inner spaces) fails
-        // the build naming the field: config validation
-        // catches the file spelling, this catches env/file
-        // resolution and code-built configs (wave 77 batch C).
-        if keys.iter().any(|k| !presentable_server_key(k)) {
-            return Err(
-                "`server.api_keys` contains a key that cannot be presented in an \
-                 HTTP header (visible ASCII only, no spaces or control characters)"
-                    .to_string(),
-            );
-        }
-        for name in &cfg.server.api_key_env {
-            match std::env::var(name) {
-                Ok(v) if !v.trim().is_empty() && !presentable_server_key(&v) => {
-                    return Err(format!(
-                        "`server.api_key_env` names `{name}`, whose value cannot be \
-                         presented in an HTTP header (visible ASCII only, no spaces \
-                         or control characters)"
-                    ))
-                }
-                // Trimmed, matching the CLI's admin-key
-                // resolution: a key with surrounding whitespace
-                // in config/env must authenticate the same way
-                // on both surfaces.
-                Ok(v) if !v.trim().is_empty() => keys.push(v.trim().to_string()),
-                Ok(_) => return Err(format!("`{name}` is set but empty")),
-                Err(_) => {
-                    return Err(format!(
-                        "`server.api_key_env` names `{name}`, which is not set"
-                    ))
-                }
-            }
-        }
-
+        let keys = Self::resolve_key_set(
+            "server.api_keys",
+            &cfg.server.api_keys,
+            "server.api_key_env",
+            &cfg.server.api_key_env,
+        )?;
         Ok(if keys.is_empty() {
             Auth::Open
         } else {
@@ -1680,25 +1644,57 @@ impl Auth {
     /// configured: admin routes then fall back to the inference keys (with
     /// a startup warning), preserving the single-key dashboard setup.
     pub fn from_admin_config(cfg: &AppConfig) -> Result<Option<Self>, String> {
-        let mut keys: Vec<String> = cfg
-            .server
-            .admin_keys
+        let keys = Self::resolve_key_set(
+            "server.admin_keys",
+            &cfg.server.admin_keys,
+            "server.admin_key_env",
+            &cfg.server.admin_key_env,
+        )?;
+        Ok(if keys.is_empty() {
+            None
+        } else {
+            Some(Auth::Keys(keys))
+        })
+    }
+
+    /// One key set from its literal list plus its env-name
+    /// list, shared by the inference and admin builds so
+    /// the two cannot drift. A key that can never be
+    /// presented in a header (non-visible-ASCII, controls,
+    /// inner spaces) fails naming the field/variable, never
+    /// the value: config validation catches the file
+    /// spelling, this catches env resolution and code-built
+    /// configs (wave 77 batch C). An env name that cannot
+    /// exist (`A=B`) fails naming the field without echoing
+    /// the name and is never looked up (wave 88 batch A).
+    fn resolve_key_set(
+        literal_field: &str,
+        literals: &[String],
+        env_field: &str,
+        env_names: &[String],
+    ) -> Result<Vec<String>, String> {
+        let mut keys: Vec<String> = literals
             .iter()
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty())
             .collect();
         if keys.iter().any(|k| !presentable_server_key(k)) {
-            return Err(
-                "`server.admin_keys` contains a key that cannot be presented in an \
+            return Err(format!(
+                "`{literal_field}` contains a key that cannot be presented in an \
                  HTTP header (visible ASCII only, no spaces or control characters)"
-                    .to_string(),
-            );
+            ));
         }
-        for name in &cfg.server.admin_key_env {
-            match std::env::var(name) {
-                Ok(v) if !v.trim().is_empty() && !presentable_server_key(&v) => {
+        for name in env_names {
+            if !vibe_router_core::valid_env_name(name) {
+                return Err(format!(
+                    "`{env_field}` contains a name that is not a valid environment \
+                     variable name (a letter or `_`, then letters, digits, and `_`)"
+                ));
+            }
+            match vibe_router_core::lookup_env_var(name) {
+                Some(v) if !v.trim().is_empty() && !presentable_server_key(&v) => {
                     return Err(format!(
-                        "`server.admin_key_env` names `{name}`, whose value cannot be \
+                        "`{env_field}` names `{name}`, whose value cannot be \
                          presented in an HTTP header (visible ASCII only, no spaces \
                          or control characters)"
                     ))
@@ -1707,20 +1703,12 @@ impl Auth {
                 // resolution: a key with surrounding whitespace
                 // in config/env must authenticate the same way
                 // on both surfaces.
-                Ok(v) if !v.trim().is_empty() => keys.push(v.trim().to_string()),
-                Ok(_) => return Err(format!("`{name}` is set but empty")),
-                Err(_) => {
-                    return Err(format!(
-                        "`server.admin_key_env` names `{name}`, which is not set"
-                    ))
-                }
+                Some(v) if !v.trim().is_empty() => keys.push(v.trim().to_string()),
+                Some(_) => return Err(format!("`{name}` is set but empty")),
+                None => return Err(format!("`{env_field}` names `{name}`, which is not set")),
             }
         }
-        Ok(if keys.is_empty() {
-            None
-        } else {
-            Some(Auth::Keys(keys))
-        })
+        Ok(keys)
     }
 
     pub fn enabled(&self) -> bool {
@@ -3429,7 +3417,7 @@ impl AppState {
         // `config validate` warned. Successful swaps only —
         // a rejected reload keeps the old keys.
         for warning in
-            vibe_router_config::key_hygiene_warnings(cfg, |name| std::env::var(name).ok())
+            vibe_router_config::key_hygiene_warnings(cfg, vibe_router_core::lookup_env_var)
         {
             tracing::warn!("config reload: {warning}");
         }
@@ -4981,6 +4969,36 @@ mod tests {
         c.server.admin_key_env = vec!["VIBE_ROUTER_TEST_NO_SUCH_ADMIN_KEY".into()];
         let err = Auth::from_admin_config(&c).unwrap_err();
         assert!(err.contains("VIBE_ROUTER_TEST_NO_SUCH_ADMIN_KEY"), "{err}");
+    }
+
+    #[test]
+    fn invalid_env_names_fail_auth_build_not_panic_wave88() {
+        // Wave 88 batch A: a code-built config naming `A=B`
+        // reached `std::env::var` during the auth build with
+        // a rejected name instead of failing startup naming
+        // the field.
+        for (field, admin) in [
+            ("server.api_key_env", false),
+            ("server.admin_key_env", true),
+        ] {
+            let mut c = cfg();
+            if admin {
+                c.server.admin_key_env = vec!["A=B".into()];
+            } else {
+                c.server.api_key_env = vec!["A=B".into()];
+            }
+            let err = if admin {
+                Auth::from_admin_config(&c).unwrap_err()
+            } else {
+                Auth::from_config(&c).unwrap_err()
+            };
+            assert!(err.contains(field), "{err}");
+            assert!(
+                err.contains("not a valid environment variable name"),
+                "{err}"
+            );
+            assert!(!err.contains("A=B"), "name echoed: {err}");
+        }
     }
 
     #[test]

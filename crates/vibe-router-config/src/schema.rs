@@ -194,6 +194,21 @@ pub fn presentable_server_key(key: &str) -> bool {
 /// are judged there, an empty literal is the keyless /
 /// dropped-entry spelling, and a padded literal trims at
 /// presentation like a server key.
+/// True when a secret value is an `env:` reference naming
+/// a variable that cannot exist (`env:A=B`, a NUL, `1KEY`):
+/// it loaded cleanly and then never resolved (wave 88
+/// batch A — `config validate` warned exit-0 for the
+/// webhook spelling while serve failed resolving it).
+/// Rejected at load naming the field, never echoing the
+/// name, which may carry control characters.
+fn invalid_env_secret_ref(value: &str) -> bool {
+    matches!(
+        vibe_router_core::parse_secret_reference(value),
+        Some(vibe_router_core::SecretRef::Env(name))
+            if !vibe_router_core::valid_env_name(&name)
+    )
+}
+
 fn literal_auth_secret_unpresentable(value: &str) -> bool {
     vibe_router_core::parse_secret_reference(value).is_none()
         && !value.trim().is_empty()
@@ -586,6 +601,7 @@ impl RouterConfig {
         cfg.normalize_host();
         cfg.normalize_cors_origins();
         cfg.normalize_data_policy();
+        cfg.normalize_sqlite_path();
         cfg.expand_home_sqlite_path()?;
         cfg.resolve_relative_paths(path);
         cfg.validate()?;
@@ -601,7 +617,8 @@ impl RouterConfig {
     /// silent wrong-DB reads. The same applies to `file:` secret
     /// references. Absolute paths, `:memory:`/empty (ephemeral),
     /// `{{PORTABLE_ROOT}}` placeholders (expanded later against the
-    /// portable root) are left exactly as written; `~/…` was
+    /// portable root) are left as written (the sqlite path was
+    /// already trimmed at load); `~/…` was
     /// already expanded against the home directory. With no
     /// config file (`parse_str` /
     /// minimal defaults) nothing is rewritten and the CWD remains
@@ -641,9 +658,22 @@ impl RouterConfig {
         cfg.normalize_host();
         cfg.normalize_cors_origins();
         cfg.normalize_data_policy();
+        cfg.normalize_sqlite_path();
         cfg.expand_home_sqlite_path()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Trim `storage.sqlite_path` once at load (wave 88
+    /// batch A): the value was judged trimmed (relative
+    /// anchoring, `:memory:`/empty ephemeral checks, the
+    /// serve open) but stored padded, so raw CLI consumers
+    /// opened a padded-name file — a split database. The
+    /// stored value is now the trimmed one every consumer
+    /// already assumed, consistent with relative-path
+    /// anchoring, which always joined the trimmed spelling.
+    fn normalize_sqlite_path(&mut self) {
+        self.storage.sqlite_path = self.storage.sqlite_path.trim().to_string();
     }
 
     /// Expand `~` / `~/...` in `storage.sqlite_path`
@@ -792,6 +822,25 @@ impl RouterConfig {
                 return Err(ConfigError::invalid(format!(
                     "{field} contains an empty entry (remove it, or empty the list \
                      entirely for the documented no-auth spelling)"
+                )));
+            }
+        }
+        // An env name that cannot exist (`A=B`, a NUL,
+        // `1KEY`, padding) loaded cleanly and then never
+        // resolved (wave 88 batch A): validate hard-failed
+        // it as an unresolved secret while serve died in
+        // the auth build, and neither named it as the typo
+        // it is. Reject at load naming the field, never
+        // echoing the name (control characters).
+        for (field, names) in [
+            ("server.api_key_env", &self.server.api_key_env),
+            ("server.admin_key_env", &self.server.admin_key_env),
+        ] {
+            if names.iter().any(|n| !vibe_router_core::valid_env_name(n)) {
+                return Err(ConfigError::invalid(format!(
+                    "{field} contains a name that is not a valid environment \
+                     variable name (a letter or `_`, then letters, digits, \
+                     and `_`; no surrounding whitespace)"
                 )));
             }
         }
@@ -1097,8 +1146,11 @@ impl RouterConfig {
             // auth header (inner space, control, non-ASCII)
             // is the same class of config error (wave 81
             // batch C): it configured cleanly and failed
-            // every request. References are judged where
-            // they resolve (`config validate` / serve).
+            // every request. An `env:` reference naming a
+            // variable that cannot exist (`env:A=B`) is the
+            // same class (wave 88 batch A). Resolved values
+            // are judged where they resolve (`config
+            // validate` / serve).
             for (field, values) in [
                 ("auth.secret", std::slice::from_ref(&p.auth.secret)),
                 ("auth.secrets", p.auth.secrets.as_slice()),
@@ -1111,6 +1163,14 @@ impl RouterConfig {
                             "provider `{}` {field} is an empty secret reference \
                              (`env:`/`file:` with nothing after it); name the variable/file, \
                              or use an empty secret for a keyless provider",
+                            p.id
+                        )));
+                    }
+                    if invalid_env_secret_ref(v) {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` {field} names a variable that is not a \
+                             valid environment variable name (a letter or `_`, \
+                             then letters, digits, and `_`)",
                             p.id
                         )));
                     }
@@ -1135,6 +1195,14 @@ impl RouterConfig {
                         return Err(ConfigError::invalid(format!(
                             "provider `{}` {field} contains an empty secret reference \
                              (`env:`/`file:` with nothing after it)",
+                            p.id
+                        )));
+                    }
+                    if invalid_env_secret_ref(v) {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` {field} names a variable that is not a \
+                             valid environment variable name (a letter or `_`, \
+                             then letters, digits, and `_`)",
                             p.id
                         )));
                     }
@@ -1201,6 +1269,20 @@ impl RouterConfig {
                         return Err(ConfigError::invalid(format!(
                             "provider `{}` header `{name}` is an empty secret reference \
                              (`env:`/`file:` with nothing after it)",
+                            p.id
+                        )));
+                    }
+                    // An `env:` name that cannot exist is a
+                    // config error now, not a per-request
+                    // no-credential fault forever (wave 88
+                    // batch A).
+                    Some(vibe_router_core::SecretRef::Env(env_name))
+                        if !vibe_router_core::valid_env_name(&env_name) =>
+                    {
+                        return Err(ConfigError::invalid(format!(
+                            "provider `{}` header `{name}` names a variable that \
+                             is not a valid environment variable name (a letter \
+                             or `_`, then letters, digits, and `_`)",
                             p.id
                         )));
                     }
@@ -3120,6 +3202,18 @@ impl AlertsConfig {
             ) {
                 return Err(
                     "alerts.webhook_secret is an empty secret reference (env:/file: with                      nothing after it); name the variable/file or remove the field"
+                        .to_string(),
+                );
+            }
+            // `env:A=B` validated exit-0 (warning only) and
+            // then failed resolving at serve (wave 88 batch
+            // A): a name that cannot exist is a load error
+            // naming the field, like every other position.
+            if invalid_env_secret_ref(secret) {
+                return Err(
+                    "alerts.webhook_secret names a variable that is not a valid \
+                     environment variable name (a letter or `_`, then letters, \
+                     digits, and `_`)"
                         .to_string(),
                 );
             }
@@ -6466,6 +6560,123 @@ id = "gpt-x"
         // Empty lists stay the documented open/keyless spelling.
         RouterConfig::parse_str("[server]\napi_keys = []\nadmin_keys = []\n")
             .expect("empty lists are valid");
+    }
+
+    #[test]
+    fn invalid_env_names_are_rejected_at_load_wave88() {
+        // Wave 88 batch A: `env:A=B` (or a NUL-bearing name)
+        // loaded cleanly, then never resolved. Every
+        // env-name position rejects a name
+        // that is not a valid environment variable name at
+        // load, naming the field, never echoing the name
+        // (it may carry control characters).
+        let provider = |extra: &str| {
+            format!(
+                "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n{extra}\n[[providers.models]]\nid = \"m\"\n"
+            )
+        };
+        for (field, toml) in [
+            (
+                "server.api_key_env",
+                "[server]\napi_key_env = [\"A=B\"]\n".to_string(),
+            ),
+            (
+                "server.admin_key_env",
+                "[server]\nadmin_key_env = [\"A\\u0000B\"]\n".to_string(),
+            ),
+            (
+                "server.api_key_env",
+                "[server]\napi_key_env = [\"1KEY\"]\n".to_string(),
+            ),
+            (
+                "server.admin_key_env",
+                "[server]\nadmin_key_env = [\" MY_KEY \"]\n".to_string(),
+            ),
+            (
+                "auth.secret",
+                provider("[providers.auth]\nsecret = \"env:A=B\""),
+            ),
+            (
+                "auth.secrets",
+                provider("[providers.auth]\nsecrets = [\"env:MY-KEY\"]"),
+            ),
+            (
+                "auth.api_keys",
+                provider("[providers.auth]\napi_keys = [\"env:A=B\"]"),
+            ),
+            ("api_keys", provider("api_keys = [\"env:A=B\"]")),
+            (
+                "header `x-a`",
+                provider("headers = [[\"x-a\", \"env:A=B\"]]"),
+            ),
+            (
+                "alerts.webhook_secret",
+                "[alerts]\nwebhook_secret = \"env:A=B\"\n".to_string(),
+            ),
+        ] {
+            let err = RouterConfig::parse_str(&toml).expect_err("invalid env name must reject");
+            let message = err.to_string();
+            assert!(message.contains(field), "{field}: {message}");
+            assert!(
+                message.contains("not a valid environment variable name"),
+                "{field}: {message}"
+            );
+            assert!(!message.contains("A=B"), "name echoed: {message}");
+            assert!(!message.contains('\0'), "control echoed: {message:?}");
+        }
+        // Valid names in every position still load.
+        RouterConfig::parse_str(
+            "[server]\napi_key_env = [\"_MY_KEY1\"]\nadmin_key_env = [\"ADMIN_KEY\"]\n\
+             [alerts]\nwebhook_secret = \"env:HOOK_KEY\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"env:P_KEY\"]\nheaders = [[\"x-a\", \"env:H_KEY\"]]\n\
+             [providers.auth]\nsecret = \"env:MAIN_KEY\"\n[[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("valid env names load");
+    }
+
+    #[test]
+    fn padded_sqlite_path_normalizes_at_load_wave88() {
+        // Wave 88 batch A: a padded sqlite_path was judged
+        // trimmed (relative anchoring, `:memory:`) but stored
+        // padded, so serve opened the trimmed database while
+        // CLI raw consumers opened a padded-name file (split
+        // DB). One trim at load, like relative-path anchoring
+        // already applied.
+        for (raw, want) in [
+            ("  /abs/router.db  ", "/abs/router.db"),
+            (" :memory: ", ":memory:"),
+            ("   ", ""),
+            (
+                " {{PORTABLE_ROOT}}/data/router.db ",
+                "{{PORTABLE_ROOT}}/data/router.db",
+            ),
+            (" data/router.db ", "data/router.db"),
+        ] {
+            let toml = format!("[storage]\nsqlite_path = \"{raw}\"\n");
+            let cfg = RouterConfig::parse_str(&toml).expect("padded path parses");
+            assert_eq!(cfg.storage.sqlite_path, want, "{raw:?}");
+        }
+        // Through `load` too: padded absolute and padded
+        // `:memory:` survive relative-path anchoring trimmed.
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-cfg-padded-sqlite-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("vibe-router.toml");
+        for (toml, want) in [
+            (
+                "[storage]\nsqlite_path = \"  /abs/router.db  \"\n",
+                "/abs/router.db",
+            ),
+            ("[storage]\nsqlite_path = \" :memory: \"\n", ":memory:"),
+        ] {
+            std::fs::write(&cfg_path, toml).unwrap();
+            let cfg = RouterConfig::load(cfg_path.to_str().unwrap()).unwrap();
+            assert_eq!(cfg.storage.sqlite_path, want, "toml: {toml:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

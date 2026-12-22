@@ -1010,7 +1010,19 @@ fn resolve_webhook_secret(raw: &str) -> Result<String, String> {
     use vibe_router_core::SecretRef;
     let secret = match SecretRef::parse(raw) {
         SecretRef::Env(name) => {
-            std::env::var(&name).map_err(|_| format!("environment variable `{name}` is not set"))?
+            // A name that cannot exist (`env:A=B`) is a
+            // named failure, never a lookup (wave 88 batch
+            // A): config load rejects it, this covers
+            // code-built configs. The name never echoes.
+            if !vibe_router_core::valid_env_name(&name) {
+                return Err(
+                    "alerts.webhook_secret names a variable that is not a valid \
+                     environment variable name"
+                        .to_string(),
+                );
+            }
+            vibe_router_core::lookup_env_var(&name)
+                .ok_or_else(|| format!("environment variable `{name}` is not set"))?
         }
         SecretRef::File(path) => {
             // Shared core reader: regular files only, so a
@@ -1119,6 +1131,19 @@ mod tests {
         assert!(err.contains("regular file"), "{err}");
         assert!(err.contains("webhook.fifo"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_webhook_env_name_is_error_not_panic_wave88() {
+        // Wave 88 batch A: `env:A=B` validated exit-0, then
+        // failed resolving at sink construction.
+        let err = resolve_webhook_secret("env:A=B").expect_err("invalid name refused");
+        assert!(err.contains("alerts.webhook_secret"), "{err}");
+        assert!(
+            err.contains("not a valid environment variable name"),
+            "{err}"
+        );
+        assert!(!err.contains("A=B"), "name echoed: {err}");
     }
 
     #[test]

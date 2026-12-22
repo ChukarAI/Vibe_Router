@@ -162,13 +162,11 @@ pub fn wildcard_bind_warning(host: &str) -> Option<String> {
 
 /// A name safe to interpolate as `$NAME` / `$env:NAME`: anything
 /// else could smuggle shell syntax through `server.api_key_env`.
+/// The shared core predicate (wave 88 batch A), so snippet
+/// rendering, config validation, and secret resolution all
+/// judge the same names valid.
 pub fn valid_env_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    vibe_router_core::valid_env_name(name)
 }
 
 /// Escape a value for a POSIX shell double-quoted string. Inside

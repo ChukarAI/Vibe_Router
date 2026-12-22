@@ -44,7 +44,10 @@ config=/data/vibe-router.toml
 # top level, which refuses them combined with a
 # subcommand), each flag at most once, no --json (serve
 # has no JSON form), a real port (1-65535), a known
-# profile, a non-empty host, and no missing flag values.
+# profile (trimmed, as the binary trims it — wave 88
+# batch A), a non-empty host, and no missing flag values.
+# The default config path is recognised under dotted /
+# double-slashed spellings too (same wave).
 # Anything else — subcommands, --help/--version, unknown
 # flags, duplicates — runs untouched and the binary
 # refuses it by name without a config having appeared.
@@ -74,8 +77,64 @@ valid_port() {
     [ "${#_port}" -le 5 ] && [ "$_port" -ge 1 ] && [ "$_port" -le 65535 ]
 }
 
+# Trim surrounding whitespace, mirroring the binary's
+# profile parser (`s.trim()` in RuntimeProfile::from_str):
+# `--profile " vps "` is a valid serve form there, so the
+# gate must not refuse to plant for it (wave 88 batch A).
+trim_whitespace() {
+    _trimmed=$1
+    while case "$_trimmed" in [[:space:]]*) true ;; *) false ;; esac; do
+        _trimmed=${_trimmed#?}
+    done
+    while case "$_trimmed" in *[[:space:]]) true ;; *) false ;; esac; do
+        _trimmed=${_trimmed%?}
+    done
+    printf '%s' "$_trimmed"
+}
+
+# Collapse `.` and empty path segments, so a dotted or
+# double-slashed spelling of the default config path
+# (`/data/./vibe-router.toml`, `/data//vibe-router.toml`)
+# is recognised as that path for planting (wave 88 batch
+# A): the binary loads either spelling as the same file,
+# so refusing to plant left serve dying on the missing
+# explicit config. `..` segments are NOT collapsed —
+# through a symlinked directory they can name a different
+# file, and only the binary's own open may judge that.
+normalize_dotted_path() {
+    _rest=$1
+    case "$_rest" in
+        /*) _absolute=1 ;;
+        *) _absolute=0 ;;
+    esac
+    _norm=""
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            */*)
+                _seg=${_rest%%/*}
+                _rest=${_rest#*/}
+                ;;
+            *)
+                _seg=$_rest
+                _rest=""
+                ;;
+        esac
+        case "$_seg" in
+            "" | .) ;;
+            *) _norm="$_norm/$_seg" ;;
+        esac
+    done
+    if [ "$_absolute" = 1 ]; then
+        printf '%s' "${_norm:-/}"
+    elif [ -n "$_norm" ]; then
+        printf '%s' "${_norm#/}"
+    else
+        printf '.'
+    fi
+}
+
 valid_profile() {
-    _profile=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    _profile=$(trim_whitespace "$1" | tr '[:upper:]' '[:lower:]')
     case "$_profile" in
         auto | vps | low-ram | disk-first | portable | ram-first | usb | \
         workstation | desktop | server) return 0 ;;
@@ -96,7 +155,7 @@ check_value() {
         config)
             [ "$seen_config" = 0 ] || is_serve=0
             seen_config=1
-            if [ "$2" = "$config" ]; then
+            if [ "$(normalize_dotted_path "$2")" = "$(normalize_dotted_path "$config")" ]; then
                 want_default=1
             fi
             ;;

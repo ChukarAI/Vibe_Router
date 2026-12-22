@@ -201,7 +201,9 @@ fn claimed_base_is_local_peer(base: &str, peer: std::net::IpAddr) -> bool {
 /// `warn` is set on the fetch path; reconcile re-checks silently
 /// so one pass warns once, not twice.
 fn node_token(token_env: &str, warn: bool) -> Option<String> {
-    let raw = std::env::var(token_env).ok()?;
+    // Safe lookup (wave 88 batch A): an invalid token env
+    // name reads as unset, never a rejected-name lookup.
+    let raw = vibe_router_core::lookup_env_var(token_env)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         if warn {
@@ -890,8 +892,17 @@ fn provider_id_for(base: &str) -> String {
 mod tests {
     use super::{
         claimed_base_is_local_peer, claimed_base_is_loopback, fnv1a_16, model_spec_from_entry,
-        parse_claimed_base, provider_id_for, select_bases,
+        node_token, parse_claimed_base, provider_id_for, select_bases,
     };
+
+    #[test]
+    fn invalid_token_env_name_is_unset_not_panic_wave88() {
+        // Wave 88 batch A: an invalid token env name reads
+        // as unset, like a missing variable, and is never
+        // looked up.
+        assert_eq!(node_token("A=B", false), None);
+        assert_eq!(node_token("A\0B", false), None);
+    }
 
     #[test]
     fn zero_context_and_max_output_ingest_as_unknown() {

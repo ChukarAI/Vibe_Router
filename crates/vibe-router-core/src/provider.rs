@@ -216,6 +216,37 @@ pub fn parse_secret_reference(value: &str) -> Option<SecretRef> {
     None
 }
 
+/// A name that can actually name an environment variable
+/// (and is safe to interpolate as `$NAME` / `$env:NAME`):
+/// a letter or `_`, then letters, digits, and `_`. Anything
+/// else (`A=B`, a NUL, `1KEY`, `MY-KEY`, padding) can never
+/// resolve — `std::env::var` rejects such keys outright on
+/// some platforms — so config load refuses it naming the
+/// field (wave 88 batch A) and resolution treats it as no
+/// credential instead of looking it up.
+pub fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Look up a config-named environment variable, never
+/// panicking on the name: an invalid name (see
+/// [`valid_env_name`]) is `None`, exactly like an unset
+/// variable. The one lookup every dynamic-name consumer
+/// shares, so a stored/code-built reference that bypassed
+/// config validation still cannot reach `std::env::var`
+/// with a name it rejects.
+pub fn lookup_env_var(name: &str) -> Option<String> {
+    if !valid_env_name(name) {
+        return None;
+    }
+    std::env::var(name).ok()
+}
+
 /// The operator's home directory for `~` expansion:
 /// `HOME` (and `USERPROFILE` on Windows, where `HOME` is
 /// commonly unset). Empty counts as unset.
@@ -686,5 +717,16 @@ mod tests {
         );
         assert_eq!(parse_secret_reference("env:"), Some(SecretRef::Empty));
         assert_eq!(parse_secret_reference(" FILE: "), Some(SecretRef::Empty));
+    }
+
+    #[test]
+    fn env_name_validity_and_safe_lookup_wave88() {
+        for name in ["MY_KEY", "_MY_KEY1", "A", "_"] {
+            assert!(valid_env_name(name), "{name}");
+        }
+        for name in ["", "A=B", "A\0B", "1KEY", "MY-KEY", " MY_KEY ", "MY KEY"] {
+            assert!(!valid_env_name(name), "{name:?}");
+            assert_eq!(lookup_env_var(name), None, "{name:?}");
+        }
     }
 }

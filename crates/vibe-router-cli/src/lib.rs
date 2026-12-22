@@ -1814,7 +1814,8 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     // Key hygiene at startup (wave 78 batch C): short /
     // duplicate / admin-identical keys warned only in
     // `config validate` and served silently otherwise.
-    for warning in vibe_router_config::key_hygiene_warnings(&cfg, |name| std::env::var(name).ok()) {
+    for warning in vibe_router_config::key_hygiene_warnings(&cfg, vibe_router_core::lookup_env_var)
+    {
         tracing::warn!("{warning}");
     }
     // Dead-field warning (wave 83 batch C): an explicit
@@ -1825,9 +1826,11 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         tracing::warn!("{warning}");
     }
     // Secret-file permissions at startup (wave 84 batch
-    // C): a group/world-readable config (literal keys) or
-    // `file:` secret served with no hint that every local
-    // account could read the keys. Warning only, same
+    // C, write bits wave 88 batch A): a group/world
+    // readable-or-writable config (literal keys) or
+    // `file:` secret served with no hint that other local
+    // accounts could read or modify the keys. Warning
+    // only, same
     // wording as `config validate`.
     for warning in
         secret_permission_warnings(&cfg, args.config.exists().then_some(args.config.as_path()))
@@ -2039,7 +2042,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // provider + variable/path at startup (never a
         // value); serving continues for the other providers.
         for warning in
-            unresolvable_provider_secret_warnings(&cfg, |name| std::env::var(name).ok())
+            unresolvable_provider_secret_warnings(&cfg, vibe_router_core::lookup_env_var)
         {
             warn_line(&warning);
         }
@@ -2061,7 +2064,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // normal traffic never touches the flash.
         let portable = state.hardware_profile.memory_first_storage
             && !cfg.storage.sqlite_path.trim().is_empty()
-            && cfg.storage.sqlite_path != ":memory:";
+            && cfg.storage.sqlite_path.trim() != ":memory:";
         if portable {
             let snap_state = state.clone();
             let snap_path = cfg.storage.sqlite_path.clone();
@@ -2191,7 +2194,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                 for warning in
                                                     unresolvable_provider_secret_warnings(
                                                         &fresh,
-                                                        |name| std::env::var(name).ok(),
+                                                        vibe_router_core::lookup_env_var,
                                                     )
                                                 {
                                                     warn_line(&warning);
@@ -2199,8 +2202,9 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                 // Wave 86 batch C: a reload
                                                 // introducing an ignored
                                                 // server.log_dir or a
-                                                // group/world-readable
-                                                // config / `file:` secret
+                                                // exposed (readable or
+                                                // writable) config /
+                                                // `file:` secret
                                                 // served silently, unlike
                                                 // startup. Same helpers,
                                                 // same wording, after the
@@ -3329,47 +3333,51 @@ fn unresolvable_provider_secret_warnings(
     warnings
 }
 
-/// Unix mode of `path` when it is group- or world-readable
-/// (read bits `mode & 0o044 != 0`), else `None`. Wave 86
-/// batch C: the check used `0o077`, so an execute-only file
-/// (0701) was called "group/world-readable" when no local
-/// account could read a byte of it — 0700/0701 stay silent,
-/// 0740/0704 warn. Write/execute exposure is not claimed
-/// here; the warning wording is about reading keys. Non-unix
-/// platforms have no mode bits to judge (ACLs are out of
-/// scope), and a missing/unreadable path is some other
-/// check's error, so both stay silent here.
+/// Unix mode of `path` when group or world can read or
+/// write it (bits `mode & 0o066 != 0`), else `None`. Wave
+/// 86 batch C: the check used `0o077`, so an execute-only
+/// file (0701) was called "group/world-readable" when no
+/// local account could read a byte of it — execute bits
+/// still stay silent. Wave 88 batch A: write bits count
+/// too — a group/world-writable config or secret
+/// (0620/0602) can be modified by others, which warned
+/// about nothing. Non-unix platforms have no mode bits to
+/// judge (ACLs are out of scope), and a missing/unreadable
+/// path is some other check's error, so both stay silent
+/// here.
 #[cfg(unix)]
-fn group_or_world_readable_mode(path: &Path) -> Option<u32> {
+fn exposed_secret_file_mode(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(path).ok()?.permissions().mode() & 0o777;
-    (mode & 0o044 != 0).then_some(mode)
+    (mode & 0o066 != 0).then_some(mode)
 }
 
 #[cfg(not(unix))]
-fn group_or_world_readable_mode(_path: &Path) -> Option<u32> {
+fn exposed_secret_file_mode(_path: &Path) -> Option<u32> {
     None
 }
 
-/// Group/world-readable secret-file warnings (wave 84
-/// batch C): the config file itself (it may hold literal
-/// server/provider keys) and every resolved `file:` secret
-/// were accepted at mode 0644 with no hint that every local
-/// account could read the keys. Warning only — serving and
+/// Exposed secret-file warnings (wave 84 batch C, write
+/// bits wave 88 batch A): the config file itself (it may
+/// hold literal server/provider keys) and every resolved
+/// `file:` secret were accepted group/world-readable or
+/// -writable with no hint that other local accounts could
+/// read or modify the keys. Warning only — serving and
 /// validate still succeed; the fix (`chmod 600`) is the
 /// operator's. Shared by `config validate`, serve
 /// startup, hot reload, and the watcher's secret-mode
 /// poll so all name it identically. Paths are
 /// config-supplied: sanitized before the terminal.
 ///
-/// Wording is exact about who can read (wave 87 batch C):
-/// a group-only-readable file (0640) was called
+/// Wording is exact about who can read/write (wave 87
+/// batch C): a group-only-readable file (0640) was called
 /// "group/world-readable ... every local account can
-/// read", which is false. A world-writable non-sticky
-/// parent directory also warns: any local account can
-/// rename/replace the secret file itself there, however
-/// tight the file's own mode is (a sticky parent, like
-/// /tmp, bars renaming others' files and stays silent).
+/// read", which is false. A group- or world-writable
+/// non-sticky parent directory also warns: group members
+/// (or any local account) can rename/replace the secret
+/// file itself there, however tight the file's own mode
+/// is (a sticky parent, like /tmp, bars renaming others'
+/// files and stays silent).
 fn secret_permission_warnings(cfg: &AppConfig, config_path: Option<&Path>) -> Vec<String> {
     secret_permission_warnings_for_refs(&file_secret_refs(cfg), config_path)
 }
@@ -3419,23 +3427,30 @@ fn secret_permission_warnings_for_refs(
     let mut warnings = Vec::new();
     let mut warned_parents: Vec<String> = Vec::new();
     for (subject, path, what) in &targets {
-        if let Some(mode) = group_or_world_readable_mode(Path::new(path)) {
+        if let Some(mode) = exposed_secret_file_mode(Path::new(path)) {
             let shown = sanitize_terminal(path);
-            if mode & 0o004 != 0 {
-                warnings.push(format!(
-                    "{subject} is world-readable (mode {mode:04o}); \
-                     every local account can read {what} — restrict it with \
-                     `chmod 600 {shown}`"
-                ));
-            } else {
-                warnings.push(format!(
-                    "{subject} is group-readable (mode {mode:04o}); \
-                     members of its group can read {what} — restrict it with \
-                     `chmod 600 {shown}`"
-                ));
+            // One warning per exposure kind, exact about
+            // who: world supersets group for that kind.
+            for (kind, group_bit, world_bit, action) in [
+                ("readable", 0o040, 0o004, "read"),
+                ("writable", 0o020, 0o002, "modify"),
+            ] {
+                if mode & world_bit != 0 {
+                    warnings.push(format!(
+                        "{subject} is world-{kind} (mode {mode:04o}); \
+                         every local account can {action} {what} — restrict it with \
+                         `chmod 600 {shown}`"
+                    ));
+                } else if mode & group_bit != 0 {
+                    warnings.push(format!(
+                        "{subject} is group-{kind} (mode {mode:04o}); \
+                         members of its group can {action} {what} — restrict it with \
+                         `chmod 600 {shown}`"
+                    ));
+                }
             }
         }
-        if let Some((parent, warning)) = parent_dir_world_writable_warning(Path::new(path)) {
+        if let Some((parent, warning)) = parent_dir_writable_warning(Path::new(path)) {
             if !warned_parents.contains(&parent) {
                 warned_parents.push(parent);
                 warnings.push(warning);
@@ -3445,12 +3460,14 @@ fn secret_permission_warnings_for_refs(
     warnings
 }
 
-/// The world-writable-parent warning for `path`, with the
+/// The writable-parent warning for `path`, with the
 /// parent spelling for dedupe. `None` on non-Unix (no mode
 /// bits to judge), a missing parent, a non-directory, or a
-/// sticky parent.
+/// sticky parent. Group-writable counts beside
+/// world-writable (wave 88 batch A): group members can
+/// rename/replace the file in a 0770 parent.
 #[cfg(unix)]
-fn parent_dir_world_writable_warning(path: &Path) -> Option<(String, String)> {
+fn parent_dir_writable_warning(path: &Path) -> Option<(String, String)> {
     use std::os::unix::fs::PermissionsExt;
     let parent = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
         Some(parent) => parent.to_path_buf(),
@@ -3461,23 +3478,34 @@ fn parent_dir_world_writable_warning(path: &Path) -> Option<(String, String)> {
         return None;
     }
     let mode = metadata.permissions().mode() & 0o7777;
-    if mode & 0o002 == 0 || mode & 0o1000 != 0 {
+    if mode & 0o022 == 0 || mode & 0o1000 != 0 {
         return None;
     }
     let shown_parent = sanitize_terminal(&parent.display().to_string());
     let shown_file = sanitize_terminal(&path.display().to_string());
+    // World supersets group in the wording; the remedy
+    // removes exactly the write bits that are set.
+    let (scope, who, remedy) = if mode & 0o002 != 0 {
+        (
+            "world",
+            "any local account",
+            if mode & 0o020 != 0 { "go-w" } else { "o-w" },
+        )
+    } else {
+        ("group", "members of its group", "g-w")
+    };
     Some((
         parent.display().to_string(),
         format!(
-            "parent directory `{shown_parent}` is world-writable (mode {mode:04o}) \
-             without the sticky bit; any local account can rename or replace \
-             `{shown_file}` — restrict it with `chmod o-w {shown_parent}`"
+            "parent directory `{shown_parent}` is {scope}-writable (mode {mode:04o}) \
+             without the sticky bit; {who} can rename or replace \
+             `{shown_file}` — restrict it with `chmod {remedy} {shown_parent}`"
         ),
     ))
 }
 
 #[cfg(not(unix))]
-fn parent_dir_world_writable_warning(_path: &Path) -> Option<(String, String)> {
+fn parent_dir_writable_warning(_path: &Path) -> Option<(String, String)> {
     None
 }
 
@@ -3822,7 +3850,10 @@ fn inference_open(cfg: &AppConfig, env_lookup: &dyn Fn(&str) -> Option<String>) 
             .server
             .api_key_env
             .iter()
-            .any(|name| env_lookup(name).is_some_and(|v| !v.trim().is_empty()))
+            // Invalid names are never looked up (wave 88 batch A).
+            .any(|name| {
+                is_valid_env_name(name) && env_lookup(name).is_some_and(|v| !v.trim().is_empty())
+            })
 }
 
 /// The resolved addresses serve could actually bind,
@@ -4029,7 +4060,7 @@ fn validate_missing_default_config(path: &Path) -> Result<String> {
         )
     };
     validate_sqlite_path(&cfg.storage.sqlite_path).with_context(context)?;
-    validate_serve_startable(&cfg, |name| std::env::var(name).ok()).with_context(context)?;
+    validate_serve_startable(&cfg, vibe_router_core::lookup_env_var).with_context(context)?;
     let mut out = String::new();
     out.push_str(&format!("{}\n", no_config_warning(path, None, None)));
     out.push_str(&format!(
@@ -4047,7 +4078,7 @@ fn validate_missing_default_config(path: &Path) -> Result<String> {
         "  Storage SQLite:       {}\n",
         sanitize_terminal(&cfg.storage.sqlite_path)
     ));
-    for warning in config_validate_warnings(&cfg, |name| std::env::var(name).ok()) {
+    for warning in config_validate_warnings(&cfg, vibe_router_core::lookup_env_var) {
         out.push_str(&format!("warning: {warning}\n"));
     }
     Ok(out)
@@ -4079,9 +4110,9 @@ fn cmd_config_validate(args: ValidateArgs) -> Result<()> {
     cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
     validate_sqlite_path(&cfg.storage.sqlite_path)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
-    validate_serve_startable(&cfg, |name| std::env::var(name).ok())
+    validate_serve_startable(&cfg, vibe_router_core::lookup_env_var)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
-    let secrets = validate_secrets(&cfg, &|name| std::env::var(name).ok(), strict)
+    let secrets = validate_secrets(&cfg, &vibe_router_core::lookup_env_var, strict)
         .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
 
     // Names/paths are config-supplied: sanitize before they hit
@@ -4140,11 +4171,12 @@ fn cmd_config_validate(args: ValidateArgs) -> Result<()> {
     for warning in &secrets.warnings {
         out.push_str(&format!("{warning}\n"));
     }
-    for warning in config_validate_warnings(&cfg, |name| std::env::var(name).ok()) {
+    for warning in config_validate_warnings(&cfg, vibe_router_core::lookup_env_var) {
         out.push_str(&format!("warning: {warning}\n"));
     }
-    // Group/world-readable config / `file:` secrets (wave
-    // 84 batch C): warning only, validate still exits 0.
+    // Exposed (group/world readable or writable) config /
+    // `file:` secrets (wave 84 batch C, write bits wave 88
+    // batch A): warning only, validate still exits 0.
     for warning in secret_permission_warnings(&cfg, Some(args.config.as_path())) {
         out.push_str(&format!("warning: {warning}\n"));
     }
@@ -5397,15 +5429,24 @@ fn merge_provider_key(
 /// C): a literal that cannot be presented in a header
 /// (inner space, control, non-ASCII) was persisted happily
 /// and then failed every request; an empty `env:`/`file:`
-/// reference names nothing. References with a name/path
-/// stay valid, as in config. Returns the trimmed key to
-/// store; the value never echoes in errors.
+/// reference names nothing, and an `env:` reference naming
+/// a variable that cannot exist (`env:A=B`) never resolves
+/// (wave 88 batch A, as in config load). References with a
+/// valid name/path stay valid, as in config. Returns the
+/// trimmed key to store; the value never echoes in errors.
 fn validate_provider_key_add(api_key: &str) -> Result<String> {
     let api_key = api_key.trim();
     if api_key.is_empty() {
         anyhow::bail!("api_key cannot be empty");
     }
     match vibe_router_core::parse_secret_reference(api_key) {
+        Some(vibe_router_core::SecretRef::Env(name)) if !is_valid_env_name(&name) => {
+            anyhow::bail!(
+                "api_key names a variable that is not a valid environment \
+                 variable name (a letter or `_`, then letters, digits, and \
+                 `_`); it would never resolve"
+            );
+        }
         Some(vibe_router_core::SecretRef::Empty) => {
             anyhow::bail!(
                 "api_key is an empty `env:`/`file:` reference (nothing after \
@@ -5589,31 +5630,99 @@ fn cmd_provider_keys_list(provider_id: String, args: CommonArgs) -> Result<()> {
 /// first (`admin_keys`, then `admin_key_env`), then the inference
 /// fallback the server itself uses (`api_keys`, `api_key_env`).
 /// `env_lookup` is injected so tests never mutate process env.
+///
+/// Every named env is judged first, mirroring the server
+/// auth build (wave 88 batch A): a missing, empty,
+/// unpresentable, or invalid named env refuses naming the
+/// field/variable instead of silently falling back to a
+/// key the server would refuse (an inference key sent to
+/// an admin surface keyed by a distinct admin env, above
+/// all). Precedence applies only when every named env
+/// resolves. Key values never print.
 fn admin_key_from_config(
     cfg: &AppConfig,
     env_lookup: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
+) -> Result<Option<String>> {
+    // Inference first, then admin: the order the server
+    // auth build judges them in.
+    let mut resolved_env: Vec<Vec<String>> = Vec::new();
+    for (field, names) in [
+        ("server.api_key_env", &cfg.server.api_key_env),
+        ("server.admin_key_env", &cfg.server.admin_key_env),
+    ] {
+        let mut values = Vec::new();
+        for name in names {
+            if !is_valid_env_name(name) {
+                anyhow::bail!(
+                    "{field} contains a name that is not a valid environment \
+                     variable name (a letter or `_`, then letters, digits, and \
+                     `_`); refusing to send a fallback key the server would refuse"
+                );
+            }
+            match env_lookup(name) {
+                Some(v)
+                    if !v.trim().is_empty() && !vibe_router_config::presentable_server_key(&v) =>
+                {
+                    anyhow::bail!(
+                        "{field} names `{name}`, whose value cannot be presented \
+                         in an HTTP header (visible ASCII only, no spaces or \
+                         control characters); refusing to send a fallback key \
+                         the server would refuse"
+                    );
+                }
+                Some(v) if !v.trim().is_empty() => values.push(v.trim().to_string()),
+                Some(_) => {
+                    anyhow::bail!(
+                        "{field} names `{name}`, which is set but empty; refusing \
+                         to send a fallback key the server would refuse — set \
+                         {name} in this shell or remove it from {field}"
+                    );
+                }
+                None => {
+                    anyhow::bail!(
+                        "{field} names `{name}`, which is not set in this shell; \
+                         refusing to send a fallback key the server would \
+                         refuse — set {name} in this shell or remove it from \
+                         {field}"
+                    );
+                }
+            }
+        }
+        resolved_env.push(values);
+    }
+    let (api_env_values, admin_env_values) = (&resolved_env[0], &resolved_env[1]);
+    // Literal keys get the server build's presentability
+    // judgement too: an unpresentable literal would be
+    // sent as-is and refused (config load rejects it; this
+    // covers code-built configs).
+    for (field, keys) in [
+        ("server.api_keys", &cfg.server.api_keys),
+        ("server.admin_keys", &cfg.server.admin_keys),
+    ] {
+        if keys
+            .iter()
+            .any(|k| !k.trim().is_empty() && !vibe_router_config::presentable_server_key(k))
+        {
+            anyhow::bail!(
+                "{field} contains a key that cannot be presented in an HTTP \
+                 header (visible ASCII only, no spaces or control characters); \
+                 refusing to send it"
+            );
+        }
+    }
     let literal = |keys: &[String]| {
         keys.iter()
             .find(|k| !k.trim().is_empty())
             .map(|k| k.trim().to_string())
     };
-    let from_env = |names: &[String]| {
-        names.iter().find_map(|name| {
-            env_lookup(name).and_then(|v| {
-                let v = v.trim().to_string();
-                (!v.is_empty()).then_some(v)
-            })
-        })
-    };
-    literal(&cfg.server.admin_keys)
-        .or_else(|| from_env(&cfg.server.admin_key_env))
+    Ok(literal(&cfg.server.admin_keys)
+        .or_else(|| admin_env_values.first().cloned())
         .or_else(|| literal(&cfg.server.api_keys))
-        .or_else(|| from_env(&cfg.server.api_key_env))
+        .or_else(|| api_env_values.first().cloned()))
 }
 
-fn configured_admin_key(cfg: &AppConfig) -> Option<String> {
-    admin_key_from_config(cfg, |name| std::env::var(name).ok())
+fn configured_admin_key(cfg: &AppConfig) -> Result<Option<String>> {
+    admin_key_from_config(cfg, vibe_router_core::lookup_env_var)
 }
 
 /// True for hosts that never leave this machine: `localhost`
@@ -5762,7 +5871,7 @@ fn admin_command_target(
 ) -> Result<(String, Option<String>, bool)> {
     let explicit = endpoint.is_some();
     let endpoint = resolve_endpoint(endpoint, cfg);
-    let admin_key = configured_admin_key(cfg);
+    let admin_key = configured_admin_key(cfg)?;
     let (endpoint, warning) = check_admin_endpoint(&endpoint, cfg, admin_key.is_some(), explicit)?;
     if let Some(warning) = warning {
         warn_line(&warning);
@@ -6774,9 +6883,13 @@ fn cmd_env_tool(tool: ConnectTool, endpoint: Option<String>, args: CommonArgs) -
     // C): garbage used to exit 0 with a broken snippet.
     let explicit = endpoint.is_some();
     let endpoint = validate_cli_endpoint(&resolve_endpoint(endpoint, &cfg), explicit)?;
-    let (out, warnings) = render_env_tool(tool, &cfg, &endpoint, explicit, |name| {
-        std::env::var(name).ok()
-    })?;
+    let (out, warnings) = render_env_tool(
+        tool,
+        &cfg,
+        &endpoint,
+        explicit,
+        vibe_router_core::lookup_env_var,
+    )?;
     for warning in &warnings {
         warn_line(&format!("warning: {warning}"));
     }
@@ -8339,29 +8452,106 @@ mod tests {
         };
         // Admin env beats inference literal.
         assert_eq!(
-            admin_key_from_config(&cfg, env).as_deref(),
+            admin_key_from_config(&cfg, env).unwrap().as_deref(),
             Some("sk-admin-env")
         );
         // Admin literal beats admin env.
         cfg.server.admin_keys = vec!["  ".into(), "sk-admin".into()];
         assert_eq!(
-            admin_key_from_config(&cfg, env).as_deref(),
+            admin_key_from_config(&cfg, env).unwrap().as_deref(),
             Some("sk-admin")
         );
         // No admin keys: inference fallback, literal before env.
         cfg.server.admin_keys.clear();
         cfg.server.admin_key_env.clear();
         assert_eq!(
-            admin_key_from_config(&cfg, env).as_deref(),
+            admin_key_from_config(&cfg, env).unwrap().as_deref(),
             Some("sk-inference")
         );
         cfg.server.api_keys.clear();
         assert_eq!(
-            admin_key_from_config(&cfg, env).as_deref(),
+            admin_key_from_config(&cfg, env).unwrap().as_deref(),
             Some("sk-infer-env")
         );
         cfg.server.api_key_env.clear();
-        assert_eq!(admin_key_from_config(&cfg, env), None);
+        assert_eq!(admin_key_from_config(&cfg, env).unwrap(), None);
+        // Wave 88 batch A: any named env that does not
+        // resolve refuses, even beside a valid sibling or
+        // a higher-precedence literal — no silent skip.
+        cfg.server.admin_keys = vec!["sk-admin".into()];
+        cfg.server.admin_key_env = vec!["ADMIN_ENV".into(), "MISSING_ENV".into()];
+        let err = admin_key_from_config(&cfg, env).unwrap_err();
+        assert!(err.to_string().contains("MISSING_ENV"), "{err}");
+        assert!(err.to_string().contains("server.admin_key_env"), "{err}");
+    }
+
+    #[test]
+    fn admin_target_refuses_broken_named_env_wave88() {
+        // Wave 88 batch A: a missing/empty/unpresentable
+        // named admin (or inference) env was silently skipped
+        // and the CLI sent a fallback key the server's auth
+        // build would refuse. Refuse naming the variable
+        // before anything is sent; precedence is unchanged
+        // when every named env resolves.
+        let missing = "VR_W88_ADMIN_MISSING";
+        std::env::remove_var(missing);
+        let mut cfg = AppConfig::minimal();
+        cfg.server.admin_key_env = vec![missing.into()];
+        cfg.server.api_keys = vec!["sk-inference-fallback".into()];
+        let err = admin_command_target(None, &cfg).expect_err("broken admin env refuses");
+        let message = format!("{err:#}");
+        assert!(message.contains("server.admin_key_env"), "{message}");
+        assert!(message.contains(missing), "{message}");
+        assert!(
+            !message.contains("sk-inference-fallback"),
+            "key echoed: {message}"
+        );
+
+        // Empty and unpresentable values refuse the same way.
+        for (name, value, want) in [
+            ("VR_W88_ADMIN_EMPTY", "   ", "set but empty"),
+            (
+                "VR_W88_ADMIN_UNPRESENTABLE",
+                "sk two",
+                "cannot be presented",
+            ),
+        ] {
+            std::env::set_var(name, value);
+            let mut cfg = AppConfig::minimal();
+            cfg.server.admin_key_env = vec![name.into()];
+            cfg.server.api_keys = vec!["sk-inference-fallback".into()];
+            let err = admin_command_target(None, &cfg).expect_err("broken admin env refuses");
+            std::env::remove_var(name);
+            let message = format!("{err:#}");
+            assert!(message.contains(name), "{message}");
+            assert!(message.contains(want), "{message}");
+            assert!(!message.contains("sk two"), "value echoed: {message}");
+        }
+
+        // A broken inference env refuses too, even beside a
+        // valid admin literal: the server auth build judges
+        // every named env, so the CLI mirrors it.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.admin_keys = vec!["sk-admin".into()];
+        cfg.server.api_key_env = vec![missing.into()];
+        let err = admin_command_target(None, &cfg).expect_err("broken inference env refuses");
+        let message = format!("{err:#}");
+        assert!(message.contains("server.api_key_env"), "{message}");
+        assert!(message.contains(missing), "{message}");
+
+        // An invalid name refuses naming the field, no panic,
+        // no echo of the name.
+        let mut cfg = AppConfig::minimal();
+        cfg.server.admin_key_env = vec!["A=B".into()];
+        cfg.server.api_keys = vec!["sk-inference-fallback".into()];
+        let err = admin_command_target(None, &cfg).expect_err("invalid admin env refuses");
+        let message = format!("{err:#}");
+        assert!(message.contains("server.admin_key_env"), "{message}");
+        assert!(
+            message.contains("not a valid environment variable name"),
+            "{message}"
+        );
+        assert!(!message.contains("A=B"), "name echoed: {message}");
     }
 
     fn mcp_cli() -> CliConfig {
@@ -9932,6 +10122,9 @@ id = "m"
         // `file:` secret served and validated silently.
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("secret-perms");
+        // Pin the parent mode: the ambient temp dir may be
+        // group-writable, which warns since wave 88 batch A.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = dir.join("vibe-router.toml");
         let key_file = dir.join("provider.key");
         std::fs::write(&key_file, "sk-fake-provider-key").unwrap();
@@ -10008,6 +10201,9 @@ id = "m"
         // — warned about nothing.
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("secret-perms-wave87");
+        // Pin the parent mode: the ambient temp dir may be
+        // group-writable, which warns since wave 88 batch A.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config = dir.join("vibe-router.toml");
         let key_file = dir.join("provider.key");
         std::fs::write(&key_file, "sk-fake").unwrap();
@@ -10056,6 +10252,86 @@ id = "m"
 
     #[cfg(unix)]
     #[test]
+    fn secret_permission_warnings_cover_write_bits_wave88() {
+        // Wave 88 batch A: write exposure warned about
+        // nothing — a group/world-writable config or secret
+        // (0620/0602) can be modified by others, and a
+        // group-writable parent (0770) lets group members
+        // rename/replace the file. 0600 in 0700 stays silent.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("secret-perms-wave88");
+        let config = dir.join("vibe-router.toml");
+        let key_file = dir.join("provider.key");
+        std::fs::write(&key_file, "sk-fake").unwrap();
+        std::fs::write(&config, "[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        let cfg = AppConfig::parse_str(&format!(
+            "[[providers]]\nid = \"p\"\nbase_url = \"https://x.test/v1\"\n\
+             api_keys = [\"file:{}\"]\n",
+            key_file.display()
+        ))
+        .unwrap();
+        let set = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        set(&dir, 0o700);
+        set(&config, 0o600);
+        set(&key_file, 0o600);
+        assert!(
+            secret_permission_warnings(&cfg, Some(&config)).is_empty(),
+            "0600 in 0700 is silent"
+        );
+        // Group-writable config, not readable.
+        set(&config, 0o620);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("config file"), "{warnings:?}");
+        assert!(warnings[0].contains("group-writable"), "{warnings:?}");
+        assert!(warnings[0].contains("0620"), "{warnings:?}");
+        assert!(warnings[0].contains("chmod 600"), "{warnings:?}");
+        assert!(!warnings[0].contains("world"), "{warnings:?}");
+        // World-writable secret file, not readable.
+        set(&config, 0o600);
+        set(&key_file, 0o602);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("secret file"), "{warnings:?}");
+        assert!(warnings[0].contains("world-writable"), "{warnings:?}");
+        assert!(warnings[0].contains("0602"), "{warnings:?}");
+        assert!(warnings[0].contains("chmod 600"), "{warnings:?}");
+        // Readable and writable both named.
+        set(&key_file, 0o600);
+        set(&config, 0o666);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert!(
+            warnings.iter().any(|w| w.contains("world-readable")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("world-writable")),
+            "{warnings:?}"
+        );
+        // Group-writable parent, files locked down.
+        set(&config, 0o600);
+        set(&dir, 0o770);
+        let warnings = secret_permission_warnings(&cfg, Some(&config));
+        assert_eq!(warnings.len(), 1, "deduped parent warning: {warnings:?}");
+        assert!(warnings[0].contains("parent directory"), "{warnings:?}");
+        assert!(warnings[0].contains("group-writable"), "{warnings:?}");
+        assert!(warnings[0].contains("0770"), "{warnings:?}");
+        assert!(warnings[0].contains("chmod g-w"), "{warnings:?}");
+        assert!(!warnings[0].contains("world"), "{warnings:?}");
+        // Sticky group-writable parent bars rename, silent.
+        set(&dir, 0o1770);
+        assert!(
+            secret_permission_warnings(&cfg, Some(&config)).is_empty(),
+            "sticky parent is silent"
+        );
+        set(&dir, 0o700);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn secret_mode_poll_warns_once_per_exposure_wave87() {
         // Wave 87 batch C: the watcher polls secret modes
         // between config edits. A chmod loosening warns
@@ -10063,6 +10339,9 @@ id = "m"
         // record, and loosening again warns again.
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("secret-poll-wave87");
+        // Pin the parent mode: the ambient temp dir may be
+        // group-writable, which warns since wave 88 batch A.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let key_file = dir.join("provider.key");
         std::fs::write(&key_file, "sk-fake").unwrap();
         let cfg = AppConfig::parse_str(&format!(
@@ -10360,7 +10639,12 @@ id = "m"
         // Add validation mirrors config: unpresentable
         // literals and empty references refuse, references
         // and padded literals pass trimmed.
-        for bad in ["sk two", "sk\ttwo", "sk-é", "env:", "file: ", ""] {
+        for bad in [
+            "sk two", "sk\ttwo", "sk-é", "env:", "file: ", "",
+            // Wave 88 batch A: a name that cannot exist
+            // never resolves, as in config load.
+            "env:A=B", "env:1KEY",
+        ] {
             assert!(
                 validate_provider_key_add(bad).is_err(),
                 "{bad:?} must refuse"
@@ -10544,9 +10828,15 @@ id = "m"
                 bin.display(),
                 std::env::var("PATH").unwrap_or_default()
             );
+            let dotted = format!("{}/./vibe-router.toml", case.display());
+            let slashed = format!("{}//vibe-router.toml", case.display());
             let argv: Vec<String> = argv
                 .iter()
-                .map(|a| a.replace("CONFIG", &config.display().to_string()))
+                .map(|a| {
+                    a.replace("DOTTEDCONFIG", &dotted)
+                        .replace("SLASHCONFIG", &slashed)
+                        .replace("CONFIG", &config.display().to_string())
+                })
                 .collect();
             let status = std::process::Command::new("sh")
                 .arg(&entry)
@@ -10586,6 +10876,42 @@ id = "m"
             ),
             Some(0o600),
             "equals forms create"
+        );
+        // Wave 88 batch A: the binary trims the profile
+        // value and loads a dotted spelling of the default
+        // config path, so the gate mirrors both instead of
+        // refusing to plant for a serve form that then dies
+        // on the missing explicit config.
+        assert_eq!(
+            run(
+                "padded-profile",
+                &["serve", "--profile", " vps ", "--config", "CONFIG"]
+            ),
+            Some(0o600),
+            "padded profile creates"
+        );
+        assert_eq!(
+            run(
+                "padded-profile-equals",
+                &["--profile=\tvps\t", "--config", "CONFIG"]
+            ),
+            Some(0o600),
+            "tab-padded profile creates"
+        );
+        assert_eq!(
+            run("dotted-config", &["serve", "--config", "DOTTEDCONFIG"]),
+            Some(0o600),
+            "dotted default path creates"
+        );
+        assert_eq!(
+            run("dotted-config-equals", &["--config=DOTTEDCONFIG"]),
+            Some(0o600),
+            "dotted default path (equals form) creates"
+        );
+        assert_eq!(
+            run("slash-config", &["serve", "-c", "SLASHCONFIG"]),
+            Some(0o600),
+            "double-slash default path creates"
         );
         // Non-serve commands naming the path create nothing.
         for (name, argv) in [
@@ -10660,6 +10986,14 @@ id = "m"
                 vec!["serve", "--profile", "bogus", "--config", "CONFIG"],
             ),
             ("empty-host", vec!["serve", "--host=", "--config", "CONFIG"]),
+            (
+                "padded-bad-profile",
+                vec!["serve", "--profile", " bogus ", "--config", "CONFIG"],
+            ),
+            (
+                "dotted-validate",
+                vec!["config", "validate", "--config", "DOTTEDCONFIG"],
+            ),
         ] {
             assert_eq!(run(name, &argv), None, "{name} must not create the config");
         }
@@ -10873,6 +11207,37 @@ id = "m"
             readme_flat.contains("anyone who can reach the published port"),
             "README warns the published port is open until keys are set"
         );
+    }
+
+    #[test]
+    fn config_validate_rejects_invalid_webhook_env_name_wave88() {
+        // Wave 88 batch A: `webhook_secret = "env:A=B"`
+        // validated exit-0 (warning only), then serve
+        // failed resolving it. Validate and serve load
+        // through the same rejection naming the field.
+        let dir = temp_dir("validate-webhook-env-wave88");
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(
+            &config,
+            "[server]\nhost = \"127.0.0.1\"\n[storage]\nsqlite_path = \":memory:\"\n\
+             [alerts]\nwebhook_secret = \"env:A=B\"\n",
+        )
+        .unwrap();
+        let err = cmd_config_validate(ValidateArgs {
+            args: CommonArgs {
+                config,
+                json: false,
+            },
+            strict: false,
+        })
+        .expect_err("invalid webhook env name fails validate");
+        let message = format!("{err:#}");
+        assert!(message.contains("alerts.webhook_secret"), "{message}");
+        assert!(
+            message.contains("not a valid environment variable name"),
+            "{message}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

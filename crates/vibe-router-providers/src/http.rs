@@ -4511,14 +4511,29 @@ fn resolve_secret(r: &SecretRef) -> Result<String, TransportError> {
         // a padded env value used to go out verbatim, so
         // the upstream saw `Bearer   sk-…  ` and rejected
         // a key validate had accepted.
-        SecretRef::Env(name) => std::env::var(name)
-            .map(|value| value.trim().to_string())
-            .map_err(|_| {
-                transport(
+        SecretRef::Env(name) => {
+            // A name that cannot exist (`env:A=B` in a
+            // stored/code-built pool) is the local
+            // no-credential fault, never a lookup with a
+            // rejected name (wave 88 batch A); the name
+            // never echoes (control characters).
+            if !vibe_router_core::valid_env_name(name) {
+                return Err(transport(
                     TransportErrorKind::NoCredential,
-                    format!("environment variable `{name}` is not set"),
-                )
-            })?,
+                    "provider secret names a variable that is not a valid \
+                     environment variable name"
+                        .to_string(),
+                ));
+            }
+            vibe_router_core::lookup_env_var(name)
+                .map(|value| value.trim().to_string())
+                .ok_or_else(|| {
+                    transport(
+                        TransportErrorKind::NoCredential,
+                        format!("environment variable `{name}` is not set"),
+                    )
+                })?
+        }
         SecretRef::File(path) => read_secret_file(path)?,
         SecretRef::Literal(value) => value.clone(),
         SecretRef::Empty => {
@@ -5974,6 +5989,24 @@ mod tests {
             "test-key-value"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_env_secret_name_is_no_credential_not_panic_wave88() {
+        // Wave 88 batch A: a stored/code-built `env:A=B`
+        // reference reached `std::env::var` on the request
+        // path with a rejected name instead of the local
+        // no-credential fault a missing variable produces.
+        let err = resolve_secret(&SecretRef::Env("A=B".into()))
+            .expect_err("invalid name is no credential");
+        assert_eq!(err.kind, TransportErrorKind::NoCredential);
+        assert!(
+            err.message
+                .contains("not a valid environment variable name"),
+            "{}",
+            err.message
+        );
+        assert!(!err.message.contains("A=B"), "name echoed: {}", err.message);
     }
 
     #[cfg(unix)]
