@@ -111,6 +111,22 @@ impl TraceContext {
         self.tracestate.as_deref()
     }
 
+    /// Take the `tracestate` out for the server's
+    /// guardrails scan (wave 89 batch A: it forwarded
+    /// verbatim, unscanned, while every other forwarded
+    /// carrier scanned). Pair with [`Self::set_tracestate`]
+    /// to put back what may still forward.
+    pub fn take_tracestate(&mut self) -> Option<String> {
+        self.tracestate.take()
+    }
+
+    /// Put back a (possibly guardrails-cleared)
+    /// `tracestate`: kept only when it still validates,
+    /// dropped alone otherwise, exactly as on ingress.
+    pub fn set_tracestate(&mut self, tracestate: Option<String>) {
+        self.tracestate = tracestate.filter(|value| valid_tracestate(value));
+    }
+
     /// This hop's span id (16 lowercase hex, nonzero).
     pub fn gateway_span_id(&self) -> &str {
         &self.gateway_span_id
@@ -333,8 +349,18 @@ mod tests {
         );
         assert_eq!(ctx.tracestate(), None);
         assert_eq!(ctx.trace_id(), TRACE);
-        let ctx = TraceContext::new(parsed, Some("rojo=abc"), "0123456789abcdef".into());
+        let mut ctx = TraceContext::new(parsed, Some("rojo=abc"), "0123456789abcdef".into());
         assert_eq!(ctx.tracestate(), Some("rojo=abc"));
+        // Take/setter for the guardrails scan: take empties,
+        // a valid value restores, an invalid one drops alone.
+        assert_eq!(ctx.take_tracestate().as_deref(), Some("rojo=abc"));
+        assert_eq!(ctx.tracestate(), None);
+        ctx.set_tracestate(Some("rojo=def".into()));
+        assert_eq!(ctx.tracestate(), Some("rojo=def"));
+        ctx.set_tracestate(Some("bad\nstate".into()));
+        assert_eq!(ctx.tracestate(), None);
+        ctx.set_tracestate(None);
+        assert_eq!(ctx.tracestate(), None);
     }
 
     #[test]

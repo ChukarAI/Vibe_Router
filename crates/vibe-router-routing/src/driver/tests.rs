@@ -2871,6 +2871,26 @@ fn plain_text_and_json_error_messages_pass_through() {
 }
 
 #[test]
+fn upstream_error_credentials_scrubbed_wave89() {
+    // Wave 89 batch A: the extracted message reaches the
+    // client and the logs; an upstream echoing the key in
+    // its refusal relayed it verbatim. Quota wording (the
+    // classifier's evidence) survives.
+    let key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345");
+    let body = serde_json::json!({"error": {
+        "message": format!("quota exceeded for key {key}")}});
+    assert_eq!(
+        super::extract_error_message(&body, 429),
+        "quota exceeded for key [redacted]"
+    );
+    // The compact-rendering fallback scrubs too.
+    let body = serde_json::json!({"detail": "Bearer abc123.def456-ghi789"});
+    let msg = super::extract_error_message(&body, 401);
+    assert!(!msg.contains("abc123"), "{msg}");
+    assert!(msg.contains("[redacted]"), "{msg}");
+}
+
+#[test]
 fn error_code_rides_alongside_message_for_classifier() {
     // Providers that state the fault only in error.code: the
     // classifier must see it (invalid-model 400 failover), and
@@ -10906,12 +10926,13 @@ async fn count_tokens_native_forward_strips_nested_vibe_markers_wave87() {
         );
     }
     // Guardrails applying (allow_native false): estimate,
-    // both betas signalled dropped, nobody contacted.
+    // both betas and the version signalled dropped
+    // (wave 89 batch A), nobody contacted.
     let outcome = r
         .count_tokens_traced(
             body,
             Some("flag-a-2025-01-01".to_string()),
-            None,
+            Some("2024-10-22".to_string()),
             Some("assistants=v2".to_string()),
             vibe_router_core::DataPolicyRequirement::default(),
             false,
@@ -10930,7 +10951,10 @@ async fn count_tokens_native_forward_strips_nested_vibe_markers_wave87() {
             ..
         } => {
             assert!(!native);
-            assert_eq!(dropped_fields, ["anthropic-beta", "openai-beta"]);
+            assert_eq!(
+                dropped_fields,
+                ["anthropic-beta", "anthropic-version", "openai-beta"]
+            );
         }
         other => panic!("expected counted, got {other:?}"),
     }

@@ -1550,13 +1550,17 @@ where
             let shift = retry_ordinal % eligible.len();
             eligible.rotate_left(shift);
         }
-        // Beta drops on a local estimate (wave 87 batch
-        // A): neither beta header shapes the estimate,
-        // and `openai-beta` is dropped on a native count
-        // too (never an OpenAI-format forward).
+        // Beta/version drops on a local estimate (wave 87
+        // batch A; `anthropic-version` mirrors, wave 89
+        // batch A): none of them shapes the estimate, and
+        // `openai-beta` is dropped on a native count too
+        // (never an OpenAI-format forward).
         let mut estimate_dropped: Vec<String> = Vec::new();
         if anthropic_beta.is_some() {
             estimate_dropped.push("anthropic-beta".to_string());
+        }
+        if anthropic_version.is_some() {
+            estimate_dropped.push("anthropic-version".to_string());
         }
         if openai_beta.is_some() {
             estimate_dropped.push("openai-beta".to_string());
@@ -6229,11 +6233,15 @@ fn transport_kind(kind: TransportErrorKind) -> &'static str {
 /// useless to callers and leaks upstream page internals. Plain-text errors
 /// pass through, capped.
 fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
+    // Scrub credential shapes before truncating (wave 89
+    // batch A): this message reaches the client and the
+    // logs, and a key straddling the cap would otherwise
+    // leave a partial tail too short to catch.
     let clean = |s: &str| -> String {
         if s.trim_start().starts_with('<') {
             format!("upstream returned a non-JSON error response (HTTP {status})")
         } else {
-            truncate(s)
+            truncate(&vibe_router_core::scrub_upstream_error_message(s))
         }
     };
     if let Some(m) = body.pointer("/error/message").and_then(|m| m.as_str()) {
@@ -6262,7 +6270,9 @@ fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
     if let Some(s) = body.as_str() {
         return clean(s);
     }
-    truncate(&body.to_string())
+    truncate(&vibe_router_core::scrub_upstream_error_message(
+        &body.to_string(),
+    ))
 }
 
 fn truncate(s: &str) -> String {

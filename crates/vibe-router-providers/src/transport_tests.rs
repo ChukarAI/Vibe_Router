@@ -4590,6 +4590,48 @@ async fn beta_drops_signal_and_version_defaults_wave87() {
             .contains("openai-beta: assistants=v1"),
         "config pin wins on the wire"
     );
+    // Wave 89 batch A: `anthropic-version` mirrors the
+    // beta rule — toward OpenAI it drops and signals; a
+    // differing config pin toward Anthropic signals (pin
+    // sent); an exactly equal pin is no drop.
+    let mut mock = MockUpstream::json(200, "OK", openai_ok).await;
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_version = Some("2024-10-22".into());
+    let resp = HttpUpstream::new(registry_for(provider("mock", &mock.url(), "")))
+        .execute(r)
+        .await;
+    assert_eq!(dropped_of(resp), ["anthropic-version"]);
+    assert!(
+        !mock
+            .request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-version"),
+        "version must not leak to OpenAI upstreams"
+    );
+
+    let mut mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut pinned = anthropic_provider(&mock.url());
+    pinned.headers = vec![("anthropic-version".into(), "2024-10-22".into())];
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_version = Some("2023-06-01".into());
+    let resp = HttpUpstream::new(registry_for(pinned)).execute(r).await;
+    assert_eq!(dropped_of(resp), ["anthropic-version"]);
+    assert!(
+        mock.request_text(0)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-version: 2024-10-22"),
+        "config pin wins on the wire"
+    );
+
+    let mock = MockUpstream::json(200, "OK", anthropic_ok).await;
+    let mut pinned = anthropic_provider(&mock.url());
+    pinned.headers = vec![("anthropic-version".into(), "2024-10-22".into())];
+    let mut r = req("mock", false, Duration::from_secs(5));
+    r.anthropic_version = Some("2024-10-22".into());
+    let resp = HttpUpstream::new(registry_for(pinned)).execute(r).await;
+    assert!(dropped_of(resp).is_empty(), "equal pin is not a drop");
 }
 
 #[tokio::test]

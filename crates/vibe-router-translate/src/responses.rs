@@ -160,6 +160,16 @@ pub struct ResponsesContext {
     /// `include: ["reasoning.encrypted_content"]` was sent:
     /// reasoning items carry `encrypted_content: null`.
     pub include_encrypted_reasoning: bool,
+    /// An input reasoning item carried only
+    /// `encrypted_content` (no summary/content text), so
+    /// it dropped whole at translation (wave 89 batch A:
+    /// silently — the history lost reasoning the client
+    /// stated, with no signal). The server merges
+    /// `input.reasoning.encrypted_content` into the
+    /// dropped-fields signal; signal only, the item
+    /// still drops (opaque to every upstream but its
+    /// issuer).
+    pub encrypted_reasoning_dropped: bool,
 }
 
 impl ResponsesContext {
@@ -473,6 +483,7 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         custom_tool_names: HashSet::new(),
         namespace_tools: HashMap::new(),
         include_encrypted_reasoning,
+        encrypted_reasoning_dropped: false,
     };
 
     let mut messages: Vec<Value> = Vec::new();
@@ -501,7 +512,7 @@ pub fn responses_to_openai_request(body: &Value) -> Result<(Value, ResponsesCont
         });
     }
 
-    translate_input(obj, &mut messages, &ctx)?;
+    translate_input(obj, &mut messages, &mut ctx)?;
     // Wave 77 batch B: a canonical body with no
     // user/assistant/tool message routed anyway
     // (instructions-only, an encrypted-reasoning-only
@@ -1544,7 +1555,7 @@ impl PendingAssistant {
 fn translate_input(
     obj: &serde_json::Map<String, Value>,
     messages: &mut Vec<Value>,
-    ctx: &ResponsesContext,
+    ctx: &mut ResponsesContext,
 ) -> Result<()> {
     let Some(input) = obj.get("input").filter(|v| !v.is_null()) else {
         // Absent input: the caller's zero-message check
@@ -1699,6 +1710,7 @@ fn translate_input(
                         }
                     }
                 }
+                let mut encrypted_stated = false;
                 if let Some(encrypted) = item_obj.get("encrypted_content").filter(|v| !v.is_null())
                 {
                     if !encrypted.is_string() {
@@ -1707,6 +1719,7 @@ fn translate_input(
                             format!("input[{i}].encrypted_content"),
                         ));
                     }
+                    encrypted_stated = encrypted.as_str().is_some_and(|text| !text.is_empty());
                 }
                 let pieces = if content_pieces.is_empty() {
                     summary_pieces
@@ -1714,6 +1727,12 @@ fn translate_input(
                     content_pieces
                 };
                 if pieces.is_empty() {
+                    // Encrypted-only reasoning drops whole;
+                    // flag it for the dropped-fields signal
+                    // (wave 89 batch A).
+                    if encrypted_stated {
+                        ctx.encrypted_reasoning_dropped = true;
+                    }
                     continue;
                 }
                 if pending.content.is_some() || !pending.tool_calls.is_empty() {
@@ -4349,7 +4368,7 @@ mod tests {
 
     #[test]
     fn encrypted_only_reasoning_and_assistant_message_merge() {
-        let (canonical, _) = translate(json!({
+        let (canonical, ctx) = translate(json!({
             "model": "m",
             "input": [
                 {"role": "user", "content": "hi"},
@@ -4366,6 +4385,26 @@ mod tests {
         assert_eq!(messages[1]["content"], "hello");
         assert_eq!(messages[1]["tool_calls"][0]["id"], "call_9");
         assert!(messages[1].get("reasoning_content").is_none());
+        // Wave 89 batch A: the whole-item drop flags for
+        // the dropped-fields signal.
+        assert!(ctx.encrypted_reasoning_dropped);
+        // Encrypted beside stated summary text: the
+        // reasoning survives as text, no flag. Empty
+        // encrypted content states nothing to lose.
+        for item in [
+            json!({"type": "reasoning", "encrypted_content": "opaque",
+                   "summary": [{"type": "summary_text", "text": "thinking"}]}),
+            json!({"type": "reasoning", "encrypted_content": "",
+                   "summary": []}),
+            json!({"type": "reasoning", "encrypted_content": null,
+                   "summary": []}),
+        ] {
+            let (_, ctx) = translate(json!({
+                "model": "m",
+                "input": [{"role": "user", "content": "hi"}, item]
+            }));
+            assert!(!ctx.encrypted_reasoning_dropped, "{item}");
+        }
     }
 
     #[test]

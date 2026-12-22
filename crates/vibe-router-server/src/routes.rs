@@ -1813,6 +1813,51 @@ fn merge_guardrails_stats(
     into.unscannable_text += part.unscannable_text;
 }
 
+/// Tracestate guardrails (wave 89 batch A): the client's
+/// `tracestate` forwarded verbatim to every upstream
+/// attempt, never scanned, while beta/version headers and
+/// every body carrier scanned — a PII-bearing value
+/// (`rojo=jane@company.com`) rode upstream unscanned on
+/// every surface. PII-only scan (`apply_guardrails_text`,
+/// injection never runs on a header), folded into the
+/// request's merged stats so warn counts and the
+/// transparency headers state it, block refuses at the
+/// caller's existing pre-cache 400, and redact drops the
+/// whole `tracestate` (a spliced value is no longer the
+/// vendor state the client stated; traceparent still
+/// forwards). The part books separately: the body scan
+/// already booked its own stats. No guardrails config or
+/// no tracestate: unchanged.
+fn apply_tracestate_guardrails(
+    state: &AppState,
+    trace: &mut Option<vibe_router_core::TraceContext>,
+    cfg: Option<&vibe_router_config::GuardrailsConfig>,
+    stats: Option<vibe_router_translate::GuardrailsStats>,
+) -> Option<vibe_router_translate::GuardrailsStats> {
+    let (cfg, mut stats) = match (cfg, stats) {
+        (Some(cfg), Some(stats)) => (cfg, stats),
+        _ => return stats,
+    };
+    let Some(trace) = trace.as_mut() else {
+        return Some(stats);
+    };
+    let Some(mut tracestate) = trace.take_tracestate() else {
+        return Some(stats);
+    };
+    let original = tracestate.clone();
+    let part =
+        vibe_router_translate::apply_guardrails_text(&mut tracestate, &guardrails_params(cfg));
+    record_guardrails_stats(state, &part);
+    // Redact rewrote the value: drop the whole header
+    // instead of forwarding a spliced vendor state. Warn
+    // and block leave it whole (block never forwards).
+    if tracestate == original {
+        trace.set_tracestate(Some(original));
+    }
+    merge_guardrails_stats(&mut stats, part);
+    Some(stats)
+}
+
 /// Side-endpoint guardrails (wave 32 audit M1, widened waves
 /// 33/34): PII only, over the whole forwarded body —
 /// `side_route` forwards every field but `_vibe_*` and the
@@ -2971,6 +3016,31 @@ fn cache_bypass_requested(headers: &axum::http::HeaderMap) -> bool {
     })
 }
 
+/// Conflicting user-identity spellings (wave 89 batch
+/// A): top-level `user` and `metadata.user_id` are the
+/// same identity in OpenAI and Anthropic dialect; both
+/// stated non-empty and differing meant one silently won
+/// by candidate format. Loud 400 naming both; equal,
+/// null, and empty spellings pass (empty states no
+/// identity to conflict with).
+fn user_identity_conflict(body: &Value) -> Option<String> {
+    let user = body
+        .get("user")
+        .and_then(Value::as_str)
+        .filter(|user| !user.is_empty());
+    let user_id = body
+        .get("metadata")
+        .and_then(|metadata| metadata.get("user_id"))
+        .and_then(Value::as_str)
+        .filter(|user_id| !user_id.is_empty());
+    match (user, user_id) {
+        (Some(user), Some(user_id)) if user != user_id => {
+            Some("`user` and `metadata.user_id` disagree; state one user identity".into())
+        }
+        _ => None,
+    }
+}
+
 /// Range verdict for one stated sampling field (wave 78
 /// batch B): the ingress validators were type-only, so a
 /// value invalid in the source dialect (`temperature:
@@ -3126,6 +3196,9 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     // OpenAI upstream to reject. Type-only, null is unset.
     if present("user").is_some_and(|v| !v.is_string()) {
         return Some("`user` must be a string".into());
+    }
+    if let Some(message) = user_identity_conflict(body) {
+        return Some(message);
     }
     if present("reasoning_effort")
         .is_some_and(|v| !v.as_str().is_some_and(|e| !e.trim().is_empty()))
@@ -4004,14 +4077,8 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
         return Some("`stream` must be a boolean".into());
     }
     if let Some(max_tokens) = body.get("max_tokens").filter(|v| !v.is_null()) {
-        match max_tokens.as_u64() {
-            None => return Some("`max_tokens` must be a positive integer".into()),
-            Some(0) => {
-                if let Some(message) = vibe_router_translate::anthropic_prewarm_error(body) {
-                    return Some(message);
-                }
-            }
-            Some(_) => {}
+        if max_tokens.as_u64().is_none() {
+            return Some("`max_tokens` must be a positive integer".into());
         }
     }
     // The OpenAI output-cap spelling on this surface
@@ -4041,6 +4108,16 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
                 );
             }
         }
+    }
+    // Pre-warm incompatibility (wave 89 batch A): judged
+    // on the effective cap, so a lone
+    // `max_completion_tokens: 0` refuses stream/thinking/
+    // structured/forced-tool combinations exactly like
+    // `max_tokens: 0`. After the disagreement check above,
+    // so a disagreeing pair answers that first.
+    // `count_tokens` shares this validator and inherits.
+    if let Some(message) = vibe_router_translate::anthropic_prewarm_error(body) {
+        return Some(message);
     }
     // `system: null` spells unset, like `tools: null`
     // (wave 77 batch B: the two surfaces disagreed, and
@@ -4140,6 +4217,9 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
         {
             return Some("`metadata.user_id` must be a string".into());
         }
+    }
+    if let Some(message) = user_identity_conflict(body) {
+        return Some(message);
     }
     validate_anthropic_nested(body)
 }
@@ -4632,7 +4712,7 @@ pub async fn chat_completions(
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
-    InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceTraceContext(mut trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
@@ -4802,6 +4882,8 @@ pub async fn chat_completions(
     };
     inject_beta_markers(&mut body, &beta_headers);
     let guardrails_stats = apply_guardrails_config(&state, &mut body, guardrails.as_ref());
+    let guardrails_stats =
+        apply_tracestate_guardrails(&state, &mut trace, guardrails.as_ref(), guardrails_stats);
     drop_redacted_beta_markers(&mut body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = error_response(&RouterError::BadRequest(guardrails_blocked_message(
@@ -5593,7 +5675,7 @@ pub async fn anthropic_messages(
     auth: AnthropicAuth,
     AnthropicPermit(permit): AnthropicPermit,
     InferenceRequestId(request_id): InferenceRequestId,
-    InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceTraceContext(mut trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
@@ -5796,6 +5878,8 @@ pub async fn anthropic_messages(
     // dual-redacted), before the cache key. A block refuses
     // locally in the Anthropic envelope.
     let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
+    let guardrails_stats =
+        apply_tracestate_guardrails(&state, &mut trace, guardrails.as_ref(), guardrails_stats);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = anthropic_error(
             StatusCode::BAD_REQUEST,
@@ -6462,7 +6546,7 @@ pub async fn anthropic_count_tokens(
     State(state): State<Arc<AppState>>,
     _auth: AnthropicAuth,
     AnthropicPermit(_permit): AnthropicPermit,
-    InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceTraceContext(mut trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
@@ -6714,6 +6798,8 @@ pub async fn anthropic_count_tokens(
     inject_beta_markers(&mut body, &beta_headers);
     let guardrails_stats =
         apply_guardrails_anthropic_config(&state, &mut body, guardrails.as_ref());
+    let guardrails_stats =
+        apply_tracestate_guardrails(&state, &mut trace, guardrails.as_ref(), guardrails_stats);
     drop_redacted_beta_markers(&mut body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = anthropic_error(
@@ -6796,10 +6882,17 @@ pub async fn anthropic_count_tokens(
             attach_route_headers(&mut resp, 0, Some(&candidate), count_combo_strategy);
             resp
         }
-        Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, body }) => {
+        Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, mut body }) => {
             // The upstream's own Anthropic error, verbatim when
             // it carries that shape; otherwise the envelope
-            // around its message.
+            // around its message. Either way `error.message`
+            // is credential-scrubbed first (wave 89 batch A):
+            // verbatim relayed an echoed key to the client.
+            if let Some(message) = body.pointer_mut("/error/message") {
+                if let Some(text) = message.as_str() {
+                    *message = Value::String(vibe_router_core::scrub_upstream_error_message(text));
+                }
+            }
             let mut resp = if body.get("type").and_then(Value::as_str) == Some("error")
                 && body.get("error").is_some_and(Value::is_object)
             {
@@ -6843,7 +6936,7 @@ pub async fn responses(
     auth: InferenceAuth,
     InferencePermit(permit): InferencePermit,
     InferenceRequestId(request_id): InferenceRequestId,
-    InferenceTraceContext(trace): InferenceTraceContext,
+    InferenceTraceContext(mut trace): InferenceTraceContext,
     InferenceDeadline(deadline): InferenceDeadline,
     InferenceTags(tags): InferenceTags,
     headers: axum::http::HeaderMap,
@@ -7022,6 +7115,8 @@ pub async fn responses(
     // Guardrails, before the cache key, as on the other
     // surfaces. A block refuses locally.
     let guardrails_stats = apply_guardrails_config(&state, &mut routed_body, guardrails.as_ref());
+    let guardrails_stats =
+        apply_tracestate_guardrails(&state, &mut trace, guardrails.as_ref(), guardrails_stats);
     drop_redacted_beta_markers(&mut routed_body);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = responses_error(&vibe_router_translate::ResponsesError {
@@ -7177,11 +7272,14 @@ pub async fn responses(
             attach_telemetry_headers(&mut resp, Some(0), 0, true, "cache");
             attach_dropped_fields_header(
                 &mut resp,
-                &cache_hit_dropped_fields(
-                    &hit.dropped_fields,
-                    hit.served_format,
-                    hit.served_allow_ollama_client_options,
-                    &routed_body,
+                &merge_encrypted_reasoning_dropped(
+                    cache_hit_dropped_fields(
+                        &hit.dropped_fields,
+                        hit.served_format,
+                        hit.served_allow_ollama_client_options,
+                        &routed_body,
+                    ),
+                    ctx.encrypted_reasoning_dropped,
                 ),
             );
             attach_finish_normalized_header(&mut resp, finish_normalized);
@@ -7319,6 +7417,14 @@ pub async fn responses(
             let candidate = routed.candidate;
             let provider = routed.provider;
             let dropped_fields = routed.dropped_fields;
+            // Signal list for this request (wave 89 batch
+            // A); the cache put below stores the unmerged
+            // list, so a later hit signals only its own
+            // encrypted-reasoning drop.
+            let signal_dropped_fields = merge_encrypted_reasoning_dropped(
+                dropped_fields.clone(),
+                ctx.encrypted_reasoning_dropped,
+            );
             let served_format = routed.served_format;
             let served_allow_ollama_client_options = routed.served_allow_ollama_client_options;
 
@@ -7413,7 +7519,7 @@ pub async fn responses(
                         (StatusCode::OK, Json(responses_resp)).into_response()
                     };
                     attach_telemetry_headers(&mut resp, cost, latency_ms, false, &provider);
-                    attach_dropped_fields_header(&mut resp, &dropped_fields);
+                    attach_dropped_fields_header(&mut resp, &signal_dropped_fields);
                     attach_finish_normalized_header(&mut resp, finish_normalized);
                     attach_route_headers(
                         &mut resp,
@@ -7526,7 +7632,7 @@ pub async fn responses(
                     let mut resp = Response::new(Body::from_stream(stream));
                     attach_sse_headers(&mut resp, "text/event-stream; charset=utf-8");
                     attach_telemetry_headers(&mut resp, None, latency_ms, false, &provider);
-                    attach_dropped_fields_header(&mut resp, &dropped_fields);
+                    attach_dropped_fields_header(&mut resp, &signal_dropped_fields);
                     attach_route_headers(
                         &mut resp,
                         route_failovers,
@@ -7688,8 +7794,22 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
     };
     match operation {
         UpstreamOperation::Embeddings => {
-            if let Some(message) = string_field("encoding_format") {
-                return Some(message);
+            // `encoding_format` allowlist (wave 89 batch
+            // A): any other stated spelling forwarded for
+            // an upstream to reject or reinterpret, and
+            // the response gate could not judge the
+            // answer against a format nobody agreed on.
+            match body.get("encoding_format").filter(|v| !v.is_null()) {
+                None => {}
+                Some(Value::String(format)) if matches!(format.as_str(), "float" | "base64") => {}
+                Some(Value::String(format)) => {
+                    return Some(format!(
+                        "`encoding_format` value `{}` is not supported: \
+                         embeddings encoding formats are `float` or `base64`",
+                        capped_echo(format)
+                    ));
+                }
+                Some(_) => return Some("`encoding_format` must be a string".into()),
             }
             if let Some(message) = string_field("user") {
                 return Some(message);
@@ -8170,7 +8290,7 @@ async fn side_route(
     guardrails: Option<vibe_router_config::GuardrailsConfig>,
     model_list: Option<vibe_router_core::ModelList>,
     request_id: String,
-    trace: Option<vibe_router_core::TraceContext>,
+    mut trace: Option<vibe_router_core::TraceContext>,
     deadline: Option<vibe_router_core::ClientDeadline>,
     tags: Option<Vec<String>>,
 ) -> Response {
@@ -8236,6 +8356,8 @@ async fn side_route(
         &mut beta_headers,
         guardrails.as_ref(),
     );
+    let guardrails_stats =
+        apply_tracestate_guardrails(&state, &mut trace, guardrails.as_ref(), guardrails_stats);
     if let Some(stats) = guardrails_stats.filter(|stats| stats.blocked) {
         let mut resp = side_bad_request(guardrails_blocked_message(
             &stats,
@@ -11298,6 +11420,10 @@ fn responses_committed_stream(
     tags: Option<Vec<String>>,
     prompt_estimate: u32,
 ) -> Response {
+    // Known at ingress, unlike the routed drops: the
+    // encrypted-only reasoning signal rides even the
+    // early-committed stream (wave 89 batch A).
+    let encrypted_reasoning_dropped = ctx.encrypted_reasoning_dropped;
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     tokio::spawn(async move {
         // The slot is held across committed silence and the
@@ -11541,6 +11667,10 @@ fn responses_committed_stream(
     attach_caveman_headers(&mut resp, caveman);
     attach_rtk_headers(&mut resp, rtk_saved_bytes);
     attach_guardrails_headers(&mut resp, guardrails);
+    attach_dropped_fields_header(
+        &mut resp,
+        &merge_encrypted_reasoning_dropped(Vec::new(), encrypted_reasoning_dropped),
+    );
     resp
 }
 
@@ -12383,6 +12513,26 @@ fn cache_hit_dropped_fields(
     // sentinel discipline as the translator list; a
     // sentinel in either source survives as omission.
     vibe_router_translate::cap_dropped_fields(dropped, false)
+}
+
+/// Merge the Responses encrypted-only reasoning drop
+/// (wave 89 batch A) into a dropped-fields list, capped
+/// through the sentinel discipline. Merged per request
+/// at signal time — never stored in the cache entry, so
+/// a hit whose own input carried no encrypted reasoning
+/// does not inherit the miss's signal (the canonical
+/// cache key cannot tell them apart: the item dropped
+/// before the key).
+fn merge_encrypted_reasoning_dropped(
+    mut dropped: Vec<String>,
+    encrypted_reasoning_dropped: bool,
+) -> Vec<String> {
+    if encrypted_reasoning_dropped {
+        dropped.push("input.reasoning.encrypted_content".to_string());
+        vibe_router_translate::cap_dropped_fields(dropped, false)
+    } else {
+        dropped
+    }
 }
 
 fn attach_dropped_fields_header(resp: &mut Response, dropped_fields: &[String]) {
@@ -20693,6 +20843,101 @@ mod panic_guard_tests {
     }
 
     #[test]
+    fn encrypted_reasoning_drop_merges_capped_wave89() {
+        // Wave 89 batch A: signal only, merged per
+        // request through the cap sentinel discipline.
+        assert_eq!(
+            merge_encrypted_reasoning_dropped(vec!["store".into()], true),
+            ["input.reasoning.encrypted_content", "store"]
+        );
+        assert_eq!(
+            merge_encrypted_reasoning_dropped(vec!["store".into()], false),
+            ["store"]
+        );
+        let full: Vec<String> = (0..16).map(|i| format!("field{i:02}")).collect();
+        let merged = merge_encrypted_reasoning_dropped(full, true);
+        assert_eq!(merged.len(), 16, "{merged:?}");
+        assert_eq!(merged.last().map(String::as_str), Some("+more"));
+    }
+
+    #[test]
+    fn lone_max_completion_tokens_zero_is_prewarm_wave89() {
+        // Wave 89 batch A: the shape check judged pre-warm
+        // incompatibility only on `max_tokens: 0`; a lone
+        // `max_completion_tokens: 0` streamed/thought/
+        // forced tools like a generating request.
+        // `count_tokens` shares this validator.
+        let body = |extra: Value| {
+            let mut body = json!({"model": "a/m",
+                "max_completion_tokens": 0,
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        assert_eq!(validate_anthropic_shape(&body(json!({}))), None);
+        for (extra, needle) in [
+            (json!({"stream": true}), "stream"),
+            (json!({"thinking": {"type": "adaptive"}}), "thinking"),
+            (
+                json!({"tools": [{"name": "f",
+                        "input_schema": {"type": "object"}}],
+                    "tool_choice": {"type": "any"}}),
+                "tool_choice",
+            ),
+        ] {
+            let message = validate_anthropic_shape(&body(extra.clone()))
+                .unwrap_or_else(|| panic!("{extra} accepted"));
+            assert!(message.contains(needle), "{extra}: {message}");
+        }
+    }
+
+    #[test]
+    fn conflicting_user_identity_spellings_are_loud_wave89() {
+        // Wave 89 batch A: `user` vs `metadata.user_id`
+        // both stated and differing silently picked one
+        // by candidate format, on chat and messages
+        // (count_tokens shares the Anthropic validator).
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "a/m",
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_chat_shape(&body)
+        };
+        let anthropic = |extra: Value| {
+            let mut body = json!({"model": "a/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_anthropic_shape(&body)
+        };
+        for validate in [&chat as &dyn Fn(Value) -> Option<String>, &anthropic] {
+            let message = validate(json!({"user": "alice",
+                "metadata": {"user_id": "bob"}}))
+            .expect("conflicting user identity accepted");
+            assert!(
+                message.contains("user") && message.contains("metadata.user_id"),
+                "{message}"
+            );
+            for extra in [
+                json!({"user": "alice", "metadata": {"user_id": "alice"}}),
+                json!({"user": "alice", "metadata": {"user_id": null}}),
+                json!({"user": null, "metadata": {"user_id": "bob"}}),
+                json!({"user": "", "metadata": {"user_id": "bob"}}),
+                json!({"user": "alice", "metadata": {"user_id": ""}}),
+                json!({"user": "alice"}),
+                json!({"metadata": {"user_id": "bob"}}),
+            ] {
+                assert_eq!(validate(extra.clone()), None, "{extra}");
+            }
+        }
+    }
+
+    #[test]
     fn anthropic_beta_query_flag_is_the_one_accepted_parameter() {
         // Wave 83 batch A: Claude Code appends `?beta=true`
         // to /v1/messages and count_tokens; that spelling
@@ -27981,6 +28226,16 @@ mod wave81_batch_a_tests {
             ),
             (
                 UpstreamOperation::Embeddings,
+                json!({"input": "hi", "encoding_format": "int8"}),
+                "encoding_format",
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "hi", "encoding_format": ""}),
+                "encoding_format",
+            ),
+            (
+                UpstreamOperation::Embeddings,
                 json!({"input": "hi", "user": 42}),
                 "user",
             ),
@@ -28031,6 +28286,14 @@ mod wave81_batch_a_tests {
                 UpstreamOperation::Embeddings,
                 json!({"input": "hi", "encoding_format": "float",
                        "user": null}),
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "hi", "encoding_format": "base64"}),
+            ),
+            (
+                UpstreamOperation::Embeddings,
+                json!({"input": "hi", "encoding_format": null}),
             ),
             (
                 UpstreamOperation::AudioSpeech,

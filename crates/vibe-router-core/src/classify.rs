@@ -321,6 +321,249 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     (status, retry_after)
 }
 
+/// Scrub credential shapes out of an upstream error message
+/// before it reaches the client, the logs, or the classifier
+/// (wave 89 batch A): an upstream that echoes the presented
+/// key in its refusal (`invalid api key sk-…`, a signed URL,
+/// `Authorization: Bearer …`) used to relay that secret
+/// verbatim on every surface that surfaces the message. The
+/// shapes are the guardrails API-key prefixes (mirrored from
+/// `vibe-router-translate`'s `KEY_PREFIXES`, plus the AWS
+/// access-key ids that scanner also knows), a `Bearer`
+/// token, an `api_key=` / `key=` query value, and URL
+/// userinfo (`scheme://user:pass@host`). Only the credential
+/// span is replaced (`[redacted]`), so the provider's own
+/// wording the classifier judges — quota, overloaded, retry
+/// waits — survives intact. Placeholder tails (`sk-xxxx…`,
+/// docs examples) are not credentials and stay, exactly as
+/// the guardrails scanner reads them.
+pub fn scrub_upstream_error_message(text: &str) -> String {
+    // `(prefix, minimum tail length)`, tail charset
+    // `[A-Za-z0-9_-]`: the guardrails `KEY_PREFIXES` table.
+    const KEY_PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 20),
+        ("sk-proj-", 20),
+        ("sk-", 20),
+        ("sk_live_", 16),
+        ("sk_test_", 16),
+        ("rk_live_", 16),
+        ("whsec_", 16),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("ghu_", 20),
+        ("ghs_", 20),
+        ("ghr_", 20),
+        ("github_pat_", 20),
+        ("glpat-", 20),
+        ("xoxb-", 10),
+        ("xoxp-", 10),
+        ("xoxa-", 10),
+        ("xoxr-", 10),
+        ("xoxs-", 10),
+        ("AIza", 35),
+    ];
+    fn placeholder_word(tail: &str) -> bool {
+        let lower = tail.to_ascii_lowercase();
+        [
+            "xxxx",
+            "example",
+            "placeholder",
+            "your-",
+            "your_",
+            "changeme",
+            "redacted",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+    fn placeholder_tail(tail: &str) -> bool {
+        if placeholder_word(tail) {
+            return true;
+        }
+        let mut distinct = [false; 128];
+        let mut count = 0usize;
+        for b in tail.bytes() {
+            if (b as usize) < 128 && !distinct[b as usize] {
+                distinct[b as usize] = true;
+                count += 1;
+            }
+        }
+        count < 4
+    }
+    let bytes = text.as_bytes();
+    let boundary_before = |start: usize| {
+        start == 0
+            || !(bytes[start - 1].is_ascii_alphanumeric()
+                || matches!(bytes[start - 1], b'_' | b'-'))
+    };
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    // Known key prefixes.
+    for (prefix, min_tail) in KEY_PREFIXES {
+        for (start, _) in text.match_indices(prefix) {
+            if !boundary_before(start) {
+                continue;
+            }
+            let tail_start = start + prefix.len();
+            let mut end = tail_start;
+            while end < text.len()
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+            {
+                end += 1;
+            }
+            let tail = &text[tail_start..end];
+            if tail.len() >= *min_tail && !placeholder_tail(tail) {
+                spans.push((start, end));
+            }
+        }
+    }
+    // AWS access key ids: AKIA/ASIA + 16 uppercase/digits,
+    // exactly 20 chars (the guardrails rule).
+    for prefix in ["AKIA", "ASIA"] {
+        for (start, _) in text.match_indices(prefix) {
+            if !boundary_before(start) {
+                continue;
+            }
+            let end = start + 20;
+            let Some(candidate) = text.get(start..end) else {
+                continue;
+            };
+            if candidate[4..]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && !bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric())
+                && !placeholder_tail(&candidate[4..])
+            {
+                spans.push((start, end));
+            }
+        }
+    }
+    // `Bearer <token>` (any case): the token span only, so
+    // the scheme word the message states survives. A short
+    // token is prose (`bearer token is invalid`), not a
+    // credential.
+    let lower = text.to_ascii_lowercase();
+    for (start, _) in lower.match_indices("bearer") {
+        if !boundary_before(start) {
+            continue;
+        }
+        let mut token_start = start + "bearer".len();
+        if !bytes
+            .get(token_start)
+            .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            continue;
+        }
+        while bytes
+            .get(token_start)
+            .is_some_and(|b| matches!(b, b' ' | b'\t'))
+        {
+            token_start += 1;
+        }
+        let mut end = token_start;
+        while end < text.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+        {
+            end += 1;
+        }
+        let token = &text[token_start..end];
+        if token.len() >= 8 && !placeholder_word(token) {
+            spans.push((token_start, end));
+        }
+    }
+    // `api_key=` / `key=` query values. The `api_key`
+    // spellings are credential names wherever they state a
+    // value; a bare `key=` only in query position (`?`/`&`/
+    // `;` before it), so prose (`key=value pairs`) and
+    // longer names (`monkey=`) stay. The value runs to the
+    // next query/quote/whitespace delimiter.
+    for (name, query_only) in [
+        ("api_key", false),
+        ("apikey", false),
+        ("api-key", false),
+        ("key", true),
+    ] {
+        for (start, _) in lower.match_indices(name) {
+            let value_start = start + name.len();
+            if bytes.get(value_start) != Some(&b'=') {
+                continue;
+            }
+            let before_ok = if query_only {
+                start > 0 && matches!(bytes[start - 1], b'?' | b'&' | b';')
+            } else {
+                boundary_before(start)
+            };
+            if !before_ok {
+                continue;
+            }
+            let value_start = value_start + 1;
+            let mut end = value_start;
+            while end < text.len()
+                && !matches!(
+                    bytes[end],
+                    b'&' | b';'
+                        | b'#'
+                        | b' '
+                        | b'\t'
+                        | b'\n'
+                        | b'\r'
+                        | b'"'
+                        | b'\''
+                        | b'<'
+                        | b'>'
+                        | b')'
+                        | b']'
+                        | b'}'
+                        | b','
+                )
+            {
+                end += 1;
+            }
+            let value = &text[value_start..end];
+            if !value.is_empty() && !placeholder_word(value) {
+                spans.push((value_start, end));
+            }
+        }
+    }
+    // URL userinfo: `scheme://userinfo@host` — the whole
+    // userinfo (user, password, or a bare token) goes, the
+    // host and path the message names stay.
+    for (scheme_end, _) in text.match_indices("://") {
+        let authority_start = scheme_end + 3;
+        let mut authority_end = authority_start;
+        while authority_end < text.len()
+            && !matches!(
+                bytes[authority_end],
+                b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b'<' | b'>'
+            )
+        {
+            authority_end += 1;
+        }
+        if let Some(at) = text[authority_start..authority_end].rfind('@') {
+            if at > 0 {
+                spans.push((authority_start, authority_start + at));
+            }
+        }
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    spans.sort_unstable();
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        if end <= cursor {
+            continue;
+        }
+        let start = start.max(cursor);
+        out.push_str(&text[cursor..start]);
+        out.push_str("[redacted]");
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 /// The classifier-facing detail text for an in-stream error
 /// payload: the same string the driver extracts from the
 /// same error returned pre-stream (`error.message`, plus a
@@ -342,11 +585,14 @@ pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String 
             out
         }
     }
+    // Scrub before truncating (wave 89 batch A): a key
+    // straddling the cap would otherwise leave a partial
+    // tail too short for the prefix rule to catch.
     let clean = |s: &str| -> String {
         if s.trim_start().starts_with('<') {
             format!("upstream returned a non-JSON error response (HTTP {status})")
         } else {
-            truncate(s)
+            truncate(&scrub_upstream_error_message(s))
         }
     };
     if let Some(message) = error
@@ -373,12 +619,12 @@ pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String 
         }
         return message;
     }
-    truncate(&error.to_string())
+    truncate(&scrub_upstream_error_message(&error.to_string()))
 }
 
 #[cfg(test)]
 mod in_stream_error_status_tests {
-    use super::in_stream_error_status;
+    use super::{in_stream_error_detail, in_stream_error_status, scrub_upstream_error_message};
     use serde_json::json;
     use std::time::Duration;
 
@@ -440,6 +686,67 @@ mod in_stream_error_status_tests {
             in_stream_error_status(&json!("model exploded")),
             (502, None)
         );
+    }
+
+    #[test]
+    fn upstream_error_credentials_scrub_wave89() {
+        // Wave 89 batch A: an upstream echoing the presented
+        // credential in its refusal relayed it verbatim to
+        // the client and the logs. Every credential shape
+        // goes; the quota wording the classifier judges
+        // stays. Fixtures assembled from fragments.
+        let key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345");
+        let cases: Vec<(String, &str)> = vec![
+            (
+                format!("quota exceeded for key {key}, retry in 60 seconds"),
+                "quota exceeded for key [redacted], retry in 60 seconds",
+            ),
+            (
+                "invalid Authorization: Bearer abc123.def456-ghi789".into(),
+                "invalid Authorization: Bearer [redacted]",
+            ),
+            (
+                "GET https://api.example/v1?key=abc123secret&model=m failed".into(),
+                "GET https://api.example/v1?key=[redacted]&model=m failed",
+            ),
+            (
+                "api_key=abc123secret rejected".into(),
+                "api_key=[redacted] rejected",
+            ),
+            (
+                "connect https://user:hunter2pass@api.example/v1 refused".into(),
+                "connect https://[redacted]@api.example/v1 refused",
+            ),
+            (
+                format!("token ghp_{} revoked", "abc123def456ghi789jkl012"),
+                "token [redacted] revoked",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(scrub_upstream_error_message(&input), want, "{input}");
+        }
+        // Prose and placeholders are not credentials.
+        for clean in [
+            "quota exceeded, retry in 60 seconds",
+            "bearer token is invalid",
+            "key=value pairs are not supported",
+            "monkey=banana is not a query",
+            "use sk-xxxxxxxxxxxxxxxxxxxx as a placeholder",
+            "https://api.example/v1/models not found",
+        ] {
+            assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
+        // The in-stream detail scrubs the same way, quota
+        // wording intact for the classifier.
+        let detail = in_stream_error_detail(
+            &json!({"message": format!("quota exceeded for {key}"), "code": "insufficient_quota"}),
+            429,
+        );
+        assert_eq!(
+            detail,
+            "quota exceeded for [redacted] (code: insufficient_quota)"
+        );
+        assert!(!detail.contains("abc123"), "{detail}");
     }
 
     #[test]

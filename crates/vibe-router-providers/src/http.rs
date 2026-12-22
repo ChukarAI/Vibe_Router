@@ -2007,17 +2007,21 @@ fn secret_identifier(secret: &SecretRef) -> String {
     }
 }
 
-/// Beta-header drops toward this candidate (wave 87
-/// batch A): `anthropic-beta` present but the format is
-/// not Anthropic, `openai-beta` present but the format
-/// is not OpenAI, or the format matches but a
-/// provider-config pin states a different flag set than
+/// Beta/version-header drops toward this candidate
+/// (wave 87 batch A; `anthropic-version` mirrors the
+/// beta rule, wave 89 batch A): `anthropic-beta` /
+/// `anthropic-version` present but the format is not
+/// Anthropic, `openai-beta` present but the format is
+/// not OpenAI, or the format matches but a
+/// provider-config pin states a different value than
 /// the client's (the pin wins on the wire, so the
-/// client's flags are the drop). Flag sets compare
-/// order/spacing-insensitively; a pin stated as a secret
-/// reference resolves for the comparison only (the value
-/// is never logged or signalled), and an unresolvable
-/// pin counts as differing (the attempt itself fails in
+/// client's value is the drop). Flag sets compare
+/// order/spacing-insensitively; a version pin compares
+/// exactly (one token, no set to normalize). A pin
+/// stated as a secret reference resolves for the
+/// comparison only (the value is never logged or
+/// signalled), and an unresolvable pin counts as
+/// differing (the attempt itself fails in
 /// `build_request` before any success could signal).
 fn beta_dropped_fields(
     format: WireFormat,
@@ -2039,6 +2043,11 @@ fn beta_dropped_fields(
         (
             "anthropic-beta",
             &req.anthropic_beta,
+            format == WireFormat::Anthropic,
+        ),
+        (
+            "anthropic-version",
+            &req.anthropic_version,
             format == WireFormat::Anthropic,
         ),
         (
@@ -2069,9 +2078,16 @@ fn beta_dropped_fields(
         if unresolvable {
             dropped.push(name.to_string());
         } else if !pinned.is_empty() {
-            let pinned_joined = pinned.join(",");
-            let pinned_set = flag_set(&pinned_joined);
-            if pinned_set != flag_set(client) {
+            let differs = if name == "anthropic-version" {
+                // Exact pin compare: the client's version
+                // forwards only when the single pinned
+                // value is that version.
+                pinned.len() != 1 || pinned[0] != *client
+            } else {
+                let pinned_joined = pinned.join(",");
+                flag_set(&pinned_joined) != flag_set(client)
+            };
+            if differs {
                 dropped.push(name.to_string());
             }
         }
@@ -5529,9 +5545,33 @@ fn requested_images(
     }
 }
 
+/// Decoded byte count of a base64 string, arithmetic
+/// only (wave 89 batch A): strict alphabet and padding,
+/// no allocation for a payload the gate only measures.
+/// `None` for anything that is not well-formed base64.
+fn base64_decoded_len(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    if !bytes[..bytes.len() - padding]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return None;
+    }
+    Some((bytes.len() as u64 / 4) * 3 - padding as u64)
+}
+
 /// A 2xx side-endpoint answer carries usable payload for its
 /// operation: embeddings `data` entries each with a
-/// non-empty numeric `embedding` array or base64 string,
+/// non-empty numeric `embedding` array or base64 string
+/// matching the stated `encoding_format`/`dimensions`
+/// at a uniform length (wave 89 batch A),
 /// images (generations and edits) `data` entries each
 /// carrying a non-empty `b64_json` or `url` (wave 58 audit:
 /// `data:[{}]` and blank spellings passed as a fabricated
@@ -5598,17 +5638,83 @@ fn usable_side_json(
     match operation {
         UpstreamOperation::Chat => false,
         UpstreamOperation::Embeddings => {
-            cardinality("data", true)
-                && every_entry("data", &|item| {
-                    non_blank_str(item, "embedding")
-                        || item
-                            .get("embedding")
-                            .and_then(serde_json::Value::as_array)
-                            .is_some_and(|values| {
-                                !values.is_empty()
-                                    && values.iter().all(serde_json::Value::is_number)
-                            })
-                })
+            // Format/dimension gate (wave 89 batch A): a
+            // stated `encoding_format` binds the answer's
+            // shape — `float` a numeric array, `base64` a
+            // string decoding to a whole number of f32s —
+            // and a stated `dimensions` binds its length
+            // (`len == dimensions`, decoded bytes
+            // `== 4 * dimensions`), whichever shape
+            // answered. Lengths are uniform across entries
+            // (a short vector silently misaligns every
+            // downstream distance). Unstated format keeps
+            // accepting either shape, as before.
+            let format = request
+                .get("encoding_format")
+                .and_then(serde_json::Value::as_str);
+            let dimensions = request
+                .get("dimensions")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|d| *d > 0);
+            // Effective byte length of one entry, or
+            // `None` when the entry breaks the stated
+            // format/dimension contract.
+            let entry_bytes = |item: &serde_json::Value| -> Option<u64> {
+                match item.get("embedding")? {
+                    serde_json::Value::Array(values) => {
+                        if format == Some("base64")
+                            || values.is_empty()
+                            || !values.iter().all(serde_json::Value::is_number)
+                            || dimensions.is_some_and(|d| values.len() as u64 != d)
+                        {
+                            return None;
+                        }
+                        Some(values.len() as u64 * 4)
+                    }
+                    serde_json::Value::String(text) => {
+                        if format == Some("float") || text.trim().is_empty() {
+                            return None;
+                        }
+                        match base64_decoded_len(text) {
+                            Some(decoded) => {
+                                if format == Some("base64") && decoded % 4 != 0 {
+                                    return None;
+                                }
+                                if dimensions.is_some_and(|d| d.checked_mul(4) != Some(decoded)) {
+                                    return None;
+                                }
+                                Some(decoded)
+                            }
+                            // Unstated format, unstated
+                            // dimensions: the old tolerance
+                            // for a non-blank string stands;
+                            // its length still joins the
+                            // uniformity check. A stated
+                            // format/dimension cannot be
+                            // verified against junk: unusable.
+                            None if format.is_none() && dimensions.is_none() => {
+                                Some(text.len() as u64)
+                            }
+                            None => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            // An unknown stated format is the server's
+            // 400; reaching here it judges nothing usable.
+            let format_known = matches!(format, None | Some("float" | "base64"));
+            let uniform = body
+                .get("data")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| {
+                    let mut lengths = items.iter().map(entry_bytes);
+                    match lengths.next() {
+                        Some(Some(first)) => lengths.all(|len| len == Some(first)),
+                        _ => false,
+                    }
+                });
+            format_known && cardinality("data", true) && uniform
         }
         UpstreamOperation::ImagesGenerations | UpstreamOperation::ImagesEdits => {
             // Over-`n` gates (wave 80 batch B); short-`n`
@@ -7187,6 +7293,88 @@ mod tests {
                 "{content_type:?}"
             );
         }
+    }
+
+    #[test]
+    fn embeddings_format_dimension_gate_wave89() {
+        // Wave 89 batch A: the answer was judged shape-only
+        // — a stated `float` could answer base64 (and the
+        // reverse), stated `dimensions` bound nothing, and
+        // ragged vector lengths passed.
+        let emb = |request: serde_json::Value, body: serde_json::Value| {
+            usable_side_json(UpstreamOperation::Embeddings, &request, None, &body)
+        };
+        let data = |embedding: serde_json::Value| serde_json::json!({"data": [{"index": 0, "embedding": embedding}]});
+        // Stated float: numeric array only, length bound.
+        let float2 = serde_json::json!({"input": "x", "encoding_format": "float",
+                                        "dimensions": 2});
+        assert!(emb(float2.clone(), data(serde_json::json!([0.1, 0.2]))));
+        for body in [
+            data(serde_json::json!([0.1])),
+            data(serde_json::json!([0.1, 0.2, 0.3])),
+            data(serde_json::json!("QUJDRA==")),
+            data(serde_json::json!(["x", 0.2])),
+        ] {
+            assert!(!emb(float2.clone(), body.clone()), "{body}");
+        }
+        // Stated base64: string decoding to a whole number
+        // of f32s, byte length bound by dimensions.
+        let b64_2 = serde_json::json!({"input": "x", "encoding_format": "base64",
+                                       "dimensions": 2});
+        // 8 decoded bytes == 4 * 2.
+        assert!(emb(b64_2.clone(), data(serde_json::json!("QUJDREVGR0g="))));
+        for body in [
+            data(serde_json::json!([0.1, 0.2])),
+            // 4 decoded bytes: whole f32s, wrong count.
+            data(serde_json::json!("QUJDRA==")),
+            // 3 decoded bytes: not a whole f32 count.
+            data(serde_json::json!("QUJD")),
+            // Not base64 at all.
+            data(serde_json::json!("not!base64")),
+            data(serde_json::json!("QUJDRA")),
+        ] {
+            assert!(!emb(b64_2.clone(), body.clone()), "{body}");
+        }
+        // Stated base64 without dimensions: any whole-f32
+        // length, uniform across entries.
+        let b64 = serde_json::json!({"input": ["a", "b"], "encoding_format": "base64"});
+        assert!(emb(
+            b64.clone(),
+            serde_json::json!({"data": [
+                {"index": 0, "embedding": "QUJDRA=="},
+                {"index": 1, "embedding": "RUVGRw=="}
+            ]})
+        ));
+        assert!(!emb(
+            b64,
+            serde_json::json!({"data": [
+                {"index": 0, "embedding": "QUJDRA=="},
+                {"index": 1, "embedding": "QUJDREVGR0g="}
+            ]})
+        ));
+        // Ragged float lengths reject even unstated.
+        assert!(!emb(
+            serde_json::json!({"input": ["a", "b"]}),
+            serde_json::json!({"data": [
+                {"index": 0, "embedding": [0.1]},
+                {"index": 1, "embedding": [0.1, 0.2]}
+            ]})
+        ));
+        // Unstated format/dimensions keep accepting either
+        // shape (the pinned tolerance).
+        for body in [
+            data(serde_json::json!([0.1])),
+            data(serde_json::json!("QUJD")),
+        ] {
+            assert!(
+                emb(serde_json::json!({"input": "x"}), body.clone()),
+                "{body}"
+            );
+        }
+        // Dimensions alone bind either shape.
+        let dims = serde_json::json!({"input": "x", "dimensions": 1});
+        assert!(emb(dims.clone(), data(serde_json::json!("QUJDRA=="))));
+        assert!(!emb(dims, data(serde_json::json!("QUJD"))));
     }
 
     #[test]

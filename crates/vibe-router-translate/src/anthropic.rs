@@ -278,6 +278,25 @@ impl AnthropicStreamState {
 
 // ---------------------------------------------------------------- request
 
+/// The effective output cap: `max_tokens`, else the lone
+/// OpenAI spelling `max_completion_tokens` (the ingress
+/// validator guarantees agreement when both are stated).
+/// A lone `max_completion_tokens: 0` is the same cache
+/// pre-warm as `max_tokens: 0` (wave 89 batch A: it
+/// canonicalized to `max_tokens: 0` without the pre-warm
+/// flag, so it routed, cached, and streamed like a
+/// generating request).
+fn anthropic_effective_cap(anthropic: &Value) -> Option<u64> {
+    anthropic
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            anthropic
+                .get("max_completion_tokens")
+                .and_then(Value::as_u64)
+        })
+}
+
 /// Why an Anthropic `max_tokens: 0` cache pre-warm cannot be
 /// served as spelled, or `None` when the body is not a pre-warm
 /// or the pre-warm is compatible. A pre-warm generates no
@@ -291,7 +310,7 @@ impl AnthropicStreamState {
 /// `tool_choice: auto`/`none`, disabled thinking, and an
 /// `output_config` carrying only effort stay compatible.
 pub fn anthropic_prewarm_error(anthropic: &Value) -> Option<String> {
-    if anthropic.get("max_tokens").and_then(Value::as_u64) != Some(0) {
+    if anthropic_effective_cap(anthropic) != Some(0) {
         return None;
     }
     if anthropic.get("stream").and_then(Value::as_bool) == Some(true) {
@@ -412,7 +431,7 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
     if let Some(message) = anthropic_prewarm_error(anthropic) {
         return Err(message);
     }
-    let prewarm = anthropic.get("max_tokens").and_then(Value::as_u64) == Some(0);
+    let prewarm = anthropic_effective_cap(anthropic) == Some(0);
 
     let mut openai_messages = Vec::new();
     let mut system_verbatim: Option<Value> = None;
@@ -993,8 +1012,9 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
         openai_req["_vibe_require_anthropic_reason"] = json!(anthropic_only_reasons.join(", "));
     }
     if prewarm {
-        // Set only here, only for the exact Anthropic
-        // `max_tokens: 0` spelling: a client-supplied
+        // Set only here, only for an effective cap of 0
+        // (`max_tokens: 0` or a lone
+        // `max_completion_tokens: 0`): a client-supplied
         // `_vibe_prewarm` is never copied (unknown `_vibe_*`
         // fields are excluded from the bag above), so the
         // marker cannot be forged from any surface.
@@ -3859,8 +3879,48 @@ mod tests {
                 "shape check and translator share one definition"
             );
         }
-        // A client-supplied marker is never copied: only the
-        // exact `max_tokens: 0` spelling mints it.
+        // Wave 89 batch A: a lone
+        // `max_completion_tokens: 0` is the same pre-warm:
+        // flag, require-anthropic, and the incompatibility
+        // refusals all apply.
+        let lone = json!({
+            "model": "m", "max_completion_tokens": 0,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let out = anthropic_to_openai_request(&lone).unwrap();
+        assert_eq!(out["max_tokens"], 0, "{out}");
+        assert_eq!(out["_vibe_prewarm"], true, "{out}");
+        assert_eq!(out["_vibe_require_anthropic_format"], true, "{out}");
+        for (extra, needle) in [
+            (json!({"stream": true}), "stream"),
+            (
+                json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+                "thinking",
+            ),
+            (
+                json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}],
+                    "tool_choice": {"type": "any"}}),
+                "tool_choice",
+            ),
+        ] {
+            let mut body = lone.clone();
+            body.as_object_mut().unwrap().extend(
+                extra
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
+            let err =
+                anthropic_to_openai_request(&body).expect_err(&format!("{extra} must refuse"));
+            assert!(err.contains(needle), "{extra}: {err}");
+            assert_eq!(
+                anthropic_prewarm_error(&body).as_deref(),
+                Some(err.as_str())
+            );
+        }
+        // A client-supplied marker is never copied: only an
+        // effective cap of 0 mints it.
         let forged = json!({
             "model": "m", "max_tokens": 64, "_vibe_prewarm": true,
             "messages": [{"role": "user", "content": "hi"}]

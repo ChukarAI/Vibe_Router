@@ -1130,7 +1130,10 @@ pub fn dropped_fields(
     let Some(obj) = canonical.as_object() else {
         return Vec::new();
     };
-    // Beta-header markers (wave 87 batch A): the header
+    // Beta/version-header markers (wave 87 batch A;
+    // `anthropic-version` mirrors the beta rule, wave 89
+    // batch A — it dropped toward non-Anthropic formats
+    // with no signal): the header
     // value rides the canonical body as an internal
     // marker before the cache key, so a cache HIT
     // recomputes the drop for its own request here; the
@@ -1157,12 +1160,17 @@ pub fn dropped_fields(
             .map(|name| (*name).to_string())
             .collect();
         dropped.extend(beta_dropped("_vibe_anthropic_beta", false));
+        dropped.extend(beta_dropped("_vibe_anthropic_version", false));
         dropped.sort();
         return dropped;
     }
     let (mut dropped, mut omitted) = nested_dropped(format, canonical);
     dropped.extend(beta_dropped(
         "_vibe_anthropic_beta",
+        format == WireFormat::Anthropic,
+    ));
+    dropped.extend(beta_dropped(
+        "_vibe_anthropic_version",
         format == WireFormat::Anthropic,
     ));
     dropped.extend(beta_dropped("_vibe_openai_beta", false));
@@ -2114,11 +2122,14 @@ mod tests {
         let body = json!({
             "model": "m", "messages": [],
             "_vibe_anthropic_beta": "flag-a-2025-01-01",
+            "_vibe_anthropic_version": "2023-06-01",
             "_vibe_openai_beta": "assistants=v2",
         });
+        // Wave 89 batch A: `anthropic-version` mirrors
+        // the beta rule on every format.
         assert_eq!(
             dropped_fields(WireFormat::OpenAi, &body, false),
-            ["anthropic-beta"]
+            ["anthropic-beta", "anthropic-version"]
         );
         assert_eq!(
             dropped_fields(WireFormat::Anthropic, &body, false),
@@ -2126,11 +2137,11 @@ mod tests {
         );
         assert_eq!(
             dropped_fields(WireFormat::Gemini, &body, false),
-            ["anthropic-beta", "openai-beta"]
+            ["anthropic-beta", "anthropic-version", "openai-beta"]
         );
         assert_eq!(
             dropped_fields(WireFormat::Ollama, &body, false),
-            ["anthropic-beta", "openai-beta"]
+            ["anthropic-beta", "anthropic-version", "openai-beta"]
         );
     }
 }

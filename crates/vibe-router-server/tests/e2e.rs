@@ -11102,6 +11102,136 @@ async fn guardrails_warn_off_invalid_and_clean_on_openai() {
 }
 
 #[tokio::test]
+async fn guardrails_scan_tracestate_wave89() {
+    // Wave 89 batch A: `tracestate` forwarded verbatim,
+    // never scanned — a PII-bearing value rode upstream
+    // on every surface while body carriers scanned.
+    // Warn counts + forwards, redact drops the whole
+    // header, block refuses pre-cache with no upstream
+    // contact, on chat/messages/count/responses/side.
+    let tracestate = "rojo=jane@company.com";
+    let payload = guardrails_chat_payload("hi");
+
+    // Warn: counted in the merged stats/headers,
+    // forwarded verbatim.
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Warn,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .header("tracestate", tracestate)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-guardrails-action"], "warn");
+    assert_eq!(resp.headers()["x-vibe-guardrails-matches"], "1");
+    assert_eq!(resp.headers()["x-vibe-guardrails-kinds"], "email=1");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(
+        sent.contains(&format!("tracestate: {tracestate}")),
+        "{sent}"
+    );
+
+    // Redact: whole tracestate drops, traceparent still
+    // forwards, no PII upstream.
+    let mut mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Redact,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .header("traceparent", traceparent_in("01"))
+        .header("tracestate", tracestate)
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-vibe-guardrails-matches"], "1");
+    let _ = resp.text().await.unwrap();
+    let sent = mock.request_text(0).await.to_ascii_lowercase();
+    assert!(!sent.contains("tracestate"), "{sent}");
+    assert!(!sent.contains("jane@company.com"), "{sent}");
+    assert!(sent.contains("traceparent:"), "{sent}");
+
+    // Block: 400 pre-cache (a cached clean answer for
+    // the same body must not serve), no upstream
+    // contact, on every surface that forwards it.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = cached_cfg(&mock.url(), &mock.url());
+    set_guardrails(
+        &mut cfg,
+        true,
+        GuardrailsPiiAction::Block,
+        GuardrailsInjectionAction::Warn,
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = resp.text().await.unwrap();
+    assert_eq!(mock.request_count(), 1);
+    for (path, body) in [
+        ("/v1/chat/completions", payload.clone()),
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            serde_json::json!({"model": "good/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        (
+            "/v1/responses",
+            serde_json::json!({"model": "good/m", "input": "hi"}),
+        ),
+        (
+            "/v1/embeddings",
+            serde_json::json!({"model": "good/m", "input": "hi"}),
+        ),
+    ] {
+        let resp = c
+            .post(format!("{base}{path}"))
+            .header("traceparent", traceparent_in("01"))
+            .header("tracestate", tracestate)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path} must block");
+        assert_eq!(
+            resp.headers()["x-vibe-guardrails-matches"],
+            "1",
+            "{path} counts the tracestate match"
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 1, "block contacts no upstream");
+}
+
+#[tokio::test]
 async fn guardrails_header_off_cannot_bypass_block_or_redact() {
     // Wave 31 H1: an inference client must not disable operator
     // block/redact guardrails with `x-vibe-guardrails: off`.
@@ -18276,6 +18406,40 @@ async fn count_tokens_native_forward_for_anthropic_candidate_e2e() {
 }
 
 #[tokio::test]
+async fn count_tokens_upstream_error_credentials_scrubbed_wave89() {
+    // Wave 89 batch A: a native count 400 relayed the
+    // upstream error body verbatim, echoed key included.
+    let key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345");
+    let error_body = serde_json::json!({
+        "type": "error",
+        "error": {"type": "invalid_request_error",
+                  "message": format!("quota exceeded for key {key}")}
+    })
+    .to_string();
+    let anthropic = MockUpstream::json(400, "Bad Request", &error_body).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &anthropic.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        v["error"]["message"], "quota exceeded for key [redacted]",
+        "{v}"
+    );
+    assert!(!v.to_string().contains("abc123"), "{v}");
+}
+
+#[tokio::test]
 async fn count_tokens_estimates_for_non_anthropic_candidate_e2e() {
     // A non-Anthropic selected candidate is never contacted:
     // the local estimate over system+messages+tools answers in
@@ -24982,6 +25146,35 @@ async fn beta_dropped_fields_signal_and_cache_hit_wave87() {
         "beta never leaks to a non-Anthropic upstream"
     );
 
+    // Wave 89 batch A: anthropic-version mirrors the
+    // beta rule toward a non-Anthropic candidate, miss
+    // and cache HIT.
+    for expected_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/chat/completions"))
+            .header("anthropic-version", "2024-10-22")
+            .json(&chat)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-vr-cache").unwrap(), expected_cache);
+        assert_eq!(
+            resp.headers().get("x-vibe-dropped-fields").unwrap(),
+            "anthropic-version",
+            "version drop signals on {expected_cache}"
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    assert!(
+        !mock
+            .request_text(mock.request_count() - 1)
+            .await
+            .to_ascii_lowercase()
+            .contains("anthropic-version"),
+        "version never leaks to a non-Anthropic upstream"
+    );
+
     // openai-beta: cache identity + forwarding.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
@@ -25076,6 +25269,73 @@ async fn beta_dropped_fields_signal_and_cache_hit_wave87() {
     let _ = resp.text().await.unwrap();
     let sent = mock.request_text(mock.request_count() - 1).await;
     assert!(!sent.to_ascii_lowercase().contains("openai-beta"), "{sent}");
+}
+
+#[tokio::test]
+async fn encrypted_only_reasoning_dropped_signal_wave89() {
+    // Wave 89 batch A: an encrypted-only reasoning item
+    // dropped whole at translation with no signal. It
+    // now names `input.reasoning.encrypted_content` in
+    // x-vibe-dropped-fields on miss, cache HIT, and
+    // stream; a hit whose own input carried none does
+    // not inherit the miss's signal.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&cached_cfg(&mock.url(), &mock.url())).await;
+    let c = client();
+    let encrypted = serde_json::json!({
+        "model": "good/m",
+        "input": [
+            {"type": "reasoning", "encrypted_content": "opaque", "summary": []},
+            {"role": "user", "content": "hi encrypted"}
+        ]
+    });
+    for expected_cache in ["MISS", "HIT"] {
+        let resp = c
+            .post(format!("{base}/v1/responses"))
+            .json(&encrypted)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers().get("x-vr-cache").unwrap(), expected_cache);
+        assert_eq!(
+            resp.headers().get("x-vibe-dropped-fields").unwrap(),
+            "input.reasoning.encrypted_content",
+            "encrypted-only drop signals on {expected_cache}"
+        );
+        let _ = resp.text().await.unwrap();
+    }
+    assert_eq!(mock.request_count(), 1);
+    // Same canonical body without the encrypted item:
+    // HIT, and no inherited signal.
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&serde_json::json!({"model": "good/m", "input": "hi encrypted"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-vr-cache").unwrap(), "HIT");
+    assert!(
+        resp.headers().get("x-vibe-dropped-fields").is_none(),
+        "hit without encrypted reasoning inherits no signal"
+    );
+    let _ = resp.text().await.unwrap();
+    // Stream: the signal rides the streaming response.
+    let mut streaming = encrypted.clone();
+    streaming["stream"] = serde_json::json!(true);
+    let resp = c
+        .post(format!("{base}/v1/responses"))
+        .json(&streaming)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers().get("x-vibe-dropped-fields").unwrap(),
+        "input.reasoning.encrypted_content"
+    );
+    let _ = resp.text().await.unwrap();
 }
 
 #[tokio::test]
