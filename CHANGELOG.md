@@ -6,6 +6,23 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 88 quota-failover live follow-up** (batch B2):
+  the account-blocked wording actually probed upstream
+  ("Inference is blocked on this account...", no machine
+  code) matched no batch-B needle and kept classifying
+  `failover_no_cooldown`; the narrow needles
+  `inference is blocked` and `blocked on this account`
+  now cool the candidate long (30m, capped at
+  `limits.cooldown.max_ms`) in both the default text
+  rules and the classifier builtin, generic dead-key
+  and content-filter 403 unchanged. Quota/free-allowance
+  verdicts floor at a 10-minute cooldown (capped at
+  `max_ms`) even when the wording states no wait (the
+  60s twin row reopened inside the exhausted window),
+  carried as the default quota rules' `cooldown_ms`,
+  which a backoff verdict now treats as its floor, so
+  an operator rule for the same needle still wins; the
+  builtin quota arm also covers the canonical 429.
 - **Wave 88 quota-failover** (batch B, owner priority):
   a stated wait in error message text ("retry in 19618
   seconds", no `Retry-After` header/field) now floors

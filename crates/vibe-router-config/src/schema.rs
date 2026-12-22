@@ -2051,10 +2051,18 @@ pub fn valid_header_value(value: &str) -> bool {
 /// the two lists cannot drift. An operator text rule for
 /// the same needle overrides the default (custom rules
 /// merge first); transport key rotation for pooled keys
-/// still runs before this verdict ever surfaces.
+/// still runs before this verdict ever surfaces. Batch B2
+/// live follow-up: the wording actually probed upstream
+/// was "Inference is blocked on this account. Please
+/// contact support@..." with no machine code: neither
+/// "inference blocked" nor "account is blocked" appears
+/// in it, so the two needles below that sentence carries
+/// are listed explicitly.
 pub(crate) const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "inference_blocked",
     "inference blocked",
+    "inference is blocked",
+    "blocked on this account",
     "account_blocked",
     "account blocked",
     "account is blocked",
@@ -2090,7 +2098,8 @@ pub(crate) const ACCOUNT_BLOCKED_COOLDOWN_MS: u64 = 30 * 60_000;
 /// code `quota_exceeded` never matched the spaced needle,
 /// and `insufficient_quota` / free-allowance exhaustion
 /// fell to the bare status rule. Backoff verdicts, floored
-/// by any stated wait in the message text.
+/// by any stated wait in the message text and by
+/// [`QUOTA_COOLDOWN_FLOOR_MS`] even without one.
 pub(crate) const QUOTA_NEEDLES: &[&str] = &[
     "quota_exceeded",
     "quota exhausted",
@@ -2103,6 +2112,21 @@ pub(crate) const QUOTA_NEEDLES: &[&str] = &[
     "usage limit reached",
 ];
 
+/// Cooldown floor for a quota/free-allowance verdict
+/// (wave 88 batch B2 live follow-up): an exhausted free
+/// allowance is not a 60s fault, so the verdict cools at
+/// least 10 minutes even when the wording states no wait
+/// (the llm7 twin of the radar quota row cooled 60s
+/// against radar's stated-wait-capped 1800s and reopened
+/// inside the window). Capped at
+/// `limits.cooldown.max_ms` by the classifier verdict
+/// like every rule cooldown; a longer stated wait still
+/// floors above it. Carried as the default quota rules'
+/// `cooldown_ms`, which a backoff verdict treats as its
+/// floor, so an operator rule for the same needle still
+/// wins outright.
+pub(crate) const QUOTA_COOLDOWN_FLOOR_MS: u64 = 10 * 60_000;
+
 fn default_error_rules() -> Vec<ErrorRule> {
     fn text_backoff(needle: &str) -> ErrorRule {
         ErrorRule {
@@ -2113,15 +2137,25 @@ fn default_error_rules() -> Vec<ErrorRule> {
             failover_without_cooldown: false,
         }
     }
+    fn text_quota_backoff(needle: &str) -> ErrorRule {
+        ErrorRule {
+            cooldown_ms: Some(QUOTA_COOLDOWN_FLOOR_MS),
+            ..text_backoff(needle)
+        }
+    }
     let mut rules = vec![
         // Text rules first — they catch wording a bare status would miss.
         text_backoff("rate limit"),
         text_backoff("too many requests"),
-        text_backoff("quota exceeded"),
+        text_quota_backoff("quota exceeded"),
         text_backoff("overloaded"),
         text_backoff("capacity"),
     ];
-    rules.extend(QUOTA_NEEDLES.iter().map(|needle| text_backoff(needle)));
+    rules.extend(
+        QUOTA_NEEDLES
+            .iter()
+            .map(|needle| text_quota_backoff(needle)),
+    );
     // Account-blocked wording cools the candidate long
     // (wave 88 quota-failover, see ACCOUNT_BLOCKED_NEEDLES):
     // text rules evaluate before the 401/403 status rules
@@ -3918,7 +3952,12 @@ pub struct ErrorRule {
     /// Use exponential backoff rather than a fixed cooldown.
     #[serde(default)]
     pub backoff: bool,
-    /// Fixed cooldown when `backoff` is false.
+    /// Fixed cooldown when `backoff` is false; when
+    /// `backoff` is true, the floor the backoff cooldown
+    /// never drops below (wave 88 batch B2: the default
+    /// quota rules carry their 10-minute floor here).
+    /// Either way the verdict is capped at
+    /// `limits.cooldown.max_ms`.
     pub cooldown_ms: Option<u64>,
     /// Fail over to the next candidate WITHOUT cooling this one
     /// (account-scoped faults like a dead key, 401/403): the

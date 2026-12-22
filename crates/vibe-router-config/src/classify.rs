@@ -43,7 +43,7 @@ use vibe_router_core::{
 
 use crate::schema::{
     ErrorRule, ErrorRuleMatch, LimitsConfig, RetryConfig, StrategyConfig,
-    ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_NEEDLES,
+    ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS, QUOTA_NEEDLES,
 };
 
 /// Classifier backed by the config rule table.
@@ -80,10 +80,18 @@ impl ConfigClassifier {
         }
         if rule.backoff {
             let level = (prev_level + 1).min(self.backoff_max_levels);
+            // `cooldown_ms` on a backoff rule is the floor
+            // the verdict never drops below (wave 88 batch
+            // B2: the default quota rules floor at 10
+            // minutes, past the backoff ceiling, because an
+            // exhausted free allowance stating no wait is
+            // not a short-backoff fault). The operator cap
+            // still applies via `capped`.
             let delay = self
                 .backoff_base_ms
                 .saturating_mul(1u64 << level.saturating_sub(1).min(20))
                 .min(self.backoff_max_ms)
+                .max(rule.cooldown_ms.unwrap_or(0))
                 .max(1);
             return Outcome::Fallback(
                 Fallback::new(status)
@@ -131,7 +139,13 @@ impl ConfigClassifier {
                     .with_cooldown(self.capped(Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS))),
             );
         }
-        if matches!(status, 402 | 403)
+        // 429 included (batch B2): with the defaults
+        // replaced and no operator 429 rule, canonical
+        // quota wording fell to the transient window
+        // instead of the floored quota verdict the default
+        // text rules give. An explicit operator rule still
+        // wins (checked earlier).
+        if matches!(status, 402 | 403 | 429)
             && (lower.contains("quota exceeded")
                 || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle)))
         {
@@ -140,6 +154,7 @@ impl ConfigClassifier {
                 .backoff_base_ms
                 .saturating_mul(1u64 << level.saturating_sub(1).min(20))
                 .min(self.backoff_max_ms)
+                .max(QUOTA_COOLDOWN_FLOOR_MS)
                 .max(1);
             return Outcome::Fallback(
                 Fallback::new(status)
@@ -1057,6 +1072,16 @@ mod tests {
         let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
         for body in [
             "inference_blocked: inference is blocked for this account",
+            // Batch B2 live follow-up: the actual upstream
+            // wording probed live carries no machine code and
+            // neither batch-B needle ("inference blocked" /
+            // "account is blocked") appears in it, so the
+            // `*:free` candidates kept classifying
+            // failover_no_cooldown and burning the attempt
+            // cap. Each narrow needle alone must also cool.
+            "Inference is blocked on this account. Please contact support@openrouter.ai.",
+            "inference is blocked",
+            "access blocked on this account",
             "account suspended",
             "your account is blocked",
             "insufficient credits: add credits to continue",
@@ -1089,17 +1114,151 @@ mod tests {
             Some(Duration::from_secs(30 * 60))
         );
         // Defaults replaced: the builtin agrees on the
-        // account-blocked wording.
+        // account-blocked wording, including the exact live
+        // sentence (batch B2).
         let c = classifier(vec![]);
-        assert!(
-            fb(&c.classify(403, "inference_blocked", 0))
-                .cooldown
-                .is_some_and(|d| d >= Duration::from_secs(600)),
-            "builtin cools account-blocked"
-        );
+        for body in [
+            "inference_blocked",
+            "Inference is blocked on this account. Please contact support@openrouter.ai.",
+        ] {
+            assert_eq!(
+                fb(&c.classify(403, body, 0)).cooldown,
+                Some(Duration::from_secs(30 * 60)),
+                "builtin cools account-blocked: {body}"
+            );
+        }
         assert_eq!(
             c.classify(403, "invalid api key", 0),
             Outcome::FailoverNoCooldown { status: 403 }
+        );
+        assert_eq!(
+            c.classify(403, "content_filter: flagged by the content policy", 0),
+            Outcome::FailoverNoCooldown { status: 403 },
+            "builtin leaves content-filter 403 unchanged"
+        );
+        // The long cooldown is capped at the operator's
+        // limits.cooldown.max_ms, on both paths.
+        let mut small = limits();
+        small.cooldown.max_ms = 60_000;
+        let cfg = crate::schema::RouterConfig::default();
+        for c in [
+            ConfigClassifier::new(&small, &cfg.strategy, cfg.error_rules.clone()),
+            ConfigClassifier::new(&small, &StrategyConfig::default(), vec![]),
+        ] {
+            assert_eq!(
+                fb(&c.classify(
+                    403,
+                    "Inference is blocked on this account. Please contact support@openrouter.ai.",
+                    0
+                ))
+                .cooldown,
+                Some(Duration::from_secs(60)),
+                "account-blocked cooldown capped at max_ms"
+            );
+        }
+    }
+
+    #[test]
+    fn quota_wording_without_stated_wait_cools_at_least_ten_minutes() {
+        // Batch B2 live follow-up: the llm7 twin of the
+        // radar quota row cooled only 60s against radar's
+        // capped 1800s: its wording stated no wait, so the
+        // verdict was the short backoff step alone and the
+        // candidate reopened inside the exhausted
+        // free-allowance window. Quota/free-allowance
+        // wording is not a 60s fault: the verdict floors at
+        // 10 minutes (capped at limits.cooldown.max_ms)
+        // even with no stated wait, while a plain rate
+        // limit keeps the short backoff step.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for body in [
+            "request failed (code: quota_exceeded)",
+            "daily free allowance exhausted",
+            "quota exceeded",
+            "insufficient_quota",
+            "allowance exhausted",
+        ] {
+            let o = c.classify(429, body, 0);
+            assert_eq!(
+                fb(&o).cooldown,
+                Some(Duration::from_secs(600)),
+                "quota wording floors at 10 minutes: {body}"
+            );
+            assert_eq!(
+                fb(&o).backoff_level,
+                Some(1),
+                "quota verdict still backs off: {body}"
+            );
+        }
+        // A short stated wait never under-cools the floor;
+        // a longer stated wait still wins, capped.
+        assert_eq!(
+            fb(&c.classify_with_retry_after(429, "quota_exceeded, retry in 60 seconds", 0, None))
+                .cooldown,
+            Some(Duration::from_secs(600)),
+            "stated 60s does not under-cool the quota floor"
+        );
+        assert_eq!(
+            fb(&c.classify_with_retry_after(
+                429,
+                "daily free allowance exhausted, retry in 19618 seconds (code: quota_exceeded)",
+                0,
+                None
+            ))
+            .cooldown,
+            Some(Duration::from_secs(30 * 60)),
+            "longer stated wait still floors, capped at max_ms"
+        );
+        // Plain rate-limit wording is unchanged.
+        assert_eq!(
+            fb(&c.classify(429, "rate limit exceeded", 0)).cooldown,
+            Some(Duration::from_secs(2)),
+            "rate limit keeps the short backoff step"
+        );
+        // Defaults replaced: the builtin agrees on quota
+        // wording (402/403 billing shape and the canonical
+        // 429), still floored and capped.
+        let c = classifier(vec![]);
+        for (status, body) in [
+            (429, "request failed (code: quota_exceeded)"),
+            (403, "daily free allowance exhausted"),
+            (402, "insufficient_quota"),
+        ] {
+            assert_eq!(
+                fb(&c.classify(status, body, 0)).cooldown,
+                Some(Duration::from_secs(600)),
+                "builtin quota floor: {status} {body}"
+            );
+        }
+        // The floor is capped at the operator's max_ms on
+        // both paths.
+        let mut small = limits();
+        small.cooldown.max_ms = 120_000;
+        for c in [
+            ConfigClassifier::new(&small, &cfg.strategy, cfg.error_rules.clone()),
+            ConfigClassifier::new(&small, &StrategyConfig::default(), vec![]),
+        ] {
+            assert_eq!(
+                fb(&c.classify(429, "quota_exceeded", 0)).cooldown,
+                Some(Duration::from_secs(120)),
+                "quota floor capped at max_ms"
+            );
+        }
+        // An operator rule for the same needle still wins:
+        // replacing the quota text rule with a short fixed
+        // cooldown is the operator's stated verdict.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Text("quota_exceeded".into()),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            fb(&c.classify(429, "quota_exceeded", 0)).cooldown,
+            Some(Duration::from_secs(5)),
+            "operator quota rule wins over the default floor"
         );
     }
 

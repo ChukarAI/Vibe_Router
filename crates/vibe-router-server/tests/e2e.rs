@@ -928,16 +928,41 @@ async fn combo_quota_text_wait_and_account_blocked_403_cool_and_skip() {
     // inference_blocked cooled not at all. Both must fail
     // over to the healthy member, cool long (capped at
     // limits.cooldown.max_ms), and be skipped next request.
-    for (status, reason, body) in [
+    // Batch B2 live follow-up: the actual account-blocked
+    // wording probed live ("Inference is blocked on this
+    // account...", no machine code) still classified
+    // failover_no_cooldown, and quota wording stating no
+    // wait cooled only the short backoff step (60s twin
+    // against the capped 1800s row); the former cools
+    // long, the latter floors at 10 minutes.
+    for (status, reason, body, min_remaining, max_remaining) in [
         (
             429,
             "Too Many Requests",
             r#"{"error":{"message":"daily free allowance exhausted, retry in 19618 seconds","code":"quota_exceeded"}}"#,
+            1500,
+            1800,
+        ),
+        (
+            429,
+            "Too Many Requests",
+            r#"{"error":{"message":"daily free allowance exhausted","code":"quota_exceeded"}}"#,
+            540,
+            600,
         ),
         (
             403,
             "Forbidden",
             r#"{"error":{"message":"inference_blocked: inference is blocked for this account","code":"inference_blocked"}}"#,
+            1500,
+            1800,
+        ),
+        (
+            403,
+            "Forbidden",
+            r#"{"error":{"message":"Inference is blocked on this account. Please contact support@openrouter.ai."}}"#,
+            1500,
+            1800,
         ),
     ] {
         let good = MockUpstream::json(200, "OK", OK_BODY).await;
@@ -971,8 +996,9 @@ async fn combo_quota_text_wait_and_account_blocked_403_cool_and_skip() {
             .cooldown_remaining
             .unwrap_or_else(|| panic!("{status}: candidate cooling"));
         assert!(
-            remaining > Duration::from_secs(1500),
-            "{status}: long cooldown capped at max_ms, got {remaining:?}"
+            remaining > Duration::from_secs(min_remaining)
+                && remaining <= Duration::from_secs(max_remaining),
+            "{status}: cooldown in ({min_remaining}s, {max_remaining}s], got {remaining:?}"
         );
     }
 }

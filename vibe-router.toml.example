@@ -823,15 +823,18 @@ class = "fast"
 # failover_without_cooldown = true; do not add fallback = true
 # rules for them (that would cool the whole candidate). The one
 # exception is narrow account-blocked wording (inference_blocked,
-# account suspended, insufficient credits, ...): the account cannot
+# "inference is blocked", "blocked on this account", account
+# suspended, insufficient credits, ...): the account cannot
 # serve on any key, so that candidate cools long (30m, capped at
 # limits.cooldown.max_ms). Quota wording (quota_exceeded,
-# insufficient_quota, free allowance, ...) backs off, and a wait
+# insufficient_quota, free allowance, ...) backs off with a
+# 10-minute cooldown floor even when no wait is stated, and a wait
 # stated in the message text ("retry in 19618 seconds") floors the
 # cooldown exactly like a stated Retry-After. Dead-catalog faults
 # (404/410, invalid-model 400) cool at least 10 minutes.
 # Rule keys: match ({ Text = "..." } or { Status = 503 }), fallback,
-# backoff, cooldown_ms, failover_without_cooldown. The same rules
+# backoff, cooldown_ms (fixed cooldown, or the floor when
+# backoff = true), failover_without_cooldown. The same rules
 # judge a typed in-stream error after first content exactly as a
 # pre-stream error, and a stated Retry-After floors the health
 # cooldown (capped at limits.cooldown.max_ms).
@@ -848,6 +851,7 @@ backoff = true
 match = { Text = "quota exceeded" }
 fallback = true
 backoff = true
+cooldown_ms = 600000
 
 [[error_rules]]
 match = { Status = 429 }
