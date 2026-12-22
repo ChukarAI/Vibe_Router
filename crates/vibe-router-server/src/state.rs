@@ -324,16 +324,19 @@ pub struct AppState {
     /// measured-stats feed. The aggregate scan is O(rows in
     /// window) — measured ~128ms CPU per read at 100k rows/day —
     /// while its consumers (advertised latency/success, ordering)
-    /// tolerate tens of seconds of staleness. Single-flight: the
-    /// tokio mutex is held across the fetch, so concurrent readers
-    /// share one scan instead of queueing their own. Not
+    /// tolerate tens of seconds of staleness. Single-flight
+    /// with a bounded waiter (wave 90 incident batch D; see
+    /// [`FlightCache`]): concurrent readers share one scan,
+    /// waiters degrade at a short bound instead of queueing
+    /// serially behind a wedged store, and a failed flight
+    /// arms an error backoff even with no snapshot. Not
     /// invalidated per usage record (that would defeat it under
     /// load); the TTL bounds staleness.
-    aggregates_cache: AggregatesCache,
+    aggregates_cache: FlightCache<Arc<HashMap<String, ModelUsageAggregate>>, ()>,
     /// TTL cache for `GET /api/costs` (breakdown + metrics):
     /// measured ~307ms CPU per poll at 100k rows, polled every
     /// 5s by the dashboard. Same single-flight/TTL discipline.
-    costs_cache: tokio::sync::Mutex<Option<(Instant, CostBreakdown, UsageMetricsSummary)>>,
+    costs_cache: FlightCache<(CostBreakdown, UsageMetricsSummary), ()>,
     /// TTL cache for usage totals (`GET /api/status`,
     /// `GET /api/usage/totals`), same poll cadence as costs —
     /// but keyed to `totals_generation`: every recorded usage
@@ -344,7 +347,7 @@ pub struct AppState {
     /// counters in the same payload already moved. The TTL
     /// still bounds rescans when nothing is being recorded
     /// (and reconciles rows written by another process).
-    totals_cache: tokio::sync::Mutex<Option<(Instant, u64, Totals)>>,
+    totals_cache: FlightCache<Totals, u64>,
     /// Bumped by [`AppState::record_usage`] on every successful
     /// record; see `totals_cache`.
     totals_generation: AtomicU64,
@@ -947,9 +950,214 @@ fn warn_if_connection_cap_starves(cfg: &AppConfig, profile: &HardwareProfile) {
     }
 }
 
-/// The shared 24h aggregates snapshot (single-flight cell).
-type AggregatesCache =
-    tokio::sync::Mutex<Option<(Instant, Arc<HashMap<String, ModelUsageAggregate>>)>>;
+/// How long a waiter on an in-flight storage read waits
+/// before degrading (stale snapshot when one stands, the
+/// shared error otherwise) instead of queueing behind the
+/// claimer's full bound (wave 90 incident batch D: the
+/// cache mutex held across a 10s fetch queued every
+/// reader serially, and cold-cache failures re-fetched
+/// once per queued caller — assignment took 26s).
+const STORAGE_WAITER_BOUND: Duration = Duration::from_secs(2);
+/// Error backoff a failed flight arms even with no
+/// snapshot to re-stamp: callers inside it share the
+/// failure instead of each re-entering a wedged store.
+const STORAGE_ERROR_BACKOFF: Duration = Duration::from_secs(5);
+
+/// TTL cache with true single-flight and a bounded
+/// waiter (wave 90 incident batch D), shared by the
+/// aggregates/costs/totals reads. One claimer fetches
+/// (bounded by the caller's timeout, unchanged);
+/// concurrent callers wait on the flight for at most
+/// [`STORAGE_WAITER_BOUND`] and then degrade — stale
+/// snapshot when one stands under the same key, else a
+/// named in-flight error — never an unbounded queue and
+/// never a serial re-fetch. A completed flight wakes
+/// every waiter to the same verdict: fresh snapshot,
+/// re-stamped stale on error, or the shared failure
+/// under [`STORAGE_ERROR_BACKOFF`] when no snapshot
+/// stands. `K` keys the snapshot/error (totals'
+/// generation; `()` for the others): a key change is a
+/// miss and neither stale nor backoff answers for the
+/// new key. The state lock is never held across the
+/// fetch. A dropped claimer future clears the flight
+/// (guard) and wakes waiters, one of which may claim
+/// inside its waiter bound.
+struct FlightCache<T, K> {
+    inner: Mutex<FlightInner<T, K>>,
+    done: tokio::sync::Notify,
+}
+
+struct FlightInner<T, K> {
+    snapshot: Option<(Instant, K, T)>,
+    error: Option<(Instant, K, String)>,
+    flight: bool,
+    /// Bumped by `invalidate`: a flight claimed before
+    /// the bump does not store its result over it.
+    epoch: u64,
+}
+
+impl<T, K> FlightCache<T, K> {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(FlightInner {
+                snapshot: None,
+                error: None,
+                flight: false,
+                epoch: 0,
+            }),
+            done: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn invalidate(&self) {
+        let mut inner = self.inner.lock();
+        inner.snapshot = None;
+        inner.error = None;
+        inner.epoch = inner.epoch.wrapping_add(1);
+    }
+}
+
+impl<T: Clone, K: Clone + PartialEq> FlightCache<T, K> {
+    async fn get_or_fetch<Fut>(
+        &self,
+        key: K,
+        ttl: Duration,
+        timeout: Duration,
+        timeout_error: String,
+        fetch: impl FnOnce() -> Fut,
+    ) -> Result<T, String>
+    where
+        Fut: std::future::Future<Output = Result<T, String>>,
+    {
+        // Waiters share the flight result when it lands
+        // inside the bound; the bound never exceeds the
+        // claimer's own by design (a short test bound
+        // still lets waiters see the claimer's verdict).
+        let waiter_bound = STORAGE_WAITER_BOUND.min(timeout + Duration::from_secs(1));
+        let waiter_deadline = Instant::now() + waiter_bound;
+        let mut fetch = Some(fetch);
+        let mut waited = false;
+        let (stale, epoch) = loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            {
+                let mut inner = self.inner.lock();
+                if let Some((at, snapshot_key, value)) = &inner.snapshot {
+                    if *snapshot_key == key && at.elapsed() < ttl {
+                        return Ok(value.clone());
+                    }
+                }
+                if let Some((at, error_key, error)) = &inner.error {
+                    if *error_key == key && at.elapsed() < STORAGE_ERROR_BACKOFF {
+                        return Err(error.clone());
+                    }
+                }
+                if waited && Instant::now() >= waiter_deadline {
+                    // Bounded waiter: degrade rather than
+                    // queue (or claim a fresh flight past
+                    // the bound).
+                    if let Some((_, snapshot_key, value)) = &inner.snapshot {
+                        if *snapshot_key == key {
+                            return Ok(value.clone());
+                        }
+                    }
+                    return Err(format!(
+                        "storage read still in flight after {waiter_bound:?}; \
+                         serving degraded"
+                    ));
+                }
+                if !inner.flight {
+                    inner.flight = true;
+                    let stale = match &inner.snapshot {
+                        Some((_, snapshot_key, value)) if *snapshot_key == key => {
+                            Some(value.clone())
+                        }
+                        _ => None,
+                    };
+                    break (stale, inner.epoch);
+                }
+                // Register the wakeup while the lock is
+                // held: the claimer must take it to clear
+                // the flight, so completion cannot slip
+                // between the check and the registration.
+                notified.as_mut().enable();
+            }
+            waited = true;
+            let remaining = waiter_deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, notified).await;
+        };
+        // Claimer: fetch outside the lock, bounded as
+        // before. The guard clears the flight if this
+        // future is dropped mid-fetch.
+        let mut guard = FlightGuard {
+            cache: self,
+            armed: true,
+        };
+        let fetch = fetch.take().expect("claimer holds the fetch");
+        let fetched = tokio::time::timeout(timeout, fetch()).await;
+        let result = match fetched {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(timeout_error),
+        };
+        let result = {
+            let mut inner = self.inner.lock();
+            inner.flight = false;
+            if inner.epoch == epoch {
+                match &result {
+                    Ok(value) => {
+                        inner.snapshot = Some((Instant::now(), key.clone(), value.clone()));
+                        inner.error = None;
+                    }
+                    Err(e) => match &stale {
+                        Some(stale) => {
+                            // Stale stands, re-stamped for
+                            // one more TTL as the error
+                            // backoff (wave 88 batch C).
+                            tracing::warn!(
+                                "bounded storage read failed, serving stale snapshot: {e}"
+                            );
+                            inner.snapshot = Some((Instant::now(), key.clone(), stale.clone()));
+                            inner.error = None;
+                        }
+                        None => {
+                            // No snapshot: arm the error
+                            // backoff so the next callers
+                            // share this failure instead of
+                            // re-fetching (wave 90 batch D).
+                            inner.error = Some((Instant::now(), key.clone(), e.clone()));
+                        }
+                    },
+                }
+            }
+            match (result, stale) {
+                (Ok(value), _) => Ok(value),
+                (Err(_), Some(stale)) => Ok(stale),
+                (Err(e), None) => Err(e),
+            }
+        };
+        guard.armed = false;
+        self.done.notify_waiters();
+        result
+    }
+}
+
+/// Clears a [`FlightCache`] flight if the claimer future
+/// is dropped before completing, waking waiters so one
+/// can claim inside its bound instead of wedging.
+struct FlightGuard<'a, T, K> {
+    cache: &'a FlightCache<T, K>,
+    armed: bool,
+}
+
+impl<T, K> Drop for FlightGuard<'_, T, K> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.inner.lock().flight = false;
+            self.cache.done.notify_waiters();
+        }
+    }
+}
 
 /// How long the 24h aggregates may be served from cache.
 pub(crate) const AGGREGATES_CACHE_TTL: Duration = Duration::from_secs(45);
@@ -2100,57 +2308,6 @@ fn admin_keys_removed_warning(inference_keyed: bool) -> &'static str {
     }
 }
 
-/// Storage-error arm of a bounded cached read (wave 88
-/// batch C): a stale snapshot stands, re-stamped to now so
-/// it serves for one more TTL as an error backoff instead
-/// of every poll re-entering a wedged store; without one
-/// the error surfaces.
-fn stale_or_error<T: Clone>(
-    slot: &mut Option<(Instant, T)>,
-    stale: Option<T>,
-    error: String,
-) -> Result<T, String> {
-    match stale {
-        Some(stale) => {
-            tracing::warn!("bounded storage read failed, serving stale snapshot: {error}");
-            *slot = Some((Instant::now(), stale.clone()));
-            Ok(stale)
-        }
-        None => Err(error),
-    }
-}
-
-fn stale_pair_or_error(
-    slot: &mut Option<(Instant, CostBreakdown, UsageMetricsSummary)>,
-    stale: Option<(CostBreakdown, UsageMetricsSummary)>,
-    error: String,
-) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
-    match stale {
-        Some((breakdown, metrics)) => {
-            tracing::warn!("bounded storage read failed, serving stale snapshot: {error}");
-            *slot = Some((Instant::now(), breakdown.clone(), metrics));
-            Ok((breakdown, metrics))
-        }
-        None => Err(error),
-    }
-}
-
-fn stale_totals_or_error(
-    slot: &mut Option<(Instant, u64, Totals)>,
-    stale: Option<Totals>,
-    generation: u64,
-    error: String,
-) -> Result<Totals, String> {
-    match stale {
-        Some(totals) => {
-            tracing::warn!("bounded storage read failed, serving stale snapshot: {error}");
-            *slot = Some((Instant::now(), generation, totals));
-            Ok(totals)
-        }
-        None => Err(error),
-    }
-}
-
 impl AppState {
     /// Build the whole stack from a loaded config, honoring an optional runtime
     /// profile override (the CLI `--profile` flag). Storage is constructed here
@@ -2308,9 +2465,9 @@ impl AppState {
             admin_mutations: tokio::sync::Mutex::new(()),
             started_at_unix: now_unix_secs().max(0) as u64,
             draining: AtomicBool::new(false),
-            aggregates_cache: tokio::sync::Mutex::new(None),
-            costs_cache: tokio::sync::Mutex::new(None),
-            totals_cache: tokio::sync::Mutex::new(None),
+            aggregates_cache: FlightCache::new(),
+            costs_cache: FlightCache::new(),
+            totals_cache: FlightCache::new(),
             totals_generation: AtomicU64::new(0),
         };
         // Stated prices must price usage from the first request:
@@ -3090,14 +3247,15 @@ impl AppState {
     }
 
     /// Trailing-24h aggregates, TTL-cached and single-flight
-    /// (see `aggregates_cache`). The fetch is bounded
-    /// ([`STORAGE_READ_TIMEOUT`], wave 88 batch C): on a
-    /// storage error or timeout a stale snapshot stands
-    /// (re-stamped as an error backoff, so a wedged store
-    /// is retried at most once per TTL instead of pinning
-    /// every reader behind the cache mutex); with no stale
-    /// snapshot the error surfaces and the next read
-    /// retries, itself bounded.
+    /// (see `aggregates_cache`). The claimer's fetch is
+    /// bounded ([`STORAGE_READ_TIMEOUT`], wave 88 batch C);
+    /// waiters degrade at the short waiter bound and a
+    /// failed flight arms an error backoff even with no
+    /// snapshot (wave 90 incident batch D, [`FlightCache`]):
+    /// on a storage error or timeout a stale snapshot
+    /// stands (re-stamped as an error backoff, so a wedged
+    /// store is retried at most once per TTL); with no
+    /// stale snapshot the shared error surfaces.
     pub async fn model_aggregates_cached(
         &self,
     ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
@@ -3109,32 +3267,22 @@ impl AppState {
         &self,
         timeout: Duration,
     ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
-        let mut slot = self.aggregates_cache.lock().await;
-        if let Some((at, cached)) = &*slot {
-            if at.elapsed() < AGGREGATES_CACHE_TTL {
-                return Ok(cached.clone());
-            }
-        }
-        let stale = slot.take().map(|(_, cached)| cached);
-        let fetched = tokio::time::timeout(
-            timeout,
-            self.backend
-                .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW),
-        )
-        .await;
-        match fetched {
-            Ok(Ok(fresh)) => {
-                let fresh = Arc::new(fresh);
-                *slot = Some((Instant::now(), fresh.clone()));
-                Ok(fresh)
-            }
-            Ok(Err(e)) => stale_or_error(&mut slot, stale, e.to_string()),
-            Err(_) => stale_or_error(
-                &mut slot,
-                stale,
+        let backend = self.backend.clone();
+        self.aggregates_cache
+            .get_or_fetch(
+                (),
+                AGGREGATES_CACHE_TTL,
+                timeout,
                 format!("model aggregates query timed out after {timeout:?}"),
-            ),
-        }
+                move || async move {
+                    backend
+                        .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
+                        .await
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .await
     }
 
     /// Drop the cached aggregates so the next read rescans.
@@ -3142,7 +3290,7 @@ impl AppState {
     /// under load); exists for tests and operator tooling that
     /// need the measured block immediately.
     pub async fn invalidate_aggregates_cache(&self) {
-        *self.aggregates_cache.lock().await = None;
+        self.aggregates_cache.invalidate();
     }
 
     /// Cost breakdown + usage metrics, TTL-cached and
@@ -3157,34 +3305,26 @@ impl AppState {
         &self,
         timeout: Duration,
     ) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
-        let mut slot = self.costs_cache.lock().await;
-        if let Some((at, breakdown, metrics)) = &*slot {
-            if at.elapsed() < COSTS_CACHE_TTL {
-                return Ok((breakdown.clone(), *metrics));
-            }
-        }
-        let stale = slot
-            .take()
-            .map(|(_, breakdown, metrics)| (breakdown, metrics));
         let backend = self.backend.clone();
-        let fetched = tokio::time::timeout(timeout, async move {
-            let breakdown = backend.get_cost_breakdown().await?;
-            let metrics = backend.get_usage_metrics().await?;
-            Ok::<_, vibe_router_storage::BackendError>((breakdown, metrics))
-        })
-        .await;
-        match fetched {
-            Ok(Ok((breakdown, metrics))) => {
-                *slot = Some((Instant::now(), breakdown.clone(), metrics));
-                Ok((breakdown, metrics))
-            }
-            Ok(Err(e)) => stale_pair_or_error(&mut slot, stale, e.to_string()),
-            Err(_) => stale_pair_or_error(
-                &mut slot,
-                stale,
+        self.costs_cache
+            .get_or_fetch(
+                (),
+                COSTS_CACHE_TTL,
+                timeout,
                 format!("costs query timed out after {timeout:?}"),
-            ),
-        }
+                move || async move {
+                    let breakdown = backend
+                        .get_cost_breakdown()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let metrics = backend
+                        .get_usage_metrics()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok((breakdown, metrics))
+                },
+            )
+            .await
     }
 
     /// Usage totals, TTL-cached and single-flight (see
@@ -3206,47 +3346,33 @@ impl AppState {
     }
 
     async fn totals_cached_bounded(&self, timeout: Duration) -> Result<Totals, String> {
-        let mut slot = self.totals_cache.lock().await;
         let generation = self.totals_generation.load(Ordering::Relaxed);
-        if let Some((at, cached_generation, totals)) = &*slot {
-            if *cached_generation == generation && at.elapsed() < COSTS_CACHE_TTL {
-                return Ok(*totals);
-            }
-        }
-        let stale = slot
-            .take()
-            .filter(|(_, cached_generation, _)| *cached_generation == generation)
-            .map(|(_, _, totals)| totals);
         let sqlite = self.sqlite.clone();
         let store = self.store.clone();
-        // The totals scan holds the connection mutex like the
-        // other dashboard scans: run it on the blocking pool so
-        // a dashboard poll never stalls a tokio worker. A
-        // timeout abandons the wait, not the scan (a blocking
-        // task cannot be cancelled); the cache mutex still
-        // releases, so the next reader is bounded by its own
-        // timeout instead of wedging behind this one.
-        let fetched = tokio::time::timeout(timeout, async move {
-            sqlite.flush().await.map_err(|e| e.to_string())?;
-            tokio::task::spawn_blocking(move || store.totals())
-                .await
-                .map_err(|e| format!("usage totals scan task failed: {e}"))?
-                .map_err(|e| e.to_string())
-        })
-        .await;
-        match fetched {
-            Ok(Ok(totals)) => {
-                *slot = Some((Instant::now(), generation, totals));
-                Ok(totals)
-            }
-            Ok(Err(e)) => stale_totals_or_error(&mut slot, stale, generation, e),
-            Err(_) => stale_totals_or_error(
-                &mut slot,
-                stale,
+        self.totals_cache
+            .get_or_fetch(
                 generation,
+                COSTS_CACHE_TTL,
+                timeout,
                 format!("usage totals query timed out after {timeout:?}"),
-            ),
-        }
+                move || async move {
+                    // The totals scan holds the connection
+                    // mutex like the other dashboard scans:
+                    // run it on the blocking pool so a
+                    // dashboard poll never stalls a tokio
+                    // worker. A timeout abandons the wait,
+                    // not the scan (a blocking task cannot
+                    // be cancelled); the flight still
+                    // completes for every waiter at the
+                    // claimer's bound.
+                    sqlite.flush().await.map_err(|e| e.to_string())?;
+                    tokio::task::spawn_blocking(move || store.totals())
+                        .await
+                        .map_err(|e| format!("usage totals scan task failed: {e}"))?
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .await
     }
 
     /// Periodic measured-stats refresh for the serve loop.
@@ -5961,7 +6087,8 @@ mod tests {
         let stale_at = Instant::now()
             .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
             .expect("monotonic clock past TTL");
-        *state.aggregates_cache.lock().await = Some((stale_at, Arc::new(HashMap::new())));
+        state.aggregates_cache.inner.lock().snapshot =
+            Some((stale_at, (), Arc::new(HashMap::new())));
         stub.hang_aggregates.store(true, Ordering::Relaxed);
         let bound = Duration::from_millis(100);
         let first = tokio::time::timeout(
@@ -6012,6 +6139,63 @@ mod tests {
         .expect("totals read bounded")
         .expect("totals on healthy store");
         assert_eq!(totals.requests, 0);
+    }
+
+    #[tokio::test]
+    async fn aggregates_cold_cache_concurrent_callers_share_one_flight_wave90() {
+        // Wave 90 incident batch D: the aggregates cache
+        // mutex was held across the bounded fetch, so N
+        // cold-cache callers queued serially and each
+        // re-fetched after the previous failure — N x the
+        // bound, backend called N times. One flight now:
+        // concurrent callers share the claimer's result
+        // (or degrade at a short waiter bound), and the
+        // failed flight arms an error backoff even with no
+        // snapshot, so the next caller shares the failure
+        // instead of re-fetching.
+        let stub = StubBackend::new(vec![]);
+        stub.hang_aggregates.store(true, Ordering::Relaxed);
+        let state = state_with_stub(&stub).await;
+        let bound = Duration::from_millis(300);
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            handles.push(tokio::spawn(async move {
+                state.model_aggregates_cached_bounded(bound).await
+            }));
+        }
+        let mut errors = Vec::new();
+        for handle in handles {
+            errors.push(
+                handle
+                    .await
+                    .expect("caller task")
+                    .expect_err("cold cache + wedged store degrades"),
+            );
+        }
+        let wall = started.elapsed();
+        assert_eq!(
+            stub.aggregates_calls.load(Ordering::Relaxed),
+            1,
+            "backend called once for 8 concurrent cold callers"
+        );
+        assert!(
+            wall < Duration::from_millis(1500),
+            "wall {wall:?} must be far under 8 x bound"
+        );
+        assert!(
+            errors.iter().all(|e| e == &errors[0]),
+            "same degraded result for every caller: {errors:?}"
+        );
+        // Error backoff: an immediate retry shares the
+        // failure, no second fetch.
+        let retry = state
+            .model_aggregates_cached_bounded(bound)
+            .await
+            .expect_err("backoff shares the failure");
+        assert_eq!(retry, errors[0]);
+        assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

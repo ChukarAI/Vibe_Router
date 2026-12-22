@@ -736,6 +736,86 @@ fn dispatch(cli: Cli) -> Result<()> {
     }
 }
 
+/// Bounded non-blocking log writer (wave 90 incident
+/// batch D): fmt events are buffered per event and handed
+/// to a dedicated writer thread over a bounded channel,
+/// so a slow/blocked stderr (full pipe, stalled journal)
+/// can never stall a tokio worker — the incident's load
+/// spike had every worker able to block on log I/O. A
+/// full queue drops the line and counts it rather than
+/// blocking; ordering is channel order. Zero new deps
+/// (std channel + thread; tracing-appender is not in the
+/// tree). Residual: lines still queued at process exit
+/// may be lost, and drops are counted, not reported
+/// (reporting would itself log).
+struct NonBlockingLogWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// One event's buffer; the send happens on drop, when
+/// the fmt layer is done writing the event.
+struct LogEventWriter {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    dropped: Arc<std::sync::atomic::AtomicU64>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for LogEventWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LogEventWriter {
+    fn drop(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        if self.tx.try_send(std::mem::take(&mut self.buf)).is_err() {
+            self.dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingLogWriter {
+    type Writer = LogEventWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LogEventWriter {
+            tx: self.tx.clone(),
+            dropped: self.dropped.clone(),
+            buf: Vec::new(),
+        }
+    }
+}
+
+fn non_blocking_stderr() -> Option<NonBlockingLogWriter> {
+    use std::io::Write as _;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1024);
+    let writer = NonBlockingLogWriter {
+        tx,
+        dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let spawned = std::thread::Builder::new()
+        .name("vibe-log-writer".to_string())
+        .spawn(move || {
+            let stderr = std::io::stderr();
+            while let Ok(line) = rx.recv() {
+                let mut handle = stderr.lock();
+                let _ = handle.write_all(&line);
+                let _ = handle.flush();
+            }
+        });
+    spawned.ok().map(|_| writer)
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         EnvFilter::new("info,vibe_router_server=info,vibe_router_routing=info")
@@ -745,12 +825,26 @@ fn init_tracing() {
     // banner.txt` captured every log line and ARCHITECTURE's
     // "process logs go to stderr" was false). warn_line and
     // main's error line already use stderr; emit() is the
-    // only stdout path.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_writer(std::io::stderr)
-        .try_init();
+    // only stdout path. The stderr write itself is
+    // non-blocking (wave 90 incident batch D, see
+    // NonBlockingLogWriter); direct stderr is only the
+    // writer-thread spawn-failure fallback.
+    match non_blocking_stderr() {
+        Some(writer) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_writer(writer)
+                .try_init();
+        }
+        None => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_writer(std::io::stderr)
+                .try_init();
+        }
+    }
 }
 
 /// The config loader takes `&str`; a non-UTF8 path must error here
@@ -1849,7 +1943,21 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     };
     let args_config_display = sanitize_terminal(&args.config.display().to_string());
 
+    // Explicit worker sizing (wave 90 incident batch D):
+    // the plain multi-thread default is one worker per
+    // core, which on a small/loaded host left too few
+    // workers to answer health/models while inference and
+    // storage waits occupied them (load 14.5, health
+    // timed out). Floor of 4 workers, and a bounded
+    // blocking pool (tokio's 512 default lets spawn_blocking
+    // scans pile up threads behind the SQLite mutex).
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .max(4);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(64)
         .enable_all()
         .build()
         .context("Failed to build Tokio runtime")?;
@@ -14294,5 +14402,38 @@ models = ["deepseek/deepseek-chat"]
         .await;
         assert!(!is_error, "{text}");
         assert!(text.contains("portable RAM-first"), "{text}");
+    }
+
+    #[test]
+    fn non_blocking_log_writer_drops_instead_of_blocking_wave90() {
+        // Wave 90 incident batch D: a full log queue drops
+        // (and counts) the line; the writing worker never
+        // blocks on stderr. Queued lines deliver in order.
+        use std::io::Write as _;
+        use tracing_subscriber::fmt::MakeWriter as _;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let writer = NonBlockingLogWriter {
+            tx,
+            dropped: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        {
+            let mut event = writer.make_writer();
+            event.write_all(b"first\n").unwrap();
+        }
+        {
+            let mut event = writer.make_writer();
+            event.write_all(b"second\n").unwrap();
+        }
+        assert_eq!(
+            writer.dropped.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "full queue drops, never blocks"
+        );
+        assert_eq!(rx.recv().unwrap(), b"first\n".to_vec());
+        {
+            let mut event = writer.make_writer();
+            event.write_all(b"third\n").unwrap();
+        }
+        assert_eq!(rx.recv().unwrap(), b"third\n".to_vec());
     }
 }

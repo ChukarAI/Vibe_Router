@@ -15036,11 +15036,21 @@ async fn models_data(
     // every later stage (persisted rates, combo aggregation,
     // alias copy, filters, measured block) judges augmented
     // entries exactly like declared ones.
-    let aggregates = match state.model_aggregates_cached().await {
-        Ok(aggregates) => aggregates,
-        // Never feed an error-shaped empty map into the registry:
-        // it would wipe the measured stats ordering relies on.
-        Err(e) => return Err(Box::new(openai_persistence_error(&e))),
+    // Degrade on an aggregates error (wave 90 incident
+    // batch D): the listing is the catalog clients route
+    // by, so a cold-cache storage failure answers 200
+    // with measured fields null instead of a 500 — the
+    // same degradation /api/health already had. The
+    // error-shaped empty map is never fed to the
+    // registry (it would wipe the measured stats
+    // ordering relies on); augmentation joins role names
+    // only, exactly as on assignment.
+    let (aggregates, aggregates_available) = match state.model_aggregates_cached().await {
+        Ok(aggregates) => (aggregates, true),
+        Err(e) => {
+            tracing::warn!("models aggregates unavailable, measured fields null: {e}");
+            (Arc::new(HashMap::new()), false)
+        }
     };
     augment_advertised_models(
         &mut list,
@@ -15186,7 +15196,9 @@ async fn models_data(
     // member ordering and combo latency ordering (throttled
     // inside; ordering only, never a routing gate). Deferred:
     // the remerge is O(models) CPU off the request path.
-    state.feed_measured_stats_deferred(aggregates.clone());
+    if aggregates_available {
+        state.feed_measured_stats_deferred(aggregates.clone());
+    }
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
         .health
         .snapshot()
@@ -29203,5 +29215,186 @@ mod wave86_batch_b_tests {
         // Known asset, wrong method: still its 405.
         let resp = request(state, "OPTIONS", "/app.js", &[], Value::Null).await;
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+}
+
+#[cfg(test)]
+mod wave90_models_degrade_tests {
+    use super::*;
+
+    /// Backend whose aggregates read always fails (wave 90
+    /// incident batch D); every other method is unused by
+    /// the assignment handler.
+    struct AggregatesFailingBackend;
+
+    #[async_trait::async_trait]
+    impl vibe_router_storage::StorageBackend for AggregatesFailingBackend {
+        async fn get_providers(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Provider>> {
+            unimplemented!()
+        }
+        async fn save_provider(
+            &self,
+            _p: &vibe_router_storage::Provider,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_provider(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_combos(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Combo>> {
+            unimplemented!()
+        }
+        async fn save_combo(
+            &self,
+            _c: &vibe_router_storage::Combo,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_combo(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_aliases(&self) -> vibe_router_storage::BackendResult<HashMap<String, String>> {
+            unimplemented!()
+        }
+        async fn save_alias(&self, _a: &str, _t: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_alias(&self, _a: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_proxies(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::ProxyRecord>> {
+            unimplemented!()
+        }
+        async fn save_proxy(
+            &self,
+            _p: &vibe_router_storage::ProxyRecord,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_proxy(&self, _id: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn record_usage(
+            &self,
+            _s: &vibe_router_storage::UsageRecord,
+        ) -> vibe_router_storage::BackendResult<Option<u64>> {
+            unimplemented!()
+        }
+        async fn get_usage_metrics(
+            &self,
+        ) -> vibe_router_storage::BackendResult<vibe_router_storage::UsageMetricsSummary> {
+            unimplemented!()
+        }
+        async fn get_model_usage_aggregates(
+            &self,
+            _w: std::time::Duration,
+        ) -> vibe_router_storage::BackendResult<
+            HashMap<String, vibe_router_storage::ModelUsageAggregate>,
+        > {
+            Err(vibe_router_storage::BackendError::Unavailable(
+                "stub aggregates down".into(),
+            ))
+        }
+        async fn get_spend_micros_since(&self, _s: i64) -> vibe_router_storage::BackendResult<u64> {
+            unimplemented!()
+        }
+        async fn get_cost_breakdown(
+            &self,
+        ) -> vibe_router_storage::BackendResult<vibe_router_storage::CostBreakdown> {
+            unimplemented!()
+        }
+        async fn set_rate(
+            &self,
+            _m: &str,
+            _r: vibe_router_storage::Rates,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_rate(&self, _m: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_rates(
+            &self,
+        ) -> vibe_router_storage::BackendResult<HashMap<String, vibe_router_storage::Rates>>
+        {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn models_aggregates_error_degrades_measured_null_wave90() {
+        // Wave 90 incident batch D: a cold-cache aggregates
+        // error 500'd GET /v1/models. It degrades instead:
+        // 200 listing, measured fields null, and the empty
+        // error-shaped map is never fed to the registry
+        // (measured stats already fed stand).
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        // Feed measured stats first so a wiped feed is
+        // observable after the degraded read.
+        let mut aggregates = HashMap::new();
+        aggregates.insert(
+            "p/m".to_string(),
+            vibe_router_storage::ModelUsageAggregate {
+                model: "p/m".into(),
+                latency_p50_ms: Some(90),
+                success_rate: 0.8,
+                samples: 10,
+                success_samples: 8,
+                ttft_p50_ms: None,
+                ttft_samples: 0,
+                throughput_p50_tps_milli: None,
+                throughput_samples: 0,
+            },
+        );
+        state.feed_measured_stats(&aggregates);
+        assert!(
+            vibe_router_core::ModelRegistry::measured_stats(&*state.registry, "p/m").is_some(),
+            "stats fed"
+        );
+        state.backend = Arc::new(AggregatesFailingBackend);
+        let state = Arc::new(state);
+        let resp = models(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            OriginalUri("/v1/models".parse().unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "degraded, not 500");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let v: Value = serde_json::from_slice(&bytes).expect("json");
+        let entry = v["data"]
+            .as_array()
+            .expect("data list")
+            .iter()
+            .find(|m| m["id"] == "p/m")
+            .expect("p/m listed")
+            .clone();
+        assert!(entry["latency_p50_ms"].is_null(), "{entry}");
+        assert!(entry["success_rate"].is_null(), "{entry}");
+        assert!(entry["samples"].is_null(), "{entry}");
+        assert!(entry["success_samples"].is_null(), "{entry}");
+        // Registry feed skipped: previously fed stats stand
+        // (the deferred feed, if it ran with an empty map,
+        // would clear them; give it a chance to run first).
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            vibe_router_core::ModelRegistry::measured_stats(&*state.registry, "p/m").is_some(),
+            "error-shaped empty feed must not wipe measured stats"
+        );
     }
 }

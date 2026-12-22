@@ -45,7 +45,12 @@
 //! (including an unresolvable static header secret on a
 //! keyless provider) reads `unavailable` status and
 //! basis — the existing vocabulary, no new state —
-//! never `ready` / `observed_success`.
+//! never `ready` / `observed_success`. An aggregates
+//! storage error grounds basis `evidence_unavailable`
+//! (wave 90 incident batch D) when no health success is
+//! on record: persisted success is unknown, not absent,
+//! so it must not flip to `never_observed`; a genuine
+//! zero-success read still reads `never_observed`.
 //!
 //! Each role also carries additive `tier` / `quality_score`
 //! fields: the picked model's *stated* metadata (a combo's
@@ -371,6 +376,7 @@ fn model_snapshot(
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
     aggregates: &HashMap<String, ModelUsageAggregate>,
+    aggregates_available: bool,
     credential_cache: &CredentialCache,
 ) -> ModelSnapshot {
     let unavailable = |basis: &str| ModelSnapshot {
@@ -505,6 +511,13 @@ fn model_snapshot(
             None if any_success.is_some() || persisted_any => {
                 ("observed_success_not_ready_member", None)
             }
+            // Aggregates unavailable (wave 90 incident
+            // batch D): persisted success is unknown, not
+            // absent — never_observed would flip a proven
+            // route to untested on a storage error. A
+            // genuine zero-success read still lands in
+            // never_observed below.
+            None if !aggregates_available => ("evidence_unavailable", None),
             None => ("never_observed", None),
         };
         readiness_json(basis, age, last_error, None)
@@ -566,6 +579,7 @@ pub fn get_model_status(
         floor,
         ceiling,
         &HashMap::new(),
+        true,
         &CredentialCache::default(),
     )
     .status
@@ -603,6 +617,7 @@ pub fn get_model_readiness(
         floor,
         ceiling,
         aggregates,
+        true,
         &CredentialCache::default(),
     )
     .readiness
@@ -840,22 +855,25 @@ pub async fn get_assignment(
     // Borrow the cached aggregates through their Arc: ranking
     // and readiness only read them, so cloning the whole map
     // per poll was pure waste.
-    let aggregates: Arc<HashMap<String, ModelUsageAggregate>> =
+    let (aggregates, aggregates_available): (Arc<HashMap<String, ModelUsageAggregate>>, bool) =
         match state.model_aggregates_cached().await {
             Ok(aggregates) => {
                 fetched_aggregates = Some(aggregates.clone());
-                aggregates
+                (aggregates, true)
             }
             // Ranking falls back to the heuristic and readiness
             // to health evidence alone, but the empty map must
             // not be fed to the registry below: an error-shaped
-            // empty feed would wipe measured stats.
+            // empty feed would wipe measured stats. Readiness
+            // basis reads evidence_unavailable, never
+            // never_observed, while persisted success is
+            // unknown (wave 90 incident batch D).
             Err(e) => {
                 tracing::warn!(
                     "assignment aggregates unavailable, using heuristic picks \
                      and health-only readiness: {e}"
                 );
-                Arc::new(HashMap::new())
+                (Arc::new(HashMap::new()), false)
             }
         };
     // The aggregates just fetched are also the registry's measured
@@ -954,6 +972,7 @@ pub async fn get_assignment(
             &floor,
             &ceiling,
             &aggregates,
+            aggregates_available,
             &credential_cache,
         ));
         snapshot_cache
@@ -3032,6 +3051,7 @@ mod tests {
                 &floor,
                 &ceiling,
                 aggregates,
+                true,
                 &CredentialCache::default(),
             )
             .ranked_proven
@@ -3333,5 +3353,146 @@ mod tests {
             "{v}"
         );
         assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
+    }
+
+    /// Backend whose aggregates read always fails (wave 90
+    /// incident batch D); every other method is unused by
+    /// the assignment handler.
+    struct AggregatesFailingBackend;
+
+    #[async_trait::async_trait]
+    impl vibe_router_storage::StorageBackend for AggregatesFailingBackend {
+        async fn get_providers(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Provider>> {
+            unimplemented!()
+        }
+        async fn save_provider(
+            &self,
+            _p: &vibe_router_storage::Provider,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_provider(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_combos(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Combo>> {
+            unimplemented!()
+        }
+        async fn save_combo(
+            &self,
+            _c: &vibe_router_storage::Combo,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_combo(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_aliases(&self) -> vibe_router_storage::BackendResult<HashMap<String, String>> {
+            unimplemented!()
+        }
+        async fn save_alias(&self, _a: &str, _t: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_alias(&self, _a: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_proxies(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::ProxyRecord>> {
+            unimplemented!()
+        }
+        async fn save_proxy(
+            &self,
+            _p: &vibe_router_storage::ProxyRecord,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_proxy(&self, _id: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn record_usage(
+            &self,
+            _s: &vibe_router_storage::UsageRecord,
+        ) -> vibe_router_storage::BackendResult<Option<u64>> {
+            unimplemented!()
+        }
+        async fn get_usage_metrics(
+            &self,
+        ) -> vibe_router_storage::BackendResult<vibe_router_storage::UsageMetricsSummary> {
+            unimplemented!()
+        }
+        async fn get_model_usage_aggregates(
+            &self,
+            _w: std::time::Duration,
+        ) -> vibe_router_storage::BackendResult<
+            HashMap<String, vibe_router_storage::ModelUsageAggregate>,
+        > {
+            Err(vibe_router_storage::BackendError::Unavailable(
+                "stub aggregates down".into(),
+            ))
+        }
+        async fn get_spend_micros_since(&self, _s: i64) -> vibe_router_storage::BackendResult<u64> {
+            unimplemented!()
+        }
+        async fn get_cost_breakdown(
+            &self,
+        ) -> vibe_router_storage::BackendResult<vibe_router_storage::CostBreakdown> {
+            unimplemented!()
+        }
+        async fn set_rate(
+            &self,
+            _m: &str,
+            _r: vibe_router_storage::Rates,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_rate(&self, _m: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_rates(
+            &self,
+        ) -> vibe_router_storage::BackendResult<HashMap<String, vibe_router_storage::Rates>>
+        {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn readiness_aggregates_error_is_evidence_unavailable_wave90() {
+        // Wave 90 incident batch D: an aggregates storage
+        // error fed an empty map, so a route with persisted
+        // successes flipped to never_observed. With the
+        // evidence unavailable and no health success, the
+        // honest basis is evidence_unavailable; a health
+        // success still grounds observed_success, and a
+        // genuine zero-success read stays never_observed
+        // (readiness_fresh_roles_are_ready_but_never_observed).
+        let cfg = vibe_router_config::AppConfig::parse_str(READINESS_TOML).expect("fixture");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.backend = Arc::new(AggregatesFailingBackend);
+        let state = Arc::new(state);
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+            assert_eq!(
+                v["roles"][role]["readiness"]["basis"], "evidence_unavailable",
+                "{role}: {v}"
+            );
+        }
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        assert_eq!(
+            v["roles"]["boss"]["readiness"]["basis"], "observed_success",
+            "health success grounds it without aggregates: {v}"
+        );
+        assert_eq!(
+            v["roles"]["code"]["readiness"]["basis"], "evidence_unavailable",
+            "{v}"
+        );
     }
 }
