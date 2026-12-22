@@ -4482,6 +4482,9 @@ where
         // The last contacted send's upstream-stated wait
         // (`Retry-After` / reset hint), when it sent one.
         let mut upstream_retry_after: Option<std::time::Duration> = None;
+        // Transport rotation-exhaustion evidence for the
+        // last contacted failure (wave 91 batch A, M1).
+        let mut rotation_exhausted = false;
         // The budget gate tripped after a contacted failure, so
         // the retry is blocked: record the contacted verdict,
         // then surface the budget error.
@@ -4774,6 +4777,7 @@ where
                     client_body,
                     fields,
                     retry_after,
+                    rotation_exhausted: exhausted,
                 } => {
                     *attempts_used = attempts_used.saturating_add(sends_made.max(1));
                     sends = sends.saturating_add(sends_made.max(1));
@@ -4785,6 +4789,7 @@ where
                     timed_out = false;
                     transport_failure = false;
                     upstream_retry_after = retry_after;
+                    rotation_exhausted = exhausted;
                 }
                 ResponseClass::Transport { timeout, message } => {
                     *attempts_used = attempts_used.saturating_add(sends_made.max(1));
@@ -4800,6 +4805,7 @@ where
                     timed_out = timeout;
                     transport_failure = true;
                     upstream_retry_after = None;
+                    rotation_exhausted = false;
                 }
                 ResponseClass::Local {
                     message,
@@ -5033,15 +5039,22 @@ where
         // health record to model scope. The provider is
         // quota-dead for this walk when the candidate is
         // single-account (pool-less or one key: one account
-        // state, siblings share it; wave 90 batch A) or a
-        // pooled 429/403 surfaced only after key rotation
-        // exhausted every healthy key. A multi-key pooled
-        // 402/400/5xx does not rotate, so its other keys are
-        // untested and siblings still get their attempt.
+        // state, siblings share it; wave 90 batch A), when
+        // key rotation exhausted every healthy key (wave 91
+        // batch A, M1: transport evidence, never the status
+        // alone, so a member-cap-1 stop leaves the sibling
+        // its untested key), or when clear account wording
+        // (insufficient_quota / free-allowance / billing) on
+        // a non-rotating status names the account state
+        // every sibling shares (wave 91 batch A, H2). Bare
+        // or ambiguous pooled 402/5xx keeps sibling contact:
+        // its other keys are untested.
+        let clear_account = matches!(status, 402 | 400 | 409 | 422 | 500..=599)
+            && vibe_router_core::is_clear_account_wording(&detail);
         let quota_dead_reopen = match &outcome {
             Outcome::Fallback(f)
                 if f.is_provider_scope()
-                    && (cand.provider_pool_less || matches!(f.status, 429 | 403)) =>
+                    && (cand.provider_pool_less || rotation_exhausted || clear_account) =>
             {
                 let wait = f
                     .cooldown
@@ -6096,6 +6109,8 @@ enum ResponseClass {
         client_body: String,
         fields: UpstreamErrorFields,
         retry_after: Option<std::time::Duration>,
+        /// Transport rotation-exhaustion evidence (M1).
+        rotation_exhausted: bool,
     },
     /// Never got a parseable HTTP response.
     Transport { timeout: bool, message: String },
@@ -6139,6 +6154,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
             status,
             body,
             retry_after,
+            rotation_exhausted,
             ..
         } => {
             if (200..300).contains(status) {
@@ -6162,27 +6178,36 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                         body: message.clone(),
                         client_body: message,
                         fields,
+                        rotation_exhausted: false,
                     };
                 }
                 ResponseClass::Ok
             } else {
-                let message = extract_error_message(body, *status);
-                let fields = UpstreamErrorFields::from_body(body);
-                // The classifier keeps the appended code; the
-                // client message drops it once the code rides
-                // structured, instead of stating it twice.
-                let client_body = match fields.code.as_ref().and_then(|c| c.as_str()) {
-                    Some(code) => message
-                        .strip_suffix(&format!(" (code: {code})"))
-                        .map_or_else(|| message.clone(), str::to_string),
-                    None => message.clone(),
+                // A typed numeric code/status differing from
+                // a generic 400/409/422 envelope is the real
+                // verdict status (wave 91 batch A, H1): a
+                // 400 carrying `error.code: 429` is a rate
+                // limit, not a terminal bad request. Another
+                // generic 400/409/422 states nothing new.
+                let effective_status = if matches!(*status, 400 | 409 | 422) {
+                    typed_numeric_status(body).unwrap_or(*status)
+                } else {
+                    *status
                 };
+                let message = extract_error_message(body, effective_status);
+                let fields = UpstreamErrorFields::from_body(body);
+                // The classifier keeps the appended tokens;
+                // the client message drops them once they
+                // ride structured, instead of stating them
+                // twice.
+                let client_body = strip_appended_tokens(&message);
                 ResponseClass::Fail {
-                    status: *status,
+                    status: effective_status,
                     retry_after: stated_wait(*retry_after, &message, body),
                     body: message,
                     client_body,
                     fields,
+                    rotation_exhausted: *rotation_exhausted,
                 }
             }
         }
@@ -6201,6 +6226,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                     body: message,
                     fields: UpstreamErrorFields::default(),
                     retry_after: None,
+                    rotation_exhausted: false,
                 }
             }
         }
@@ -6294,55 +6320,54 @@ fn transport_kind(kind: TransportErrorKind) -> &'static str {
     }
 }
 
-/// Pull `error.message` out of an OpenAI-shaped error body, falling back to a
-/// compact rendering so the classifier's text rules still see the provider's
-/// own wording ("overloaded", "quota exceeded", …).
-///
-/// HTML error pages (auth walls, CDN blocks, captive portals) are replaced
-/// with a clean sentence: raw markup in the client-facing error message is
-/// useless to callers and leaks upstream page internals. Plain-text errors
-/// pass through, capped.
+/// Classifier detail for an error body: the shared core
+/// builder (wave 91 batch A, H1), so typed
+/// `error.type` / `error.status` / numeric code evidence
+/// reaches the classifier pre-stream exactly as it does
+/// mid-stream instead of a generic terminal 400.
 fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
-    // Scrub credential shapes before truncating (wave 89
-    // batch A): this message reaches the client and the
-    // logs, and a key straddling the cap would otherwise
-    // leave a partial tail too short to catch.
-    let clean = |s: &str| -> String {
-        if s.trim_start().starts_with('<') {
-            format!("upstream returned a non-JSON error response (HTTP {status})")
-        } else {
-            truncate(&vibe_router_core::scrub_upstream_error_message(s))
-        }
-    };
-    if let Some(m) = body.pointer("/error/message").and_then(|m| m.as_str()) {
-        let message = clean(m);
-        // Carry a short machine code alongside the message: some
-        // providers state the fault only in `error.code`
-        // (`model_not_found` on a generic 400 message), and the
-        // classifier's narrow invalid-model wording needs it to
-        // tell a gone candidate from a bad request. Code-shaped
-        // values only (bounded, no spaces/markup), never echoed
-        // when the message already contains it.
-        if let Some(code) = body.pointer("/error/code").and_then(|c| c.as_str()) {
-            let code = code.trim();
-            if !code.is_empty()
-                && code.chars().count() <= 64
-                && code
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-                && !message.contains(code)
-            {
-                return format!("{message} (code: {code})");
+    vibe_router_core::error_detail(body, status)
+}
+
+/// Typed numeric `code`/`status` (nested or top-level)
+/// naming a verdict status other than a generic
+/// 400/409/422 envelope (see `classify_response`).
+fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
+    let error = body.get("error").unwrap_or(body);
+    for field in ["code", "status"] {
+        let value = error.get(field).or_else(|| body.get(field));
+        let code = match value {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        if let Some(code) = code {
+            if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
+                return u16::try_from(code).ok();
             }
         }
-        return message;
     }
-    if let Some(s) = body.as_str() {
-        return clean(s);
+    None
+}
+
+/// Drop every trailing ` (code: TOKEN)` the shared detail
+/// builder appended, for the client-facing message.
+fn strip_appended_tokens(message: &str) -> String {
+    let mut out = message;
+    while let Some(idx) = out.rfind(" (code: ") {
+        let tail = &out[idx + 9..];
+        if tail.ends_with(')')
+            && !tail[..tail.len() - 1].is_empty()
+            && tail[..tail.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
+            out = &out[..idx];
+        } else {
+            break;
+        }
     }
-    truncate(&vibe_router_core::scrub_upstream_error_message(
-        &body.to_string(),
-    ))
+    out.to_string()
 }
 
 fn truncate(s: &str) -> String {

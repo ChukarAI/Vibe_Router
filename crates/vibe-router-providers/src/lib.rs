@@ -271,6 +271,16 @@ pub struct Registry {
     /// Completed rebuilds. Test observability for batching (one batch
     /// of N mutations = one rebuild); not a routing input.
     rebuild_count: Arc<AtomicU64>,
+    /// The catalog-written `daily-free` combo, while the
+    /// catalog owns it (wave 91 batch A, M5): rebuilds
+    /// re-judge its membership against current free-only /
+    /// persisted-rate / provider-paid state, so those
+    /// changes bind without waiting for a catalog sync.
+    /// `None` = operator-owned or absent, exempt. The
+    /// runtime layer itself is never rewritten by the
+    /// re-judge, so a member returns when the state that
+    /// dropped it clears.
+    catalog_daily_free: Arc<RwLock<Option<Combo>>>,
 }
 
 /// RAII guard returned by [`Registry::batch`]. While any guard is
@@ -354,6 +364,7 @@ impl Registry {
             batch_depth: Arc::new(AtomicUsize::new(0)),
             batch_dirty: Arc::new(AtomicBool::new(false)),
             rebuild_count: Arc::new(AtomicU64::new(0)),
+            catalog_daily_free: Arc::new(RwLock::new(None)),
         };
         this.load(cfg);
         this
@@ -618,8 +629,30 @@ impl Registry {
         for (name, combo) in &file_combos {
             combos.insert(name.clone(), combo.clone());
         }
+        // Daily-free re-judge (wave 91 batch A, M5): only
+        // the exact catalog-written runtime combo is
+        // filtered, against the merged providers, current
+        // persisted rates, and current free-only flag. An
+        // operator overwrite differs from the marker and
+        // is exempt; an emptied catalog chain reveals any
+        // file combo underneath.
+        let catalog_daily_free = self.catalog_daily_free.read().clone();
+        let persisted = self.persisted_rates.read().clone();
+        let free_only = self.auto_free_only.load(Ordering::Relaxed);
         for (name, combo) in &runtime_combos {
-            combos.insert(name.clone(), combo.clone());
+            if name == crate::catalog::DAILY_FREE_COMBO
+                && catalog_daily_free.as_ref() == Some(combo)
+            {
+                let mut filtered = combo.clone();
+                filtered.models.retain(|entry| {
+                    daily_free_member_eligible_in(&providers, &persisted, entry, free_only)
+                });
+                if !filtered.models.is_empty() {
+                    combos.insert(name.clone(), filtered);
+                }
+            } else {
+                combos.insert(name.clone(), combo.clone());
+            }
         }
         *self.inner.write() = RegistryData {
             providers,
@@ -1074,6 +1107,16 @@ impl Registry {
     /// exists.
     pub fn remove_runtime_combo(&self, name: &str) {
         self.runtime.write().remove(name);
+        self.remerge();
+    }
+
+    /// Record catalog ownership of `daily-free` after a
+    /// catalog sync (wave 91 batch A, M5): `Some(combo)`
+    /// is the exact combo the catalog wrote, `None` ends
+    /// catalog ownership. Re-merges so the re-judge binds
+    /// immediately.
+    pub(crate) fn note_catalog_daily_free(&self, written: Option<Combo>) {
+        *self.catalog_daily_free.write() = written;
         self.remerge();
     }
 
@@ -1810,6 +1853,55 @@ pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
         key_pool: Arc::new(key_pool),
         discovery_claim_base: None,
     }
+}
+
+/// Daily-free membership judgement against a providers
+/// map (wave 91 batch A, M5), mirroring the catalog
+/// assembly rule: nonzero persisted rate drops; stated
+/// paid (`free: false` or positive price) drops unless
+/// subscription; under free-only only known-free or
+/// subscription remains; unknown remains otherwise. An
+/// absent provider or undeclared non-passthrough model
+/// is not eligible.
+pub(crate) fn daily_free_member_eligible_in(
+    providers: &HashMap<String, Arc<ConfigProvider>>,
+    persisted: &HashMap<String, vibe_router_core::PersistedRate>,
+    entry: &str,
+    free_only: bool,
+) -> bool {
+    let Some((provider_id, model_id)) = entry.split_once('/') else {
+        return false;
+    };
+    if provider_id.is_empty() || model_id.is_empty() {
+        return false;
+    }
+    let Some(provider) = providers.get(provider_id) else {
+        return false;
+    };
+    let spec = provider.models.iter().find(|m| m.id == model_id);
+    if spec.is_none() && !provider.passthrough && !provider.models.is_empty() {
+        return false;
+    }
+    if vibe_router_core::persisted_rate_for(persisted, provider_id, entry)
+        .is_some_and(|rate| rate.is_nonzero())
+    {
+        return false;
+    }
+    let subscription = provider.billing == Some(ProviderBilling::Subscription);
+    let spec_paid = spec.is_some_and(|m| {
+        m.free == Some(false) || m.price_micros.is_some_and(|price| !price.is_zero())
+    });
+    let effective_free = spec.and_then(|m| m.effective_free());
+    let stated_paid = spec_paid
+        || effective_free == Some(false)
+        || spec.is_some_and(|m| m.price_micros.is_some_and(|price| !price.is_zero()));
+    if stated_paid && !subscription {
+        return false;
+    }
+    if free_only {
+        return effective_free == Some(true) || subscription;
+    }
+    true
 }
 
 /// The declared spec for a `provider/model` string, when the provider

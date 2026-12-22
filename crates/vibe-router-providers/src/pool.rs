@@ -423,6 +423,30 @@ impl ProviderKeyPool {
         hint: Option<Duration>,
         operator_max: Option<Duration>,
     ) {
+        let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS)
+            .min(operator_max.unwrap_or(Duration::MAX));
+        self.mark_cooldown_capped(idx, hint, cap);
+    }
+
+    /// Quota/clear-account stated-wait cooldown (wave 91
+    /// batch A, H2/M3): the account stated its reopen
+    /// wait, so the key honours it up to the operator
+    /// ceiling instead of the 600s observed-hint cap
+    /// (reopening inside a stated 900s quota window was
+    /// the bug). Without an operator ceiling the stated
+    /// wait itself is already sanity-clamped upstream;
+    /// one day bounds it here regardless.
+    pub fn mark_cooldown_stated(
+        &self,
+        idx: usize,
+        hint: Option<Duration>,
+        operator_max: Option<Duration>,
+    ) {
+        let cap = operator_max.unwrap_or(Duration::from_secs(86_400));
+        self.mark_cooldown_capped(idx, hint, cap);
+    }
+
+    fn mark_cooldown_capped(&self, idx: usize, hint: Option<Duration>, cap: Duration) {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = match hint {
@@ -432,8 +456,6 @@ impl ProviderKeyPool {
             slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
             let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
-            let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS)
-                .min(operator_max.unwrap_or(Duration::MAX));
             let exp_dur = base.saturating_mul(factor).min(cap);
             extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
@@ -515,7 +537,25 @@ impl ProviderKeyPool {
     /// (standalone transport, no health wired) keeps the
     /// configured/default auth cooldown as before.
     pub fn mark_auth_fault_capped(&self, idx: usize, operator_max: Option<Duration>) {
-        let auth_cooldown = (*self.auth_cooldown.lock()).min(operator_max.unwrap_or(Duration::MAX));
+        self.mark_auth_fault_floored(idx, None, operator_max);
+    }
+
+    /// [`Self::mark_auth_fault_capped`] with the upstream's
+    /// stated wait as a floor (wave 91 batch A, M3): a
+    /// generic invalid-key 401/403 stating "retry in 2
+    /// hours" retired the key for only the auth cooldown
+    /// and reopened inside the stated wait. The operator
+    /// ceiling still caps the floored retirement, exactly
+    /// as it caps the plain one.
+    pub fn mark_auth_fault_floored(
+        &self,
+        idx: usize,
+        stated_wait: Option<Duration>,
+        operator_max: Option<Duration>,
+    ) {
+        let auth_cooldown = (*self.auth_cooldown.lock())
+            .max(stated_wait.unwrap_or(Duration::ZERO))
+            .min(operator_max.unwrap_or(Duration::MAX));
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             extend_cooldown(slot, Instant::now() + auth_cooldown);

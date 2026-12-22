@@ -284,6 +284,9 @@ pub enum Script {
     /// final answer, marking a dispatch child per send
     /// like the real transport.
     RotatedJson(u16, serde_json::Value, u32),
+    /// A JSON error after key rotation exhausted every
+    /// healthy key (wave 91 batch A, M1 evidence).
+    ExhaustedJson(u16, serde_json::Value),
     /// A JSON error carrying an upstream-stated `Retry-After`.
     JsonRetryAfter(u16, serde_json::Value, Duration),
     /// A slow JSON answer: sleeps the delay, but is cut at
@@ -362,8 +365,19 @@ impl UpstreamClient for ScriptedUpstream {
                     dropped_fields: Vec::new(),
                     served_format: None,
                     served_allow_ollama_client_options: false,
+                    rotation_exhausted: false,
                 }
             }
+            Script::ExhaustedJson(status, body) => UpstreamResponse::Json {
+                status,
+                body,
+                usage: Some(Usage::reported(1, 2)),
+                retry_after: None,
+                dropped_fields: Vec::new(),
+                served_format: None,
+                served_allow_ollama_client_options: false,
+                rotation_exhausted: true,
+            },
             Script::Json(status, body) => UpstreamResponse::Json {
                 status,
                 body,
@@ -372,6 +386,7 @@ impl UpstreamClient for ScriptedUpstream {
                 dropped_fields: Vec::new(),
                 served_format: None,
                 served_allow_ollama_client_options: false,
+                rotation_exhausted: false,
             },
             Script::JsonRetryAfter(status, body, retry_after) => UpstreamResponse::Json {
                 status,
@@ -381,6 +396,7 @@ impl UpstreamClient for ScriptedUpstream {
                 dropped_fields: Vec::new(),
                 served_format: None,
                 served_allow_ollama_client_options: false,
+                rotation_exhausted: false,
             },
             Script::DelayedJson(delay, status, body) => {
                 let remaining = req
@@ -405,6 +421,7 @@ impl UpstreamClient for ScriptedUpstream {
                             dropped_fields: Vec::new(),
                             served_format: None,
                             served_allow_ollama_client_options: false,
+                            rotation_exhausted: false,
                         }
                     }
                 }
@@ -469,10 +486,23 @@ impl ErrorClassifier for TestClassifier {
             return Outcome::ContextOverflow { status };
         }
         let lower = body.to_ascii_lowercase();
+        // Wave 90/91 mirror: content-filter and clear
+        // quota/billing wording on 400/409/422 is a
+        // candidate fault, not a terminal client error.
+        if matches!(status, 400 | 409 | 422) && vibe_router_core::is_content_filter_wording(&lower)
+        {
+            return Outcome::FailoverNoCooldown { status };
+        }
         match status {
-            400 if !(lower.contains("model_not_found")
-                || lower.contains("unknown model")
-                || lower.contains("invalid model")) =>
+            400 | 409 | 422
+                if !(lower.contains("model_not_found")
+                    || lower.contains("unknown model")
+                    || lower.contains("invalid model")
+                    || lower.contains("insufficient_quota")
+                    || lower.contains("resource_exhausted")
+                    || lower.contains("free allowance")
+                    || lower.contains("billing_error")
+                    || lower.contains("payment required")) =>
             {
                 Outcome::ClientError { status }
             }
@@ -498,6 +528,10 @@ impl ErrorClassifier for TestClassifier {
                         || lower.contains("account blocked")
                         || lower.contains("inference is blocked")
                         || lower.contains("insufficient credits")
+                        || lower.contains("insufficient_quota")
+                        || lower.contains("resource_exhausted")
+                        || lower.contains("billing_error")
+                        || lower.contains("payment required")
                         || lower.contains("billing disabled")
                         || (matches!(status, 404 | 410)
                             && lower.contains(&format!(
@@ -1100,7 +1134,7 @@ async fn pooled_provider_quota_429_skips_sibling_but_does_not_cool_provider() {
     let mut scripts = HashMap::new();
     scripts.insert(
         "x".to_string(),
-        vec![Script::Json(
+        vec![Script::ExhaustedJson(
             429,
             err_body("daily free allowance exhausted"),
         )],
@@ -1167,6 +1201,158 @@ async fn pooled_402_sibling_still_contacted() {
         .expect("sibling serves on another key");
     assert_eq!(routed.candidate.model, "a/y");
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn typed_error_fields_on_400_fail_over_wave91() {
+    // Wave 91 batch A (H1): typed content_filter /
+    // insufficient_quota / RESOURCE_EXHAUSTED stated only
+    // in error.type / error.status (generic message) on
+    // HTTP 400 was terminal: the driver detail dropped
+    // those fields. A numeric code differing from the
+    // HTTP status is the typed verdict too.
+    for body in [
+        serde_json::json!({"error": {"message": "blocked", "type": "content_filter"}}),
+        serde_json::json!({"error": {"message": "request failed", "type": "insufficient_quota"}}),
+        serde_json::json!({"error": {"code": 429, "message": "request failed", "status": "RESOURCE_EXHAUSTED"}}),
+        serde_json::json!({"error": {"code": 429, "message": "slow down"}}),
+        serde_json::json!({"error": {"message": "request failed", "code": "insufficient_quota"}}),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(400, body.clone())]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let r = router_with(chains, scripts, quick_policy());
+        let routed = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .unwrap_or_else(|e| panic!("typed 400 fails over, body={body}: {}", e.message()));
+        assert_eq!(routed.candidate.model, "b/z", "body={body}");
+    }
+    // Generic 400 stays terminal.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(400, err_body("bad params"))],
+    );
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    assert!(
+        r.route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .is_err(),
+        "generic 400 terminal"
+    );
+}
+
+#[tokio::test]
+async fn pooled_clear_account_wording_skips_sibling_wave91() {
+    // Wave 91 batch A (H2): clear account wording
+    // (insufficient_quota / free allowance / billing) on
+    // a pooled 402/400/409/422/5xx is provider-scope for
+    // this walk: the sibling is skipped without a send.
+    // Bare/ambiguous wording keeps sibling contact (the
+    // pooled_402 insufficient-credits test above).
+    for (status, body) in [
+        (402, err_body("insufficient_quota: no quota left")),
+        (
+            400,
+            serde_json::json!({"error": {"message": "request failed", "type": "insufficient_quota"}}),
+        ),
+        (409, err_body("free allowance exhausted")),
+        (422, err_body("billing_error: payment required")),
+        (503, err_body("insufficient_quota")),
+        (500, err_body("your free allowance has been reached")),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body.clone())]);
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let registry = Arc::new(MapRegistry::new(chains));
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let routed = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .unwrap_or_else(|e| panic!("{status} {body}: {}", e.message()));
+        assert_eq!(
+            routed.candidate.model, "b/z",
+            "{status} clear account wording skips sibling"
+        );
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 2, "{status}");
+    }
+    // Ambiguous pooled 5xx keeps sibling contact.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(503, err_body("insufficient credits"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let r = router_with(chains, scripts, quick_policy());
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .expect("ambiguous sibling serves");
+    assert_eq!(routed.candidate.model, "a/y");
+}
+
+#[tokio::test]
+async fn pooled_429_403_without_rotation_evidence_sibling_serves_wave91() {
+    // Wave 91 batch A (M1): a pooled provider-scope
+    // 429/403 surfaced without transport rotation
+    // exhaustion (member send cap 1 stopped rotation
+    // with a healthy second key untested) must not skip
+    // the sibling, which can serve on that key. Status
+    // alone is not rotation evidence. The scripted
+    // answer carries no exhaustion evidence.
+    for (status, message) in [
+        (429, "daily free allowance exhausted"),
+        (403, "Inference is blocked on this account"),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![Script::Json(status, err_body(message))],
+        );
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let r = router_with(chains, scripts, quick_policy());
+        let routed = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .expect("sibling serves on untested key");
+        assert_eq!(routed.candidate.model, "a/y", "status {status}");
+    }
 }
 
 #[tokio::test]
@@ -3192,6 +3378,7 @@ async fn budget_tripping_mid_chain_blocks_later_paid_candidate() {
                 dropped_fields: Vec::new(),
                 served_format: None,
                 served_allow_ollama_client_options: false,
+                rotation_exhausted: false,
             }
         }
     }
@@ -4151,6 +4338,7 @@ async fn same_candidate_retry_rechecks_health_gate() {
                         dropped_fields: Vec::new(),
                         served_format: None,
                         served_allow_ollama_client_options: false,
+                        rotation_exhausted: false,
                     };
                 }
                 return UpstreamResponse::Json {
@@ -4161,6 +4349,7 @@ async fn same_candidate_retry_rechecks_health_gate() {
                     dropped_fields: Vec::new(),
                     served_format: None,
                     served_allow_ollama_client_options: false,
+                    rotation_exhausted: false,
                 };
             }
             UpstreamResponse::Json {
@@ -4171,6 +4360,7 @@ async fn same_candidate_retry_rechecks_health_gate() {
                 dropped_fields: Vec::new(),
                 served_format: None,
                 served_allow_ollama_client_options: false,
+                rotation_exhausted: false,
             }
         }
     }
@@ -4518,6 +4708,7 @@ async fn same_candidate_retry_claims_half_open_canary() {
                     dropped_fields: Vec::new(),
                     served_format: None,
                     served_allow_ollama_client_options: false,
+                    rotation_exhausted: false,
                 }
             } else {
                 *self.retry_claim.lock() = Some(req.probe_claim);
@@ -4531,6 +4722,7 @@ async fn same_candidate_retry_claims_half_open_canary() {
                     dropped_fields: Vec::new(),
                     served_format: None,
                     served_allow_ollama_client_options: false,
+                    rotation_exhausted: false,
                 }
             }
         }

@@ -402,6 +402,8 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "daily allowance",
         "insufficient_quota",
         "insufficient quota",
+        "resource_exhausted",
+        "resource exhausted",
         "account quota",
         "account's quota",
         "quota for this account",
@@ -1880,5 +1882,26 @@ mod tests {
             Outcome::ClientError { status: 400 },
             "operator rule wins over the content-filter verdict"
         );
+    }
+
+    #[test]
+    fn resource_exhausted_typed_quota_not_terminal_wave91() {
+        // Wave 91 batch A (H1): Gemini's RESOURCE_EXHAUSTED
+        // status token (now carried in the detail) matched
+        // no quota/provider-scope needle, so on a generic
+        // 400 it stayed a terminal client error.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for status in [400, 409, 422, 429, 503] {
+            let outcome = c.classify(status, "request failed (code: RESOURCE_EXHAUSTED)", 0);
+            assert!(
+                fb(&outcome).is_provider_scope(),
+                "{status} resource_exhausted is provider-scope quota: {outcome:?}"
+            );
+        }
+        // Defaults replaced: the builtin agrees on 400.
+        let c = classifier(vec![]);
+        let outcome = c.classify(400, "request failed (code: RESOURCE_EXHAUSTED)", 0);
+        assert!(fb(&outcome).is_provider_scope(), "{outcome:?}");
     }
 }

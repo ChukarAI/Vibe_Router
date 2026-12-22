@@ -3651,6 +3651,15 @@ async fn apply_catalog_doc(
                 }
             }
         }
+        // Wave 91 batch A (M5): hand ownership to the
+        // registry so rebuilds re-judge membership on
+        // free-only / rate / provider-paid changes
+        // without waiting for the next sync.
+        registry.note_catalog_daily_free(if tracked.daily_free_owned {
+            tracked.daily_free_written.clone()
+        } else {
+            None
+        });
     }
 
     if let Some(feed_ts) = feed_generated_at {

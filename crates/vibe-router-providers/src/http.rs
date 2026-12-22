@@ -49,14 +49,15 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
-    anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, gemini_body_usable,
-    in_stream_error_detail, in_stream_error_status, is_content_filter_error,
-    is_content_filter_wording, ollama_body_usable, openai_body_usable, openai_choice_error,
-    openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
-    token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
-    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
-    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
+    gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_clear_account_wording,
+    is_content_filter_error, is_content_filter_wording, is_quota_account_wording,
+    ollama_body_usable, openai_body_usable, openai_choice_error, openai_choice_error_finished,
+    openai_choice_usable, read_canonical_usage, token_field_unreadable, Auth, ChoiceFrameMode,
+    ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome,
+    PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent,
+    TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -1093,6 +1094,7 @@ impl HttpUpstream {
                     dropped_fields: dropped_fields.to_vec(),
                     served_format: Some(format),
                     served_allow_ollama_client_options: provider.allow_ollama_client_options,
+                    rotation_exhausted: false,
                 },
                 observed,
             );
@@ -1111,6 +1113,7 @@ impl HttpUpstream {
                 dropped_fields: dropped_fields.to_vec(),
                 served_format: None,
                 served_allow_ollama_client_options: false,
+                rotation_exhausted: false,
             },
             observed,
         )
@@ -1186,6 +1189,7 @@ impl HttpUpstream {
                     dropped_fields: dropped_fields.to_vec(),
                     served_format: None,
                     served_allow_ollama_client_options: false,
+                    rotation_exhausted: false,
                 },
                 observed,
             );
@@ -1272,6 +1276,7 @@ impl HttpUpstream {
                     dropped_fields: dropped_fields.to_vec(),
                     served_format: Some(format),
                     served_allow_ollama_client_options: provider.allow_ollama_client_options,
+                    rotation_exhausted: false,
                 },
                 observed,
             );
@@ -1609,6 +1614,7 @@ fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> U
         dropped_fields: dropped_fields.to_vec(),
         served_format: None,
         served_allow_ollama_client_options: false,
+        rotation_exhausted: false,
     }
 }
 
@@ -1687,6 +1693,7 @@ fn typed_choice_error_response(
         dropped_fields: dropped_fields.to_vec(),
         served_format: None,
         served_allow_ollama_client_options: false,
+        rotation_exhausted: false,
     }
 }
 
@@ -1739,6 +1746,7 @@ fn top_level_error_response(
         dropped_fields: dropped_fields.to_vec(),
         served_format: None,
         served_allow_ollama_client_options: false,
+        rotation_exhausted: false,
     })
 }
 
@@ -1840,6 +1848,7 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
         dropped_fields: Vec::new(),
         served_format: None,
         served_allow_ollama_client_options: false,
+        rotation_exhausted: false,
     }
 }
 
@@ -1929,6 +1938,48 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
             ..
         } if !is_content_filter_error(body)
     )
+}
+
+/// Classifier detail of a JSON error response, for the
+/// wording judgements below (shared core builder, wave 91
+/// batch A). Empty for non-JSON responses.
+fn response_detail(resp: &UpstreamResponse) -> String {
+    match resp {
+        UpstreamResponse::Json { status, body, .. } => error_detail(body, *status),
+        _ => String::new(),
+    }
+}
+
+/// The stated wait a JSON error response carries: header/
+/// field value, body fields/message, or the observed
+/// rate-limit reset hint, longest wins.
+fn response_stated_wait(
+    resp: &UpstreamResponse,
+    observed: Option<&ObservedLimit>,
+) -> Option<Duration> {
+    observed
+        .and_then(|o| o.cooldown_hint_ms())
+        .map(Duration::from_millis)
+        .max(match resp {
+            UpstreamResponse::Json {
+                retry_after, body, ..
+            } => (*retry_after).max(stated_wait_in_body(body)),
+            _ => None,
+        })
+}
+
+/// Clear account wording on a non-rotating status (wave
+/// 91 batch A, H2): the tried key is marked and the
+/// response returns without rotating. Bare/ambiguous
+/// 402/5xx states no such wording and keeps its key.
+fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
+    matches!(
+        resp,
+        UpstreamResponse::Json {
+            status: 402 | 400 | 409 | 422 | 500..=599,
+            ..
+        }
+    ) && is_clear_account_wording(&response_detail(resp))
 }
 
 /// The upstream HTTP status of a response, when it has one
@@ -2714,7 +2765,13 @@ impl UpstreamClient for HttpUpstream {
             }
             let Some((idx, secret_ref)) = provider.key_pool.select_healthy_except(&attempted)
             else {
+                // Every healthy key was tried (the rest are
+                // cooling): rotation-exhaustion evidence for
+                // the driver's sibling skip (wave 91 batch
+                // A, M1). Budget/deadline/gate stops above
+                // and below carry no such evidence.
                 return last_contacted_error
+                    .map(|e| e.with_rotation_exhausted(true))
                     .or_else(|| {
                         last_key_error.map(|e| attach_cooling_reopen(e, &provider.key_pool))
                     })
@@ -2885,16 +2942,7 @@ impl UpstreamClient for HttpUpstream {
                 // stated only in the message text ("retry in
                 // 19618 seconds") counts the same, so the key
                 // does not reopen inside the quota window.
-                let hint = observed
-                    .as_ref()
-                    .and_then(|o| o.cooldown_hint_ms())
-                    .map(Duration::from_millis)
-                    .max(match &resp {
-                        UpstreamResponse::Json {
-                            retry_after, body, ..
-                        } => (*retry_after).max(stated_wait_in_body(body)),
-                        _ => None,
-                    });
+                let hint = response_stated_wait(&resp, observed.as_ref());
                 if record_key_state {
                     provider
                         .key_pool
@@ -2912,21 +2960,58 @@ impl UpstreamClient for HttpUpstream {
             }
 
             if is_key_fault(&resp) {
-                // Key fault: retire this key (long cooldown) and rotate. Log
-                // only the key index — never the key material.
+                // Quota/account wording on 401/403 (wave 91
+                // batch A, M3) is the account's quota state,
+                // not a dead credential: hinted cooldown by
+                // the stated wait, no auth-failure event.
+                // Generic invalid-key wording retires the
+                // key, floored by any stated wait. Either
+                // way rotation continues. Log only the key
+                // index, never the key material.
+                let hint = response_stated_wait(&resp, observed.as_ref());
+                let quota = is_quota_account_wording(&response_detail(&resp));
                 if record_key_state {
-                    provider
-                        .key_pool
-                        .mark_auth_fault_capped(idx, self.operator_cooldown_max());
-                    self.emit_after_mark(&provider, response_status(&resp), true);
+                    if quota {
+                        provider.key_pool.mark_cooldown_stated(
+                            idx,
+                            hint,
+                            self.operator_cooldown_max(),
+                        );
+                    } else {
+                        provider.key_pool.mark_auth_fault_floored(
+                            idx,
+                            hint,
+                            self.operator_cooldown_max(),
+                        );
+                    }
+                    self.emit_after_mark(&provider, response_status(&resp), !quota);
                 }
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,
-                    "upstream auth fault (401/403): key retired, retrying with next key"
+                    quota,
+                    "upstream auth fault (401/403): key cooled, retrying with next key"
                 );
                 last_contacted_error = Some(resp);
                 continue;
+            }
+
+            if is_clear_account_error(&resp) {
+                // Clear account wording on a non-rotating
+                // status (wave 91 batch A, H2): mark the
+                // tried key by the stated wait and return
+                // without rotating (rotate-on-402 generally
+                // is undecided; this is the clearly-correct
+                // mark only). The driver skips siblings on
+                // the same wording.
+                if record_key_state {
+                    let hint = response_stated_wait(&resp, observed.as_ref());
+                    provider
+                        .key_pool
+                        .mark_cooldown_stated(idx, hint, self.operator_cooldown_max());
+                    self.emit_after_mark(&provider, response_status(&resp), false);
+                }
+                return resp;
             }
 
             if is_no_credential(&resp) {
@@ -5119,10 +5204,15 @@ enum AbandonedVerdict {
 /// or a stall used to pace the key here while the same
 /// failure pre-stream left it healthy).
 enum KeyAction {
-    /// 401/403: retire for the long auth cooldown.
-    Auth,
-    /// 429: short backoff, stated wait honoured.
-    RateLimited(Option<Duration>),
+    /// Generic 401/403: retire for the long auth
+    /// cooldown, floored by the stated wait (M3).
+    Auth(Option<Duration>),
+    /// 429: hinted cooldown, observed cap.
+    Hinted(Option<Duration>),
+    /// Quota/account 401/403 and clear-account
+    /// non-rotating statuses: stated-wait cooldown up to
+    /// the operator ceiling, no auth event (H2/M3).
+    Stated(Option<Duration>),
     /// Everything else: the key is not at fault.
     None,
 }
@@ -5199,7 +5289,8 @@ impl StreamCompletion {
         // gate returns pre-content, judged the same way. A
         // stall with no typed error is `TimedOut`, like a
         // pre-stream timeout. Key marks mirror the rotation
-        // loop: only 401/403 retire and only 429 cools.
+        // loop: generic 401/403 retire, quota/clear-account
+        // wording and 429 cool hinted (wave 91 batch A).
         let upstream_status = typed.as_ref().map(|t| t.status);
         let prev_level = self
             .health
@@ -5222,8 +5313,14 @@ impl StreamCompletion {
                 // A content-filter verdict retires no key
                 // (wave 90 batch A, pre-stream parity).
                 401 | 403 if is_content_filter_wording(&typed.detail) => KeyAction::None,
-                401 | 403 => KeyAction::Auth,
-                429 => KeyAction::RateLimited(typed.retry_after),
+                401 | 403 if is_quota_account_wording(&typed.detail) => {
+                    KeyAction::Stated(typed.retry_after)
+                }
+                401 | 403 => KeyAction::Auth(typed.retry_after),
+                429 => KeyAction::Hinted(typed.retry_after),
+                402 | 400 | 409 | 422 | 500..=599 if is_clear_account_wording(&typed.detail) => {
+                    KeyAction::Stated(typed.retry_after)
+                }
                 _ => KeyAction::None,
             };
             (outcome, key_action)
@@ -5265,22 +5362,30 @@ impl StreamCompletion {
             );
         }
         if let Some(guard) = &self.guard {
-            let auth_failed = matches!(key_action, KeyAction::Auth);
+            let auth_failed = matches!(key_action, KeyAction::Auth(_));
             match key_action {
-                KeyAction::Auth => {
+                KeyAction::Auth(hint) => {
                     // The key died mid-stream: retire it for
                     // the long auth cooldown exactly as a
                     // pre-stream 401/403 rotation does, or the
                     // dead key keeps winning selection.
-                    guard.pool().mark_auth_fault_capped(
+                    guard.pool().mark_auth_fault_floored(
                         guard.idx(),
+                        hint,
                         self.health.as_ref().map(|h| h.cooldown_bounds().1),
                     );
                 }
-                KeyAction::RateLimited(hint) => {
+                KeyAction::Hinted(hint) => {
                     // The 429 key path, stated wait honoured,
                     // exactly as a pre-stream 429 rotation.
                     guard.pool().mark_cooldown_hinted(
+                        guard.idx(),
+                        hint,
+                        self.health.as_ref().map(|h| h.cooldown_bounds().1),
+                    );
+                }
+                KeyAction::Stated(hint) => {
+                    guard.pool().mark_cooldown_stated(
                         guard.idx(),
                         hint,
                         self.health.as_ref().map(|h| h.cooldown_bounds().1),
@@ -5903,6 +6008,7 @@ fn unusable_side_response(operation: UpstreamOperation) -> UpstreamResponse {
         dropped_fields: Vec::new(),
         served_format: None,
         served_allow_ollama_client_options: false,
+        rotation_exhausted: false,
     }
 }
 

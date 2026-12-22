@@ -748,6 +748,16 @@ pub enum UpstreamResponse {
         /// The serving provider's Ollama client-options
         /// allowance, part of the same recomputation.
         served_allow_ollama_client_options: bool,
+        /// Transport evidence that key rotation exhausted
+        /// every healthy key before this error surfaced
+        /// (wave 91 batch A, M1): the rotation loop tried
+        /// or found cooling every key, so no untested key
+        /// remains for a sibling model. False when
+        /// rotation stopped early (send budget/member cap,
+        /// deadline, health gate), when no rotation ran,
+        /// and on success. The driver must not infer
+        /// exhaustion from the status alone.
+        rotation_exhausted: bool,
     },
     /// Upstream accepted the request and is streaming. `status` is 2xx.
     /// The receiver yields chunks until [`StreamEvent::Done`] or
@@ -768,6 +778,33 @@ pub enum UpstreamResponse {
     Binary(Box<BinaryResponse>),
     /// Never reached a parseable HTTP response.
     Transport(TransportError),
+}
+
+impl UpstreamResponse {
+    /// Whether key rotation exhausted every healthy key
+    /// before this response surfaced (see
+    /// `Json::rotation_exhausted`).
+    pub fn rotation_exhausted(&self) -> bool {
+        matches!(
+            self,
+            UpstreamResponse::Json {
+                rotation_exhausted: true,
+                ..
+            }
+        )
+    }
+
+    /// Stamp the rotation-exhaustion evidence on a JSON
+    /// error response (the rotation loop's return paths).
+    pub fn with_rotation_exhausted(mut self, exhausted: bool) -> Self {
+        if let UpstreamResponse::Json {
+            rotation_exhausted, ..
+        } = &mut self
+        {
+            *rotation_exhausted = exhausted;
+        }
+        self
+    }
 }
 
 impl std::fmt::Debug for UpstreamResponse {

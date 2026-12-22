@@ -6316,6 +6316,313 @@ async fn body_stated_wait_cools_429_key_wave90() {
     );
 }
 
+/// Wave 91 batch A (H2): clear account wording on a
+/// pooled 402/400/5xx marks the tried key with the
+/// stated wait and returns without rotating (rotate-on-
+/// 402 is not decided); the healthy second key stays
+/// for a later request. Ambiguous wording marks no key.
+#[tokio::test]
+async fn clear_account_wording_marks_tried_key_no_rotation_wave91() {
+    use vibe_router_health::HealthState;
+    for (status, body) in [
+        (
+            402u16,
+            r#"{"error":{"message":"insufficient_quota","retry_after":900}}"#,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"request failed","type":"insufficient_quota","retry_after":900}}"#,
+        ),
+        (
+            503,
+            r#"{"error":{"message":"free allowance exhausted, retry in 900 seconds"}}"#,
+        ),
+        (
+            422,
+            r#"{"error":{"message":"billing_error: payment required","retry_after":900}}"#,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30 * 60),
+        ));
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health);
+        let resp = upstream
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+            "{status} surfaces without rotation: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(1).await, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mock.request_count(), 1, "{status} must not rotate");
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "{status} tried key marked");
+        let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+        assert!(
+            cooldown > Duration::from_secs(600) && cooldown <= Duration::from_secs(900),
+            "{status} stated wait honoured: {cooldown:?}"
+        );
+    }
+    // Ambiguous pooled 402 (insufficient credits): no
+    // key mark, sibling contact stays the driver's call.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            402,
+            r#"{"error":{"message":"insufficient credits"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let resp = HttpUpstream::new(registry.clone())
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 402, .. }));
+    assert_eq!(mock.request_count(), 1);
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        2,
+        "ambiguous 402 marks no key"
+    );
+}
+
+/// Wave 91 batch A (M3): a quota/account 401/403 cools
+/// the tried key by the hinted path (stated wait, no
+/// AuthFailed event) and rotates; a generic invalid-key
+/// 403 with a stated wait floors the auth retirement at
+/// that wait, capped at the operator max.
+#[tokio::test]
+async fn quota_auth_status_hinted_cooldown_not_auth_failed_wave91() {
+    use vibe_router_health::HealthState;
+    // Quota 403, stated 900s: hinted cooldown ~900s
+    // (auth retirement would also be 1800s capped at the
+    // 1800s operator max, so the shorter stated wait and
+    // the missing AuthFailed event are the evidence).
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            403,
+            r#"{"error":{"message":"insufficient_quota","retry_after":900}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry.clone())
+        .with_health(health)
+        .with_provider_event_sink(sink.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.wait_for_requests(2).await, 2, "quota 403 rotates");
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    assert_eq!(pool.healthy_keys(), 1);
+    let cooldown = pool.earliest_cooldown().expect("key cooling");
+    assert!(
+        cooldown > Duration::from_secs(600) && cooldown <= Duration::from_secs(900),
+        "hinted stated wait, not auth retirement: {cooldown:?}"
+    );
+    assert!(
+        sink.events()
+            .iter()
+            .all(|e| e.kind != vibe_router_core::ProviderEventKind::AuthFailed),
+        "quota wording is not AuthFailed: {:?}",
+        sink.events()
+    );
+
+    // Generic invalid key, stated wait beyond the auth
+    // cooldown but inside a larger operator max: the
+    // retirement floors at the stated wait.
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(4 * 3600),
+    ));
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            403,
+            r#"{"error":{"message":"invalid api key","retry_after":7200}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let sink = Arc::new(RecordingSink::default());
+    let upstream = HttpUpstream::new(registry.clone())
+        .with_health(health)
+        .with_provider_event_sink(sink.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    let cooldown = pool.earliest_cooldown().expect("key retired");
+    assert!(
+        cooldown > Duration::from_secs(3600) && cooldown <= Duration::from_secs(7200),
+        "stated wait floors retirement: {cooldown:?}"
+    );
+    assert!(
+        sink.events()
+            .iter()
+            .any(|e| e.kind == vibe_router_core::ProviderEventKind::AuthFailed),
+        "generic invalid key is AuthFailed"
+    );
+
+    // Operator max caps the floor.
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(600),
+    ));
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            401,
+            r#"{"error":{"message":"invalid api key","retry_after":7200}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health);
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let cooldown = registry
+        .provider("mock")
+        .unwrap()
+        .key_pool
+        .earliest_cooldown()
+        .expect("key retired");
+    assert!(
+        cooldown <= Duration::from_secs(600),
+        "operator max caps: {cooldown:?}"
+    );
+}
+
+/// Wave 91 batch A (M3 stream twin): a mid-stream quota
+/// 403 books the hinted key cooldown (stated wait, no
+/// AuthFailed); a mid-stream generic 403 with a stated
+/// wait floors the retirement.
+#[tokio::test]
+async fn mid_stream_quota_auth_hinted_and_generic_floored_wave91() {
+    use vibe_router_health::HealthState;
+    for (error, want_auth_failed, max_secs) in [
+        (
+            r#"{"code":403,"message":"insufficient_quota","retry_after":900}"#,
+            false,
+            900u64,
+        ),
+        (
+            r#"{"code":403,"message":"invalid api key","retry_after":7200}"#,
+            true,
+            7200,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(4 * 3600),
+        ));
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            format!("data: {{\"error\":{error}}}\n\n"),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let sink = Arc::new(RecordingSink::default());
+        let upstream = HttpUpstream::new(registry.clone())
+            .with_health(health.clone())
+            .with_provider_event_sink(sink.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(_)) => {}
+                Some(StreamEvent::Done) => break,
+                other => panic!("expected Done, got {other:?}"),
+            }
+        }
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        let mut cooldown = None;
+        for _ in 0..200 {
+            cooldown = pool.earliest_cooldown();
+            if cooldown.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let cooldown = cooldown.expect("key marked mid-stream");
+        assert!(
+            cooldown > Duration::from_secs(600) && cooldown <= Duration::from_secs(max_secs),
+            "error={error} cooldown {cooldown:?}"
+        );
+        assert_eq!(
+            sink.events()
+                .iter()
+                .any(|e| e.kind == vibe_router_core::ProviderEventKind::AuthFailed),
+            want_auth_failed,
+            "error={error} events {:?}",
+            sink.events()
+        );
+    }
+}
+
+/// Wave 91 batch A (M1 transport evidence): rotation
+/// stopped by the send budget (member cap 1) is not
+/// exhaustion; rotating through every healthy key is.
+#[tokio::test]
+async fn rotation_exhausted_evidence_wave91() {
+    // Budget 1: one 429, second key untested.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            429,
+            r#"{"error":{"message":"daily free allowance exhausted"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.send_budget = Some(1);
+    let resp = HttpUpstream::new(registry).execute(request).await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 429, .. }));
+    assert_eq!(mock.request_count(), 1);
+    assert!(
+        !resp.rotation_exhausted(),
+        "budget-stopped rotation is not exhaustion"
+    );
+
+    // Both keys 429: exhausted.
+    let mock = MockUpstream::json(
+        429,
+        "Too Many Requests",
+        r#"{"error":{"message":"daily free allowance exhausted"}}"#,
+    )
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let resp = HttpUpstream::new(registry)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 429, .. }));
+    assert_eq!(mock.request_count(), 2);
+    assert!(resp.rotation_exhausted(), "every key tried");
+}
+
 #[tokio::test]
 async fn bare_v1_base_url_derives_chat_endpoint_wave90c() {
     // Wave 90 batch C: a bare `.../v1` base_url posted

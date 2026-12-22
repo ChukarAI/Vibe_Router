@@ -2123,6 +2123,9 @@ pub(crate) const QUOTA_NEEDLES: &[&str] = &[
     "quota exhausted",
     "insufficient_quota",
     "insufficient quota",
+    // Gemini's typed quota status (wave 91 batch A).
+    "resource_exhausted",
+    "resource exhausted",
     "free allowance",
     "free token allowance",
     "allowance exhausted",

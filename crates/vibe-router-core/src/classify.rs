@@ -94,16 +94,27 @@ pub fn floor_fallback_cooldown(
 /// attempts on every request. Narrow phrase shapes only
 /// (a retry verb, an optional softener, a number, a time
 /// unit): "retry in 3 attempts" and a bare "5 minutes"
-/// state no wait. The longest stated wait wins; the
-/// result is capped at 7 days here and at the operator's
-/// cooldown ceiling by the caller that floors with it.
+/// state no wait. Wave 91 batch A (L1): compound waits
+/// sum ("1 hour 30 minutes", "1h30m", "1 hour, 30
+/// minutes"), comma-grouped numbers read whole
+/// ("1,000 seconds"), and a colon may separate the verb
+/// from the wait ("retry after: 5 minutes"). The longest
+/// stated wait wins; the result is capped at 7 days here
+/// and at the operator's cooldown ceiling by the caller
+/// that floors with it.
 pub fn parse_stated_wait(text: &str) -> Option<Duration> {
     const VERBS: &[&str] = &[
         "retry in ",
+        "retry in:",
         "retry after ",
+        "retry after:",
         "retrying in ",
         "try again in ",
+        "try again in:",
         "try again after ",
+        "try again after:",
+        "retry-after:",
+        "retry_after:",
     ];
     const SOFTENERS: &[&str] = &[
         "about ",
@@ -133,6 +144,66 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         ("h", 3_600),
         ("d", 86_400),
     ];
+    /// One `<number><unit>` component at the head of
+    /// `rest`: `(seconds, tail)`. The number may carry
+    /// comma grouping and a decimal part; the unit must
+    /// end at a token boundary ("5 meters" states no
+    /// wait, and a compound stops there).
+    fn component(rest: &str) -> Option<(f64, &str)> {
+        let bytes = rest.as_bytes();
+        let mut i = 0;
+        let mut seen_digit = false;
+        let mut seen_dot = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'0'..=b'9' => {
+                    seen_digit = true;
+                    i += 1;
+                }
+                // Comma grouping only between digits:
+                // "1,000" is one number, "1, 30 minutes"
+                // is a compound separator after a unit.
+                b',' if seen_digit
+                    && !seen_dot
+                    && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) =>
+                {
+                    i += 1;
+                }
+                b'.' if !seen_dot => {
+                    seen_dot = true;
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        if !seen_digit {
+            return None;
+        }
+        let value: f64 = rest[..i].replace(',', "").parse().ok()?;
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        let unit_rest = rest[i..].trim_start_matches([' ', '\t']);
+        let mut units: Vec<&(&str, u64)> = UNITS.iter().collect();
+        units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
+        for (unit, secs) in units {
+            let Some(tail) = unit_rest.strip_prefix(unit) else {
+                continue;
+            };
+            // A digit right after the unit is the next
+            // glued compound component ("1h30m"); a letter
+            // means the unit is a longer word ("meters").
+            if tail
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+            {
+                continue;
+            }
+            return Some((value * *secs as f64, tail));
+        }
+        None
+    }
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut best: Option<Duration> = None;
@@ -146,45 +217,38 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
                 continue;
             }
-            let mut rest = &lower[start + verb.len()..];
+            let mut rest = lower[start + verb.len()..].trim_start_matches([' ', '\t', ':']);
             for softener in SOFTENERS {
                 if let Some(stripped) = rest.strip_prefix(softener) {
                     rest = stripped;
                     break;
                 }
             }
-            let rest = rest.trim_start_matches([' ', '\t']);
-            // Number: digits with an optional decimal part.
-            let num_len = rest
-                .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-                .unwrap_or(rest.len());
-            let Ok(value) = rest[..num_len].parse::<f64>() else {
-                continue;
-            };
-            if !value.is_finite() || value <= 0.0 {
-                continue;
-            }
-            let unit_rest = rest[num_len..].trim_start_matches([' ', '\t']);
-            // Longest unit first so "seconds" wins over "s"
-            // and the unit must end at a token boundary
-            // ("5 meters" states no wait).
-            let mut units: Vec<&(&str, u64)> = UNITS.iter().collect();
-            units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
-            for (unit, secs) in units {
-                let Some(tail) = unit_rest.strip_prefix(unit) else {
-                    continue;
-                };
-                if tail
-                    .bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
-                {
-                    continue;
+            let mut rest = rest.trim_start_matches([' ', '\t', ':']);
+            // Compound: sum consecutive components joined
+            // by spaces, a comma, or "and". A tail that is
+            // not another component ends the wait ("1 hour
+            // of meetings" is one hour).
+            let mut total_secs = 0.0f64;
+            let mut components = 0u32;
+            while let Some((secs, tail)) = component(rest) {
+                total_secs += secs;
+                components += 1;
+                let tail = tail.trim_start_matches([' ', '\t']);
+                let tail = tail
+                    .strip_prefix(',')
+                    .map_or(tail, |t| t.trim_start_matches([' ', '\t']));
+                let tail = tail.strip_prefix("and ").unwrap_or(tail);
+                rest = tail.trim_start_matches([' ', '\t']);
+                if rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit() {
+                    break;
                 }
-                let wait = Duration::from_secs_f64((value * *secs as f64).min(7.0 * 86_400.0));
-                best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
-                break;
             }
+            if components == 0 {
+                continue;
+            }
+            let wait = Duration::from_secs_f64(total_secs.min(7.0 * 86_400.0));
+            best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
         }
     }
     best
@@ -451,7 +515,30 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         }
         clamped(total_secs)
     }
-    fn seconds_value(value: &serde_json::Value) -> Option<Duration> {
+    fn seconds_value(value: &serde_json::Value, now_unix_secs: u64) -> Option<Duration> {
+        // Wave 91 batch A (L1): an epoch-shaped
+        // `retry_after` (seconds or milliseconds by
+        // magnitude) is an instant, sanity-windowed like
+        // `reset_at` — clamping it as a duration cooled
+        // a full day for a ten-minute wait, and a past
+        // epoch cooled a day for no wait at all.
+        // Plausible epoch magnitudes only (seconds to
+        // ~year 5138, milliseconds likewise): an absurd
+        // 1e300 is a duration claim and keeps the one-day
+        // clamp, never a far-future instant.
+        let epoch_shaped = match value {
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .is_some_and(|n| (1_000_000_000.0..100_000_000_000_000.0).contains(&n)),
+            serde_json::Value::String(s) => s
+                .trim()
+                .parse::<f64>()
+                .is_ok_and(|n| (1_000_000_000.0..100_000_000_000_000.0).contains(&n)),
+            _ => false,
+        };
+        if epoch_shaped {
+            return instant_value(value, now_unix_secs);
+        }
         match value {
             serde_json::Value::Number(n) => clamped(n.as_f64()?),
             serde_json::Value::String(s) => {
@@ -464,12 +551,17 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             _ => None,
         }
     }
-    fn millis_value(value: &serde_json::Value) -> Option<Duration> {
+    fn millis_value(value: &serde_json::Value, now_unix_secs: u64) -> Option<Duration> {
         let ms = match value {
             serde_json::Value::Number(n) => n.as_f64()?,
             serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
             _ => return None,
         };
+        // Epoch-shaped milliseconds (or epoch seconds in
+        // the millisecond field): an instant, as above.
+        if (1_000_000_000.0..100_000_000_000_000.0).contains(&ms) {
+            return instant_value(value, now_unix_secs);
+        }
         clamped(ms / 1000.0)
     }
     fn instant_value(value: &serde_json::Value, now_unix_secs: u64) -> Option<Duration> {
@@ -525,12 +617,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
     for container in containers {
         for field in ["retry_after", "retryAfter"] {
             if let Some(value) = container.get(field) {
-                consider(seconds_value(value));
+                consider(seconds_value(value, now_unix_secs));
             }
         }
         for field in ["retry_after_ms", "retryAfterMs"] {
             if let Some(value) = container.get(field) {
-                consider(millis_value(value));
+                consider(millis_value(value, now_unix_secs));
             }
         }
         for field in ["reset_at", "resets_at", "retry_at"] {
@@ -546,7 +638,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 for field in ["retryDelay", "retry_delay"] {
                     match detail.get(field) {
                         Some(serde_json::Value::String(s)) => consider(duration_string(s)),
-                        Some(value) => consider(seconds_value(value)),
+                        Some(value) => consider(seconds_value(value, now_unix_secs)),
                         None => {}
                     }
                 }
@@ -1050,25 +1142,156 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
     out
 }
 
-/// The classifier-facing detail text for an in-stream error
-/// payload: the same string the driver extracts from the
-/// same error returned pre-stream (`error.message`, plus a
-/// short machine `code` — or the `type` standing in for it,
-/// as the commit gate fills — appended when the message does
-/// not already carry it), so text rules and the narrow
-/// invalid-model / context-overflow wording judge a
-/// mid-stream error exactly like a pre-stream one. A string
-/// error is its own message; an error with no message
-/// renders compactly, capped like the driver's extraction.
-pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String {
+/// Clear account wording (wave 91 batch A, H2): the
+/// evidence names the account's quota/billing state
+/// itself — `insufficient_quota`, a free allowance,
+/// billing/payment — so every sibling model on the
+/// provider shares it and the tried key is the account
+/// that stated it. Deliberately narrower than the
+/// classifier's provider-scope list: bare 402/5xx,
+/// `insufficient credits`, and generic quota/rate-limit
+/// wording stay ambiguous (a per-key balance or a
+/// per-model window states those too), and a stated
+/// per-model scope wins over the account reading.
+/// Shared by the transport key mark and the driver's
+/// sibling skip so both judge the same evidence.
+pub fn is_clear_account_wording(text: &str) -> bool {
+    const MODEL_SCOPED: &[&str] = &[
+        "per-model",
+        "per model",
+        "model quota",
+        "quota for this model",
+        "quota for the model",
+        "model's quota",
+        "model allowance",
+        "allowance for this model",
+        "model token allowance",
+        "token allowance for this model",
+        "allowance reached for this model",
+        "allowance exhausted for this model",
+        "tokens per minute",
+        "requests per minute",
+    ];
+    const NEEDLES: &[&str] = &[
+        "insufficient_quota",
+        "insufficient quota",
+        "free allowance",
+        "free token allowance",
+        "free-tier allowance",
+        "free tier allowance",
+        "allowance exhausted",
+        "allowance has been exhausted",
+        "allowance is exhausted",
+        "allowance has been reached",
+        "allowance reached",
+        "daily allowance",
+        "billing_error",
+        "billing error",
+        "payment_required",
+        "payment required",
+        "add credits",
+        "add a payment method",
+        "resource_exhausted",
+        "resource exhausted",
+    ];
+    let lower = text.to_ascii_lowercase();
+    !MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
+        && NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Quota/account wording on an auth status (wave 91
+/// batch A, M3): a 401/403 stating this is the account's
+/// quota/billing/blocked state, not a dead credential —
+/// the key cools by the hinted path (stated wait) and
+/// no auth-failure transition fires. Broader than
+/// [`is_clear_account_wording`] (credits/balance,
+/// account-blocked, generic quota/rate-limit wording
+/// all count: on 401/403 the rotation already happens,
+/// only the mark and the event differ). Content-filter
+/// wording is judged before this and never reaches it.
+pub fn is_quota_account_wording(text: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "quota",
+        "resource_exhausted",
+        "resource exhausted",
+        "free allowance",
+        "allowance exhausted",
+        "allowance reached",
+        "daily limit reached",
+        "usage limit reached",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "insufficient credits",
+        "insufficient credit",
+        "credits exhausted",
+        "credit exhausted",
+        "out of credits",
+        "no credits remaining",
+        "insufficient balance",
+        "balance exhausted",
+        "insufficient funds",
+        "billing",
+        "payment required",
+        "payment_required",
+        "add credits",
+        "account blocked",
+        "account_blocked",
+        "account is blocked",
+        "blocked on this account",
+        "account suspended",
+        "account_suspended",
+        "account is suspended",
+        "account disabled",
+        "account_disabled",
+        "account deactivated",
+        "account banned",
+        "inference blocked",
+        "inference_blocked",
+        "inference is blocked",
+        "organization suspended",
+        "organisation suspended",
+        "workspace suspended",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// The classifier-facing detail text for an upstream
+/// error body, shared by every layer that meets one
+/// (wave 91 batch A, H1): the driver pre-stream, the
+/// stream pump mid-stream, and the commit gate all judge
+/// the same string, so a typed verdict cannot classify
+/// one way in-stream and as a generic terminal 400
+/// pre-stream. The message (`error.message`, a string
+/// error/body, or a top-level `message`) carries every
+/// distinct bounded machine token beside it —
+/// `error.code` (string, or numeric when it differs
+/// from the HTTP status), `error.type`, `error.status`,
+/// and Google `error.details[]` reason/code/type —
+/// appended as `(code: …)` when the message does not
+/// already carry it: typed `content_filter` /
+/// `insufficient_quota` / `RESOURCE_EXHAUSTED` stated
+/// only there was dropped pre-stream and the generic
+/// message read terminal. HTML error pages (auth walls,
+/// CDN blocks) are replaced with a clean sentence: raw
+/// markup in the client-facing message is useless and
+/// leaks upstream page internals. A body with no
+/// message renders compactly. Truncation keeps head and
+/// tail (wave 91 batch A, L2): wording past the cap —
+/// a quota verdict at the end of a long message — was
+/// invisible to the classifier.
+pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
     fn truncate(s: &str) -> String {
         const MAX: usize = 300;
-        if s.chars().count() <= MAX {
+        const HEAD: usize = 180;
+        let count = s.chars().count();
+        if count <= MAX {
             s.to_string()
         } else {
-            let mut out: String = s.chars().take(MAX).collect();
-            out.push('…');
-            out
+            let head: String = s.chars().take(HEAD).collect();
+            let tail: String = s.chars().skip(count - (MAX - HEAD - 1)).collect();
+            format!("{head}…{tail}")
         }
     }
     // Scrub before truncating (wave 89 batch A): a key
@@ -1081,31 +1304,102 @@ pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String 
             truncate(&scrub_upstream_error_message(s))
         }
     };
-    if let Some(message) = error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| error.as_str())
-    {
-        let message = clean(message);
-        let code = error
-            .get("code")
-            .and_then(serde_json::Value::as_str)
-            .or_else(|| error.get("type").and_then(serde_json::Value::as_str));
-        if let Some(code) = code {
-            let code = code.trim();
-            if !code.is_empty()
-                && code.chars().count() <= 64
-                && code
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
-                && !message.contains(code)
-            {
-                return format!("{message} (code: {code})");
+    fn bounded_token(raw: &str) -> Option<String> {
+        let token = raw.trim();
+        // The generic envelope type states no verdict.
+        if token.is_empty()
+            || token.eq_ignore_ascii_case("error")
+            || token.chars().count() > 64
+            || !token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        {
+            return None;
+        }
+        Some(token.to_string())
+    }
+    fn push_tokens(tokens: &mut Vec<String>, value: &serde_json::Value, status: u16) {
+        for field in ["code", "type", "status"] {
+            match value.get(field) {
+                Some(serde_json::Value::String(raw)) => {
+                    if let Some(token) = bounded_token(raw) {
+                        // A string numeric code restating
+                        // the HTTP status adds nothing.
+                        if token.parse::<u16>().ok() != Some(status)
+                            && !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token))
+                        {
+                            tokens.push(token);
+                        }
+                    }
+                }
+                Some(serde_json::Value::Number(n)) => {
+                    if let Some(code) = n.as_u64() {
+                        if (100..=999).contains(&code) && code != u64::from(status) {
+                            let token = code.to_string();
+                            if !tokens.contains(&token) {
+                                tokens.push(token);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        return message;
+        if let Some(details) = value.get("details").and_then(serde_json::Value::as_array) {
+            for detail in details {
+                for field in ["reason", "code", "type"] {
+                    if let Some(token) = detail
+                        .get(field)
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(bounded_token)
+                    {
+                        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
+                            tokens.push(token);
+                        }
+                    }
+                }
+            }
+        }
     }
-    truncate(&scrub_upstream_error_message(&error.to_string()))
+    if let Some(text) = body.as_str() {
+        return clean(text);
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let message = match body.get("error") {
+        Some(error @ serde_json::Value::Object(_)) => {
+            push_tokens(&mut tokens, error, status);
+            error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| body.get("message").and_then(serde_json::Value::as_str))
+        }
+        Some(serde_json::Value::String(text)) => {
+            push_tokens(&mut tokens, body, status);
+            Some(text.as_str())
+        }
+        _ => {
+            push_tokens(&mut tokens, body, status);
+            body.get("message").and_then(serde_json::Value::as_str)
+        }
+    };
+    let Some(message) = message else {
+        return truncate(&scrub_upstream_error_message(&body.to_string()));
+    };
+    let mut detail = clean(message);
+    let lower = detail.to_ascii_lowercase();
+    for token in tokens {
+        if !lower.contains(&token.to_ascii_lowercase()) {
+            detail.push_str(&format!(" (code: {token})"));
+        }
+    }
+    detail
+}
+
+/// The classifier-facing detail for an in-stream error
+/// payload: [`error_detail`] on the error object itself,
+/// so mid-stream and pre-stream judge identically.
+pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String {
+    error_detail(error, status)
 }
 
 #[cfg(test)]
@@ -1428,5 +1722,98 @@ mod in_stream_error_status_tests {
         assert!(!is_content_filter_error(&json!({
             "promptFeedback": {"blockReason": "OTHER"}
         })));
+    }
+
+    #[test]
+    fn error_detail_carries_type_status_numeric_and_tail_wave91() {
+        // Wave 91 batch A (H1/L2): the classifier detail
+        // dropped error.type / error.status / a numeric
+        // code differing from the HTTP status, so a typed
+        // content_filter / insufficient_quota /
+        // RESOURCE_EXHAUSTED stated only there read as a
+        // generic terminal 400. Wording past the 300-char
+        // truncation was likewise invisible.
+        for (error, status, needle) in [
+            (
+                json!({"message": "blocked", "type": "content_filter"}),
+                400,
+                "content_filter",
+            ),
+            (
+                json!({"message": "request failed", "type": "insufficient_quota"}),
+                400,
+                "insufficient_quota",
+            ),
+            (
+                json!({"code": 429, "message": "request failed", "status": "RESOURCE_EXHAUSTED"}),
+                400,
+                "RESOURCE_EXHAUSTED",
+            ),
+            (json!({"code": 429, "message": "slow down"}), 400, "429"),
+        ] {
+            let detail = in_stream_error_detail(&error, status);
+            assert!(detail.contains(needle), "{detail} must carry {needle}");
+        }
+        // A numeric code restating the HTTP status adds
+        // nothing.
+        assert_eq!(
+            in_stream_error_detail(&json!({"message": "bad", "code": 400}), 400),
+            "bad"
+        );
+        // Tail wording survives truncation.
+        let long = format!("{} insufficient_quota", "x".repeat(400));
+        let detail = in_stream_error_detail(&json!({"message": long}), 400);
+        assert!(detail.contains("insufficient_quota"), "{detail}");
+        assert!(detail.chars().count() <= 320, "{detail}");
+    }
+
+    #[test]
+    fn stated_wait_compound_comma_colon_and_epoch_wave91() {
+        // Wave 91 batch A (L1): compound, comma-grouped,
+        // and colon stated waits; an epoch-shaped
+        // retry_after is an instant, not a duration to
+        // clamp at one day.
+        use super::{body_stated_wait_at, parse_stated_wait};
+        let secs = |text: &str| parse_stated_wait(text).map(|d| d.as_secs());
+        assert_eq!(secs("retry in 1 hour 30 minutes"), Some(5_400));
+        assert_eq!(secs("retry in 1 hour, 30 minutes"), Some(5_400));
+        assert_eq!(secs("retry in 1h30m"), Some(5_400));
+        assert_eq!(secs("retry after: 5 minutes"), Some(300));
+        assert_eq!(secs("retry in: 90 seconds"), Some(90));
+        assert_eq!(secs("retry in 1,000 seconds"), Some(1_000));
+        assert_eq!(secs("try again in 2 minutes 30 seconds"), Some(150));
+        // Compound parsing stays narrow.
+        assert_eq!(secs("retry in 1 hour of meetings"), Some(3_600));
+        assert_eq!(secs("retry in 5 meters 30 seconds"), None);
+        const NOW: u64 = 1_795_780_800;
+        let body_secs =
+            |body: serde_json::Value| body_stated_wait_at(&body, NOW).map(|d| d.as_secs());
+        assert_eq!(
+            body_secs(json!({"error": {"retry_after": NOW + 600}})),
+            Some(600)
+        );
+        assert_eq!(
+            body_secs(json!({"error": {"retry_after_ms": (NOW + 600) * 1000}})),
+            Some(600)
+        );
+        assert_eq!(
+            body_secs(json!({"error": {"retry_after": (NOW + 600).to_string()}})),
+            Some(600)
+        );
+        // An epoch in the past / far future states no wait
+        // (it must not clamp to a one-day cooldown).
+        assert_eq!(
+            body_secs(json!({"error": {"retry_after": NOW - 600}})),
+            None
+        );
+        assert_eq!(
+            body_secs(json!({"error": {"retry_after": NOW + 30 * 86_400}})),
+            None
+        );
+        // A plain duration still reads as a duration.
+        assert_eq!(
+            body_secs(json!({"error": {"retry_after": 3600}})),
+            Some(3600)
+        );
     }
 }

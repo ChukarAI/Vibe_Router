@@ -460,6 +460,15 @@ fn model_snapshot(
                 .zip(&evidence)
                 .any(|(m, e)| member_proven(m, e))
     };
+    // Wave 91 batch A (M4): a proven route whose every
+    // eligible member is credential-unavailable must not
+    // outrank a ready unproven route. Merely cooling
+    // (health or key pool) keeps the historical proven
+    // rank; unavailable has no expiry that fixes it.
+    let ranked_proven = ranked_proven
+        && !states
+            .iter()
+            .all(|state| matches!(state, MemberState::Unavailable));
 
     let ready: Vec<&ReadinessEvidence> = evidence
         .iter()
@@ -935,7 +944,12 @@ pub async fn get_assignment(
                             m.subscription,
                         )
                         .is_ok()
-                    && (!free_only || unmetered_info(&state, &m.id, m.free, m.subscription))
+                    // Wave 91 batch A (M5): judge every
+                    // resolvable member, not the entry id:
+                    // a combo entry matches no persisted
+                    // rate key, so a rate-paid member leaked
+                    // a ranked combo under free-only.
+                    && (!free_only || free_eligible_model(&m.id, &state))
             })
             .cloned()
             .collect()
@@ -1000,6 +1014,26 @@ pub async fn get_assignment(
     // unavailable / data_policy_ineligible — never a silent
     // ready on a provider the floor excludes.
     let pick_unconfigured = |role: Role, heuristic: String| -> String {
+        // Wave 91 batch A (M4): while any ranked entry is
+        // ready, an unavailable entry (proven but
+        // credential-unavailable included) must not
+        // outrank it on tier/score. With nothing ready the
+        // unavailable entries still rank, status honest.
+        let servable_infos: Vec<ModelInfo>;
+        let ranked_infos = if ranked_infos.iter().any(|m| ready(&m.id))
+            && ranked_infos
+                .iter()
+                .any(|m| status_of(&m.id) == "unavailable")
+        {
+            servable_infos = ranked_infos
+                .iter()
+                .filter(|m| status_of(&m.id) != "unavailable")
+                .cloned()
+                .collect();
+            &servable_infos
+        } else {
+            ranked_infos
+        };
         ranked_pick(role, ranked_infos, &aggregates, &ready, &proven, &heuristic)
             .or_else(|| {
                 (floor_eligible_model(&heuristic, &state, &floor, &ceiling)
@@ -2906,6 +2940,86 @@ mod tests {
                 "{role} free-only pick: {v}"
             );
             assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_proven_credential_unavailable_not_ranked_first_wave91() {
+        // Wave 91 batch A (M4): a proven single whose
+        // credential is unavailable (unresolvable secret,
+        // no expiry fixes it) ranked in the proven class
+        // ahead of a ready unproven route, so unconfigured
+        // picks landed on a route that can never serve.
+        // A proven route merely cooling (credential or
+        // health) keeps the historical proven-first rank.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_combos = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             auth = { scheme = \"Bearer\", secret = \"env:VIBE_ROUTER_TEST_UNSET_WAVE91\" }\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.95\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"weak\"\nquality_score = 0.3\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "q/m",
+                "{role} ready unproven beats proven credential-unavailable: {v}"
+            );
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_free_only_ranked_combo_persisted_rate_member_wave91() {
+        // Wave 91 batch A (M5): the ranked free-only
+        // filter judged a combo entry by its aggregated
+        // free flag and a persisted rate keyed by the
+        // combo name (never present), so a combo whose
+        // ready member carries a nonzero persisted rate
+        // ranked as free and routed to the paid member.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_free_only = true\nauto_combos = false\n\
+             [[providers]]\nid = \"a\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\nfree = true\n\
+             [[providers]]\nid = \"b\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.95\nfree = true\n\
+             [[providers]]\nid = \"c\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.8\nfree = true\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"a/m\", \"b/m\"]\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // a/m cooling: the combo is ready only through
+        // b/m, which a nonzero persisted rate meter-bills.
+        state.health.record(
+            "a/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(503)
+                    .with_cooldown(std::time::Duration::from_secs(600)),
+            ),
+        );
+        state.registry.set_persisted_rates(HashMap::from([(
+            "b/m".to_string(),
+            vibe_router_core::PersistedRate {
+                prompt_micros: 1_000_000,
+                completion_micros: 1_000_000,
+                ..Default::default()
+            },
+        )]));
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "c/m",
+                "{role} free-only pick must not land on the rate-paid combo: {v}"
+            );
         }
     }
 

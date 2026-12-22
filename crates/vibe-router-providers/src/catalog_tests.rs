@@ -2655,6 +2655,127 @@ async fn daily_free_free_only_drops_unknown_price_members() {
 }
 
 #[tokio::test]
+async fn daily_free_membership_rejudged_without_catalog_sync_wave91() {
+    // Wave 91 batch A (M5): daily-free membership was
+    // judged only at catalog sync, so toggling
+    // auto_free_only, setting a persisted rate, or a
+    // provider turning paid leaked the member until the
+    // next sync. The catalog-owned combo re-judges on
+    // every registry rebuild; an operator-owned
+    // daily-free is exempt.
+    let feed = serde_json::json!({
+        "providers": [
+            {"id":"catpub","base_url":"https://93.184.216.44/v1/chat/completions",
+             "models":[
+                {"id":"free-one","free":true},
+                {"id":"free-two","free":true},
+                {"id":"unknown-one"}
+             ]}
+        ],
+        "daily_free_chain": ["catpub/free-one","catpub/free-two","catpub/unknown-one"]
+    });
+    let daily = |registry: &Registry| {
+        registry
+            .combo("daily-free")
+            .map(|c| c.models)
+            .unwrap_or_default()
+    };
+
+    // Free-only toggle via config reload, no sync.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, feed.clone()).await;
+    assert_eq!(daily(&registry).len(), 3, "all join, free-only off");
+    let mut cfg = AppConfig::minimal();
+    cfg.server.auto_free_only = true;
+    registry.reload(&cfg);
+    assert!(
+        !daily(&registry).contains(&"catpub/unknown-one".to_string()),
+        "toggle drops unknown-price member: {:?}",
+        daily(&registry)
+    );
+    assert!(daily(&registry).contains(&"catpub/free-one".to_string()));
+    registry.reload(&AppConfig::minimal());
+    assert!(
+        daily(&registry).contains(&"catpub/unknown-one".to_string()),
+        "toggle back restores the catalog member: {:?}",
+        daily(&registry)
+    );
+
+    // Persisted rate set, no sync.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, feed.clone()).await;
+    registry.set_persisted_rates(std::collections::HashMap::from([(
+        "catpub/free-two".to_string(),
+        vibe_router_core::PersistedRate {
+            prompt_micros: 1_000_000,
+            completion_micros: 1_000_000,
+            ..Default::default()
+        },
+    )]));
+    assert!(
+        !daily(&registry).contains(&"catpub/free-two".to_string()),
+        "rate set drops the member: {:?}",
+        daily(&registry)
+    );
+    registry.set_persisted_rates(std::collections::HashMap::new());
+    assert!(
+        daily(&registry).contains(&"catpub/free-two".to_string()),
+        "rate cleared restores the member: {:?}",
+        daily(&registry)
+    );
+
+    // Provider turns paid (operator provider update), no sync.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, feed.clone()).await;
+    let mut provider = (*registry.provider("catpub").expect("catpub")).clone();
+    for model in &mut provider.models {
+        if model.id == "free-one" {
+            model.free = Some(false);
+        }
+    }
+    registry.set_runtime_provider(provider);
+    assert!(
+        !daily(&registry).contains(&"catpub/free-one".to_string()),
+        "provider paid drops the member: {:?}",
+        daily(&registry)
+    );
+
+    // Operator-owned daily-free is exempt from re-judging.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, feed).await;
+    registry.set_runtime_combo(Combo::new(
+        "daily-free",
+        vec![
+            "catpub/unknown-one".to_string(),
+            "catpub/free-two".to_string(),
+        ],
+    ));
+    let mut cfg = AppConfig::minimal();
+    cfg.server.auto_free_only = true;
+    registry.reload(&cfg);
+    registry.set_persisted_rates(std::collections::HashMap::from([(
+        "catpub/free-two".to_string(),
+        vibe_router_core::PersistedRate {
+            prompt_micros: 1_000_000,
+            completion_micros: 1_000_000,
+            ..Default::default()
+        },
+    )]));
+    assert_eq!(
+        daily(&registry),
+        vec![
+            "catpub/unknown-one".to_string(),
+            "catpub/free-two".to_string()
+        ],
+        "operator combo untouched"
+    );
+}
+
+#[tokio::test]
 async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
     let registry = empty_registry();
     let mut tracked = CatalogTracked::default();
