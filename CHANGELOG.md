@@ -6,6 +6,59 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 89 provider-scope quota + audit + first-touch +
+  VM deploy** (batches B, A, C, B2, D). Batch B (owner
+  priority): clear account-quota wording cools at
+  provider scope (bounded provider-keyed health
+  cooldown, success never erases it), the driver skips
+  quota-dead provider siblings in-walk as
+  `blocked_cooldown` with no send or cap charge (pooled
+  429/403 rotation-exhausted included, pooled 402
+  siblings still contacted), and quota/billing/account/
+  invalid-model/context wording on 400/409/422 fails
+  over while generic stays terminal. Daily-free final
+  assembly re-judges members against the current spec
+  and drops stated-paid entries from any source (the
+  paid leak); `auto_free_only` also drops unknown-price
+  in daily-free and assignment picks. Batch A closes
+  the wave-88 deferred API items: upstream error
+  credential scrub, `tracestate` guardrails, embeddings
+  dimensions/encoding gate, `user` vs
+  `metadata.user_id` conflict, lone-cap prewarm,
+  anthropic-version and Responses encrypted-only
+  reasoning dropped-field signals. Batch C first-touch
+  contracts: `.dockerignore` mirrors the private
+  `.gitignore` set, installer platform floor stated and
+  enforced, proof/demo/entrypoint hardening, README
+  links absolute (tarball-safe) with banner auth lines
+  and RSS freeze, dashboard wrap, example config
+  sections. Batch B2 live follow-up: llm7
+  free-token-allowance wording is provider scope with
+  the 10-minute quota floor (a stated wait still floors
+  above, capped; per-model allowance wording still wins
+  model scope), and a non-JSON 404/410 dead gateway
+  (HTML auth wall) cools at provider scope while JSON
+  model-not-found and plain 404/410 stay model scope.
+  Live daily-free walks: the first walk contacted 5
+  distinct providers, then 0 contacted with every
+  candidate cooling; daily-free still answered 429/503
+  because every free candidate was genuinely
+  dead/quota at that moment, stated honestly, with no
+  sibling attempt burn. Numbers (wave 89): binary
+  14,916,280 bytes (14.92 MB / 14.23 MiB, sha256
+  `01800c0e...73490d0`), 2527 tests (2526 pass, 1
+  expected sandbox UDP fail), 89 waves, sampler 5395
+  one-minute samples (5345 assignment 200, 50 non-200
+  rows), RSS mean 15.32 MiB, catalog 62 entries (25
+  stated tier, 49 latency), Rust 228,889 lines (crates
+  .rs), zero-key demo 12 beats exit 0. External VM
+  `vibe-router1`: wave-89 binary deployed 2026-12-22
+  (sha256 verified), assignment with key `200` with
+  tier ready, `401` without key, completions through
+  the VM Router via groq and via `mistral-5-0-nano`
+  returned exact `OK` (a gemini attempt answered `503`
+  high demand, transient upstream, not a Router
+  success).
 - **Wave 88 audit + quota-failover + VM deploy** (batches
   A-C, B2, D). Batch A: invalid env names rejected at
   load naming the field and never looked up (no panic),

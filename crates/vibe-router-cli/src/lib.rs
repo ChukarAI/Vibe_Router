@@ -11449,7 +11449,7 @@ id = "m"
             "banner states inference and dashboard auth separately"
         );
         let architecture = read("ARCHITECTURE.md");
-        for needle in ["15.19 MiB", "5119", "5166"] {
+        for needle in ["15.32 MiB", "5345", "5395"] {
             assert!(readme.contains(needle), "README RSS freeze {needle}");
             assert!(
                 architecture.contains(needle),
@@ -11458,7 +11458,7 @@ id = "m"
         }
         let release = read("docs/release-1.0.0.md");
         assert!(
-            release.contains("~14.8 MB") && release.contains("~15 MiB RAM"),
+            release.contains("~14.9 MB") && release.contains("~15 MiB RAM"),
             "release draft size/RAM current approx: {release}"
         );
         assert!(
