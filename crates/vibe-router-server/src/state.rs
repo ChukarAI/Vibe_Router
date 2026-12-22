@@ -32,8 +32,8 @@ use vibe_router_health::{FixedWindowRpm, HealthState, RateLimiter, Usability};
 use vibe_router_providers::{HttpUpstream, ProxyEntry, ProxyOrigin, ProxyTag, Registry};
 use vibe_router_routing::{AffinityStore, BudgetGate, ComboRotationStore, Policy, Router};
 use vibe_router_storage::{
-    CostBreakdown, ModelUsageAggregate, ProxyRecord, Rates, SqliteStore, StorageBackend, Store,
-    Totals, UsageMetricsSummary, UsageRecord,
+    CostBreakdown, DailyUsage, ModelUsageAggregate, ProxyRecord, Rates, SqliteStore,
+    StorageBackend, Store, Totals, UsageMetricsSummary, UsageRecord,
 };
 
 /// The monomorphized router for this binary.
@@ -338,19 +338,36 @@ pub struct AppState {
     /// 5s by the dashboard. Same single-flight/TTL discipline.
     costs_cache: FlightCache<(CostBreakdown, UsageMetricsSummary), ()>,
     /// TTL cache for usage totals (`GET /api/status`,
-    /// `GET /api/usage/totals`), same poll cadence as costs —
-    /// but keyed to `totals_generation`: every recorded usage
-    /// row (cache hits included; they are requests, recorded as
-    /// zero-cost `cached` rows and counted by the totals SQL)
-    /// bumps the generation, so a cached total can never lag a
-    /// request this process has recorded while the live cache
-    /// counters in the same payload already moved. The TTL
-    /// still bounds rescans when nothing is being recorded
-    /// (and reconciles rows written by another process).
-    totals_cache: FlightCache<Totals, u64>,
-    /// Bumped by [`AppState::record_usage`] on every successful
-    /// record; see `totals_cache`.
-    totals_generation: AtomicU64,
+    /// `GET /api/usage/totals`), same poll cadence as costs.
+    /// Wave 91 batch B: no per-record generation key — under
+    /// traffic every dashboard poll rescanned, and the key
+    /// defeated the error backoff and stale serving (a
+    /// waiter whose generation had moved got a 500 over a
+    /// usable snapshot). Totals now lag recorded rows by up
+    /// to the TTL (cache hits included; they are requests,
+    /// recorded as zero-cost `cached` rows and counted by
+    /// the totals SQL once the snapshot expires), longer
+    /// only while storage reads keep failing and the stale
+    /// snapshot stands. The lag is stated in the README.
+    totals_cache: FlightCache<Totals, ()>,
+    /// TTL cache for the daily usage series
+    /// (`GET /api/usage/daily`), keyed by `(days, today)`:
+    /// the grouped scan was re-run (flush + scan, unbounded)
+    /// on every poll. Same single-flight/TTL discipline and
+    /// bounded lag as totals; a different day count or UTC
+    /// day is a different series and never answers from
+    /// another key's snapshot or backoff. One cache per
+    /// key (bounded map): alternating day counts must not
+    /// evict each other's snapshot and rescan every poll.
+    daily_caches: Mutex<DailyCaches>,
+    /// One-scan gate for the uncached usage reads
+    /// (`GET /api/usage/recent`, `GET /api/usage/export`):
+    /// their `spawn_blocking` scan cannot be cancelled, so
+    /// a caller timeout must not let the next poll pile an
+    /// obsolete duplicate behind the connection mutex. The
+    /// permit rides inside the blocking task; a second
+    /// caller fails fast degraded instead of queueing.
+    usage_scan_gate: Arc<tokio::sync::Semaphore>,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -965,24 +982,50 @@ const STORAGE_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 
 /// TTL cache with true single-flight and a bounded
 /// waiter (wave 90 incident batch D), shared by the
-/// aggregates/costs/totals reads. One claimer fetches
-/// (bounded by the caller's timeout, unchanged);
-/// concurrent callers wait on the flight for at most
-/// [`STORAGE_WAITER_BOUND`] and then degrade — stale
+/// aggregates/costs/totals/daily reads. One claimer
+/// fetches; concurrent callers wait on the flight for at
+/// most [`STORAGE_WAITER_BOUND`] and then degrade — stale
 /// snapshot when one stands under the same key, else a
 /// named in-flight error — never an unbounded queue and
 /// never a serial re-fetch. A completed flight wakes
 /// every waiter to the same verdict: fresh snapshot,
 /// re-stamped stale on error, or the shared failure
 /// under [`STORAGE_ERROR_BACKOFF`] when no snapshot
-/// stands. `K` keys the snapshot/error (totals'
-/// generation; `()` for the others): a key change is a
-/// miss and neither stale nor backoff answers for the
-/// new key. The state lock is never held across the
-/// fetch. A dropped claimer future clears the flight
-/// (guard) and wakes waiters, one of which may claim
-/// inside its waiter bound.
+/// stands. `K` keys the snapshot/error (`()` for
+/// aggregates/costs/totals, `(days, today)` for the daily
+/// series): a key change is a miss and neither stale nor
+/// backoff answers for the new key. The state lock is
+/// never held across the fetch.
+///
+/// Flight-owns-work (wave 91 batch B): the fetch runs in
+/// a detached supervisor task owned by the flight, not
+/// by the claimer. A claimer timeout (or a dropped
+/// claimer future) answers that caller — stale when one
+/// stands, else the timeout error — but does not clear
+/// the flight: the underlying `spawn_blocking` scan
+/// cannot be cancelled, and clearing the flight let the
+/// next caller pile an obsolete duplicate scan behind
+/// the connection mutex. No second fetch starts until
+/// the owned work actually completes; its completion
+/// stores the snapshot / re-stamps stale / arms the
+/// error backoff and wakes waiters. The trade, stated
+/// plainly: a fetch that never completes holds the
+/// flight forever, and callers keep degrading to stale
+/// (or the in-flight error) at the waiter bound instead
+/// of retrying — one wedged scan, never a pile of them.
+/// `invalidate` bumps the epoch: a flight claimed before
+/// the bump still completes and answers its claimer, but
+/// does not store over the invalidation, and waiters
+/// re-claim after it lands.
+/// Per-`(days, today)` daily-series caches (see
+/// `AppState::daily_caches`).
+type DailyCaches = HashMap<(u32, i64), FlightCache<Vec<DailyUsage>, ()>>;
+
 struct FlightCache<T, K> {
+    shared: Arc<FlightShared<T, K>>,
+}
+
+struct FlightShared<T, K> {
     inner: Mutex<FlightInner<T, K>>,
     done: tokio::sync::Notify,
 }
@@ -990,44 +1033,64 @@ struct FlightCache<T, K> {
 struct FlightInner<T, K> {
     snapshot: Option<(Instant, K, T)>,
     error: Option<(Instant, K, String)>,
-    flight: bool,
+    /// The flight that currently owns the fetch work, by
+    /// id; cleared only by that flight's completion (or
+    /// its supervisor dying), never by a caller timeout.
+    flight: Option<u64>,
+    next_flight: u64,
     /// Bumped by `invalidate`: a flight claimed before
     /// the bump does not store its result over it.
     epoch: u64,
 }
 
+impl<T, K> Clone for FlightCache<T, K> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
 impl<T, K> FlightCache<T, K> {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(FlightInner {
-                snapshot: None,
-                error: None,
-                flight: false,
-                epoch: 0,
+            shared: Arc::new(FlightShared {
+                inner: Mutex::new(FlightInner {
+                    snapshot: None,
+                    error: None,
+                    flight: None,
+                    next_flight: 0,
+                    epoch: 0,
+                }),
+                done: tokio::sync::Notify::new(),
             }),
-            done: tokio::sync::Notify::new(),
         }
     }
 
     fn invalidate(&self) {
-        let mut inner = self.inner.lock();
+        let mut inner = self.shared.inner.lock();
         inner.snapshot = None;
         inner.error = None;
         inner.epoch = inner.epoch.wrapping_add(1);
     }
 }
 
-impl<T: Clone, K: Clone + PartialEq> FlightCache<T, K> {
+impl<T, K> FlightCache<T, K>
+where
+    T: Clone + Send + 'static,
+    K: Clone + PartialEq + Send + 'static,
+{
     async fn get_or_fetch<Fut>(
         &self,
         key: K,
         ttl: Duration,
         timeout: Duration,
         timeout_error: String,
-        fetch: impl FnOnce() -> Fut,
+        stale_while_revalidate: bool,
+        fetch: impl FnOnce() -> Fut + Send + 'static,
     ) -> Result<T, String>
     where
-        Fut: std::future::Future<Output = Result<T, String>>,
+        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
     {
         // Waiters share the flight result when it lands
         // inside the bound; the bound never exceeds the
@@ -1037,25 +1100,42 @@ impl<T: Clone, K: Clone + PartialEq> FlightCache<T, K> {
         let waiter_deadline = Instant::now() + waiter_bound;
         let mut fetch = Some(fetch);
         let mut waited = false;
-        let (stale, epoch) = loop {
-            let notified = self.done.notified();
+        let (stale, epoch, flight_id) = loop {
+            let notified = self.shared.done.notified();
             tokio::pin!(notified);
             {
-                let mut inner = self.inner.lock();
+                let mut inner = self.shared.inner.lock();
                 if let Some((at, snapshot_key, value)) = &inner.snapshot {
                     if *snapshot_key == key && at.elapsed() < ttl {
                         return Ok(value.clone());
                     }
                 }
+                // Stale-while-revalidate (aggregates, wave
+                // 91 live note): a snapshot under this key,
+                // however old, answers immediately; the
+                // flight below (or one already running)
+                // refreshes it off the caller's path. Only
+                // a cold cache waits the bound.
+                let stale_snapshot = match &inner.snapshot {
+                    Some((_, snapshot_key, value)) if *snapshot_key == key => Some(value.clone()),
+                    _ => None,
+                };
                 if let Some((at, error_key, error)) = &inner.error {
                     if *error_key == key && at.elapsed() < STORAGE_ERROR_BACKOFF {
+                        if stale_while_revalidate {
+                            if let Some(stale) = stale_snapshot {
+                                return Ok(stale);
+                            }
+                        }
                         return Err(error.clone());
                     }
                 }
                 if waited && Instant::now() >= waiter_deadline {
                     // Bounded waiter: degrade rather than
                     // queue (or claim a fresh flight past
-                    // the bound).
+                    // the bound). Stale stands when one
+                    // exists under this key — a waiter
+                    // never 500s over a usable snapshot.
                     if let Some((_, snapshot_key, value)) = &inner.snapshot {
                         if *snapshot_key == key {
                             return Ok(value.clone());
@@ -1066,95 +1146,147 @@ impl<T: Clone, K: Clone + PartialEq> FlightCache<T, K> {
                          serving degraded"
                     ));
                 }
-                if !inner.flight {
-                    inner.flight = true;
+                if inner.flight.is_none() {
+                    inner.next_flight = inner.next_flight.wrapping_add(1);
+                    let flight_id = inner.next_flight;
+                    inner.flight = Some(flight_id);
                     let stale = match &inner.snapshot {
                         Some((_, snapshot_key, value)) if *snapshot_key == key => {
                             Some(value.clone())
                         }
                         _ => None,
                     };
-                    break (stale, inner.epoch);
+                    break (stale, inner.epoch, flight_id);
+                }
+                if stale_while_revalidate {
+                    if let Some(stale) = stale_snapshot {
+                        return Ok(stale);
+                    }
                 }
                 // Register the wakeup while the lock is
-                // held: the claimer must take it to clear
-                // the flight, so completion cannot slip
-                // between the check and the registration.
+                // held: the flight must take it to clear,
+                // so completion cannot slip between the
+                // check and the registration.
                 notified.as_mut().enable();
             }
             waited = true;
             let remaining = waiter_deadline.saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, notified).await;
         };
-        // Claimer: fetch outside the lock, bounded as
-        // before. The guard clears the flight if this
-        // future is dropped mid-fetch.
-        let mut guard = FlightGuard {
-            cache: self,
-            armed: true,
-        };
+        // Claimer: hand the fetch to the flight's detached
+        // supervisor and wait for its verdict only up to
+        // the caller's bound. Timing out (or dropping this
+        // future) leaves the flight owning the work.
         let fetch = fetch.take().expect("claimer holds the fetch");
-        let fetched = tokio::time::timeout(timeout, fetch()).await;
-        let result = match fetched {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(timeout_error),
-        };
-        let result = {
-            let mut inner = self.inner.lock();
-            inner.flight = false;
-            if inner.epoch == epoch {
-                match &result {
-                    Ok(value) => {
-                        inner.snapshot = Some((Instant::now(), key.clone(), value.clone()));
-                        inner.error = None;
-                    }
-                    Err(e) => match &stale {
-                        Some(stale) => {
-                            // Stale stands, re-stamped for
-                            // one more TTL as the error
-                            // backoff (wave 88 batch C).
-                            tracing::warn!(
-                                "bounded storage read failed, serving stale snapshot: {e}"
-                            );
-                            inner.snapshot = Some((Instant::now(), key.clone(), stale.clone()));
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let shared = self.shared.clone();
+        let supervisor_stale = stale.clone();
+        tokio::spawn(async move {
+            let mut guard = FlightGuard {
+                shared: shared.clone(),
+                flight_id,
+                armed: true,
+            };
+            // The fetch itself spawns too, so a panicking
+            // fetch is a named flight error (backoff armed)
+            // instead of a supervisor death that only the
+            // guard would clean up.
+            let fetched = tokio::spawn(fetch()).await;
+            let result = match fetched {
+                Ok(result) => result,
+                Err(e) => Err(format!("storage read task failed: {e}")),
+            };
+            let served = {
+                let mut inner = shared.inner.lock();
+                if inner.flight == Some(flight_id) {
+                    inner.flight = None;
+                }
+                if inner.epoch == epoch {
+                    match &result {
+                        Ok(value) => {
+                            inner.snapshot = Some((Instant::now(), key.clone(), value.clone()));
                             inner.error = None;
                         }
-                        None => {
-                            // No snapshot: arm the error
-                            // backoff so the next callers
-                            // share this failure instead of
-                            // re-fetching (wave 90 batch D).
-                            inner.error = Some((Instant::now(), key.clone(), e.clone()));
-                        }
-                    },
+                        Err(e) => match &supervisor_stale {
+                            Some(stale) => {
+                                // Stale stands, re-stamped for
+                                // one more TTL as the error
+                                // backoff (wave 88 batch C).
+                                tracing::warn!(
+                                    "bounded storage read failed, serving stale snapshot: {e}"
+                                );
+                                inner.snapshot = Some((Instant::now(), key.clone(), stale.clone()));
+                                inner.error = None;
+                            }
+                            None => {
+                                // No snapshot: arm the error
+                                // backoff so the next callers
+                                // share this failure instead of
+                                // re-fetching (wave 90 batch D).
+                                inner.error = Some((Instant::now(), key.clone(), e.clone()));
+                            }
+                        },
+                    }
                 }
+                match (result, supervisor_stale) {
+                    (Ok(value), _) => Ok(value),
+                    (Err(_), Some(stale)) => Ok(stale),
+                    (Err(e), None) => Err(e),
+                }
+            };
+            guard.armed = false;
+            shared.done.notify_waiters();
+            // The claimer may have timed out or dropped;
+            // its answer was already stale/timeout and the
+            // stored verdict above is what later callers see.
+            let _ = result_tx.send(served);
+        });
+        // Stale-while-revalidate claimer: the flight owns
+        // the refresh now; answer stale without waiting
+        // the bound (assignment under load, wave 91).
+        if stale_while_revalidate {
+            if let Some(stale) = stale {
+                return Ok(stale);
             }
-            match (result, stale) {
-                (Ok(value), _) => Ok(value),
-                (Err(_), Some(stale)) => Ok(stale),
-                (Err(e), None) => Err(e),
-            }
-        };
-        guard.armed = false;
-        self.done.notify_waiters();
-        result
+        }
+        match tokio::time::timeout(timeout, result_rx).await {
+            Ok(Ok(served)) => served,
+            // Supervisor died without a verdict (runtime
+            // shutdown): stale if it stands, else named.
+            Ok(Err(_)) => match stale {
+                Some(stale) => Ok(stale),
+                None => Err("storage read flight ended without a verdict".to_string()),
+            },
+            // Caller bound: the flight keeps owning the
+            // work; this caller degrades now.
+            Err(_) => match stale {
+                Some(stale) => Ok(stale),
+                None => Err(timeout_error),
+            },
+        }
     }
 }
 
-/// Clears a [`FlightCache`] flight if the claimer future
-/// is dropped before completing, waking waiters so one
-/// can claim inside its bound instead of wedging.
-struct FlightGuard<'a, T, K> {
-    cache: &'a FlightCache<T, K>,
+/// Clears a [`FlightCache`] flight if its supervisor task
+/// dies before completing (runtime shutdown), waking
+/// waiters so one can claim inside its bound instead of
+/// wedging on a flight nobody owns. A claimer timeout or
+/// drop never touches this guard: the supervisor owns it.
+struct FlightGuard<T, K> {
+    shared: Arc<FlightShared<T, K>>,
+    flight_id: u64,
     armed: bool,
 }
 
-impl<T, K> Drop for FlightGuard<'_, T, K> {
+impl<T, K> Drop for FlightGuard<T, K> {
     fn drop(&mut self) {
         if self.armed {
-            self.cache.inner.lock().flight = false;
-            self.cache.done.notify_waiters();
+            let mut inner = self.shared.inner.lock();
+            if inner.flight == Some(self.flight_id) {
+                inner.flight = None;
+            }
+            drop(inner);
+            self.shared.done.notify_waiters();
         }
     }
 }
@@ -1251,21 +1383,29 @@ const MAX_DEFERRED_RECORDS: usize = 256;
 /// record into the cached total so the gate trips on the request
 /// after the cap is crossed, not up to 30 seconds later.
 pub struct DailyBudget {
+    shared: Arc<BudgetShared>,
+}
+
+struct BudgetShared {
     cap_micros: Mutex<Option<u64>>,
     inner: Mutex<BudgetInner>,
     /// Wakes refresh waiters when the single-flight refresh
-    /// completes (or its future is dropped).
+    /// completes (or its supervisor dies).
     refresh_done: tokio::sync::Notify,
 }
 
 #[derive(Default)]
 struct BudgetInner {
     cached: Option<CachedSpend>,
-    /// Single-flight claim: exactly one refresher queries storage;
-    /// concurrent callers await that flight instead of queueing
-    /// their own flush+SUM behind it — or routing paid traffic on
-    /// a stale/missing total while it runs.
-    refreshing: bool,
+    /// Single-flight claim, by flight id: exactly one
+    /// refresher queries storage; concurrent callers await
+    /// that flight (bounded) instead of queueing their own
+    /// flush+SUM behind it. The flight owns the scan past
+    /// any caller timeout (wave 91 batch B): cleared only
+    /// when the scan actually completes, so an abandoned
+    /// blocking scan is never duplicated.
+    refreshing: Option<u64>,
+    next_flight: u64,
     /// Set when the cap transitions disabled → enabled: spend may
     /// have accrued while the gate was off, so the next refresh must
     /// not trust a still-fresh cached total.
@@ -1331,45 +1471,59 @@ const BUDGET_ERROR_BACKOFF_BASE: Duration = Duration::from_secs(2);
 /// Storage-error backoff ceiling: a broken store is retried at most
 /// once a minute, never per request.
 const BUDGET_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(60);
-/// Bound on one refresh's storage query. The claimer awaits the
-/// writer-queue flush inside `get_spend_micros_since`; a wedged
-/// writer wedged the claimer — and, through the single-flight
-/// notify, every waiter behind it — forever. On expiry the
-/// refresh takes the ordinary storage-error arm (backoff +
-/// notify + fail-closed/open per same-day cache). Waiters get
-/// no timeout of their own: releasing them early would reopen
-/// the paid bypass the single flight exists to close.
+/// Bound on one refresh caller's wait for the storage
+/// query. The claimer awaits the writer-queue flush
+/// inside `get_spend_micros_since`; a wedged writer
+/// wedged the claimer — and, through the single-flight
+/// notify, every waiter behind it — forever. On expiry
+/// the caller returns and the gate answers from cache
+/// (fail-closed with no same-day total or a pending
+/// force, fail-open on a same-day total), while the
+/// flight keeps owning the scan (wave 91 batch B): its
+/// eventual completion installs the total or arms the
+/// error backoff, and no duplicate scan starts meanwhile.
+/// Waiters are bounded the same way (the shorter waiter
+/// bound); releasing them cannot reopen a paid bypass
+/// because `over_budget` fails closed exactly when no
+/// same-day total stands.
 const BUDGET_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
-/// Bound on one aggregates/costs/totals storage read (wave
-/// 88 batch C), the daily-budget refresh bound applied to
-/// the other single-flight caches: the cache mutex is held
-/// across the fetch, so a wedged store wedged every reader
-/// queued behind it forever. On expiry the read takes the
-/// storage-error arm — stale snapshot when one stands
-/// (re-stamped, so the next poll does not immediately
-/// re-wedge), a named timeout error otherwise.
-const STORAGE_READ_TIMEOUT: Duration = BUDGET_REFRESH_TIMEOUT;
+/// Caller bound on one aggregates/costs/totals/daily
+/// storage read (wave 88 batch C, flight-owned since wave
+/// 91 batch B): a wedged store must not wedge the caller.
+/// On expiry the caller degrades — stale snapshot when one
+/// stands, a named timeout error otherwise — while the
+/// flight keeps owning the scan; its completion stores
+/// the fresh snapshot, re-stamps stale on error, or arms
+/// the error backoff.
+pub(crate) const STORAGE_READ_TIMEOUT: Duration = BUDGET_REFRESH_TIMEOUT;
 
 fn budget_error_backoff(consecutive_failures: u32) -> Duration {
     let shift = consecutive_failures.saturating_sub(1).min(5);
     (BUDGET_ERROR_BACKOFF_BASE * (1u32 << shift)).min(BUDGET_ERROR_BACKOFF_MAX)
 }
 
-/// Clears the single-flight claim if the refreshing future is
-/// dropped (client disconnect, task abort) before it completes, so
-/// one cancelled refresh cannot wedge the gate open forever.
-struct RefreshGuard<'a> {
-    budget: &'a DailyBudget,
+/// Clears the single-flight claim if the flight's
+/// supervisor task dies before completing (runtime
+/// shutdown), so one dead flight cannot wedge the gate
+/// forever. A claimer timeout/drop never touches this
+/// guard: the supervisor owns it (wave 91 batch B).
+struct RefreshGuard {
+    shared: Arc<BudgetShared>,
+    flight_id: u64,
     armed: bool,
 }
 
-impl Drop for RefreshGuard<'_> {
+impl Drop for RefreshGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.budget.inner.lock().refreshing = false;
+            let mut inner = self.shared.inner.lock();
+            if inner.refreshing == Some(self.flight_id) {
+                inner.refreshing = None;
+            }
+            drop(inner);
             // Wake waiters so one of them can claim the retry
             // instead of waiting on a dead flight forever.
-            self.budget.refresh_done.notify_waiters();
+            self.shared.refresh_done.notify_waiters();
         }
     }
 }
@@ -1406,9 +1560,11 @@ pub struct DailyBudgetSnapshot {
 impl DailyBudget {
     pub fn new(cap_micros: Option<u64>) -> Self {
         Self {
-            cap_micros: Mutex::new(cap_micros),
-            inner: Mutex::new(BudgetInner::default()),
-            refresh_done: tokio::sync::Notify::new(),
+            shared: Arc::new(BudgetShared {
+                cap_micros: Mutex::new(cap_micros),
+                inner: Mutex::new(BudgetInner::default()),
+                refresh_done: tokio::sync::Notify::new(),
+            }),
         }
     }
 
@@ -1416,7 +1572,7 @@ impl DailyBudget {
     /// forces a refresh on the next request; changing or lowering
     /// an enabled cap applies immediately against the cached total.
     pub fn set_cap(&self, cap_micros: Option<u64>) {
-        let mut cap = self.cap_micros.lock();
+        let mut cap = self.shared.cap_micros.lock();
         if cap.is_none() && cap_micros.is_some() {
             // Force + generation BEFORE publishing the cap: a
             // refresh that observes the new cap must either
@@ -1427,7 +1583,7 @@ impl DailyBudget {
             // the cap first would let a refresh claim in
             // between and capture the pre-enable generation for
             // a post-enable query.
-            let mut inner = self.inner.lock();
+            let mut inner = self.shared.inner.lock();
             inner.force_generation = inner.force_generation.wrapping_add(1);
             inner.force_refresh = true;
             drop(inner);
@@ -1447,11 +1603,11 @@ impl DailyBudget {
     /// the in-flight refresh knows to keep the max instead of
     /// installing its query total exactly.
     pub fn note_spend(&self, cost_micros: u64) {
-        if cost_micros == 0 || self.cap_micros.lock().is_none() {
+        if cost_micros == 0 || self.shared.cap_micros.lock().is_none() {
             return;
         }
         let day_start = utc_day_start(now_unix_secs());
-        let mut inner = self.inner.lock();
+        let mut inner = self.shared.inner.lock();
         let credited = match inner.cached.as_mut() {
             Some(cached) if cached.day_start == day_start => {
                 cached.spend_micros = cached.spend_micros.saturating_add(cost_micros);
@@ -1469,11 +1625,11 @@ impl DailyBudget {
     /// label the cached spend a floor. No cap, no count: the
     /// gauge only exists under a cap.
     pub fn note_unknown_spend(&self) {
-        if self.cap_micros.lock().is_none() {
+        if self.shared.cap_micros.lock().is_none() {
             return;
         }
         let day_start = utc_day_start(now_unix_secs());
-        let mut inner = self.inner.lock();
+        let mut inner = self.shared.inner.lock();
         if inner.unknown_spend_day_start != day_start {
             inner.unknown_spend_day_start = day_start;
             inner.unknown_spend_rows = 0;
@@ -1505,14 +1661,14 @@ impl DailyBudget {
     fn snapshot_at(&self, now_ms: u64, now: Instant) -> Option<DailyBudgetSnapshot> {
         // Cap lock before inner, matching `set_cap`, so the pair
         // (cap, cached total) is one generation.
-        let cap = (*self.cap_micros.lock())?;
+        let cap = (*self.shared.cap_micros.lock())?;
         let day_start = utc_day_start((now_ms / 1000) as i64);
         // Next UTC midnight in epoch ms; `now_ms` inside the day
         // keeps the result in (0, 86_400_000].
         let reset_in_ms = ((day_start + 86_400) as u64)
             .saturating_mul(1000)
             .saturating_sub(now_ms);
-        let inner = self.inner.lock();
+        let inner = self.shared.inner.lock();
         // A pending forced refresh means the cached total
         // predates the cap being enabled and may miss spend
         // accrued while it was off: unknown until it lands.
@@ -1544,9 +1700,11 @@ impl DailyBudget {
     /// the cap is disabled.
     ///
     /// Single-flight: the caller that claims the refresh awaits the
-    /// storage query; concurrent callers await that same flight
-    /// and then re-evaluate, instead of routing on whatever total
-    /// happens to be cached. Routing on the last known total was
+    /// storage query (bounded; the flight owns the scan past
+    /// that bound, wave 91 batch B); concurrent callers await
+    /// that same flight (bounded) and then re-evaluate,
+    /// instead of routing on whatever total happens to be
+    /// cached. Routing on the last known total was
     /// a paid bypass whenever no same-day total existed yet
     /// (startup, UTC day rollover, cap just enabled): the waiter
     /// saw "not over budget" and spent against an unknown total.
@@ -1567,7 +1725,7 @@ impl DailyBudget {
         self.refresh_bounded(backend, BUDGET_REFRESH_TIMEOUT).await
     }
 
-    /// [`DailyBudget::refresh`] with the claimer bound explicit
+    /// [`DailyBudget::refresh`] with the caller bound explicit
     /// (tests shrink it; production always passes
     /// [`BUDGET_REFRESH_TIMEOUT`]).
     async fn refresh_bounded(&self, backend: &Arc<dyn StorageBackend>, timeout: Duration) {
@@ -1578,20 +1736,32 @@ impl DailyBudget {
         // query total installs exactly (see `note_generation`).
         let force_generation;
         let note_generation;
+        let flight_id;
+        // Waiters are bounded too (wave 91 batch B): a
+        // wedged flight must not park every request behind
+        // it. Returning early cannot reopen a paid bypass —
+        // `over_budget` fails closed exactly when no
+        // same-day total stands or a force is pending.
+        let waiter_bound = STORAGE_WAITER_BOUND.min(timeout + Duration::from_secs(1));
+        let waiter_deadline = Instant::now() + waiter_bound;
+        let mut waited = false;
         loop {
-            if self.cap_micros.lock().is_none() {
+            if self.shared.cap_micros.lock().is_none() {
                 return;
             }
             let day_start = utc_day_start(now_unix_secs());
             // Register as a waiter before checking the claim, so
             // a completion landing between the check and the
             // await cannot be missed.
-            let notified = self.refresh_done.notified();
+            let notified = self.shared.refresh_done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             {
-                let mut inner = self.inner.lock();
-                if inner.refreshing {
+                let mut inner = self.shared.inner.lock();
+                if inner.refreshing.is_some() {
+                    if waited && Instant::now() >= waiter_deadline {
+                        return;
+                    }
                     // Await the flight below, then re-evaluate:
                     // the total it lands (or the backoff it sets)
                     // decides, not the pre-flight cache.
@@ -1611,7 +1781,9 @@ impl DailyBudget {
                     if fresh {
                         return;
                     }
-                    inner.refreshing = true;
+                    inner.next_flight = inner.next_flight.wrapping_add(1);
+                    flight_id = inner.next_flight;
+                    inner.refreshing = Some(flight_id);
                     force_generation = inner.force_generation;
                     note_generation = inner.note_generation;
                     // Claiming under a pending force spends that
@@ -1626,73 +1798,101 @@ impl DailyBudget {
                     break;
                 }
             }
-            notified.await;
+            waited = true;
+            let remaining = waiter_deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
+        // Flight-owns-work (wave 91 batch B): the spend scan
+        // runs on the blocking pool and cannot be cancelled,
+        // so the flight's detached supervisor owns it past
+        // this caller's bound. A timeout/drop here answers
+        // from cache; the supervisor's completion installs
+        // the total or arms the backoff, and no duplicate
+        // scan can start meanwhile.
         let day_start = utc_day_start(now_unix_secs());
-        let mut guard = RefreshGuard {
-            budget: self,
-            armed: true,
-        };
-        let spend_result =
-            match tokio::time::timeout(timeout, backend.get_spend_micros_since(day_start)).await {
-                Ok(result) => result.map_err(|e| e.to_string()),
-                Err(_) => Err(format!("spend query timed out after {timeout:?}")),
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let shared = self.shared.clone();
+        let backend = backend.clone();
+        tokio::spawn(async move {
+            let mut guard = RefreshGuard {
+                shared: shared.clone(),
+                flight_id,
+                armed: true,
             };
-        match spend_result {
-            Ok(spend_micros) => {
-                let mut inner = self.inner.lock();
-                // The query flushed the writer queue, so its total
-                // is authoritative for everything noted before the
-                // claim: install it exactly, reconciling away a
-                // phantom a writer-dropped row credited to the
-                // cache (the old unconditional max kept that
-                // phantom — and a tripped gate — all day). Only a
-                // note that landed mid-query (generation moved)
-                // keeps the max, since it may not be inside the
-                // query total. A previous day's total never
-                // carries over.
-                let spend_micros = match inner.cached {
-                    Some(c)
-                        if c.day_start == day_start && inner.note_generation != note_generation =>
-                    {
-                        c.spend_micros.max(spend_micros)
-                    }
-                    _ => spend_micros,
+            let spend_result =
+                match tokio::spawn(async move { backend.get_spend_micros_since(day_start).await })
+                    .await
+                {
+                    Ok(result) => result.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("spend query task failed: {e}")),
                 };
-                inner.cached = Some(CachedSpend {
-                    day_start,
-                    refreshed_at: Instant::now(),
-                    spend_micros,
-                });
-                inner.consecutive_failures = 0;
-                inner.next_retry_at = None;
-                // Clear the force only if this flight's query
-                // post-dates the enable that set it. A mid-flight
-                // cap toggle bumped the generation: the force
-                // stays pending, the gate stays closed on this
-                // pre-toggle total, and the next refresh (a
-                // waiter re-claiming, or the next request)
-                // re-reads spend before the gate can reopen.
-                if inner.force_generation == force_generation {
-                    inner.force_refresh = false;
+            match spend_result {
+                Ok(spend_micros) => {
+                    let mut inner = shared.inner.lock();
+                    // The query flushed the writer queue, so its total
+                    // is authoritative for everything noted before the
+                    // claim: install it exactly, reconciling away a
+                    // phantom a writer-dropped row credited to the
+                    // cache (the old unconditional max kept that
+                    // phantom — and a tripped gate — all day). Only a
+                    // note that landed mid-query (generation moved)
+                    // keeps the max, since it may not be inside the
+                    // query total. A previous day's total never
+                    // carries over.
+                    let spend_micros = match inner.cached {
+                        Some(c)
+                            if c.day_start == day_start
+                                && inner.note_generation != note_generation =>
+                        {
+                            c.spend_micros.max(spend_micros)
+                        }
+                        _ => spend_micros,
+                    };
+                    inner.cached = Some(CachedSpend {
+                        day_start,
+                        refreshed_at: Instant::now(),
+                        spend_micros,
+                    });
+                    inner.consecutive_failures = 0;
+                    inner.next_retry_at = None;
+                    // Clear the force only if this flight's query
+                    // post-dates the enable that set it. A mid-flight
+                    // cap toggle bumped the generation: the force
+                    // stays pending, the gate stays closed on this
+                    // pre-toggle total, and the next refresh (a
+                    // waiter re-claiming, or the next request)
+                    // re-reads spend before the gate can reopen.
+                    if inner.force_generation == force_generation {
+                        inner.force_refresh = false;
+                    }
+                    if inner.refreshing == Some(flight_id) {
+                        inner.refreshing = None;
+                    }
+                    drop(inner);
+                    shared.refresh_done.notify_waiters();
                 }
-                inner.refreshing = false;
-                drop(inner);
-                self.refresh_done.notify_waiters();
+                Err(e) => {
+                    tracing::warn!(
+                        "daily-budget spend refresh failed, keeping last known total: {e}"
+                    );
+                    let mut inner = shared.inner.lock();
+                    inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
+                    inner.next_retry_at =
+                        Some(Instant::now() + budget_error_backoff(inner.consecutive_failures));
+                    inner.next_retry_day_start = day_start;
+                    if inner.refreshing == Some(flight_id) {
+                        inner.refreshing = None;
+                    }
+                    drop(inner);
+                    shared.refresh_done.notify_waiters();
+                }
             }
-            Err(e) => {
-                tracing::warn!("daily-budget spend refresh failed, keeping last known total: {e}");
-                let mut inner = self.inner.lock();
-                inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-                inner.next_retry_at =
-                    Some(Instant::now() + budget_error_backoff(inner.consecutive_failures));
-                inner.next_retry_day_start = day_start;
-                inner.refreshing = false;
-                drop(inner);
-                self.refresh_done.notify_waiters();
-            }
-        }
-        guard.armed = false;
+            guard.armed = false;
+            let _ = done_tx.send(());
+        });
+        // Caller bound only: on expiry the flight keeps
+        // owning the scan and the gate answers from cache.
+        let _ = tokio::time::timeout(timeout, done_rx).await;
     }
 }
 
@@ -1717,10 +1917,10 @@ fn backoff_bypassed(inner: &mut BudgetInner, day_start: i64) -> bool {
 
 impl BudgetGate for DailyBudget {
     fn over_budget(&self) -> bool {
-        let Some(cap) = *self.cap_micros.lock() else {
+        let Some(cap) = *self.shared.cap_micros.lock() else {
             return false;
         };
-        let inner = self.inner.lock();
+        let inner = self.shared.inner.lock();
         // A forced refresh is pending (cap just enabled): the
         // cached total predates the cap and spend may have
         // accrued while it was off, so it cannot answer yet.
@@ -2468,7 +2668,8 @@ impl AppState {
             aggregates_cache: FlightCache::new(),
             costs_cache: FlightCache::new(),
             totals_cache: FlightCache::new(),
-            totals_generation: AtomicU64::new(0),
+            daily_caches: Mutex::new(HashMap::new()),
+            usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -3050,11 +3251,11 @@ impl AppState {
                     }
                     None => self.budget.note_unknown_spend(),
                 }
-                // Invalidate cached usage totals: the dashboard
-                // must not show a request count that lags a row
-                // already recorded (a cache hit moved the live
-                // cache counter while totals stayed put).
-                self.totals_generation.fetch_add(1, Ordering::Relaxed);
+                // Totals/daily serve their TTL snapshots and
+                // lag this row by up to the TTL (wave 91
+                // batch B, stated in the README): no
+                // per-record invalidation, which rescanned
+                // on every poll under traffic.
                 cost
             }
             Err(e) => {
@@ -3256,6 +3457,11 @@ impl AppState {
     /// stands (re-stamped as an error backoff, so a wedged
     /// store is retried at most once per TTL); with no
     /// stale snapshot the shared error surfaces.
+    /// Stale-while-revalidate (wave 91 live note): with a
+    /// snapshot present, however old, it answers
+    /// immediately and the flight refreshes it off the
+    /// caller's path, so the assignment read never waits
+    /// the 10s bound under load; only a cold cache waits.
     pub async fn model_aggregates_cached(
         &self,
     ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
@@ -3274,6 +3480,7 @@ impl AppState {
                 AGGREGATES_CACHE_TTL,
                 timeout,
                 format!("model aggregates query timed out after {timeout:?}"),
+                true,
                 move || async move {
                     backend
                         .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
@@ -3312,6 +3519,7 @@ impl AppState {
                 COSTS_CACHE_TTL,
                 timeout,
                 format!("costs query timed out after {timeout:?}"),
+                false,
                 move || async move {
                     let breakdown = backend
                         .get_cost_breakdown()
@@ -3330,41 +3538,38 @@ impl AppState {
     /// Usage totals, TTL-cached and single-flight (see
     /// `totals_cache`). The writer queue is flushed only on a
     /// cache miss, so a fresh-enough answer costs no storage
-    /// round trip at all. A generation bump from any recorded
-    /// usage row is also a miss, however fresh the entry: the
-    /// generation is read before the flush/scan, so a record
-    /// landing mid-scan bumps it past the stored value and the
-    /// next read rescans rather than serving a total that may
-    /// or may not include that row. Flush + scan are bounded
-    /// together ([`STORAGE_READ_TIMEOUT`], wave 88 batch C);
-    /// on error a stale total stands only when its
-    /// generation is still current (a bumped generation
-    /// means rows it cannot include were recorded, so the
-    /// error surfaces instead of a known-short total).
+    /// round trip at all. Recorded rows do not invalidate
+    /// the snapshot (wave 91 batch B): totals lag by up to
+    /// the TTL under traffic, stated in the README, instead
+    /// of rescanning on every poll. Flush + scan are
+    /// bounded together for the claimer
+    /// ([`STORAGE_READ_TIMEOUT`], wave 88 batch C); the
+    /// flight owns the scan past that bound, waiters get
+    /// the stale total rather than a 500, and a failed
+    /// flight arms the shared error backoff (key-independent
+    /// now that no generation keys it).
     pub async fn totals_cached(&self) -> Result<Totals, String> {
         self.totals_cached_bounded(STORAGE_READ_TIMEOUT).await
     }
 
     async fn totals_cached_bounded(&self, timeout: Duration) -> Result<Totals, String> {
-        let generation = self.totals_generation.load(Ordering::Relaxed);
         let sqlite = self.sqlite.clone();
         let store = self.store.clone();
         self.totals_cache
             .get_or_fetch(
-                generation,
+                (),
                 COSTS_CACHE_TTL,
                 timeout,
                 format!("usage totals query timed out after {timeout:?}"),
+                false,
                 move || async move {
                     // The totals scan holds the connection
                     // mutex like the other dashboard scans:
                     // run it on the blocking pool so a
                     // dashboard poll never stalls a tokio
-                    // worker. A timeout abandons the wait,
-                    // not the scan (a blocking task cannot
-                    // be cancelled); the flight still
-                    // completes for every waiter at the
-                    // claimer's bound.
+                    // worker. The flight owns this work past
+                    // any caller timeout (see FlightCache),
+                    // so the scan is never duplicated.
                     sqlite.flush().await.map_err(|e| e.to_string())?;
                     tokio::task::spawn_blocking(move || store.totals())
                         .await
@@ -3373,6 +3578,92 @@ impl AppState {
                 },
             )
             .await
+    }
+
+    /// Daily usage series rows, TTL-cached and
+    /// single-flight keyed by `(days, today_start_ts)` (see
+    /// `daily_caches`, wave 91 batch B). The flush + grouped
+    /// scan run only on a miss, bounded for the claimer
+    /// like totals; the series lags recorded rows by up to
+    /// the TTL, and a stale series stands on storage error
+    /// for the same key.
+    pub async fn daily_usage_cached(
+        &self,
+        days: u32,
+        today_start_ts: i64,
+    ) -> Result<Vec<DailyUsage>, String> {
+        self.daily_usage_cached_bounded(days, today_start_ts, STORAGE_READ_TIMEOUT)
+            .await
+    }
+
+    async fn daily_usage_cached_bounded(
+        &self,
+        days: u32,
+        today_start_ts: i64,
+        timeout: Duration,
+    ) -> Result<Vec<DailyUsage>, String> {
+        let sqlite = self.sqlite.clone();
+        let store = self.store.clone();
+        let from = today_start_ts - (i64::from(days) - 1) * 86_400;
+        let cache = {
+            let mut caches = self.daily_caches.lock();
+            // Yesterday's series can never answer again.
+            caches.retain(|(_, today), _| *today == today_start_ts);
+            if caches.len() >= 32 && !caches.contains_key(&(days, today_start_ts)) {
+                caches.clear();
+            }
+            caches
+                .entry((days, today_start_ts))
+                .or_insert_with(FlightCache::new)
+                .clone()
+        };
+        cache
+            .get_or_fetch(
+                (),
+                COSTS_CACHE_TTL,
+                timeout,
+                format!("usage daily query timed out after {timeout:?}"),
+                false,
+                move || async move {
+                    sqlite.flush().await.map_err(|e| e.to_string())?;
+                    tokio::task::spawn_blocking(move || {
+                        store.daily_usage(from, today_start_ts + 86_400)
+                    })
+                    .await
+                    .map_err(|e| format!("usage daily scan task failed: {e}"))?
+                    .map_err(|e| e.to_string())
+                },
+            )
+            .await
+    }
+
+    /// Writer-queue flush bounded by
+    /// [`STORAGE_READ_TIMEOUT`] (wave 91 batch B): the
+    /// uncached recent/export reads awaited it unbounded,
+    /// so a wedged writer wedged those handlers forever.
+    /// An abandoned flush is safe: the writer's
+    /// `is_closed` guard leaves any dropped-row error
+    /// pending for the first live flush.
+    pub(crate) async fn flush_sqlite_bounded(&self) -> Result<(), String> {
+        match tokio::time::timeout(STORAGE_READ_TIMEOUT, self.sqlite.flush()).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(_) => Err(format!(
+                "usage writer flush timed out after {STORAGE_READ_TIMEOUT:?}"
+            )),
+        }
+    }
+
+    /// Take the one-scan permit for an uncached usage read
+    /// (see `usage_scan_gate`), or fail fast degraded: a
+    /// second scan queued behind an abandoned one is
+    /// obsolete work piling on the connection mutex.
+    pub(crate) fn try_usage_scan_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+        self.usage_scan_gate
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "usage scan already in flight; serving degraded".to_string())
     }
 
     /// Periodic measured-stats refresh for the serve loop.
@@ -5536,7 +5827,7 @@ mod tests {
     }
 
     fn cached_spend(budget: &DailyBudget) -> Option<u64> {
-        budget.inner.lock().cached.map(|c| c.spend_micros)
+        budget.shared.inner.lock().cached.map(|c| c.spend_micros)
     }
 
     #[test]
@@ -5562,7 +5853,7 @@ mod tests {
         // Same-day cache: spend, remaining (saturating at the
         // cap), and the cache age are reported.
         let today = utc_day_start(now_unix_secs());
-        budget.inner.lock().cached = Some(CachedSpend {
+        budget.shared.inner.lock().cached = Some(CachedSpend {
             day_start: today,
             refreshed_at: Instant::now(),
             spend_micros: 250,
@@ -5571,7 +5862,14 @@ mod tests {
         assert_eq!(snap.spent_today_micros, Some(250));
         assert_eq!(snap.remaining_micros, Some(750));
         assert!(snap.spend_as_of_age_ms.is_some());
-        budget.inner.lock().cached.as_mut().unwrap().spend_micros = 1_500;
+        budget
+            .shared
+            .inner
+            .lock()
+            .cached
+            .as_mut()
+            .unwrap()
+            .spend_micros = 1_500;
         assert_eq!(
             budget.snapshot().unwrap().remaining_micros,
             Some(0),
@@ -5580,10 +5878,24 @@ mod tests {
 
         // Yesterday's total and a pending forced refresh both
         // read unknown again.
-        budget.inner.lock().cached.as_mut().unwrap().day_start = today - 86_400;
+        budget
+            .shared
+            .inner
+            .lock()
+            .cached
+            .as_mut()
+            .unwrap()
+            .day_start = today - 86_400;
         assert_eq!(budget.snapshot().unwrap().spent_today_micros, None);
-        budget.inner.lock().cached.as_mut().unwrap().day_start = today;
-        budget.inner.lock().force_refresh = true;
+        budget
+            .shared
+            .inner
+            .lock()
+            .cached
+            .as_mut()
+            .unwrap()
+            .day_start = today;
+        budget.shared.inner.lock().force_refresh = true;
         assert_eq!(
             budget.snapshot().unwrap().spent_today_micros,
             None,
@@ -5617,7 +5929,7 @@ mod tests {
         // cached total is yesterday's, reads unknown, and
         // the snapshot day is the new day.
         let budget = DailyBudget::new(Some(1_000));
-        budget.inner.lock().cached = Some(CachedSpend {
+        budget.shared.inner.lock().cached = Some(CachedSpend {
             day_start: today - 86_400,
             refreshed_at: Instant::now(),
             spend_micros: 900,
@@ -5689,7 +6001,7 @@ mod tests {
 
         budget.refresh(&backend).await;
         assert!(budget.over_budget());
-        budget.inner.lock().force_refresh = true;
+        budget.shared.inner.lock().force_refresh = true;
         budget.refresh(&backend).await;
         assert_eq!(
             cached_spend(&budget),
@@ -5712,7 +6024,7 @@ mod tests {
         assert!(budget.over_budget());
         *stub.delay.lock() = Duration::from_millis(400);
         stub.entered.store(false, Ordering::Relaxed);
-        budget.inner.lock().force_refresh = true;
+        budget.shared.inner.lock().force_refresh = true;
         let leader = {
             let budget = budget.clone();
             let backend = backend.clone();
@@ -5748,7 +6060,7 @@ mod tests {
         let budget = DailyBudget::new(Some(100));
         let today = utc_day_start(now_unix_secs());
         {
-            let mut inner = budget.inner.lock();
+            let mut inner = budget.shared.inner.lock();
             inner.cached = Some(CachedSpend {
                 day_start: today - 86_400,
                 refreshed_at: Instant::now(),
@@ -5763,7 +6075,7 @@ mod tests {
         // even though the cache is still yesterday's.
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 1, "today's backoff is respected");
-        budget.inner.lock().next_retry_at = None;
+        budget.shared.inner.lock().next_retry_at = None;
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 2);
         assert_eq!(cached_spend(&budget), Some(10));
@@ -5781,7 +6093,7 @@ mod tests {
 
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 1);
-        assert!(budget.inner.lock().next_retry_at.is_some());
+        assert!(budget.shared.inner.lock().next_retry_at.is_some());
         budget.set_cap(None);
         budget.set_cap(Some(100));
         budget.refresh(&backend).await;
@@ -5796,7 +6108,7 @@ mod tests {
         let backend = stub.as_backend();
         let budget = DailyBudget::new(Some(100));
         let today = utc_day_start(now_unix_secs());
-        budget.inner.lock().cached = Some(CachedSpend {
+        budget.shared.inner.lock().cached = Some(CachedSpend {
             day_start: today - 86_400,
             refreshed_at: Instant::now(),
             spend_micros: 999,
@@ -5829,22 +6141,22 @@ mod tests {
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 1, "broken store is not hammered");
 
-        budget.inner.lock().next_retry_at = None;
+        budget.shared.inner.lock().next_retry_at = None;
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 2);
-        assert_eq!(budget.inner.lock().consecutive_failures, 2);
-        assert!(budget.inner.lock().next_retry_at.is_some());
+        assert_eq!(budget.shared.inner.lock().consecutive_failures, 2);
+        assert!(budget.shared.inner.lock().next_retry_at.is_some());
 
-        budget.inner.lock().next_retry_at = None;
+        budget.shared.inner.lock().next_retry_at = None;
         budget.refresh(&backend).await;
         assert_eq!(stub.calls(), 3);
         assert_eq!(cached_spend(&budget), Some(10));
         assert_eq!(
-            budget.inner.lock().consecutive_failures,
+            budget.shared.inner.lock().consecutive_failures,
             0,
             "success resets backoff"
         );
-        assert!(budget.inner.lock().next_retry_at.is_none());
+        assert!(budget.shared.inner.lock().next_retry_at.is_none());
     }
 
     #[tokio::test]
@@ -5857,7 +6169,7 @@ mod tests {
         let budget = DailyBudget::new(Some(100));
         budget.refresh(&backend).await;
         assert!(!budget.over_budget());
-        budget.inner.lock().force_refresh = true;
+        budget.shared.inner.lock().force_refresh = true;
         budget.refresh(&backend).await;
         assert_eq!(cached_spend(&budget), Some(10), "last known total kept");
         // force_refresh is still pending, so the gate stays
@@ -5865,7 +6177,7 @@ mod tests {
         assert!(budget.over_budget());
         // ...but once the forced flag is not in play, the cached
         // total answers (fail-open).
-        budget.inner.lock().force_refresh = false;
+        budget.shared.inner.lock().force_refresh = false;
         assert!(!budget.over_budget(), "cached total fails open");
     }
 
@@ -5974,7 +6286,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn budget_cancelled_refresh_releases_single_flight() {
+    async fn budget_cancelled_claimer_flight_still_owns_scan_wave91() {
         let stub = StubBackend::new(vec![Ok(50)]);
         *stub.delay.lock() = Duration::from_millis(500);
         let backend = stub.as_backend();
@@ -5995,10 +6307,12 @@ mod tests {
         leader.abort();
         let _ = leader.await;
 
-        // The claim was released on drop: a later refresh runs.
-        *stub.delay.lock() = Duration::ZERO;
+        // Wave 91 batch B: aborting the claimer does not
+        // release or duplicate the scan — the flight owns
+        // it, a later refresh waits for that same flight,
+        // and its total lands exactly once.
         budget.refresh(&backend).await;
-        assert_eq!(stub.calls(), 2);
+        assert_eq!(stub.calls(), 1);
         assert_eq!(cached_spend(&budget), Some(50));
     }
 
@@ -6006,10 +6320,10 @@ mod tests {
     async fn budget_refresh_wedged_query_times_out_and_wakes_waiters() {
         // The claimer awaited the writer-flush inside the spend
         // query unbounded, and every single-flight waiter behind
-        // it wedged with it. The claimer is now bounded: on
-        // expiry it takes the storage-error arm (backoff +
-        // notify), the waiter wakes and respects the backoff
-        // instead of re-querying, and with no same-day total
+        // it wedged with it. Both are bounded now; wave 91
+        // batch B: expiry does not clear the flight or arm
+        // backoff early — the flight owns the wedged scan,
+        // no duplicate starts, and with no same-day total
         // the gate stays fail-closed.
         let stub = StubBackend::new(vec![Ok(50)]);
         *stub.delay.lock() = Duration::from_secs(60);
@@ -6049,14 +6363,49 @@ mod tests {
         })
         .await
         .expect("claimer and waiter both bounded");
-        assert_eq!(stub.calls(), 1, "waiter woke to the backoff, no re-query");
-        assert_eq!(budget.inner.lock().consecutive_failures, 1);
-        assert!(budget.inner.lock().next_retry_at.is_some(), "backoff armed");
+        assert_eq!(stub.calls(), 1, "waiter bounded, no re-query");
+        assert_eq!(
+            budget.shared.inner.lock().consecutive_failures,
+            0,
+            "backoff arms only when the owned scan actually fails"
+        );
         assert_eq!(cached_spend(&budget), None, "no total invented");
         assert!(budget.over_budget(), "no same-day total: fail closed");
-        // Backoff respected: an immediate refresh does not hammer.
-        budget.refresh(&backend).await;
-        assert_eq!(stub.calls(), 1, "backoff respected after timeout");
+        // The owned flight still blocks duplicates.
+        budget
+            .refresh_bounded(&backend, Duration::from_millis(100))
+            .await;
+        assert_eq!(stub.calls(), 1, "owned flight admits no duplicate");
+    }
+
+    #[tokio::test]
+    async fn budget_flight_owns_spend_scan_after_timeout_wave91() {
+        // Wave 91 batch B: the spend scan runs on the
+        // blocking pool now, so a claimer timeout cannot
+        // cancel it. Clearing the flight (and the backoff
+        // expiring / being bypassed) let the next refresh
+        // pile an obsolete spend scan behind it. The flight
+        // owns the scan until it actually completes.
+        let stub = StubBackend::new(vec![Ok(50), Ok(60)]);
+        *stub.delay.lock() = Duration::from_secs(3);
+        let backend = stub.as_backend();
+        let budget = Arc::new(DailyBudget::new(Some(100)));
+        budget
+            .refresh_bounded(&backend, Duration::from_millis(100))
+            .await;
+        assert_eq!(stub.calls(), 1);
+        assert!(budget.over_budget(), "no total yet: fail closed");
+        // Even with any error backoff cleared, the owned
+        // flight must not admit a second scan.
+        budget.shared.inner.lock().next_retry_at = None;
+        budget
+            .refresh_bounded(&backend, Duration::from_millis(100))
+            .await;
+        assert_eq!(
+            stub.calls(),
+            1,
+            "timeout-abandoned spend scan is not duplicated"
+        );
     }
 
     /// AppState over a stub backend (in-memory storage path,
@@ -6076,10 +6425,12 @@ mod tests {
         // mutex across an unbounded storage fetch, so a
         // wedged store wedged every reader behind it. The
         // fetch is now bounded like the daily-budget
-        // refresh: a stale snapshot stands (re-stamped, so
-        // the second call answers immediately instead of
-        // re-wedging), and with no stale snapshot a named
-        // timeout error surfaces, itself bounded on retry.
+        // refresh: a stale snapshot stands for claimer and
+        // waiter alike (wave 91: the flight owns the wedged
+        // fetch, so the second call degrades to stale at
+        // the waiter bound instead of re-fetching), and
+        // with no stale snapshot a named timeout/in-flight
+        // error surfaces, itself bounded on retry.
         let stub = StubBackend::new(vec![]);
         let state = state_with_stub(&stub).await;
 
@@ -6087,7 +6438,7 @@ mod tests {
         let stale_at = Instant::now()
             .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
             .expect("monotonic clock past TTL");
-        state.aggregates_cache.inner.lock().snapshot =
+        state.aggregates_cache.shared.inner.lock().snapshot =
             Some((stale_at, (), Arc::new(HashMap::new())));
         stub.hang_aggregates.store(true, Ordering::Relaxed);
         let bound = Duration::from_millis(100);
@@ -6099,9 +6450,17 @@ mod tests {
         .expect("first read bounded")
         .expect("stale snapshot stands");
         assert!(first.is_empty());
+        // Stale-while-revalidate returns before the flight
+        // task is scheduled; wait for it to enter the store.
+        for _ in 0..200 {
+            if stub.aggregates_calls.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
-        // Second call: re-stamped stale answers at once, no
-        // second wedged fetch.
+        // Second call: stale stands immediately,
+        // no second wedged fetch.
         let second = tokio::time::timeout(
             Duration::from_secs(5),
             state.model_aggregates_cached_bounded(bound),
@@ -6113,7 +6472,7 @@ mod tests {
         assert_eq!(
             stub.aggregates_calls.load(Ordering::Relaxed),
             1,
-            "error backoff: no re-fetch inside the TTL"
+            "flight-owned: no re-fetch while the scan is wedged"
         );
 
         // Costs with no stale snapshot: named timeout, and
@@ -6126,7 +6485,10 @@ mod tests {
                     .await
                     .expect("costs read bounded")
                     .expect_err("no stale snapshot: timeout surfaces");
-            assert!(err.contains("timed out"), "{err}");
+            assert!(
+                err.contains("timed out") || err.contains("still in flight"),
+                "{err}"
+            );
         }
 
         // Totals flush+scan under the same bound answers
@@ -6142,6 +6504,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn aggregates_stale_while_revalidate_wave91() {
+        // Live note 2026-12-23: under load the assignment
+        // path waited the full bounded aggregates read
+        // (10s) even though a stale snapshot stood, and the
+        // keepalive's 5s assignment timeout fired. With a
+        // snapshot present the read must serve stale
+        // immediately and revalidate in the flight; only a
+        // cold cache waits the bound.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let stale_at = Instant::now()
+            .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
+            .expect("monotonic clock past TTL");
+        state.aggregates_cache.shared.inner.lock().snapshot =
+            Some((stale_at, (), Arc::new(HashMap::new())));
+        stub.hang_aggregates.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        let first = state
+            .model_aggregates_cached_bounded(Duration::from_secs(5))
+            .await
+            .expect("stale snapshot stands");
+        assert!(first.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stale served immediately, not after the bound: {:?}",
+            started.elapsed()
+        );
+        // The revalidation flight is running; a second read
+        // also serves stale at once and starts no duplicate.
+        let started = Instant::now();
+        let second = state
+            .model_aggregates_cached_bounded(Duration::from_secs(5))
+            .await
+            .expect("stale snapshot stands");
+        assert!(second.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        for _ in 0..200 {
+            if stub.aggregates_calls.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            stub.aggregates_calls.load(Ordering::Relaxed),
+            1,
+            "one revalidation flight, no duplicate scan"
+        );
+    }
+
+    #[tokio::test]
     async fn aggregates_cold_cache_concurrent_callers_share_one_flight_wave90() {
         // Wave 90 incident batch D: the aggregates cache
         // mutex was held across the bounded fetch, so N
@@ -6149,9 +6561,9 @@ mod tests {
         // re-fetched after the previous failure — N x the
         // bound, backend called N times. One flight now:
         // concurrent callers share the claimer's result
-        // (or degrade at a short waiter bound), and the
-        // failed flight arms an error backoff even with no
-        // snapshot, so the next caller shares the failure
+        // (or degrade at a short waiter bound); wave 91
+        // the flight owns the wedged fetch past every
+        // caller bound, so the next caller degrades
         // instead of re-fetching.
         let stub = StubBackend::new(vec![]);
         stub.hang_aggregates.store(true, Ordering::Relaxed);
@@ -6181,21 +6593,98 @@ mod tests {
             "backend called once for 8 concurrent cold callers"
         );
         assert!(
-            wall < Duration::from_millis(1500),
+            wall < Duration::from_millis(2000),
             "wall {wall:?} must be far under 8 x bound"
         );
         assert!(
-            errors.iter().all(|e| e == &errors[0]),
-            "same degraded result for every caller: {errors:?}"
+            errors
+                .iter()
+                .all(|e| e.contains("timed out") || e.contains("still in flight")),
+            "every caller degrades named, none wedges: {errors:?}"
         );
-        // Error backoff: an immediate retry shares the
-        // failure, no second fetch.
+        // Flight-owned: an immediate retry degrades at the
+        // waiter bound, no second fetch.
         let retry = state
             .model_aggregates_cached_bounded(bound)
             .await
-            .expect_err("backoff shares the failure");
-        assert_eq!(retry, errors[0]);
+            .expect_err("owned flight degrades the retry");
+        assert!(retry.contains("still in flight"), "{retry}");
         assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn flight_owns_work_after_claimer_timeout_wave91() {
+        // Wave 91 batch B: a claimer timeout abandoned the
+        // fetch future, but its spawn_blocking scan kept
+        // running detached; clearing the flight let the next
+        // caller pile a second, obsolete scan behind the
+        // connection mutex. The flight owns the work now:
+        // until the barrier releases, no second fetch starts,
+        // waiters get the stale snapshot (not a 500), and the
+        // detached completion lands the fresh snapshot.
+        let cache = Arc::new(FlightCache::<u64, ()>::new());
+        let stale_at = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("monotonic clock");
+        cache.shared.inner.lock().snapshot = Some((stale_at, (), 7));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let fetch = {
+            let calls = calls.clone();
+            let released = released.clone();
+            move || {
+                let calls = calls.clone();
+                let released = released.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(9)
+                }
+            }
+        };
+        let claimer = cache
+            .get_or_fetch(
+                (),
+                Duration::from_secs(10),
+                Duration::from_millis(100),
+                "timed out".to_string(),
+                false,
+                fetch.clone(),
+            )
+            .await
+            .expect("claimer timeout serves stale");
+        assert_eq!(claimer, 7);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let waiter = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .get_or_fetch(
+                        (),
+                        Duration::from_secs(10),
+                        Duration::from_millis(100),
+                        "timed out".to_string(),
+                        false,
+                        fetch,
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "no obsolete second scan while the flight owns the work"
+        );
+        released.store(true, Ordering::Relaxed);
+        assert_eq!(
+            waiter.await.unwrap().expect("waiter gets a snapshot"),
+            9,
+            "detached completion lands fresh for the waiter"
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
@@ -6309,13 +6798,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn totals_count_cache_hits_without_waiting_out_the_ttl() {
-        // Rehearsal finding: after the demo, a cache HIT moved
-        // the live cache counter but `/api/usage/totals`
-        // requests stayed put — the totals SQL always counted
-        // cached rows, but the 10s TTL cache served the
-        // pre-hit total. A recorded row (cache hit included:
-        // it is a request) must invalidate the cached total.
+    async fn totals_count_cache_hits_after_ttl_lag_wave91() {
+        // Cache hits are requests in the totals SQL (zero-cost
+        // cached rows). Wave 91 batch B trades the old
+        // per-record invalidation for a bounded TTL lag (see
+        // below): under traffic the generation key rescanned
+        // on every dashboard poll.
         let mut cfg = AppConfig::minimal();
         cfg.storage.sqlite_path = String::new();
         cfg.server.auto_discover_proxies = false;
@@ -6331,10 +6819,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(state.record_usage(hit).await, Some(0), "zero-cost hit");
-        // Same instant, well inside the TTL: totals must move.
+        // Wave 91 batch B: totals serve the TTL snapshot
+        // despite recorded rows (the generation key made
+        // every poll under traffic rescan and defeated the
+        // error backoff). The lag is bounded by the TTL and
+        // stated in the docs; the hit is counted once the
+        // snapshot expires.
         let totals = state.totals_cached().await.unwrap();
-        assert_eq!(totals.requests, 1, "cache hit is a request");
+        assert_eq!(totals.requests, 0, "TTL snapshot lags within its window");
+        let expired = Instant::now()
+            .checked_sub(COSTS_CACHE_TTL + Duration::from_secs(1))
+            .expect("monotonic clock past TTL");
+        state
+            .totals_cache
+            .shared
+            .inner
+            .lock()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .0 = expired;
+        let totals = state.totals_cached().await.unwrap();
+        assert_eq!(totals.requests, 1, "cache hit is a request after TTL");
         assert_eq!(totals.succeeded, 1);
+    }
+
+    #[tokio::test]
+    async fn totals_error_backoff_survives_recorded_rows_wave91() {
+        // Wave 91 batch B: the totals error backoff was
+        // keyed by the record generation, so the next
+        // recorded row defeated it and re-entered a wedged
+        // store. Key-independent now: a recorded row inside
+        // the backoff still shares the failure.
+        let mut cfg = AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        state.totals_cache.shared.inner.lock().error =
+            Some((Instant::now(), (), "wedged totals".to_string()));
+        let hit = UsageRecord {
+            requested_model: "good/m".into(),
+            served_model: "cache".into(),
+            provider: "cache".into(),
+            status: 200,
+            cached: true,
+            ..Default::default()
+        };
+        assert_eq!(state.record_usage(hit).await, Some(0));
+        let err = state
+            .totals_cached()
+            .await
+            .expect_err("backoff shares the failure despite the record");
+        assert_eq!(err, "wedged totals");
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@
 //!   * Instant retry with the next available healthy key in the pool.
 //!   * Dynamic key addition via API or CLI.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -110,6 +111,78 @@ pub struct ProviderKeyPool {
 /// Default auth-fault key cooldown: 30 minutes.
 pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 
+/// How long a file-secret resolvability *verdict* may be
+/// reused (wave 91 batch B). Readiness/healthy probes run
+/// per assignment/dashboard poll and re-read every secret
+/// file each time; the verdict (never the value) is cached
+/// per path for about a second. Rotation lag, stated
+/// plainly: a file created, rotated to an unpresentable
+/// value, or deleted flips the readiness verdict at most
+/// this long late. The request path is unaffected — it
+/// still resolves the fresh value on every attempt (a
+/// secret *value* cache is deliberately deferred).
+const SECRET_VERDICT_TTL: Duration = Duration::from_secs(1);
+/// Bound on cached verdict paths; past it expired entries
+/// are pruned, and a still-full cache is cleared rather
+/// than growing with operator-authored paths without bound.
+const SECRET_VERDICT_CACHE_CAP: usize = 1024;
+
+/// One path's cached verdicts: `(judged_at, auth, header)`.
+/// The two judgements differ (a header value may carry
+/// inner spaces an auth key may not), so they cache side
+/// by side from one read and never answer for each other.
+type SecretVerdictCache = HashMap<String, (Instant, bool, bool)>;
+
+fn secret_verdict_cache() -> &'static Mutex<SecretVerdictCache> {
+    static CACHE: std::sync::OnceLock<Mutex<SecretVerdictCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cached file-secret verdict: `header` selects the
+/// header-presentability judgement, else the auth-key one.
+/// A miss reads the file once, judges both ways, and
+/// caches only the two booleans — the value itself is
+/// dropped here and never stored or logged.
+fn file_secret_resolvable(path: &str, header: bool) -> bool {
+    {
+        let cache = secret_verdict_cache().lock();
+        if let Some((at, auth, header_verdict)) = cache.get(path) {
+            if at.elapsed() < SECRET_VERDICT_TTL {
+                return if header { *header_verdict } else { *auth };
+            }
+        }
+    }
+    let contents = vibe_router_core::read_secret_file(path).ok();
+    let auth = contents
+        .as_deref()
+        .is_some_and(vibe_router_config::presentable_server_key);
+    let header_verdict = contents.as_deref().is_some_and(header_presentable);
+    let mut cache = secret_verdict_cache().lock();
+    if cache.len() >= SECRET_VERDICT_CACHE_CAP && !cache.contains_key(path) {
+        cache.retain(|_, (at, _, _)| at.elapsed() < SECRET_VERDICT_TTL);
+        if cache.len() >= SECRET_VERDICT_CACHE_CAP {
+            cache.clear();
+        }
+    }
+    cache.insert(path.to_string(), (Instant::now(), auth, header_verdict));
+    if header {
+        header_verdict
+    } else {
+        auth
+    }
+}
+
+/// Header-presentable: non-empty after trim, visible ASCII
+/// plus interior space/tab (a beta-flag pin may carry
+/// spaces, unlike an auth key).
+fn header_presentable(value: &str) -> bool {
+    let value = value.trim();
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
+}
+
 /// Whether a secret reference would resolve right now,
 /// mirroring the transport's `resolve_secret` verdict
 /// (present and presentable in an auth header — wave 81
@@ -128,8 +201,7 @@ pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
         // (wave 88 batch A).
         SecretRef::Env(name) => vibe_router_core::lookup_env_var(name)
             .is_some_and(|v| vibe_router_config::presentable_server_key(&v)),
-        SecretRef::File(path) => vibe_router_core::read_secret_file(path)
-            .is_ok_and(|contents| vibe_router_config::presentable_server_key(&contents)),
+        SecretRef::File(path) => file_secret_resolvable(path, false),
         SecretRef::Literal(value) => vibe_router_config::presentable_server_key(value),
         SecretRef::Empty => false,
     }
@@ -143,18 +215,12 @@ pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
 /// `build_request`'s resolve-then-set-header verdict
 /// without returning or logging the value.
 pub(crate) fn header_secret_resolvable(secret: &SecretRef) -> bool {
-    let presentable = |v: &str| {
-        let v = v.trim();
-        !v.is_empty() && v.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
-    };
     match secret {
         SecretRef::Env(name) => {
-            vibe_router_core::lookup_env_var(name).is_some_and(|v| presentable(&v))
+            vibe_router_core::lookup_env_var(name).is_some_and(|v| header_presentable(&v))
         }
-        SecretRef::File(path) => {
-            vibe_router_core::read_secret_file(path).is_ok_and(|v| presentable(&v))
-        }
-        SecretRef::Literal(value) => presentable(value),
+        SecretRef::File(path) => file_secret_resolvable(path, true),
+        SecretRef::Literal(value) => header_presentable(value),
         SecretRef::Empty => false,
     }
 }
@@ -1185,10 +1251,52 @@ mod tests {
         assert!(!secret_resolvable(&SecretRef::File(
             key.to_string_lossy().into_owned()
         )));
-        std::fs::write(&key, "sk-file-ok\n").unwrap();
+        // A different path: the same path's verdict is
+        // TTL-cached (wave 91 batch B), so rewriting it
+        // would still read the cached unpresentable verdict.
+        let ok_key = dir.join("ok.key");
+        std::fs::write(&ok_key, "sk-file-ok\n").unwrap();
         assert!(secret_resolvable(&SecretRef::File(
-            key.to_string_lossy().into_owned()
+            ok_key.to_string_lossy().into_owned()
         )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_secret_verdict_cached_briefly_per_path_wave91() {
+        // Wave 91 batch B: readiness/healthy probes re-read
+        // every file secret on every call. The verdict (never
+        // the value) is cached ~1s per path and verdict kind:
+        // rotation/deletion lags the verdict by at most the
+        // TTL, while the request path still resolves the
+        // fresh value itself (value cache deferred).
+        let dir = std::env::temp_dir().join(format!(
+            "vibe-router-pool-verdict-cache-wave91-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("k.key");
+        let path = key.to_string_lossy().into_owned();
+        std::fs::write(&key, "sk-file-ok\n").unwrap();
+        assert!(secret_resolvable(&SecretRef::File(path.clone())));
+        std::fs::remove_file(&key).unwrap();
+        assert!(
+            secret_resolvable(&SecretRef::File(path.clone())),
+            "within the TTL the cached verdict stands"
+        );
+        // Header verdict is a different judgement on the same
+        // path and must not ride the auth verdict: a value
+        // with an inner space is header-presentable only.
+        let header_key = dir.join("h.key");
+        let header_path = header_key.to_string_lossy().into_owned();
+        std::fs::write(&header_key, "beta flag\n").unwrap();
+        assert!(!secret_resolvable(&SecretRef::File(header_path.clone())));
+        assert!(header_secret_resolvable(&SecretRef::File(header_path)));
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert!(
+            !secret_resolvable(&SecretRef::File(path)),
+            "after the TTL the deleted file reads unresolvable"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

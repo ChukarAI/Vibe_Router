@@ -17599,20 +17599,46 @@ pub async fn api_usage_recent(
             }
         },
     };
-    // A flush error means accepted rows were dropped: report
-    // it instead of serving a recent list that silently omits
-    // them.
-    if let Err(e) = state.sqlite.flush().await {
-        return persistence_error(&e.to_string());
+    // Wave 91 batch B: one-scan gate first (a second scan
+    // queued behind an abandoned one is obsolete work),
+    // then a bounded flush, then the scan on the blocking
+    // pool — it held the connection mutex inline on a
+    // tokio worker, behind an unbounded flush. A flush
+    // error means accepted rows were dropped: report it
+    // instead of serving a recent list that silently omits
+    // them. The permit rides inside the blocking task, so
+    // a caller timeout cannot admit a duplicate scan.
+    let permit = match state.try_usage_scan_permit() {
+        Ok(permit) => permit,
+        Err(e) => return persistence_error(&e),
+    };
+    if let Err(e) = state.flush_sqlite_bounded().await {
+        return persistence_error(&e);
     }
-    let rows = if let Some(id) = &request_id {
-        state.store.recent_by_request_id(id, limit)
-    } else if let Some(id) = &trace_id {
-        state.store.recent_by_trace_id(id, limit)
-    } else if !tags.is_empty() {
-        state.store.recent_by_tags(&tags, limit)
-    } else {
-        state.store.recent(limit)
+    let store = state.store.clone();
+    let scan = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if let Some(id) = &request_id {
+            store.recent_by_request_id(id, limit)
+        } else if let Some(id) = &trace_id {
+            store.recent_by_trace_id(id, limit)
+        } else if !tags.is_empty() {
+            store.recent_by_tags(&tags, limit)
+        } else {
+            store.recent(limit)
+        }
+    });
+    let rows = match tokio::time::timeout(crate::state::STORAGE_READ_TIMEOUT, scan).await {
+        Ok(Ok(rows)) => rows,
+        Ok(Err(e)) => Err(vibe_router_storage::StorageError::Backend(format!(
+            "usage recent scan task failed: {e}"
+        ))),
+        Err(_) => {
+            return persistence_error(&format!(
+                "usage recent query timed out after {:?}",
+                crate::state::STORAGE_READ_TIMEOUT
+            ))
+        }
     };
     match rows {
         Ok(rows) => {
@@ -17908,48 +17934,79 @@ pub async fn api_usage_export(
             }
         },
     };
-    if let Err(e) = state.sqlite.flush().await {
-        return persistence_error(&e.to_string());
+    // Wave 91 batch B: one-scan gate + bounded flush, and
+    // the scan plus rendering (up to 10k rows) on the
+    // blocking pool instead of a tokio worker. The permit
+    // rides inside the blocking task, so a caller timeout
+    // cannot admit a duplicate export scan.
+    let permit = match state.try_usage_scan_permit() {
+        Ok(permit) => permit,
+        Err(e) => return persistence_error(&e),
+    };
+    if let Err(e) = state.flush_sqlite_bounded().await {
+        return persistence_error(&e);
     }
-    // One row past the cap states truncation honestly.
-    let mut rows = match state.store.export_range(from_ms, to_ms, limit + 1) {
-        Ok(rows) => rows,
-        Err(e) => return persistence_error(&e.to_string()),
-    };
-    let truncated = rows.len() > limit as usize;
-    rows.truncate(limit as usize);
-    // Retention-folded history inside the range is a
-    // different incompleteness from the row cap: state
-    // it on its own header (wave 54 audit).
-    let retention_truncated = match state.store.export_folded_in_range(from_ms, to_ms) {
-        Ok(folded) => folded,
-        Err(e) => return persistence_error(&e.to_string()),
-    };
-    let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
-    let (content_type, filename, body) = if format == "csv" {
-        let mut body = USAGE_EXPORT_FIELDS.join(",");
-        body.push('\n');
-        for value in &values {
-            let cells: Vec<String> = USAGE_EXPORT_FIELDS
-                .iter()
-                .map(|field| usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null)))
-                .collect();
-            body.push_str(&cells.join(","));
+    let store = state.store.clone();
+    let render = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        // One row past the cap states truncation honestly.
+        let mut rows = store
+            .export_range(from_ms, to_ms, limit + 1)
+            .map_err(|e| e.to_string())?;
+        let truncated = rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        // Retention-folded history inside the range is a
+        // different incompleteness from the row cap: state
+        // it on its own header (wave 54 audit).
+        let retention_truncated = store
+            .export_folded_in_range(from_ms, to_ms)
+            .map_err(|e| e.to_string())?;
+        let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
+        let (content_type, filename, body) = if format == "csv" {
+            let mut body = USAGE_EXPORT_FIELDS.join(",");
             body.push('\n');
-        }
-        ("text/csv; charset=utf-8", "vibe-router-usage.csv", body)
-    } else {
-        let mut body = String::new();
-        for value in &values {
-            body.push_str(&value.to_string());
-            body.push('\n');
-        }
-        (
-            "application/x-ndjson; charset=utf-8",
-            "vibe-router-usage.jsonl",
+            for value in &values {
+                let cells: Vec<String> = USAGE_EXPORT_FIELDS
+                    .iter()
+                    .map(|field| usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null)))
+                    .collect();
+                body.push_str(&cells.join(","));
+                body.push('\n');
+            }
+            ("text/csv; charset=utf-8", "vibe-router-usage.csv", body)
+        } else {
+            let mut body = String::new();
+            for value in &values {
+                body.push_str(&value.to_string());
+                body.push('\n');
+            }
+            (
+                "application/x-ndjson; charset=utf-8",
+                "vibe-router-usage.jsonl",
+                body,
+            )
+        };
+        Ok::<_, String>((
+            content_type,
+            filename,
             body,
-        )
-    };
+            values.len(),
+            truncated,
+            retention_truncated,
+        ))
+    });
+    let (content_type, filename, body, row_count, truncated, retention_truncated) =
+        match tokio::time::timeout(crate::state::STORAGE_READ_TIMEOUT, render).await {
+            Ok(Ok(Ok(rendered))) => rendered,
+            Ok(Ok(Err(e))) => return persistence_error(&e),
+            Ok(Err(e)) => return persistence_error(&format!("usage export scan task failed: {e}")),
+            Err(_) => {
+                return persistence_error(&format!(
+                    "usage export query timed out after {:?}",
+                    crate::state::STORAGE_READ_TIMEOUT
+                ))
+            }
+        };
     let mut resp = Response::new(Body::from(body));
     let headers = resp.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -17957,7 +18014,7 @@ pub async fn api_usage_export(
     {
         headers.insert(header::CONTENT_DISPOSITION, disposition);
     }
-    if let Ok(count) = HeaderValue::from_str(&values.len().to_string()) {
+    if let Ok(count) = HeaderValue::from_str(&row_count.to_string()) {
         headers.insert("x-vibe-export-rows", count);
     }
     headers.insert(
@@ -18114,29 +18171,22 @@ pub async fn api_usage_daily(
         Ok(days) => days,
         Err(message) => return bad_request(&message),
     };
-    // A flush error means accepted rows were dropped:
-    // report it instead of serving a series that silently
-    // omits them (the `/api/usage/recent` rule).
-    if let Err(e) = state.sqlite.flush().await {
-        return persistence_error(&e.to_string());
-    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     let today_start_ts = now - now.rem_euclid(86_400);
-    let from = today_start_ts - (i64::from(days) - 1) * 86_400;
-    // The grouped scan holds the connection mutex like the
-    // other dashboard scans: blocking pool, not a worker.
-    let store = state.store.clone();
-    let sparse =
-        match tokio::task::spawn_blocking(move || store.daily_usage(from, today_start_ts + 86_400))
-            .await
-        {
-            Ok(Ok(sparse)) => sparse,
-            Ok(Err(e)) => return persistence_error(&e.to_string()),
-            Err(e) => return persistence_error(&format!("usage daily scan task failed: {e}")),
-        };
+    // Wave 91 batch B: TTL-cached single-flight keyed by
+    // (days, today) — the flush + grouped scan run only on
+    // a miss, bounded, on the blocking pool, and the
+    // series lags recorded rows by up to the TTL (stated
+    // in the README). A flush/scan error with no stale
+    // series for this key still surfaces instead of
+    // serving a series that silently omits dropped rows.
+    let sparse = match state.daily_usage_cached(days, today_start_ts).await {
+        Ok(sparse) => sparse,
+        Err(e) => return persistence_error(&e),
+    };
     Json(json!({
         "days": days,
         "timezone": "UTC",
@@ -24885,7 +24935,11 @@ mod early_commit_guard_tests {
             .drain_deferred_records(std::time::Duration::from_secs(5))
             .await
             .expect("drain");
-        let totals = state.totals_cached().await.unwrap();
+        // Totals are TTL-cached (wave 91 batch B) and the
+        // assert above primed the snapshot at 0: read the
+        // store directly after a flush for the landed row.
+        state.flush_sqlite_bounded().await.expect("flush");
+        let totals = state.store.totals().expect("store totals");
         assert_eq!(totals.requests, 1, "exactly one disconnect row");
         assert_eq!(totals.succeeded, 0, "the row is the 499, not a success");
         let rows = state.store.recent(1).unwrap();
@@ -25877,6 +25931,203 @@ mod wave24_admin_tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn usage_daily_cached_keyed_by_days_wave91() {
+        // Wave 91 batch B: the daily series re-ran flush +
+        // grouped scan on every poll. It is TTL-cached
+        // keyed by day count now: same key lags a just-
+        // appended row inside the TTL, a different key
+        // rescans and sees it.
+        let state = state_from(EMPTY).await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let append = |state: &Arc<AppState>| {
+            state.store.append(vibe_router_storage::UsageRecord {
+                status: 200,
+                ts: now,
+                ..Default::default()
+            });
+        };
+        append(&state);
+        let daily = |days: &str| {
+            let state = state.clone();
+            let days = days.to_string();
+            async move {
+                let resp = api_usage_daily(
+                    State(state),
+                    EnvelopeQuery(vec![("days".to_string(), days)]),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                body_json(resp).await
+            }
+        };
+        let body = daily("3").await;
+        assert_eq!(body["series"][2]["requests"], 1);
+        append(&state);
+        let body = daily("3").await;
+        assert_eq!(
+            body["series"][2]["requests"], 1,
+            "same key inside the TTL serves the cached series"
+        );
+        let body = daily("4").await;
+        assert_eq!(
+            body["series"][3]["requests"], 2,
+            "different day count is a different key and rescans"
+        );
+        // Alternating keys keep their own snapshots: the
+        // days=4 scan did not evict days=3.
+        let body = daily("3").await;
+        assert_eq!(
+            body["series"][2]["requests"], 1,
+            "alternating day counts do not evict each other"
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_recent_scan_gate_fails_fast_wave91() {
+        // Wave 91 batch B: recent/export scans ran inline
+        // on a tokio worker behind an unbounded flush, and
+        // a timeout-abandoned blocking scan admitted
+        // obsolete duplicates. One scan at a time now: the
+        // second caller fails fast degraded and never
+        // enters the store.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct BlockingStore {
+            calls: Arc<AtomicUsize>,
+            released: Arc<AtomicBool>,
+        }
+        impl vibe_router_storage::UsageStore for BlockingStore {
+            fn append(&self, _r: vibe_router_storage::UsageRecord) {}
+            fn recent(
+                &self,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                while !self.released.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(Vec::new())
+            }
+            fn recent_by_request_id(
+                &self,
+                _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn recent_by_trace_id(
+                &self,
+                _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn recent_by_tags(
+                &self,
+                _t: &[String],
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn export_range(
+                &self,
+                _f: Option<i64>,
+                _t: Option<i64>,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn totals(&self) -> vibe_router_storage::StorageResult<vibe_router_storage::Totals> {
+                Ok(vibe_router_storage::Totals::default())
+            }
+            fn daily_usage(
+                &self,
+                _f: i64,
+                _t: i64,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::DailyUsage>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        impl vibe_router_storage::ProviderStore for BlockingStore {
+            fn list_providers(
+                &self,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::RuntimeProvider>>
+            {
+                Ok(Vec::new())
+            }
+            fn upsert_provider(
+                &self,
+                _p: &vibe_router_storage::RuntimeProvider,
+            ) -> vibe_router_storage::StorageResult<()> {
+                Ok(())
+            }
+            fn delete_provider(&self, _id: &str) -> vibe_router_storage::StorageResult<bool> {
+                Ok(false)
+            }
+        }
+        impl vibe_router_storage::ComboStore for BlockingStore {
+            fn list_combos(
+                &self,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::RuntimeCombo>>
+            {
+                Ok(Vec::new())
+            }
+            fn upsert_combo(
+                &self,
+                _c: &vibe_router_storage::RuntimeCombo,
+            ) -> vibe_router_storage::StorageResult<()> {
+                Ok(())
+            }
+            fn delete_combo(&self, _n: &str) -> vibe_router_storage::StorageResult<bool> {
+                Ok(false)
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let cfg = vibe_router_config::AppConfig::parse_str(EMPTY).expect("fixture config");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.store = Arc::new(BlockingStore {
+            calls: calls.clone(),
+            released: released.clone(),
+        });
+        let state = Arc::new(state);
+        let first = {
+            let state = state.clone();
+            tokio::spawn(async move { api_usage_recent(State(state), EnvelopeQuery(vec![])).await })
+        };
+        for _ in 0..200 {
+            if calls.load(Ordering::Relaxed) == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "first scan entered");
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            api_usage_recent(State(state.clone()), EnvelopeQuery(vec![])),
+        )
+        .await
+        .expect("second caller fails fast, never queues");
+        assert_eq!(second.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "second caller never enters the store"
+        );
+        released.store(true, Ordering::Relaxed);
+        let first = first.await.expect("first task");
+        assert_eq!(first.status(), StatusCode::OK);
     }
 
     /// Wave 24 optional: unknown `usage/recent` query params

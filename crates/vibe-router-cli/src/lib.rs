@@ -11573,7 +11573,7 @@ id = "m"
             "banner states inference and dashboard auth separately"
         );
         let architecture = read("ARCHITECTURE.md");
-        for needle in ["15.32 MiB", "5345", "5395"] {
+        for needle in ["15.36 MiB", "5514", "5542"] {
             assert!(readme.contains(needle), "README RSS freeze {needle}");
             assert!(
                 architecture.contains(needle),

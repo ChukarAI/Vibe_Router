@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 91 batch B load/SQLite**: an abandoned writer
+  flush no longer consumes the one-shot dropped-row
+  error; usage totals serve their 10s TTL snapshot
+  despite recorded rows (bounded lag, stated in the
+  README) with key-independent error backoff and stale
+  serving for waiters; the daily usage series is
+  single-flight/TTL-cached keyed by day count;
+  recent/export reads run on the blocking pool behind a
+  one-scan gate with a bounded flush; the spend scan and
+  catalog snapshot load/save run on the blocking pool;
+  assignment ranking precomputes candidate keys and
+  lowercased ids once; file-secret resolvability
+  verdicts (never values) cache ~1s per path, so a
+  rotation flips readiness at most that late while
+  requests still resolve fresh values; single-flight
+  storage reads and the daily-budget refresh own their
+  work past a caller timeout, so abandoned scans cannot
+  pile up obsolete duplicates; model aggregates are
+  stale-while-revalidate, so the assignment read serves
+  the standing snapshot immediately under load instead
+  of waiting the bounded scan. Deferred: a second read
+  connection, blanket CRUD spawn_blocking, a secret
+  value cache, unbounded assignment spawn_blocking, and
+  a fail-closed instance lock (owner decision).
 - **Wave 90 quota/key class + count/assignment honesty +
   incident single-flight + first-touch** (batches A, B,
   D, C, E). Content-filter 401/403 is not a key fault

@@ -3266,15 +3266,38 @@ fn spawn_writer(
                             // caller already surfaces as "writer
                             // stopped" for that flush, and the loop
                             // keeps draining.
-                            let _ = contain_writer_panic("writer flush", || {
-                                let result = match health.take_pending_error() {
-                                    Some(reason) => {
-                                        Err(BackendError::Unavailable(reason))
+                            // Wave 91 batch B: an abandoned flush
+                            // (caller timed out / disconnected,
+                            // reply receiver dropped) must not
+                            // consume the one-shot dropped-row
+                            // error — nobody would ever see it,
+                            // and the next live flush would
+                            // certify completeness over a lost
+                            // row. Leave it pending for the
+                            // first live flush.
+                            if !reply.is_closed() {
+                                let _ = contain_writer_panic("writer flush", || {
+                                    let result = match health.take_pending_error() {
+                                        Some(reason) => {
+                                            Err(BackendError::Unavailable(reason))
+                                        }
+                                        None => Ok(()),
+                                    };
+                                    if let Err(Err(BackendError::Unavailable(reason))) =
+                                        reply.send(result)
+                                    {
+                                        // Receiver dropped between
+                                        // the is_closed check and the
+                                        // send: restore the error
+                                        // unless a newer drop has
+                                        // already replaced it.
+                                        let mut pending = health.pending_error.lock();
+                                        if pending.is_none() {
+                                            *pending = Some(reason);
+                                        }
                                     }
-                                    None => Ok(()),
-                                };
-                                let _ = reply.send(result);
-                            });
+                                });
+                            }
                             continue;
                         }
                         None => {}
@@ -3943,28 +3966,38 @@ impl StorageBackend for SqliteStore {
         // and a dropped accepted row errors here instead of
         // under-reporting spend to the gate.
         self.flush().await?;
-        let conn = self.conn.lock();
-        // `total()` is SQLite's float sum: it saturates (via
-        // `saturating_u64`) instead of erroring with integer
-        // overflow on absurd/corrupt cost rows, and is exact
-        // below 2^53 micros. The upper bound keeps future-dated
-        // rows (clock skew, a peer's bad ts) out of today's
-        // spend until their time actually arrives.
-        // Priced-case sum, the same case every other cost total
-        // uses (see module docs): a corrupt/legacy negative-cost
-        // row must never cancel real spend and disarm the budget
-        // gate. Still a covering-index scan — the case reads only
-        // `cost_micros`, which rides in `idx_usage_ts_cost`.
-        let total: f64 = conn
-            .query_row(
-                "SELECT total(CASE WHEN cost_micros > 0 THEN cost_micros ELSE 0 END)
-                 FROM usage
-                 WHERE ts >= ?1 AND ts <= ?2",
-                rusqlite::params![since_unix_secs, now_secs()],
-                |r| r.get(0),
-            )
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        Ok(saturating_u64(total))
+        // Wave 91 batch B: the scan holds the connection
+        // mutex for its whole run like the dashboard scans;
+        // run it on the blocking pool instead of stalling a
+        // tokio worker (the budget refresh that awaits it is
+        // single-flight and flight-owned, so a timeout there
+        // cannot pile duplicate scans).
+        let conn = self.conn.clone();
+        run_blocking_backend("spend scan", move || {
+            let conn = conn.lock();
+            // `total()` is SQLite's float sum: it saturates (via
+            // `saturating_u64`) instead of erroring with integer
+            // overflow on absurd/corrupt cost rows, and is exact
+            // below 2^53 micros. The upper bound keeps future-dated
+            // rows (clock skew, a peer's bad ts) out of today's
+            // spend until their time actually arrives.
+            // Priced-case sum, the same case every other cost total
+            // uses (see module docs): a corrupt/legacy negative-cost
+            // row must never cancel real spend and disarm the budget
+            // gate. Still a covering-index scan — the case reads only
+            // `cost_micros`, which rides in `idx_usage_ts_cost`.
+            let total: f64 = conn
+                .query_row(
+                    "SELECT total(CASE WHEN cost_micros > 0 THEN cost_micros ELSE 0 END)
+                     FROM usage
+                     WHERE ts >= ?1 AND ts <= ?2",
+                    rusqlite::params![since_unix_secs, now_secs()],
+                    |r| r.get(0),
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            Ok(saturating_u64(total))
+        })
+        .await
     }
 
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown> {
@@ -4052,49 +4085,56 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_catalog_snapshot(&self) -> BackendResult<Option<CatalogSnapshot>> {
-        let conn = self.conn.lock();
-        // No row = no snapshot saved yet (a fresh database, or
-        // one written before snapshot persistence existed).
-        // Load-side payload cap: the byte length is checked in SQL
-        // (CAST AS BLOB — length() on TEXT counts characters) and
-        // an over-cap payload is never materialized into a Rust
-        // String. The cap used to be save-side only, so a row
-        // written by anything else was read and replayed whole.
-        // Over-cap is an Invalid error; the caller warns and
-        // starts empty, exactly like a corrupt payload.
-        let cap = MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES as i64;
-        let row = conn.query_row(
-            "SELECT url, generated_at, saved_at,
-                    CASE WHEN length(CAST(payload AS BLOB)) <= ?1
-                         THEN payload ELSE '' END,
-                    length(CAST(payload AS BLOB))
-             FROM catalog_snapshot WHERE id = 1",
-            [cap],
-            |r| {
-                Ok((
-                    CatalogSnapshot {
-                        url: r.get(0)?,
-                        generated_at: r.get(1)?,
-                        saved_at: r.get(2)?,
-                        payload: r.get(3)?,
-                    },
-                    r.get::<_, i64>(4)?,
-                ))
-            },
-        );
-        match row {
-            Ok((snapshot, payload_bytes)) => {
-                if payload_bytes > cap {
-                    return Err(BackendError::Invalid(format!(
-                        "catalog snapshot payload is {payload_bytes} bytes, over the \
-                         {MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it"
-                    )));
+        // Wave 91 batch B: payload up to the snapshot cap
+        // materializes under the connection mutex; keep that
+        // read off the tokio worker like the other scans.
+        let conn = self.conn.clone();
+        run_blocking_backend("catalog snapshot load", move || {
+            let conn = conn.lock();
+            // No row = no snapshot saved yet (a fresh database, or
+            // one written before snapshot persistence existed).
+            // Load-side payload cap: the byte length is checked in SQL
+            // (CAST AS BLOB — length() on TEXT counts characters) and
+            // an over-cap payload is never materialized into a Rust
+            // String. The cap used to be save-side only, so a row
+            // written by anything else was read and replayed whole.
+            // Over-cap is an Invalid error; the caller warns and
+            // starts empty, exactly like a corrupt payload.
+            let cap = MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES as i64;
+            let row = conn.query_row(
+                "SELECT url, generated_at, saved_at,
+                        CASE WHEN length(CAST(payload AS BLOB)) <= ?1
+                             THEN payload ELSE '' END,
+                        length(CAST(payload AS BLOB))
+                 FROM catalog_snapshot WHERE id = 1",
+                [cap],
+                |r| {
+                    Ok((
+                        CatalogSnapshot {
+                            url: r.get(0)?,
+                            generated_at: r.get(1)?,
+                            saved_at: r.get(2)?,
+                            payload: r.get(3)?,
+                        },
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            );
+            match row {
+                Ok((snapshot, payload_bytes)) => {
+                    if payload_bytes > cap {
+                        return Err(BackendError::Invalid(format!(
+                            "catalog snapshot payload is {payload_bytes} bytes, over the \
+                             {MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it"
+                        )));
+                    }
+                    Ok(Some(snapshot))
                 }
-                Ok(Some(snapshot))
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(BackendError::Query(e.to_string())),
             }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(BackendError::Query(e.to_string())),
-        }
+        })
+        .await
     }
 
     async fn save_catalog_snapshot(&self, snapshot: &CatalogSnapshot) -> BackendResult<()> {
@@ -4108,24 +4148,32 @@ impl StorageBackend for SqliteStore {
                 snapshot.payload.len()
             )));
         }
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
-             VALUES (1, ?1, ?2, ?3, ?4)
-             ON CONFLICT(id) DO UPDATE SET
-                url = ?1, generated_at = ?2, saved_at = ?3, payload = ?4",
-            rusqlite::params![
-                snapshot.url,
-                snapshot.generated_at,
-                snapshot.saved_at,
-                snapshot.payload
-            ],
-        )
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        // Portable mode must snapshot the catalog row to disk too.
-        self.mark_dirty();
-        Ok(())
+        // Wave 91 batch B: the upsert (payload up to the cap)
+        // runs on the blocking pool, not a tokio worker.
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        let snapshot = snapshot.clone();
+        run_blocking_backend("catalog snapshot save", move || {
+            let conn = conn.lock();
+            conn.execute(
+                "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    url = ?1, generated_at = ?2, saved_at = ?3, payload = ?4",
+                rusqlite::params![
+                    snapshot.url,
+                    snapshot.generated_at,
+                    snapshot.saved_at,
+                    snapshot.payload
+                ],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            // Portable mode must snapshot the catalog row to disk too.
+            dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_catalog_snapshot(&self) -> BackendResult<()> {
@@ -10210,6 +10258,91 @@ mod tests {
         );
         assert_eq!(store.totals().unwrap().requests, 1);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn spend_and_catalog_snapshot_do_not_block_worker_wave91() {
+        // Wave 91 batch B: the spend scan and catalog
+        // snapshot get/save held the connection mutex inline
+        // on a tokio worker. With the mutex held elsewhere,
+        // a current-thread runtime must still tick while
+        // each call waits on the blocking pool.
+        fn assert_ticks_while_blocked<F, Fut>(label: &'static str, call: F)
+        where
+            F: FnOnce(Arc<SqliteStore>) -> Fut + Send + 'static,
+            Fut: std::future::Future<Output = BackendResult<String>> + Send + 'static,
+        {
+            let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
+            let guard = store.conn.lock();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let worker_store = store.clone();
+            let worker = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let task = tokio::spawn(call(worker_store));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let _ = ready_tx.send(());
+                    task.await.expect("call task")
+                })
+            });
+            let ticked = ready_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop(guard);
+            let result = worker.join().expect("worker thread");
+            assert!(ticked, "{label} blocked the tokio worker");
+            result.unwrap_or_else(|e| panic!("{label} failed after release: {e}"));
+        }
+        assert_ticks_while_blocked("spend scan", |store| async move {
+            store
+                .get_spend_micros_since(0)
+                .await
+                .map(|spend| spend.to_string())
+        });
+        assert_ticks_while_blocked("catalog snapshot load", |store| async move {
+            store
+                .get_catalog_snapshot()
+                .await
+                .map(|snapshot| format!("{:?}", snapshot.map(|s| s.payload.len())))
+        });
+        assert_ticks_while_blocked("catalog snapshot save", |store| async move {
+            store
+                .save_catalog_snapshot(&CatalogSnapshot {
+                    url: "https://example.invalid/feed".to_string(),
+                    generated_at: None,
+                    saved_at: 1,
+                    payload: "{}".to_string(),
+                })
+                .await
+                .map(|()| "saved".to_string())
+        });
+    }
+
+    #[tokio::test]
+    async fn abandoned_flush_does_not_steal_pending_drop_error_wave91() {
+        // Wave 91 batch B: a flush whose caller timed out /
+        // disconnected (reply receiver dropped) still ran in
+        // the writer and consumed the one-shot dropped-row
+        // error, so the next real flush reported success over
+        // a lost accepted row. The abandoned flush must leave
+        // the pending error for the first live flush.
+        let store = SqliteStore::open(":memory:").await.unwrap();
+        store
+            .writer_health
+            .record_drop("wave91 test drop".to_string());
+        let (tx, rx) = oneshot::channel();
+        drop(rx);
+        store.tx.send(Message::Flush(tx)).await.unwrap();
+        let err = store
+            .flush()
+            .await
+            .expect_err("live flush must still report the dropped row");
+        assert!(err.to_string().contains("dropped"), "{err}");
+        store
+            .flush()
+            .await
+            .expect("reported exactly once, then flush recovers");
     }
 
     #[tokio::test]

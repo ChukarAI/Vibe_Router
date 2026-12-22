@@ -920,7 +920,17 @@ time series behind the Costs trend: zero-filled days, today
 `cost_is_floor`. Storage unions raw rows grouped by UTC day with
 the per-day retention rollup, which already stores every summed
 field, so the series is exact before and after folding; no
-schema change was needed.
+schema change was needed. Totals and the daily series
+are 10s TTL single-flight caches (daily keyed by day
+count and UTC day): under traffic they can lag recorded
+rows by up to the TTL, longer only while storage reads
+keep failing and a stale snapshot stands; waiters on an
+in-flight scan get that stale snapshot rather than a
+500. The flight owns its scan past any caller timeout,
+so an abandoned blocking scan is never duplicated.
+Model aggregates go further: stale-while-revalidate, so
+the assignment read serves the standing snapshot
+immediately and only a cold cache waits the bound.
 
 ### Prometheus metrics
 
@@ -1212,7 +1222,7 @@ no-`_vibe_`-leak invariant, and the known-loss declarations.
 - CLI: `serve`, `config validate`, `providers`, `models`, `combos`, `rates`, `status`, `costs`, `alias`, `proxy`, `relay`, `env`, `tui`, `mcp`, `cache`, `update`
 - Webhook alerts (opt-in `[alerts]`): operator webhook for `budget.threshold_crossed` / `budget.exhausted` (once per UTC day each), `provider.auth_failed` / `provider.exhausted` / `provider.secret_unresolvable` (key-pool transitions and unresolvable-secret attempts emitted by the transport where they happen, through core's non-blocking `ProviderEventSink` trait — the server alert sink implements it, wired in `build_router` beside `with_health`; credential faults (auth failure, unresolvable secret) pace at one per provider per 30 minutes, exhaustion until the earliest reopen clamped to 60s–24h, a dropped alert rolls its cooldown back under the 60s negative cooldown; `alerts.provider_events` default `true`, hot-reload toggle, no URL = nothing spawns; payloads carry provider id / upstream status / healthy+total counts / reopen seconds / timestamp, never key index, identity, secret, model, or prompt; pool-less paths record no mark and emit nothing except a configured header secret that cannot resolve; an unresolvable secret records no mark either but emits its own warning event with counts as-is (0/0 pool-less)) and `test.ping` (`POST /api/alerts/test`); HMAC-SHA256 signed, bounded queue (64, drop+count), 4 attempts, no redirects, at-least-once in-process; SSRF policy — public `https` by default, private/loopback only with `allow_private_targets`, metadata/link-local/credentialed/fragment URLs always rejected, DNS answers checked and pinned at delivery; `GET /api/status` reports delivery counters (never URL/secret); the webhook secret resolves at construction/reload and is cached for enqueue, so the provider-event path does no synchronous secret-file read, and budget cooldowns scope by day plus cap (plus threshold percent for the threshold event)
 - Unauthenticated health probes (wave 62): `GET /health/live` (+`/healthz`) liveness `200 {"status":"ok"}` while the process serves, no dependency checks and no inventory/config/version detail; `GET /health/ready` (+`/readyz`) readiness `200` only when config is loaded, storage answers a cheap bounded ping, and the shutdown drain has not begun, else `503` with a fixed-vocabulary reason (`storage_unavailable`/`draining`) — readiness never claims upstream/provider health; loopback binds keep the DNS-rebinding Host guard on the probes even when keyed; the Dockerfile `HEALTHCHECK` curls `/health/ready`. `GET /v1/models/{id}` (rest-of-path id) returns exactly the listing entry under the same read-only auth, unlisted ids an honest `404` (`model_not_found`)
-- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 14.92 MB / 14.23 MiB (14,916,280 bytes) stripped x86_64 as measured 2026-12-22 (wave 89), ~15 MiB typical live RSS: mean 15.32 MiB over 5345 live one-minute sampler samples with assignment 200 (50 further non-200 rows in the current log, VM reaps/redeploys recovered by watchdog; 5395 samples in total))
+- Graceful shutdown; single binary (dynamically linked against glibc on Linux; 15.02 MB / 14.33 MiB (15,024,280 bytes) stripped x86_64 as measured 2026-12-22 (wave 90), ~15 MiB typical live RSS: mean 15.36 MiB over 5514 live one-minute sampler samples with assignment 200 (28 further non-200 rows in the current log, VM reaps/redeploys recovered by watchdog; 5542 samples in total))
 
 ### Explicitly postponed (and why)
 

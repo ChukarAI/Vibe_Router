@@ -287,7 +287,9 @@ fn free_eligible_model(model_str: &str, state: &AppState) -> bool {
 /// ranked pick combining proven-from-one-member with
 /// ready-from-another.
 struct ModelSnapshot {
-    status: String,
+    /// Static status word: no clone on the ready check
+    /// (wave 91 batch B).
+    status: &'static str,
     readiness: serde_json::Value,
     /// Ranked-pick proven class. A combo ranks proven only
     /// when a *ready* eligible member is proven (health
@@ -380,7 +382,7 @@ fn model_snapshot(
     credential_cache: &CredentialCache,
 ) -> ModelSnapshot {
     let unavailable = |basis: &str| ModelSnapshot {
-        status: "unavailable".to_string(),
+        status: "unavailable",
         readiness: readiness_json(basis, None, None, None),
         ranked_proven: false,
     };
@@ -427,8 +429,7 @@ fn model_snapshot(
         "cooling"
     } else {
         "unavailable"
-    }
-    .to_string();
+    };
 
     let aggregate_proven = |id: &str| aggregates.get(id).is_some_and(|a| a.success_samples >= 1);
     let persisted_own = aggregate_proven(model_str);
@@ -592,6 +593,7 @@ pub fn get_model_status(
         &CredentialCache::default(),
     )
     .status
+    .to_string()
 }
 
 /// Readiness evidence for a model or combo (see module docs):
@@ -959,7 +961,13 @@ pub async fn get_assignment(
     } else {
         &eligible_infos
     };
-    let all_ids: Vec<&str> = models_list.iter().map(|m| m.id.as_str()).collect();
+    // Lowercased once per assignment call (wave 91 batch
+    // B): the name heuristics used to lowercase every id
+    // again for every pattern of every role.
+    let all_ids: Vec<(&str, String)> = models_list
+        .iter()
+        .map(|m| (m.id.as_str(), m.id.to_ascii_lowercase()))
+        .collect();
 
     // Snapshot each model once per assignment call (wave 88
     // batch C): status, readiness, and the ranked-pick
@@ -994,7 +1002,7 @@ pub async fn get_assignment(
             .insert(id.to_string(), snapshot.clone());
         snapshot
     };
-    let status_of = |id: &str| -> String { snapshot_of(id).status.clone() };
+    let status_of = |id: &str| -> &'static str { snapshot_of(id).status };
     let ready = |id: &str| status_of(id) == "ready";
     // Ranked-pick proven class from the same snapshot: a
     // combo only when a ready member is proven (see
@@ -1201,7 +1209,7 @@ pub async fn get_assignment(
         "quality_score": boss_quality,
         "context_window": boss_present.as_ref().map(|_| boss_context),
         "context_window_defaulted": boss_present.is_some() && boss_context_known.is_none(),
-        "status": if boss_present.is_some() { boss_status.as_str() } else { "unavailable" },
+        "status": if boss_present.is_some() { boss_status } else { "unavailable" },
         "readiness": readiness_of(&boss_present, &boss_model)
     });
     let code_obj = json!({
@@ -1213,7 +1221,7 @@ pub async fn get_assignment(
         "context_window": code_present.as_ref().map(|_| code_context),
         "context_window_defaulted": code_present.is_some() && code_context_known.is_none(),
         "recommended_ticket_size": code_present.as_ref().map(|_| code_ticket.as_str()),
-        "status": if code_present.is_some() { code_status.as_str() } else { "unavailable" },
+        "status": if code_present.is_some() { code_status } else { "unavailable" },
         "readiness": readiness_of(&code_present, &code_model)
     });
     let debug_context = debug_cfg
@@ -1227,7 +1235,7 @@ pub async fn get_assignment(
         "quality_score": debug_quality,
         "context_window": debug_present.as_ref().and(debug_context),
         "context_window_defaulted": false,
-        "status": if debug_present.is_some() { debug_status.as_str() } else { "unavailable" },
+        "status": if debug_present.is_some() { debug_status } else { "unavailable" },
         "readiness": readiness_of(&debug_present, &debug_model)
     });
     let chat_context = chat_cfg
@@ -1241,7 +1249,7 @@ pub async fn get_assignment(
         "quality_score": chat_quality,
         "context_window": chat_present.as_ref().and(chat_context),
         "context_window_defaulted": false,
-        "status": if chat_present.is_some() { chat_status.as_str() } else { "unavailable" },
+        "status": if chat_present.is_some() { chat_status } else { "unavailable" },
         "readiness": readiness_of(&chat_present, &chat_model)
     });
 
@@ -1439,7 +1447,14 @@ fn ranked_pick(
         return None;
     }
 
-    let key = |(m, proven): &(&ModelInfo, bool)| -> Vec<i64> {
+    // Wave 91 batch B: each candidate's key is computed
+    // exactly once (ready predicate, aggregate lookups)
+    // into a fixed array — it used to be recomputed, with
+    // a Vec allocation, for both sides of every min_by
+    // comparison. Semantics unchanged (the code role's
+    // extra tools class makes the key 8 wide; other roles
+    // pad a trailing zero, compared only within a role).
+    let key = |(m, proven): &(&ModelInfo, bool)| -> [i64; 8] {
         let m = *m;
         let proven_key = i64::from(!proven);
         // Below the sample floor the aggregate is unknown, not
@@ -1475,7 +1490,7 @@ fn ranked_pick(
         match role {
             Role::Boss | Role::Debug => {
                 if *proven {
-                    vec![
+                    [
                         proven_key,
                         ready_key,
                         tier_desc,
@@ -1483,9 +1498,10 @@ fn ranked_pick(
                         success_desc,
                         latency_key,
                         heuristic_key,
+                        0,
                     ]
                 } else {
-                    vec![
+                    [
                         proven_key,
                         tier_desc,
                         ready_key,
@@ -1493,6 +1509,7 @@ fn ranked_pick(
                         success_desc,
                         latency_key,
                         heuristic_key,
+                        0,
                     ]
                 }
             }
@@ -1503,7 +1520,7 @@ fn ranked_pick(
                     Some(false) => 2,
                 };
                 if *proven {
-                    vec![
+                    [
                         proven_key,
                         tools_class,
                         ready_key,
@@ -1514,7 +1531,7 @@ fn ranked_pick(
                         heuristic_key,
                     ]
                 } else {
-                    vec![
+                    [
                         proven_key,
                         tools_class,
                         tier_desc,
@@ -1554,7 +1571,7 @@ fn ranked_pick(
                     },
                 };
                 if *proven {
-                    vec![
+                    [
                         proven_key,
                         ready_key,
                         tier_pref,
@@ -1562,9 +1579,10 @@ fn ranked_pick(
                         speed_class,
                         speed_p50,
                         heuristic_key,
+                        0,
                     ]
                 } else {
-                    vec![
+                    [
                         proven_key,
                         tier_pref,
                         ready_key,
@@ -1572,6 +1590,7 @@ fn ranked_pick(
                         speed_class,
                         speed_p50,
                         heuristic_key,
+                        0,
                     ]
                 }
             }
@@ -1580,11 +1599,28 @@ fn ranked_pick(
 
     candidates
         .into_iter()
-        .min_by(|a, b| key(a).cmp(&key(b)).then_with(|| a.0.id.cmp(&b.0.id)))
+        .map(|candidate| {
+            let key = key(&candidate);
+            (candidate.0, key)
+        })
+        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.id.cmp(&b.0.id)))
         .map(|(m, _)| m.id.clone())
 }
 
-fn pick_boss_model(all_ids: &[&str], state: &AppState) -> String {
+/// First id whose pre-lowercased form contains a pattern,
+/// pattern priority first (the historical heuristic order):
+/// each pattern scans the ids in list order before the
+/// next pattern is tried.
+fn find_pattern_id(all_ids: &[(&str, String)], patterns: &[&str]) -> Option<String> {
+    for pat in patterns {
+        if let Some((id, _)) = all_ids.iter().find(|(_, lower)| lower.contains(pat)) {
+            return Some((*id).to_string());
+        }
+    }
+    None
+}
+
+fn pick_boss_model(all_ids: &[(&str, String)], state: &AppState) -> String {
     // 1. Dedicated combo
     for &candidate in &["boss", "flagship", "main", "primary"] {
         if state.registry.combo(candidate).is_some() {
@@ -1603,13 +1639,8 @@ fn pick_boss_model(all_ids: &[&str], state: &AppState) -> String {
         "glm-4",
         "glm-5",
     ];
-    for pat in patterns {
-        if let Some(&m) = all_ids
-            .iter()
-            .find(|id| id.to_ascii_lowercase().contains(pat))
-        {
-            return m.to_string();
-        }
+    if let Some(m) = find_pattern_id(all_ids, &patterns) {
+        return m;
     }
     // 3. Fallback to any combo or first available model. The
     // generated auto models are excluded here for the same reason
@@ -1628,13 +1659,13 @@ fn pick_boss_model(all_ids: &[&str], state: &AppState) -> String {
     }
     all_ids
         .iter()
-        .copied()
+        .map(|(id, _)| *id)
         .find(|id| !vibe_router_core::is_auto_model(id))
         .unwrap_or("default")
         .to_string()
 }
 
-fn pick_code_model(all_ids: &[&str], boss_model: &str, state: &AppState) -> String {
+fn pick_code_model(all_ids: &[(&str, String)], boss_model: &str, state: &AppState) -> String {
     for &candidate in &["coder", "code", "dev", "coding"] {
         if state.registry.combo(candidate).is_some() {
             return candidate.to_string();
@@ -1649,36 +1680,26 @@ fn pick_code_model(all_ids: &[&str], boss_model: &str, state: &AppState) -> Stri
         "claude-3.5-sonnet",
         "claude-sonnet",
     ];
-    for pat in patterns {
-        if let Some(&m) = all_ids
-            .iter()
-            .find(|id| id.to_ascii_lowercase().contains(pat))
-        {
-            return m.to_string();
-        }
+    if let Some(m) = find_pattern_id(all_ids, &patterns) {
+        return m;
     }
     boss_model.to_string()
 }
 
-fn pick_debug_model(all_ids: &[&str], boss_model: &str, state: &AppState) -> String {
+fn pick_debug_model(all_ids: &[(&str, String)], boss_model: &str, state: &AppState) -> String {
     for &candidate in &["debug", "reasoner", "reasoning", "r1", "think"] {
         if state.registry.combo(candidate).is_some() {
             return candidate.to_string();
         }
     }
     let patterns = ["reasoner", "r1", "reasoning", "think", "deepseek-r"];
-    for pat in patterns {
-        if let Some(&m) = all_ids
-            .iter()
-            .find(|id| id.to_ascii_lowercase().contains(pat))
-        {
-            return m.to_string();
-        }
+    if let Some(m) = find_pattern_id(all_ids, &patterns) {
+        return m;
     }
     boss_model.to_string()
 }
 
-fn pick_chat_model(all_ids: &[&str], fallback: &str, state: &AppState) -> String {
+fn pick_chat_model(all_ids: &[(&str, String)], fallback: &str, state: &AppState) -> String {
     for &candidate in &["chat", "fast-cheap", "fast", "cheap", "quick"] {
         if state.registry.combo(candidate).is_some() {
             return candidate.to_string();
@@ -1687,13 +1708,8 @@ fn pick_chat_model(all_ids: &[&str], fallback: &str, state: &AppState) -> String
     let patterns = [
         "flash", "mini", "nano", "haiku", "turbo", "fast", "llama3.2", "mixtral",
     ];
-    for pat in patterns {
-        if let Some(&m) = all_ids
-            .iter()
-            .find(|id| id.to_ascii_lowercase().contains(pat))
-        {
-            return m.to_string();
-        }
+    if let Some(m) = find_pattern_id(all_ids, &patterns) {
+        return m;
     }
     fallback.to_string()
 }
@@ -1808,6 +1824,40 @@ mod tests {
                 "{role:?} with only auto models must not rank"
             );
         }
+    }
+
+    #[test]
+    fn ranked_pick_computes_candidate_key_once_wave91() {
+        // Wave 91 batch B: the ranking key (ready predicate,
+        // aggregate lookups, Vec allocation) was recomputed
+        // for both sides of every min_by comparison. Each
+        // candidate's key is computed once now, so the ready
+        // predicate runs exactly once per candidate.
+        let infos: Vec<ModelInfo> = (0..32)
+            .map(|i| {
+                let mut m = info(&format!("vendor/m{i:02}"));
+                m.tier = Some(QualityTier::Strong);
+                m
+            })
+            .collect();
+        let ready_calls = std::cell::Cell::new(0usize);
+        let pick = ranked_pick(
+            Role::Boss,
+            &infos,
+            &HashMap::new(),
+            &|_| {
+                ready_calls.set(ready_calls.get() + 1);
+                true
+            },
+            &|_| false,
+            "vendor/m00",
+        );
+        assert_eq!(pick.as_deref(), Some("vendor/m00"));
+        assert_eq!(
+            ready_calls.get(),
+            infos.len(),
+            "ready judged once per candidate, not per comparison"
+        );
     }
 
     #[test]
