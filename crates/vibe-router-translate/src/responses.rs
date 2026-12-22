@@ -1644,7 +1644,17 @@ fn translate_input(
                 // it precedes. `encrypted_content` is dropped: it
                 // is opaque to every upstream but its issuer. An
                 // encrypted-only item drops whole.
-                let mut pieces: Vec<String> = Vec::new();
+                // Wave 86 batch B: summary and content are
+                // two statements of the same reasoning (the
+                // summary a digest of the content), so
+                // joining both replayed the text twice when
+                // a client echoed an item carrying both.
+                // Content (the fuller statement) wins when
+                // stated; summary-only and content-only
+                // items are unchanged. Both fields still
+                // validate loud below either way.
+                let mut summary_pieces: Vec<String> = Vec::new();
+                let mut content_pieces: Vec<String> = Vec::new();
                 for field in ["summary", "content"] {
                     // Wave 76 batch B: a wrong-typed summary
                     // (string/object, or a part whose `text`
@@ -1680,7 +1690,11 @@ fn translate_input(
                                 )
                             })?;
                             if !text.is_empty() {
-                                pieces.push(text.to_string());
+                                if field == "content" {
+                                    content_pieces.push(text.to_string());
+                                } else {
+                                    summary_pieces.push(text.to_string());
+                                }
                             }
                         }
                     }
@@ -1694,6 +1708,11 @@ fn translate_input(
                         ));
                     }
                 }
+                let pieces = if content_pieces.is_empty() {
+                    summary_pieces
+                } else {
+                    content_pieces
+                };
                 if pieces.is_empty() {
                     continue;
                 }
@@ -4347,6 +4366,51 @@ mod tests {
         assert_eq!(messages[1]["content"], "hello");
         assert_eq!(messages[1]["tool_calls"][0]["id"], "call_9");
         assert!(messages[1].get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn reasoning_summary_and_content_replay_once_wave86() {
+        // Wave 86 batch B: an item stating both summary
+        // and content replayed the reasoning twice (the
+        // two fields joined). Content wins; each
+        // single-field spelling is unchanged.
+        let reasoning_of = |item: Value| {
+            let (canonical, _) = translate(json!({
+                "model": "m",
+                "input": [
+                    {"role": "user", "content": "hi"},
+                    item,
+                    {"type": "message", "role": "assistant",
+                     "content": [{"type": "output_text", "text": "hello"}]}
+                ]
+            }));
+            canonical["messages"][1]["reasoning_content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        };
+        assert_eq!(
+            reasoning_of(json!({"type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "digest"}],
+                "content": [{"type": "reasoning_text", "text": "full text"}]})),
+            "full text"
+        );
+        assert_eq!(
+            reasoning_of(json!({"type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "same"}],
+                "content": [{"type": "reasoning_text", "text": "same"}]})),
+            "same"
+        );
+        assert_eq!(
+            reasoning_of(json!({"type": "reasoning",
+                "summary": [{"type": "summary_text", "text": "digest"}]})),
+            "digest"
+        );
+        assert_eq!(
+            reasoning_of(json!({"type": "reasoning",
+                "content": [{"type": "reasoning_text", "text": "full text"}]})),
+            "full text"
+        );
     }
 
     #[test]

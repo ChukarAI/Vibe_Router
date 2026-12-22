@@ -2024,6 +2024,10 @@ impl ModelRegistry for Registry {
                     supports_vision: m.effective_supports_vision(),
                     free: m.effective_free(),
                     price_micros: m.price_micros,
+                    // Declared prices never state unit
+                    // sides; a persisted unit rate folds in
+                    // at the HTTP layer (wave 86 batch B).
+                    unit_price_micros: None,
                     tier: m.quality.as_ref().and_then(|q| q.tier),
                     quality_score_milli: m.quality.as_ref().and_then(|q| q.score_milli),
                     quality_source: m.quality.as_ref().and_then(|q| q.source.clone()),
@@ -2110,6 +2114,18 @@ impl ModelRegistry for Registry {
                     _ => None,
                 }
             };
+            // Unit price aggregates identically (wave 86
+            // batch B); at this layer members state none
+            // (persisted rates fold in at the HTTP layer,
+            // which re-aggregates), but the rule lives
+            // beside the token rule it mirrors.
+            let unit_price_micros = {
+                let mut prices = members.iter().map(|m| m.and_then(|i| i.unit_price_micros));
+                match prices.next() {
+                    Some(Some(first)) if prices.all(|p| p == Some(first)) => Some(first),
+                    _ => None,
+                }
+            };
             out.push(ModelInfo {
                 id: c.name.clone(),
                 owned_by: "combo".to_string(),
@@ -2124,6 +2140,7 @@ impl ModelRegistry for Registry {
                 ),
                 free: combo_all(members.iter().map(|m| m.and_then(|i| i.free))),
                 price_micros,
+                unit_price_micros,
                 // Weakest member, all members known (guarantee
                 // semantics, like context): a same-model auto-combo
                 // whose members share a stated tier advertises it.

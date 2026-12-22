@@ -623,6 +623,26 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                     format!("`thinking.type` `{}`", vibe_router_core::capped_echo(kind)),
                 );
             }
+            // Wave 86 batch B: extra thinking keys (the
+            // `display` control included) have no canonical
+            // mapping either: only `type`/`budget_tokens`
+            // map onto `reasoning_effort`, so a stated
+            // `display: "omitted"` or any future key rode
+            // verbatim for Anthropic upstreams but silently
+            // vanished toward OpenAI ones. Like a
+            // non-standard type, it requires an
+            // Anthropic-format candidate. A null value
+            // spells unset, as elsewhere.
+            if let Some(obj) = thinking.as_object() {
+                for (key, value) in obj {
+                    if !matches!(key.as_str(), "type" | "budget_tokens") && !value.is_null() {
+                        push_anthropic_only_reason(
+                            &mut anthropic_only_reasons,
+                            format!("`thinking.{}`", vibe_router_core::capped_echo(key)),
+                        );
+                    }
+                }
+            }
             // Anthropic requires `budget_tokens` for enabled
             // thinking; without it the request used to route
             // with no effort mapping and degrade silently
@@ -687,7 +707,19 @@ pub fn anthropic_to_openai_request(anthropic: &Value) -> Result<Value, String> {
                 })
             });
             if let Some(format) = output_config.get("format").filter(|v| !v.is_null()) {
-                let mapped = format.get("type").and_then(Value::as_str) == Some("json_schema")
+                // Wave 86 batch B: the mapped branch carries
+                // only `type`/`schema` onto `response_format`;
+                // any extra format key (a future strictness
+                // or naming control) vanished toward OpenAI
+                // upstreams, so it is unmapped like a
+                // non-json_schema format. Null spells unset.
+                let extra_format_key = format.as_object().is_some_and(|obj| {
+                    obj.iter().any(|(key, value)| {
+                        !matches!(key.as_str(), "type" | "schema") && !value.is_null()
+                    })
+                });
+                let mapped = !extra_format_key
+                    && format.get("type").and_then(Value::as_str) == Some("json_schema")
                     && format.get("schema").is_some_and(Value::is_object);
                 if mapped {
                     let schema = format.get("schema").expect("checked above");
@@ -4587,6 +4619,84 @@ mod tests {
             plain.get("_vibe_require_anthropic_reason").is_none(),
             "{plain}"
         );
+    }
+
+    #[test]
+    fn thinking_extra_keys_and_format_extra_keys_require_anthropic_wave86() {
+        // Wave 86 batch B: `thinking.display` (and any
+        // extra thinking key) and extra
+        // `output_config.format` keys vanished toward
+        // OpenAI-shaped upstreams while riding verbatim
+        // toward Anthropic ones. They now mark
+        // require-Anthropic like a non-standard thinking
+        // type; the plain mapped shapes do not mark.
+        for (extra, needle) in [
+            (
+                json!({"thinking": {"type": "adaptive", "display": "omitted"}}),
+                "thinking.display",
+            ),
+            (
+                json!({"thinking": {"type": "enabled", "budget_tokens": 2048,
+                                    "future_control": true}}),
+                "thinking.future_control",
+            ),
+            (
+                json!({"output_config": {"format": {
+                    "type": "json_schema",
+                    "schema": {"type": "object"},
+                    "strict": true
+                }}}),
+                "output_config",
+            ),
+        ] {
+            let mut req = json!({
+                "model": "m", "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert_eq!(
+                out["_vibe_require_anthropic_format"],
+                json!(true),
+                "{extra} must mark: {out}"
+            );
+            let reason = out["_vibe_require_anthropic_reason"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(reason.contains(needle), "{extra}: reason {reason:?}");
+            // Verbatim preservation toward an Anthropic
+            // candidate is unchanged.
+            if let Some(thinking) = extra.get("thinking") {
+                assert_eq!(&out["_vibe_thinking"], thinking, "{out}");
+            }
+            if let Some(config) = extra.get("output_config") {
+                assert_eq!(&out["_vibe_output_config"], config, "{out}");
+            }
+        }
+        // The plain mapped shapes (and a null extra key,
+        // which spells unset) do not mark.
+        for extra in [
+            json!({"thinking": {"type": "enabled", "budget_tokens": 2048}}),
+            json!({"thinking": {"type": "adaptive", "display": null}}),
+            json!({"output_config": {"format": {
+                "type": "json_schema", "schema": {"type": "object"}
+            }}}),
+        ] {
+            let mut req = json!({
+                "model": "m", "max_tokens": 4096,
+                "messages": [{"role": "user", "content": "hi"}]
+            });
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let out = anthropic_to_openai_request(&req).unwrap();
+            assert!(
+                out.get("_vibe_require_anthropic_format").is_none(),
+                "{extra} must not mark: {out}"
+            );
+        }
     }
 
     #[test]

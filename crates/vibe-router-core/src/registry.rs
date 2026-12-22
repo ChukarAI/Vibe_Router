@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::{
     Candidate, Capability, DataPolicy, PriceMicros, QualityTier, Resolution, RouterError,
-    WireFormat,
+    UnitPriceMicros, WireFormat,
 };
 
 /// Measured serving quality for one `provider/model`, aggregated from
@@ -92,6 +92,15 @@ pub struct ModelInfo {
     /// when every member has the identical known price; differing member
     /// prices have no honest single value.
     pub price_micros: Option<PriceMicros>,
+    /// Stated per-unit side-operation price (wave 86
+    /// batch B), from a persisted operator rate only.
+    /// For a combo present only when every member states
+    /// the identical unit price, like `price_micros`; a
+    /// combo with any unit-priced member but no single
+    /// honest unit price advertises no token price
+    /// either, so a token-price filter never judges it
+    /// on the token sides alone.
+    pub unit_price_micros: Option<UnitPriceMicros>,
     /// Stated quality tier. For a combo: the weakest member tier,
     /// present only when every member's tier is known — failover may
     /// land on any member, so the combo guarantees no more.
@@ -154,6 +163,7 @@ impl ModelInfo {
             supports_vision: None,
             free: None,
             price_micros: None,
+            unit_price_micros: None,
             tier: None,
             quality_score_milli: None,
             quality_source: None,

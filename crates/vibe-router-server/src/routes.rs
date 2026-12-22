@@ -2954,12 +2954,20 @@ fn citations_error(holder: &Value, label: &str) -> Option<String> {
 /// the legacy `function_call`, `stop`, `response_format`,
 /// and tool-call `arguments` shapes. Unknown fields/parts
 /// stay forwarded verbatim: this is a passthrough gateway.
-/// An empty `messages` array is accepted, as before;
-/// some upstreams serve it.
+/// An empty `messages` array is a loud 400 (wave 86
+/// batch B: it forwarded and some upstreams served a
+/// zero-message turn while others rejected it, so the
+/// same request succeeded or failed by candidate; the
+/// Responses surface has rejected zero-message bodies
+/// since wave 77, and Anthropic/count_tokens reject an
+/// empty `messages` too).
 fn validate_chat_shape(body: &Value) -> Option<String> {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return Some("`messages` is required and must be an array".into());
     };
+    if messages.is_empty() {
+        return Some("`messages` must not be empty".into());
+    }
     if let Some(i) = messages.iter().position(|m| !m.is_object()) {
         return Some(format!("`messages[{i}]` must be an object"));
     }
@@ -4002,6 +4010,49 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
             return Some("`stop_sequences` must be an array of strings".into());
         }
     }
+    // Wave 86 batch B: `container` / `mcp_servers` /
+    // `context_management` / `metadata` were type-unchecked
+    // here while the translator preserves them verbatim
+    // (`_vibe_*` markers restored toward an Anthropic
+    // candidate), so a wrong-typed value forwarded for the
+    // upstream to reject in its own words, on messages and
+    // count_tokens alike. Null spells unset. `container`
+    // accepts the object form (`{"id": …}`) and the
+    // string-id form; every other type is loud.
+    if let Some(container) = body.get("container").filter(|v| !v.is_null()) {
+        let valid =
+            container.is_object() || container.as_str().is_some_and(|id| !id.trim().is_empty());
+        if !valid {
+            return Some("`container` must be an object or a non-empty string id".into());
+        }
+    }
+    if let Some(servers) = body.get("mcp_servers").filter(|v| !v.is_null()) {
+        let valid = servers
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_object));
+        if !valid {
+            return Some("`mcp_servers` must be an array of objects".into());
+        }
+    }
+    if body
+        .get("context_management")
+        .filter(|v| !v.is_null())
+        .is_some_and(|v| !v.is_object())
+    {
+        return Some("`context_management` must be an object".into());
+    }
+    if let Some(metadata) = body.get("metadata").filter(|v| !v.is_null()) {
+        if !metadata.is_object() {
+            return Some("`metadata` must be an object".into());
+        }
+        if metadata
+            .get("user_id")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string())
+        {
+            return Some("`metadata.user_id` must be a string".into());
+        }
+    }
     validate_anthropic_nested(body)
 }
 
@@ -4215,19 +4266,26 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
             // tool_use without a string name, a tool_result
             // `is_error: "yes"` read as not-an-error).
             // Unknown block types stay verbatim.
+            // Wave 86 batch B: a missing `content` became
+            // an empty turn and `content: []` deleted the
+            // message, while `content: null` was a loud
+            // 400 — three spellings of no content, three
+            // verdicts. Content is required: a string or a
+            // non-empty block array, on messages and
+            // count_tokens alike (shared validator).
             match message.get("content") {
-                Some(Value::String(_)) | None => {}
-                Some(Value::Array(blocks)) => {
+                Some(Value::String(_)) => {}
+                Some(Value::Array(blocks)) if !blocks.is_empty() => {
                     if let Some(message) =
                         validate_blocks(blocks, &format!("messages[{i}].content"))
                     {
                         return Some(message);
                     }
                 }
-                Some(_) => {
+                _ => {
                     return Some(format!(
-                        "`messages[{i}].content` must be a string or an array of \
-                         content blocks"
+                        "`messages[{i}].content` is required and must be a string \
+                         or a non-empty array of content blocks"
                     ));
                 }
             }
@@ -6350,6 +6408,15 @@ pub async fn anthropic_count_tokens(
     if let Err(message) = check_affinity_duplicates(&headers) {
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
+    // `x-vibe-role` validates loud here too (wave 86
+    // batch B: chat/messages/responses/side resolved it
+    // through `capped_role`, count_tokens never did, so a
+    // duplicate/empty/over-long role counted fine beside
+    // a generating request that 400s). The value stays
+    // inert: a count books no usage row to carry a role.
+    if let Err(message) = capped_role(&headers) {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
+    }
     // `models[]` fallback list (wave 48), as on chat, or
     // the `fallbacks` spelling (wave 67 batch B): the
     // count selects from the concatenated chain either way.
@@ -7469,19 +7536,62 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             let Some(input) = body.get("input") else {
                 return Some("`input` is required".into());
             };
-            // Token ids are non-negative integers (wave 77
-            // batch B): a float or negative id forwarded
-            // for an upstream to reject in its own words,
-            // or worse, reinterpret.
-            fn bad_token_id(value: &Value) -> bool {
-                match value {
-                    Value::Number(_) => value.as_u64().is_none(),
-                    Value::Array(items) => items.iter().any(bad_token_id),
-                    _ => false,
+            // Exactly one of the four stated shapes (wave
+            // 86 batch B): a non-empty string, an array of
+            // non-empty strings, a token-id array, or an
+            // array of token-id arrays. Mixed arrays
+            // (`["a", 1]`), over-nested arrays
+            // (`[[["a"]]]`, `[[1], "a"]`), empty strings,
+            // and empty inner arrays forwarded for an
+            // upstream to reject or reinterpret. Token
+            // ids are non-negative integers (wave 77
+            // batch B): a float or negative id is loud
+            // in its own words.
+            fn token_ids(items: &[Value]) -> Result<(), String> {
+                if items.is_empty() {
+                    return Err("`input` must be a non-empty string, an array of \
+                         non-empty strings, a token-id array, or an array \
+                         of token-id arrays"
+                        .into());
                 }
+                if items.iter().any(|item| item.as_u64().is_none()) {
+                    return Err("`input` token ids must be non-negative integers".into());
+                }
+                Ok(())
             }
-            if bad_token_id(input) {
-                return Some("`input` token ids must be non-negative integers".into());
+            let shape_error = match input {
+                Value::String(text) if !text.is_empty() => None,
+                Value::Array(items) if !items.is_empty() => {
+                    if items.iter().all(Value::is_string) {
+                        items
+                            .iter()
+                            .any(|item| item.as_str().is_some_and(str::is_empty))
+                            .then(|| "`input` strings must not be empty".to_string())
+                    } else if items.iter().all(Value::is_number) {
+                        token_ids(items).err()
+                    } else if items.iter().all(Value::is_array) {
+                        items
+                            .iter()
+                            .filter_map(Value::as_array)
+                            .find_map(|inner| token_ids(inner).err())
+                    } else {
+                        Some(
+                            "`input` must be a non-empty string, an array of \
+                             non-empty strings, a token-id array, or an array \
+                             of token-id arrays"
+                                .into(),
+                        )
+                    }
+                }
+                _ => Some(
+                    "`input` must be a non-empty string, an array of \
+                     non-empty strings, a token-id array, or an array \
+                     of token-id arrays"
+                        .into(),
+                ),
+            };
+            if let Some(message) = shape_error {
+                return Some(message);
             }
             // `dimensions` wrong-typed/out-of-range
             // forwarded (wave 80 batch B) beside the loud
@@ -7498,9 +7608,12 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
                 _ => None,
             };
             match counted {
-                Some(0) | None => {
-                    Some("`input` must be a non-empty string or array of strings".into())
-                }
+                Some(0) | None => Some(
+                    "`input` must be a non-empty string, an array of \
+                     non-empty strings, a token-id array, or an array \
+                     of token-id arrays"
+                        .into(),
+                ),
                 Some(n) if n > MAX_SIDE_INPUT_CHARS => {
                     Some(format!("`input` exceeds {MAX_SIDE_INPUT_CHARS} characters"))
                 }
@@ -7753,9 +7866,26 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             }
             // Wave 84 batch A: `partial_images` forwarded
             // unchecked; the documented range is 0..=3.
+            // Wave 86 batch B: partial images are a
+            // streaming feature and these surfaces do not
+            // stream (a stated `stream: true` already
+            // rejects above), so a positive count without
+            // streaming forwarded for an upstream to
+            // ignore or reinterpret; loud instead. Zero
+            // states no partials and stays accepted.
             if let Some(partial) = body.get("partial_images").filter(|v| !v.is_null()) {
-                if partial.as_u64().is_none_or(|n| n > 3) {
-                    return Some("`partial_images` must be an integer between 0 and 3".into());
+                match partial.as_u64() {
+                    Some(0) => {}
+                    Some(n) if n <= 3 => {
+                        return Some(
+                            "`partial_images` requires streaming, which is not \
+                             supported on POST /v1/images/generations"
+                                .into(),
+                        );
+                    }
+                    _ => {
+                        return Some("`partial_images` must be an integer between 0 and 3".into());
+                    }
                 }
             }
             None
@@ -7768,6 +7898,33 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
             for field in ["language", "response_format"] {
                 if let Some(message) = string_field(field) {
                     return Some(message);
+                }
+            }
+            // Wave 86 batch B: `stream_format: "sse"` asks
+            // for a streamed transcript these surfaces do
+            // not relay (a stated `stream: true` already
+            // rejects above); forwarded, the SSE answer
+            // landed in the binary/text path. Loud
+            // instead; `"audio"` and other stated strings
+            // keep the enum-passthrough rule.
+            if let Some(message) = string_field("stream_format") {
+                return Some(message);
+            }
+            if body.get("stream_format").and_then(Value::as_str) == Some("sse") {
+                return Some(format!(
+                    "`stream_format: \"sse\"` requires streaming, which is not \
+                     supported on POST /v1/{}",
+                    operation.name()
+                ));
+            }
+            // `chunking_strategy` is `"auto"` or a stated
+            // object (the server-VAD shape); any other
+            // type forwarded for an upstream to reject or
+            // reinterpret (wave 86 batch B).
+            if let Some(strategy) = body.get("chunking_strategy").filter(|v| !v.is_null()) {
+                let valid = strategy.as_str() == Some("auto") || strategy.is_object();
+                if !valid {
+                    return Some("`chunking_strategy` must be \"auto\" or an object".into());
                 }
             }
             None
@@ -8464,8 +8621,13 @@ async fn side_multipart(
         );
     }
     let boundary = match multipart_boundary(req.headers()) {
-        Some(boundary) => boundary,
-        None => {
+        Ok(Some(boundary)) => boundary,
+        // A duplicate `boundary` parameter is a loud 400
+        // naming it (wave 86 batch B: first-wins parsed
+        // the form under one boundary while another
+        // parser could pick the second).
+        Err(message) => return side_bad_request(message),
+        Ok(None) => {
             return openai_error_code(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "requests must carry Content-Type: multipart/form-data with a boundary",
@@ -8668,6 +8830,7 @@ fn validate_multipart_shape(
             "response_format",
             "temperature",
             "chunking_strategy",
+            "stream_format",
             // Singular spellings of the array fields; the
             // `[]` spellings are the repeatable forms.
             "timestamp_granularities",
@@ -8713,6 +8876,7 @@ fn validate_multipart_shape(
             ("response_format", false),
             ("temperature", false),
             ("chunking_strategy", false),
+            ("stream_format", false),
             ("timestamp_granularities", true),
             ("include", true),
             ("known_speaker_names", true),
@@ -8845,6 +9009,30 @@ fn validate_multipart_shape(
                     return Some("`temperature` must be a number between 0 and 1".into());
                 }
             }
+            // Wave 86 batch B, multipart spelling of the
+            // JSON side rules: `stream_format: "sse"`
+            // requires streaming these surfaces do not
+            // relay, and `chunking_strategy` is `"auto"`
+            // or a JSON object; both forwarded unchecked.
+            if let Some(part) = any("stream_format").first() {
+                let value = String::from_utf8_lossy(&part.data);
+                if value.trim() == "sse" {
+                    return Some(format!(
+                        "`stream_format: \"sse\"` requires streaming, which is not \
+                         supported on POST /v1/{}",
+                        operation.name()
+                    ));
+                }
+            }
+            if let Some(part) = any("chunking_strategy").first() {
+                let value = String::from_utf8_lossy(&part.data);
+                let value = value.trim();
+                let valid = value == "auto"
+                    || serde_json::from_str::<Value>(value).is_ok_and(|parsed| parsed.is_object());
+                if !valid {
+                    return Some("`chunking_strategy` must be \"auto\" or a JSON object".into());
+                }
+            }
             None
         }
         UpstreamOperation::ImagesEdits => {
@@ -8916,12 +9104,38 @@ fn validate_multipart_shape(
             }
             // Wave 84 batch A: `partial_images` forwarded
             // unchecked; integer 0..=3, the generations
-            // rule in multipart spelling.
+            // rule in multipart spelling. Wave 86 batch
+            // B: a positive count requires streaming
+            // these surfaces do not relay, like
+            // generations; zero states no partials.
             if let Some(part) = any("partial_images").first() {
                 let value = String::from_utf8_lossy(&part.data);
                 match value.trim().parse::<u64>() {
-                    Ok(n) if n <= 3 => {}
-                    _ => return Some("`partial_images` must be an integer between 0 and 3".into()),
+                    Ok(0) => {}
+                    Ok(n) if n <= 3 => {
+                        return Some(
+                            "`partial_images` requires streaming, which is not \
+                             supported on POST /v1/images/edits"
+                                .into(),
+                        );
+                    }
+                    _ => {
+                        return Some("`partial_images` must be an integer between 0 and 3".into());
+                    }
+                }
+            }
+            // `output_compression` forwarded unchecked in
+            // multipart spelling (wave 86 batch B) beside
+            // the generations integer 0..=100 rule.
+            if let Some(part) = any("output_compression").first() {
+                let value = String::from_utf8_lossy(&part.data);
+                match value.trim().parse::<u64>() {
+                    Ok(n) if n <= 100 => {}
+                    _ => {
+                        return Some(
+                            "`output_compression` must be an integer between 0 and 100".into(),
+                        );
+                    }
                 }
             }
             None
@@ -9017,22 +9231,41 @@ pub async fn images_edits(
 /// The `boundary` parameter of a `multipart/form-data`
 /// content type, when present and sane (1..=70 chars, no
 /// whitespace/controls — RFC 2046 bchars, conservatively).
-fn multipart_boundary(headers: &axum::http::HeaderMap) -> Option<String> {
+/// A duplicate `boundary` parameter is `Err` (wave 86
+/// batch B): first-wins parsed the form under one
+/// boundary while another parser could pick the second,
+/// so the caller answers a loud 400 naming it instead of
+/// the 415 a missing/insane boundary earns.
+fn multipart_boundary(headers: &axum::http::HeaderMap) -> Result<Option<String>, String> {
     if headers.get_all(header::CONTENT_TYPE).iter().count() > 1 {
-        return None;
+        return Ok(None);
     }
-    let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return Ok(None);
+    };
     let mut segments = raw.split(';');
     if !segments
-        .next()?
-        .trim()
-        .eq_ignore_ascii_case("multipart/form-data")
+        .next()
+        .is_some_and(|first| first.trim().eq_ignore_ascii_case("multipart/form-data"))
     {
-        return None;
+        return Ok(None);
     }
+    let mut boundary: Option<String> = None;
+    let mut seen_boundary = false;
     for segment in segments {
-        let (name, value) = segment.split_once('=')?;
+        let Some((name, value)) = segment.split_once('=') else {
+            return Ok(None);
+        };
         if name.trim().eq_ignore_ascii_case("boundary") {
+            if seen_boundary {
+                return Err("duplicate `boundary` parameter in `Content-Type`; \
+                     state exactly one boundary"
+                    .into());
+            }
+            seen_boundary = true;
             let value = value.trim().trim_matches('"');
             if !value.is_empty()
                 && value.len() <= 70
@@ -9041,12 +9274,15 @@ fn multipart_boundary(headers: &axum::http::HeaderMap) -> Option<String> {
                     .all(|c| c.is_ascii_alphanumeric() || "'()+_,-./:=? ".contains(c))
                 && !value.ends_with(' ')
             {
-                return Some(value.to_string());
+                boundary = Some(value.to_string());
             }
-            return None;
+            // An insane value leaves `boundary` unset (the
+            // 415 verdict) but scanning continues, so a
+            // second `boundary` still earns the duplicate
+            // 400 rather than hiding behind the first.
         }
     }
-    None
+    Ok(boundary)
 }
 
 /// Parse a multipart body into parts. Bounded: at most 32
@@ -9436,12 +9672,20 @@ mod multipart_part_tests {
             "response_format",
             "temperature",
             "chunking_strategy",
+            "stream_format",
             "timestamp_granularities",
             "include",
         ] {
             // A valid stated value per field (`temperature`
-            // parses loud since wave 78 batch B).
-            let value = if field == "temperature" { "0.5" } else { "one" };
+            // parses loud since wave 78 batch B;
+            // `chunking_strategy` / `stream_format` since
+            // wave 86 batch B).
+            let value = match field {
+                "temperature" => "0.5",
+                "chunking_strategy" => "auto",
+                "stream_format" => "audio",
+                _ => "one",
+            };
             let mut parts = audio.clone();
             parts.push(part(field, None, value));
             parts.push(part(field, None, "two"));
@@ -13675,7 +13919,10 @@ fn tokio_stream_from_receiver(
 ///   `max_prompt_price_micros` / `max_completion_price_micros`
 ///   cap one side. Combined caps all apply. A combo whose
 ///   members state differing prices advertises no single
-///   price, so it satisfies no price cap.
+///   price, so it satisfies no price cap. A unit-priced
+///   model (nonzero `unit_price_micros` side) satisfies no
+///   token-price cap either: the cap cannot judge the
+///   per-unit charge (wave 86 batch B).
 /// * `free=true|false`, `tools=true|false`,
 ///   `vision=true|false` — the stated tri-state field equals
 ///   the given value exactly.
@@ -13857,6 +14104,16 @@ impl ModelFilters {
             || self.max_prompt_price_micros.is_some()
             || self.max_completion_price_micros.is_some()
         {
+            // Wave 86 batch B: a unit-priced model (any
+            // nonzero per-image/character/second/search
+            // side) meter-bills beyond its token price, so
+            // a token-price cap cannot judge it: excluded,
+            // never included on the token sides alone
+            // (a unit-only rate read as price 0/0 and
+            // passed `max_price_micros=0`).
+            if info.unit_price_micros.is_some_and(|unit| unit.is_nonzero()) {
+                return false;
+            }
             let Some(price) = info.price_micros else {
                 return false;
             };
@@ -14301,7 +14558,12 @@ mod model_filter_tests {
 /// Beyond the OpenAI shape, each entry carries additive model-intelligence
 /// fields. Every one is present and `null` when unknown — never a guessed
 /// value: `context_length`, `max_output`, `supports_tools`, `free`,
-/// `price_micros {prompt, completion}` (per million tokens),
+/// `price_micros {prompt, completion}` (per million tokens;
+/// null for a unit-only rate, whose charge is stated in
+/// `unit_price_micros {image, speech_char,
+/// transcription_second, search_unit}` instead — wave 86
+/// batch B: a unit-only rate advertised a bare 0/0 token
+/// price beside `free: false`),
 /// `tier` / `quality_score` / `quality_source` (stated quality only),
 /// `latency_p50_ms` / `success_rate` / `samples` / `success_samples`
 /// (measured over the trailing 24h of recorded usage; when the
@@ -14425,10 +14687,29 @@ async fn models_data(
             // and the advertised prompt price is the
             // effective input rate (cache sides included),
             // the figure the price filters then judge.
-            info.price_micros = Some(PriceMicros {
+            // Wave 86 batch B: the unit sides advertise
+            // explicitly in `unit_price_micros`, and a
+            // unit-only rate (zero token sides, nonzero
+            // unit side) advertises no token price at
+            // all instead of a bare 0/0 that read as free
+            // to a price filter. A genuine zero rate (every
+            // side zero) still advertises 0/0 and free.
+            let unit = vibe_router_core::UnitPriceMicros {
+                image: rate.image_micros,
+                speech_char: rate.speech_char_micros,
+                transcription_second: rate.transcription_second_micros,
+                search_unit: rate.search_unit_micros,
+            };
+            info.unit_price_micros = (!unit.is_unstated()).then_some(unit);
+            let token_price = PriceMicros {
                 prompt: rate.effective_input_micros(),
                 completion: rate.completion_micros,
-            });
+            };
+            info.price_micros = if token_price.is_zero() && rate.has_nonzero_unit() {
+                None
+            } else {
+                Some(token_price)
+            };
             info.free = Some(!rate.is_nonzero());
         }
     }
@@ -14451,6 +14732,27 @@ async fn models_data(
             Some(Some(first)) if prices.all(|p| p == Some(first)) => Some(first),
             _ => None,
         };
+        // Unit price aggregates like the token price
+        // (wave 86 batch B): identical stated unit price
+        // on every member, or none. A combo with any
+        // unit-priced member but no single honest unit
+        // price advertises no token price either, so the
+        // token-price filters cannot judge it on the
+        // token sides alone (the filter exclusion keys
+        // off the advertised unit price).
+        let mut unit_prices = members.iter().map(|m| m.and_then(|i| i.unit_price_micros));
+        info.unit_price_micros = match unit_prices.next() {
+            Some(Some(first)) if unit_prices.all(|p| p == Some(first)) => Some(first),
+            _ => None,
+        };
+        if info.unit_price_micros.is_none()
+            && members.iter().any(|m| {
+                m.and_then(|i| i.unit_price_micros)
+                    .is_some_and(|unit| unit.is_nonzero())
+            })
+        {
+            info.price_micros = None;
+        }
     }
 
     // Aliases advertise their resolved target's metadata: an alias is the
@@ -14471,6 +14773,7 @@ async fn models_data(
                 info.supports_vision = t.supports_vision;
                 info.free = t.free;
                 info.price_micros = t.price_micros;
+                info.unit_price_micros = t.unit_price_micros;
                 info.tier = t.tier;
                 info.quality_score_milli = t.quality_score_milli;
                 info.quality_source = t.quality_source.clone();
@@ -14533,14 +14836,18 @@ async fn models_data(
             // Measured TTFT/decode throughput (wave 63 batch
             // B): measured-only, never merged with stated
             // figures; null counts when no measured aggregate
-            // exists, like `success_samples`.
+            // exists, like `success_samples`. Wave 86 batch
+            // B: a per-metric count of zero beside a null
+            // p50 read as a measured zero; the count is
+            // null whenever that metric has no sample, as
+            // the field documentation states.
             let (ttft_p50_ms, ttft_samples, throughput_p50_tps_milli, throughput_samples) =
                 match aggregate {
                     Some(a) => (
                         a.ttft_p50_ms,
-                        Some(a.ttft_samples),
+                        (a.ttft_samples > 0).then_some(a.ttft_samples),
                         a.throughput_p50_tps_milli,
-                        Some(a.throughput_samples),
+                        (a.throughput_samples > 0).then_some(a.throughput_samples),
                     ),
                     None => (None, None, None, None),
                 };
@@ -14582,6 +14889,15 @@ async fn models_data(
                 "price_micros": m.price_micros.map(|p| json!({
                     "prompt": p.prompt,
                     "completion": p.completion,
+                })),
+                // Stated per-unit side-operation price
+                // (wave 86 batch B); null when no unit side
+                // is stated, each side null when unstated.
+                "unit_price_micros": m.unit_price_micros.map(|u| json!({
+                    "image": u.image,
+                    "speech_char": u.speech_char,
+                    "transcription_second": u.transcription_second,
+                    "search_unit": u.search_unit,
                 })),
                 // Stated quality only (catalog/config declaration);
                 // null when no source has stated one. Never derived
@@ -17675,9 +17991,11 @@ fn measured_model_json(aggregate: Option<&vibe_router_storage::ModelUsageAggrega
             "success_rate": a.success_rate,
             "latency_p50_ms": a.latency_p50_ms,
             "ttft_p50_ms": a.ttft_p50_ms,
-            "ttft_samples": a.ttft_samples,
+            // Null when the metric has no sample (wave 86
+            // batch B), never a measured-looking zero.
+            "ttft_samples": (a.ttft_samples > 0).then_some(a.ttft_samples),
             "throughput_p50_tps_milli": a.throughput_p50_tps_milli,
-            "throughput_samples": a.throughput_samples,
+            "throughput_samples": (a.throughput_samples > 0).then_some(a.throughput_samples),
         }),
         None => Value::Null,
     }
@@ -19387,14 +19705,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         // `Allow: GET, HEAD` on the unknown-path 404 for a
         // path that does not exist (wave 77 batch B). A
         // known asset hit with a wrong method still earns
-        // its 405 + Allow inside `unknown_path`.
+        // its 405 + Allow inside `unknown_path`. Wave 86
+        // batch B: the method-router fallback is
+        // `unknown_path` itself, so a non-registered
+        // method (OPTIONS without a preflight, TRACE, a
+        // custom verb) on an unknown `/v1/*` path answers
+        // the same JSON 404 instead of axum's empty 405
+        // with no envelope. Known paths keep their own
+        // method routers and the JSON 405 above; an
+        // allowlisted CORS preflight is answered by the
+        // CORS layer before routing either way.
         .route(
             "/*path",
             get(asset)
                 .post(unknown_path)
                 .put(unknown_path)
                 .patch(unknown_path)
-                .delete(unknown_path),
+                .delete(unknown_path)
+                .fallback(unknown_path),
         )
         .fallback(unknown_path);
     outer_layers(app, &state).with_state(state)
@@ -21749,6 +22077,131 @@ mod wave63_models_rate_tests {
             !data.iter().any(|m| m["id"] == "p/m"),
             "unit-priced model excluded by free=true: {data:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave86_models_price_tests {
+    use super::*;
+
+    /// Wave 86 batch B: a unit-only rate advertised
+    /// `price_micros` 0/0 beside `free: false` and passed
+    /// `max_price_micros=0`; combo aggregation had the
+    /// same blind spot; `ttft_samples` /
+    /// `throughput_samples` emitted 0 beside a null p50.
+    #[tokio::test]
+    async fn unit_pricing_advertises_and_filters_honestly_wave86() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"unit\"\n\
+             [[providers.models]]\nid = \"mixed\"\n\
+             [[providers.models]]\nid = \"free\"\n\
+             [[combos]]\nname = \"unit-combo\"\nmodels = [\"p/unit\", \"p/free\"]\n\
+             [[combos]]\nname = \"same-unit\"\nmodels = [\"p/unit\"]\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        for (model, rate) in [
+            (
+                "p/unit",
+                vibe_router_storage::Rates {
+                    image_micros: Some(40_000),
+                    ..Default::default()
+                },
+            ),
+            (
+                "p/mixed",
+                vibe_router_storage::Rates {
+                    prompt_micros: 100,
+                    completion_micros: 100,
+                    image_micros: Some(40_000),
+                    ..Default::default()
+                },
+            ),
+            ("p/free", vibe_router_storage::Rates::default()),
+        ] {
+            state.backend.set_rate(model, rate).await.unwrap();
+        }
+        let data = models_data(&state, &ModelFilters::default())
+            .await
+            .expect("listing builds");
+        let entry = |id: &str| {
+            data.iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("{id} listed in {data:?}"))
+                .clone()
+        };
+        // Unit-only: no bare zero token price; the unit
+        // charge is stated explicitly.
+        assert!(
+            entry("p/unit")["price_micros"].is_null(),
+            "{}",
+            entry("p/unit")
+        );
+        assert_eq!(entry("p/unit")["unit_price_micros"]["image"], 40_000);
+        assert!(entry("p/unit")["unit_price_micros"]["speech_char"].is_null());
+        assert_eq!(entry("p/unit")["free"], false);
+        // Mixed token + unit: both stated (prompt is the
+        // effective input rate: unstated cache creation
+        // prices at 1.25x the 100 prompt side).
+        assert_eq!(entry("p/mixed")["price_micros"]["prompt"], 125);
+        assert_eq!(entry("p/mixed")["unit_price_micros"]["image"], 40_000);
+        // Genuine zero rate: still 0/0 and free, no unit.
+        assert_eq!(entry("p/free")["price_micros"]["prompt"], 0);
+        assert_eq!(entry("p/free")["price_micros"]["completion"], 0);
+        assert!(entry("p/free")["unit_price_micros"].is_null());
+        assert_eq!(entry("p/free")["free"], true);
+        // Combo of a unit-priced and a free member: no
+        // single honest price of either kind.
+        assert!(
+            entry("unit-combo")["price_micros"].is_null(),
+            "{}",
+            entry("unit-combo")
+        );
+        assert!(entry("unit-combo")["unit_price_micros"].is_null());
+        assert_eq!(entry("unit-combo")["free"], false);
+        // Single-member combo carries the unit price.
+        assert_eq!(entry("same-unit")["unit_price_micros"]["image"], 40_000);
+        assert!(entry("same-unit")["price_micros"].is_null());
+        // Token-price filters judge neither unit-priced
+        // nor mixed models on the token sides alone; the
+        // genuine zero still passes a zero cap.
+        for query in ["max_price_micros=0", "max_price_micros=999999999"] {
+            let filters = ModelFilters::parse(Some(query)).unwrap();
+            let data = models_data(&state, &filters).await.expect("listing builds");
+            let ids: Vec<&str> = data.iter().filter_map(|m| m["id"].as_str()).collect();
+            assert!(!ids.contains(&"p/unit"), "{query}: {ids:?}");
+            assert!(!ids.contains(&"p/mixed"), "{query}: {ids:?}");
+            assert!(!ids.contains(&"unit-combo"), "{query}: {ids:?}");
+            assert!(!ids.contains(&"same-unit"), "{query}: {ids:?}");
+            assert!(ids.contains(&"p/free"), "{query}: {ids:?}");
+        }
+        // Per-metric sample counts are null, not zero,
+        // when the metric has no sample.
+        let aggregate = vibe_router_storage::ModelUsageAggregate {
+            model: "p/unit".to_string(),
+            latency_p50_ms: Some(10),
+            success_rate: 1.0,
+            samples: 3,
+            success_samples: 3,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
+        };
+        let measured = measured_model_json(Some(&aggregate));
+        assert!(measured["ttft_samples"].is_null(), "{measured}");
+        assert!(measured["throughput_samples"].is_null(), "{measured}");
+        let aggregate = vibe_router_storage::ModelUsageAggregate {
+            ttft_p50_ms: Some(5),
+            ttft_samples: 2,
+            ..aggregate
+        };
+        let measured = measured_model_json(Some(&aggregate));
+        assert_eq!(measured["ttft_samples"], 2);
+        assert!(measured["throughput_samples"].is_null(), "{measured}");
     }
 }
 
@@ -27555,9 +28008,11 @@ mod wave84_batch_a_tests {
                 .unwrap_or_else(|| panic!("{body} accepted"));
             assert!(message.contains(needle), "{body}: {message}");
         }
+        // Wave 86 batch B: a positive count requires
+        // streaming these surfaces do not relay, so 3 is
+        // loud now; zero/null stay accepted.
         for body in [
             json!({"prompt": "x", "partial_images": 0}),
-            json!({"prompt": "x", "partial_images": 3}),
             json!({"prompt": "x", "partial_images": null}),
         ] {
             assert_eq!(
@@ -27611,11 +28066,13 @@ mod wave84_batch_a_tests {
                 part("partial_images", None, partial),
             ]
         };
+        // Wave 86 batch B: a positive count requires
+        // streaming; zero stays accepted.
         assert_eq!(
-            validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(b"2")),
+            validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(b"0")),
             None
         );
-        for bad in [&b"two"[..], b"4", b"-1", b"1.5"] {
+        for bad in [&b"two"[..], b"2", b"4", b"-1", b"1.5"] {
             let message = validate_multipart_shape(UpstreamOperation::ImagesEdits, &edits(bad))
                 .unwrap_or_else(|| panic!("partial_images {bad:?} accepted"));
             assert!(message.contains("partial_images"), "{message}");
@@ -27672,5 +28129,437 @@ mod wave84_batch_a_tests {
             &body,
         );
         assert_eq!(merged, ["custom_ext", "+more"]);
+    }
+}
+
+#[cfg(test)]
+mod wave86_batch_b_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn open_state() -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(
+        state: Arc<AppState>,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> Response {
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "127.0.0.1");
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+            Body::from(body.to_string())
+        };
+        let mut req = req.body(body).unwrap();
+        for (name, value) in headers {
+            req.headers_mut().append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        router(state).oneshot(req).await.unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[test]
+    fn anthropic_wrong_typed_preserved_fields_are_loud_wave86() {
+        // Wave 86 batch B (P3): wrong-typed container /
+        // mcp_servers / context_management / metadata
+        // forwarded verbatim (preserved `_vibe_*` markers
+        // restored toward an Anthropic candidate). The
+        // shared validator names the field; count_tokens
+        // shares it, so both surfaces answer alike.
+        let base = json!({"model": "m", "max_tokens": 16,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        for (extra, needle) in [
+            (json!({"container": 42}), "container"),
+            (json!({"container": ""}), "container"),
+            (json!({"container": ["cont_1"]}), "container"),
+            (json!({"mcp_servers": {"name": "x"}}), "mcp_servers"),
+            (
+                json!({"mcp_servers": ["https://mcp.example"]}),
+                "mcp_servers",
+            ),
+            (json!({"context_management": "clear"}), "context_management"),
+            (json!({"metadata": "user-1"}), "metadata"),
+            (json!({"metadata": {"user_id": 42}}), "metadata.user_id"),
+        ] {
+            let mut body = base.clone();
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let message =
+                validate_anthropic_shape(&body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for extra in [
+            json!({"container": {"id": "cont_1"}}),
+            json!({"container": "cont_1"}),
+            json!({"container": null}),
+            json!({"mcp_servers": [{"type": "url", "url": "https://mcp.example",
+                                     "name": "x"}]}),
+            json!({"mcp_servers": []}),
+            json!({"context_management": {"edits": []}}),
+            json!({"metadata": {"user_id": "user-1"}}),
+            json!({"metadata": {"tags": ["team=a"]}}),
+            json!({"metadata": null}),
+        ] {
+            let mut body = base.clone();
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_eq!(validate_anthropic_shape(&body), None, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_shape_and_role_parity_on_count_tokens_wave86() {
+        // P3/P4/P6 at the handler: the same loud
+        // Anthropic 400 on /v1/messages and
+        // count_tokens, before any upstream contact (the
+        // open state has no provider to contact), and
+        // `x-vibe-role` validates on count_tokens too.
+        let state = open_state().await;
+        for (body, needle) in [
+            (
+                json!({"model": "a/m", "max_tokens": 16, "container": 42,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                "container",
+            ),
+            (
+                json!({"model": "a/m", "max_tokens": 16,
+                       "messages": [{"role": "user"}]}),
+                "messages[0].content",
+            ),
+            (
+                json!({"model": "a/m", "max_tokens": 16,
+                       "messages": [{"role": "user", "content": []}]}),
+                "messages[0].content",
+            ),
+            (
+                json!({"model": "a/m", "max_tokens": 16,
+                       "messages": [{"role": "user", "content": null}]}),
+                "messages[0].content",
+            ),
+        ] {
+            for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+                let resp = request(state.clone(), "POST", path, &[], body.clone()).await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+                let resp_body = body_json(resp).await;
+                assert_eq!(resp_body["type"], "error", "{path}: {resp_body}");
+                let message = resp_body["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(needle), "{path} {body}: {message}");
+            }
+        }
+        // Duplicate / empty / over-long role on
+        // count_tokens: the Anthropic 400 chat/messages
+        // already gave.
+        let body = json!({"model": "a/m", "max_tokens": 16,
+                          "messages": [{"role": "user", "content": "hi"}]});
+        for headers in [
+            vec![("x-vibe-role", "boss"), ("x-vibe-role", "code")],
+            vec![("x-vibe-role", "  ")],
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &headers,
+                body.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{headers:?}");
+            let resp_body = body_json(resp).await;
+            assert_eq!(resp_body["type"], "error", "{resp_body}");
+            assert!(
+                resp_body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("x-vibe-role"),
+                "{resp_body}"
+            );
+        }
+        let long_role = "r".repeat(MAX_ROLE_BYTES + 1);
+        let resp = request(
+            state,
+            "POST",
+            "/v1/messages/count_tokens",
+            &[("x-vibe-role", long_role.as_str())],
+            body,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn chat_empty_messages_and_anthropic_content_wave86() {
+        // P6: chat `messages: []` forwarded (served by
+        // some upstreams, rejected by others); now the
+        // same loud verdict as Responses/Anthropic.
+        let message = validate_chat_shape(&json!({"model": "m", "messages": []}))
+            .expect("empty chat messages rejected");
+        assert!(message.contains("messages"), "{message}");
+        assert_eq!(
+            validate_chat_shape(&json!({"model": "m", "messages": [
+                {"role": "user", "content": "hi"}]})),
+            None
+        );
+        // Anthropic content: string and non-empty block
+        // array pass; the three no-content spellings all
+        // name the field (handler parity above).
+        for content in [json!("hi"), json!([{"type": "text", "text": "hi"}])] {
+            let body = json!({"model": "m", "max_tokens": 16,
+                              "messages": [{"role": "user", "content": content}]});
+            assert_eq!(validate_anthropic_shape(&body), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn embeddings_input_shapes_wave86() {
+        // P7: exactly one of the four stated shapes.
+        for input in [
+            json!("hello"),
+            json!(["hello", "world"]),
+            json!([1, 2, 3]),
+            json!([[1, 2], [3]]),
+        ] {
+            let body = json!({"model": "m", "input": input});
+            assert_eq!(
+                validate_side_shape(UpstreamOperation::Embeddings, &body),
+                None,
+                "{body}"
+            );
+        }
+        for input in [
+            json!(""),
+            json!([]),
+            json!(["hello", ""]),
+            json!(["hello", 1]),
+            json!([1, "hello"]),
+            json!([[1], "hello"]),
+            json!([[["hello"]]]),
+            json!([[[1]]]),
+            json!([[]]),
+            json!([1.5]),
+            json!([-1]),
+            json!(42),
+            json!(null),
+            json!([null]),
+        ] {
+            let body = json!({"model": "m", "input": input});
+            let message = validate_side_shape(UpstreamOperation::Embeddings, &body)
+                .unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains("input"), "{body}: {message}");
+        }
+    }
+
+    #[test]
+    fn side_shape_gaps_wave86() {
+        // P10: stream_format sse and chunking_strategy
+        // in JSON spelling.
+        for (operation, body, needle) in [
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"stream_format": "sse"}),
+                "stream_format",
+            ),
+            (
+                UpstreamOperation::AudioTranslations,
+                json!({"stream_format": 42}),
+                "stream_format",
+            ),
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"chunking_strategy": "server_vad"}),
+                "chunking_strategy",
+            ),
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"chunking_strategy": ["auto"]}),
+                "chunking_strategy",
+            ),
+            (
+                UpstreamOperation::ImagesGenerations,
+                json!({"prompt": "x", "partial_images": 2}),
+                "partial_images",
+            ),
+        ] {
+            let message =
+                validate_side_shape(operation, &body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(message.contains(needle), "{body}: {message}");
+        }
+        for (operation, body) in [
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"stream_format": "audio", "chunking_strategy": "auto"}),
+            ),
+            (
+                UpstreamOperation::AudioTranscriptions,
+                json!({"chunking_strategy": {"type": "server_vad",
+                                              "threshold": 0.5}}),
+            ),
+            (
+                UpstreamOperation::ImagesGenerations,
+                json!({"prompt": "x", "partial_images": 0}),
+            ),
+        ] {
+            assert_eq!(validate_side_shape(operation, &body), None, "{body}");
+        }
+
+        // Multipart spellings: chunking_strategy,
+        // stream_format, output_compression.
+        let part = |name: &str, filename: Option<&str>, data: &[u8]| MultipartPart {
+            name: name.to_string(),
+            filename: filename.map(str::to_string),
+            content_type: None,
+            data: data.to_vec(),
+        };
+        let audio = |field: &str, data: &[u8]| {
+            vec![
+                part("model", None, b"stt/m"),
+                part("file", Some("a.wav"), b"WAV"),
+                part(field, None, data),
+            ]
+        };
+        for (field, data) in [
+            ("chunking_strategy", &b"auto"[..]),
+            ("chunking_strategy", br#"{"type":"server_vad"}"#.as_slice()),
+            ("stream_format", &b"audio"[..]),
+        ] {
+            assert_eq!(
+                validate_multipart_shape(
+                    UpstreamOperation::AudioTranscriptions,
+                    &audio(field, data)
+                ),
+                None,
+                "{field} {data:?}"
+            );
+        }
+        for (field, data) in [
+            ("chunking_strategy", &b"server_vad"[..]),
+            ("chunking_strategy", &b"[1]"[..]),
+            ("chunking_strategy", &b"{bad json"[..]),
+            ("stream_format", &b"sse"[..]),
+        ] {
+            let message = validate_multipart_shape(
+                UpstreamOperation::AudioTranscriptions,
+                &audio(field, data),
+            )
+            .unwrap_or_else(|| panic!("{field} {data:?} accepted"));
+            assert!(message.contains(field), "{message}");
+        }
+        let edits = |field: &str, data: &[u8]| {
+            vec![
+                part("model", None, b"img/m"),
+                part("image", Some("a.png"), b"PNG"),
+                part("prompt", None, b"edit it"),
+                part(field, None, data),
+            ]
+        };
+        for data in [&b"0"[..], b"100"] {
+            assert_eq!(
+                validate_multipart_shape(
+                    UpstreamOperation::ImagesEdits,
+                    &edits("output_compression", data)
+                ),
+                None,
+                "{data:?}"
+            );
+        }
+        for data in [&b"101"[..], b"-1", b"1.5", b"high"] {
+            let message = validate_multipart_shape(
+                UpstreamOperation::ImagesEdits,
+                &edits("output_compression", data),
+            )
+            .unwrap_or_else(|| panic!("output_compression {data:?} accepted"));
+            assert!(message.contains("output_compression"), "{message}");
+        }
+        // Duplicate stream_format parts are a singleton
+        // violation, like every known field.
+        let mut parts = audio("stream_format", b"audio");
+        parts.push(part("stream_format", None, b"audio"));
+        let message = validate_multipart_shape(UpstreamOperation::AudioTranscriptions, &parts)
+            .expect("duplicate stream_format rejected");
+        assert!(message.contains("stream_format"), "{message}");
+    }
+
+    #[test]
+    fn duplicate_boundary_parameter_is_loud_wave86() {
+        // P10: first-wins boundary parsing.
+        let headers = |content_type: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_str(content_type).unwrap(),
+            );
+            headers
+        };
+        assert_eq!(
+            multipart_boundary(&headers("multipart/form-data; boundary=abc")).unwrap(),
+            Some("abc".to_string())
+        );
+        assert_eq!(
+            multipart_boundary(&headers("multipart/form-data")).unwrap(),
+            None
+        );
+        for content_type in [
+            "multipart/form-data; boundary=abc; boundary=def",
+            "multipart/form-data; boundary=abc; boundary=abc",
+            "multipart/form-data; Boundary=abc; boundary=def",
+        ] {
+            let message = match multipart_boundary(&headers(content_type)) {
+                Err(message) => message,
+                Ok(boundary) => panic!("{content_type} accepted: {boundary:?}"),
+            };
+            assert!(message.contains("boundary"), "{content_type}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_v1_path_every_method_is_json_404_wave86() {
+        // P8: a non-registered method on an unknown
+        // `/v1/*` path answered axum's empty 405; now the
+        // same JSON 404 as every other method. Known
+        // paths keep the JSON 405.
+        let state = open_state().await;
+        for method in ["OPTIONS", "TRACE", "BREW", "POST", "GET"] {
+            let resp = request(state.clone(), method, "/v1/nope", &[], Value::Null).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "not_found", "{method}: {body}");
+            assert!(body["error"]["param"].is_null(), "{method}: {body}");
+        }
+        // Known path, wrong method: unchanged JSON 405.
+        let resp = request(
+            state.clone(),
+            "OPTIONS",
+            "/v1/chat/completions",
+            &[],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "method_not_allowed", "{body}");
+        // Known asset, wrong method: still its 405.
+        let resp = request(state, "OPTIONS", "/app.js", &[], Value::Null).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 }

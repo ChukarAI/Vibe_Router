@@ -1178,6 +1178,20 @@ impl Rates {
             || self.search_unit_micros.is_some_and(|r| r > 0)
     }
 
+    /// True when any unit side (image / speech character /
+    /// transcription second / search unit) states a
+    /// nonzero rate (wave 86 batch B): such a model
+    /// meter-bills by unit even when its token sides are
+    /// zero, so `/v1/models` must not advertise it as a
+    /// bare zero token price and token-price filters
+    /// must not judge it on the token sides alone.
+    pub fn has_nonzero_unit(&self) -> bool {
+        self.image_micros.is_some_and(|r| r > 0)
+            || self.speech_char_micros.is_some_and(|r| r > 0)
+            || self.transcription_second_micros.is_some_and(|r| r > 0)
+            || self.search_unit_micros.is_some_and(|r| r > 0)
+    }
+
     /// The stated unit rate for one operation's unit billing:
     /// outer `None` = the operation has no unit billing;
     /// inner `None` = unit billing exists but this rate does

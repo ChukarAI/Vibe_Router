@@ -297,7 +297,7 @@ async fn models_measured_aggregates_and_rate_limit_state_e2e() {
     let c = client();
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -448,7 +448,7 @@ async fn models_stated_latency_advertised_until_measured_wins_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .json(&serde_json::json!({
-            "model": "openrouter/vendor/deep:free", "messages": []
+            "model": "openrouter/vendor/deep:free", "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
         .await
@@ -471,12 +471,13 @@ async fn models_stated_latency_advertised_until_measured_wins_e2e() {
     assert_eq!(entry["samples"], 1, "measured block wins");
     assert_eq!(entry["success_rate"], 1.0);
     assert_eq!(entry["success_samples"], 1);
-    // One non-streaming sample: no TTFT/throughput evidence,
-    // counts are honest zeros, p50s null.
+    // One non-streaming sample: no TTFT/throughput evidence;
+    // p50s and per-metric counts are null (wave 86 batch B:
+    // a zero count beside a null p50 read as measured).
     assert!(entry["ttft_p50_ms"].is_null(), "{entry}");
-    assert_eq!(entry["ttft_samples"], 0);
+    assert!(entry["ttft_samples"].is_null(), "{entry}");
     assert!(entry["throughput_p50_tps_milli"].is_null(), "{entry}");
-    assert_eq!(entry["throughput_samples"], 0);
+    assert!(entry["throughput_samples"].is_null(), "{entry}");
     assert!(entry["latency_p50_ms"].is_number(), "{entry}");
     assert_ne!(entry["latency_p50_ms"], 450, "not the stated figure");
 }
@@ -488,7 +489,7 @@ async fn unknown_model_is_openai_shaped_not_found() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "ghost/m", "messages": []}))
+        .json(&serde_json::json!({"model": "ghost/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -505,7 +506,7 @@ async fn missing_model_field_is_a_400() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"messages": []}))
+        .json(&serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -652,7 +653,7 @@ async fn streaming_via_combo_fails_over_before_first_byte() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "stream": true, "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -678,7 +679,7 @@ async fn combo_fails_over_on_503() {
 
     let v: serde_json::Value = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap()
@@ -707,7 +708,7 @@ async fn combo_fails_over_on_non_json_404() {
     let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -730,7 +731,7 @@ async fn combo_fails_over_on_non_json_404() {
     let (base2, _state2) = spawn_server(&combo_cfg(&good2.url(), &bad2.url())).await;
     let resp = client()
         .post(format!("{base2}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -755,7 +756,7 @@ async fn combo_fails_over_on_invalid_model_400() {
     let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -784,7 +785,7 @@ async fn combo_fails_over_on_invalid_model_400() {
     let (base2, _state2) = spawn_server(&combo_cfg(&good2.url(), &bad2.url())).await;
     let resp = client()
         .post(format!("{base2}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -802,7 +803,7 @@ async fn combo_fails_over_on_invalid_model_400() {
     let (base3, state3) = spawn_server(&combo_cfg(&good3.url(), &bad3.url())).await;
     let resp = client()
         .post(format!("{base3}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -832,7 +833,9 @@ async fn single_invalid_model_400_surfaces_honestly() {
     let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -887,7 +890,7 @@ async fn combo_429_retry_after_fails_over_and_cools_candidate() {
     for i in 0..2 {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "resilient", "messages": []}))
+            .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap();
@@ -936,7 +939,7 @@ async fn combo_404_model_not_found_fails_over_and_surfaces_when_all_fail() {
     for i in 0..2 {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "resilient", "messages": []}))
+            .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap();
@@ -970,7 +973,7 @@ async fn combo_404_model_not_found_fails_over_and_surfaces_when_all_fail() {
     let (base, _state) = spawn_server(&combo_cfg(&gone_b.url(), &gone_a.url())).await;
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -999,7 +1002,7 @@ async fn same_candidate_retry_then_failover() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1026,7 +1029,7 @@ async fn all_candidates_failing_is_503_with_openai_envelope() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1055,7 +1058,7 @@ async fn client_4xx_stops_the_chain_and_passes_through() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1083,7 +1086,7 @@ async fn context_overflow_400_fails_over_to_next_candidate() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1104,7 +1107,7 @@ async fn api_key_is_required_when_configured() {
     // No key -> 401.
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1114,7 +1117,7 @@ async fn api_key_is_required_when_configured() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("authorization", "Bearer sk-wrong")
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1124,7 +1127,7 @@ async fn api_key_is_required_when_configured() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("authorization", "Bearer sk-secret")
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1140,7 +1143,7 @@ async fn usage_records_reported_vs_estimated() {
 
     client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1169,7 +1172,7 @@ async fn combo_failover_is_visible_in_the_usage_record() {
 
     client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1200,7 +1203,7 @@ async fn route_explanation_headers_and_recent_on_failover() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1280,7 +1283,7 @@ async fn route_explanation_on_terminal_error_books_real_failovers() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1332,7 +1335,7 @@ async fn route_headers_on_stream_and_cache_hit() {
     let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "stream": true, "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1512,7 +1515,7 @@ async fn early_commit_route_headers_absent_but_row_explained() {
     let (base, state) = spawn_server(&early_cfg(&good.url(), &bad.url(), 50)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -1564,7 +1567,7 @@ async fn combo_editor_round_trip_via_api() {
     // It resolves and appears in the list with runtime provenance.
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "ui-chain", "messages": []}))
+        .json(&serde_json::json!({"model": "ui-chain", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1605,7 +1608,7 @@ async fn combo_editor_round_trip_via_api() {
     assert_eq!(resp.status(), 204);
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "ui-chain", "messages": []}))
+        .json(&serde_json::json!({"model": "ui-chain", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1801,7 +1804,7 @@ async fn provider_editor_round_trip_via_api() {
     // Resolves and serves completions
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "dynamic-ai/dyn-model", "messages": []}))
+        .json(&serde_json::json!({"model": "dynamic-ai/dyn-model", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1836,7 +1839,7 @@ async fn provider_editor_round_trip_via_api() {
 
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "dynamic-ai/dyn-model", "messages": []}))
+        .json(&serde_json::json!({"model": "dynamic-ai/dyn-model", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1919,7 +1922,7 @@ async fn disabled_runtime_provider_is_not_routed_or_advertised_until_reenabled()
     );
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": []}))
+        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1946,7 +1949,7 @@ async fn disabled_runtime_provider_is_not_routed_or_advertised_until_reenabled()
     );
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": []}))
+        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -1962,7 +1965,7 @@ async fn disabled_runtime_provider_is_not_routed_or_advertised_until_reenabled()
     );
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": []}))
+        .json(&serde_json::json!({"model": "dyn-off/dyn-model", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -2105,21 +2108,21 @@ async fn rpm_limit_waits_then_serves_instead_of_429() {
 
     let r1 = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
     assert_eq!(r1.status(), 200);
     let r2 = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
     assert_eq!(r2.status(), 200);
     let r3 = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -2151,7 +2154,7 @@ async fn cooldown_skips_failed_provider_on_subsequent_requests() {
     // First request: tries bad (fails 503 -> enters cooldown), then fails over to good (succeeds)
     let r1 = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -2163,7 +2166,7 @@ async fn cooldown_skips_failed_provider_on_subsequent_requests() {
     // and route directly to good!
     let r2 = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -2198,7 +2201,7 @@ async fn same_candidate_retries_configured_attempts_before_success() {
 
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -2228,7 +2231,7 @@ async fn client_disconnect_during_stream_cleans_up_without_panic() {
 
     let mut resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "stream": true, "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "stream": true, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -2731,7 +2734,9 @@ async fn assignment_reflects_cooldown_and_offline_fallback() {
     // Trigger failure on bad/m to place it into cooldown
     let _ = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -3038,7 +3043,7 @@ async fn provider_key_pool_rotates_and_survives_429() {
     let (base, _state) = spawn_server(&cfg).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "pooled/m", "messages": []}))
+        .json(&serde_json::json!({"model": "pooled/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -3077,7 +3082,7 @@ async fn proactive_rotation_on_remaining_zero_e2e() {
     for i in 0..2 {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "good/m", "messages": []}))
+            .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap();
@@ -3118,7 +3123,7 @@ async fn server_guided_429_cooldown_e2e() {
     for i in 0..2 {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "good/m", "messages": []}))
+            .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap();
@@ -3167,7 +3172,7 @@ async fn single_key_observed_pacing_survives_success_e2e() {
 
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -3197,7 +3202,7 @@ async fn single_key_observed_pacing_survives_success_e2e() {
     let t0 = std::time::Instant::now();
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -3227,7 +3232,7 @@ async fn health_telemetry_observed_limit_present_and_absent_e2e() {
     let c = client();
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -3258,7 +3263,7 @@ async fn health_telemetry_observed_limit_present_and_absent_e2e() {
     let (base2, _s2) = spawn_server(&pooled_cfg(&plain.url(), vec!["sk-key-1"])).await;
     let resp = c
         .post(format!("{base2}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -5345,7 +5350,7 @@ async fn upstream_429_and_401_status_preserved() {
     let (base, _s) = spawn_server(&combo_cfg(&mock429.url(), &mock429.url())).await;
     let r = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model":"good/m","messages":[]}))
+        .json(&serde_json::json!({"model":"good/m","messages":[{"role":"user","content":"hi"}]}))
         .send()
         .await
         .unwrap();
@@ -5365,7 +5370,7 @@ async fn upstream_429_and_401_status_preserved() {
     let (base2, _s2) = spawn_server(&combo_cfg(&mock401.url(), &mock401.url())).await;
     let r2 = client()
         .post(format!("{base2}/v1/chat/completions"))
-        .json(&serde_json::json!({"model":"good/m","messages":[]}))
+        .json(&serde_json::json!({"model":"good/m","messages":[{"role":"user","content":"hi"}]}))
         .send()
         .await
         .unwrap();
@@ -5406,7 +5411,7 @@ async fn usage_row_books_stated_upstream_error_code_prefixed() {
         let (base, state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
         let resp = client()
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "good/m", "messages": []}))
+            .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap();
@@ -5929,7 +5934,7 @@ async fn pool_all_auth_faults_surface_fast_e2e() {
     let start = std::time::Instant::now();
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model":"good/m","messages":[]}))
+        .json(&serde_json::json!({"model":"good/m","messages":[{"role":"user","content":"hi"}]}))
         .send()
         .await
         .unwrap();
@@ -5947,7 +5952,7 @@ async fn pool_request_error_fails_fast_e2e() {
     let (base, _state) = spawn_server(&pooled_cfg(&mock.url(), vec!["k1", "k2"])).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model":"good/m","messages":[]}))
+        .json(&serde_json::json!({"model":"good/m","messages":[{"role":"user","content":"hi"}]}))
         .send()
         .await
         .unwrap();
@@ -6014,7 +6019,7 @@ async fn auto_combo_advertised_with_tier_and_routable_e2e() {
     // Routable like any combo: free member 500s, vendor member serves.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "deepseek-chat", "messages": []}))
+        .json(&serde_json::json!({"model": "deepseek-chat", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -6079,7 +6084,9 @@ async fn auto_models_advertised_and_fail_over_on_both_surfaces_e2e() {
     // first, fails over to the healthy one, echoes `auto`.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "auto", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -6145,7 +6152,9 @@ async fn auto_models_absent_when_auto_combos_disabled_e2e() {
     assert!(ids.contains(&"resilient"), "declared combos unaffected");
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "auto", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "auto", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -7722,7 +7731,7 @@ async fn early_commit_keepalive_before_first_chunk() {
     let started = std::time::Instant::now();
     let mut resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -7758,7 +7767,7 @@ async fn early_commit_fast_error_keeps_real_status() {
     let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 5_000)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -7787,7 +7796,7 @@ async fn early_commit_slow_terminal_error_is_in_stream_frame() {
     for attempt in 0..2 {
         let resp = client()
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+            .json(&serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
             .send()
             .await
             .unwrap();
@@ -7830,7 +7839,7 @@ async fn early_commit_slow_success_after_failover() {
     let (base, state) = spawn_server(&early_cfg(&good.url(), &bad.url(), 50)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -7853,7 +7862,7 @@ async fn early_commit_disconnect_during_silence_books_499() {
     let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
     let mut resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -7882,7 +7891,7 @@ async fn early_commit_disconnect_during_grace_books_499() {
     let client_task = tokio::spawn(async move {
         let _ = client()
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+            .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
             .send()
             .await;
     });
@@ -7911,7 +7920,7 @@ async fn early_commit_json_success_for_stream_request() {
     let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8228,7 +8237,7 @@ async fn gate_in_stream_error_fails_over_before_commit() {
     let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8270,7 +8279,7 @@ async fn gate_empty_stream_fails_over() {
     let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8300,7 +8309,7 @@ async fn gate_stall_before_content_fails_over() {
     let (base, state) = spawn_server(&cfg).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8325,7 +8334,7 @@ async fn gate_refusal_commits_without_failover() {
     let (base, state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8349,7 +8358,7 @@ async fn gate_failure_inside_early_commit_grace_keeps_real_status() {
     let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 5_000)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8370,7 +8379,7 @@ async fn gate_failure_inside_early_commit_grace_keeps_real_status() {
     let (base, state) = spawn_server(&early_cfg(&bad.url(), &bad.url(), 50)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8406,7 +8415,7 @@ async fn gate_disconnect_books_499_without_health_failure_or_failover() {
     let client_task = tokio::spawn(async move {
         let _ = client()
             .post(format!("{base}/v1/chat/completions"))
-            .json(&serde_json::json!({"model": "resilient", "messages": [], "stream": true}))
+            .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
             .send()
             .await;
     });
@@ -8807,12 +8816,12 @@ async fn default_path_disconnect_books_499_exactly_once() {
     let cases: [(&str, serde_json::Value, bool); 4] = [
         (
             "/v1/chat/completions",
-            serde_json::json!({"model": "good/m", "messages": []}),
+            serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}),
             false,
         ),
         (
             "/v1/chat/completions",
-            serde_json::json!({"model": "good/m", "messages": [], "stream": true}),
+            serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}),
             true,
         ),
         (
@@ -8899,7 +8908,7 @@ async fn default_path_completion_cache_hit_and_stream_book_once() {
     let (base, state) = spawn_server(&combo_cfg(&good.url(), &good.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -8929,7 +8938,7 @@ async fn failed_auth_counts_on_status_across_surfaces() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("authorization", "Bearer sk-wrong")
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -8998,7 +9007,7 @@ async fn early_commit_off_keeps_waiting_for_headers() {
     let (base, _state) = spawn_server(&combo_cfg(&bad.url(), &bad.url())).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -9756,7 +9765,7 @@ async fn dead_key_401_fails_over_without_cooling_the_candidate() {
     let c = client();
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -9774,7 +9783,7 @@ async fn dead_key_401_fails_over_without_cooling_the_candidate() {
     let (base, _state) = spawn_server(&combo_cfg(&good.url(), &bad.url())).await;
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -9886,7 +9895,7 @@ async fn judge_retry_header_ordinal_advances_past_second_candidate() {
         let resp = c
             .post(format!("{base}/v1/chat/completions"))
             .header("x-vibe-retry", header)
-            .json(&serde_json::json!({"model": "trio", "messages": []}))
+            .json(&serde_json::json!({"model": "trio", "messages": [{"role": "user", "content": "hi"}]}))
             .send()
             .await
             .unwrap();
@@ -11577,7 +11586,7 @@ async fn auto_tiered_subscription_billing_e2e() {
     // Routable: the subscription member serves first.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "auto/tiered", "messages": []}))
+        .json(&serde_json::json!({"model": "auto/tiered", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -11693,7 +11702,9 @@ async fn data_policy_routing_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-data-policy", "no-train")
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -11784,7 +11795,7 @@ async fn data_policy_operator_floor_e2e() {
     // Combo routes past the unknown primary to the declared one.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -11794,7 +11805,9 @@ async fn data_policy_operator_floor_e2e() {
     // Direct unknown: 403 even with no header.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -11897,7 +11910,9 @@ async fn price_ceiling_routing_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-max-price", "input=1.5")
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -11912,11 +11927,11 @@ async fn price_ceiling_routing_e2e() {
     // Malformed ceilings are loud 400s, never ignored:
     // negative body value, unknown body key, garbage header.
     for capped in [
-        serde_json::json!({"model": "resilient", "messages": [],
+        serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}],
             "provider": {"max_price": {"prompt": -1}}}),
-        serde_json::json!({"model": "resilient", "messages": [],
+        serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}],
             "provider": {"max_price": {"request": 1}}}),
-        serde_json::json!({"model": "resilient", "messages": [],
+        serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}],
             "provider": {"max_price": {"prompt": "1.5"}}}),
     ] {
         let resp = c
@@ -11976,7 +11991,7 @@ async fn price_ceiling_operator_floor_e2e() {
     // Combo routes past the expensive primary to the cheap one.
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -11988,7 +12003,9 @@ async fn price_ceiling_operator_floor_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-max-price", "input=100,output=100")
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -14163,7 +14180,7 @@ async fn metrics_sentinels_absent_and_process_counters_move() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("authorization", "Bearer wrong")
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -20455,7 +20472,7 @@ async fn request_id_rejections_routed_error_and_count_tokens_e2e() {
     // carries a minted id (and books no row).
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -20467,7 +20484,7 @@ async fn request_id_rejections_routed_error_and_count_tokens_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth("sk-secret")
-        .json(&serde_json::json!({"model": "", "messages": []}))
+        .json(&serde_json::json!({"model": "", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -20500,7 +20517,9 @@ async fn request_id_rejections_routed_error_and_count_tokens_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth("sk-secret")
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -20545,7 +20564,7 @@ async fn request_id_early_commit_and_disconnect_499_e2e() {
     let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -20564,7 +20583,7 @@ async fn request_id_early_commit_and_disconnect_499_e2e() {
     let (base, state) = spawn_server(&early_cfg(&good.url(), &good.url(), 50)).await;
     let mut resp = client()
         .post(format!("{base}/v1/chat/completions"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -21715,7 +21734,7 @@ async fn trace_context_every_outcome_and_surface_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("traceparent", &tp)
-        .json(&serde_json::json!({"model": "good/m", "messages": []}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -21727,7 +21746,7 @@ async fn trace_context_every_outcome_and_surface_e2e() {
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth("sk-secret")
         .header("traceparent", &tp)
-        .json(&serde_json::json!({"model": "", "messages": []}))
+        .json(&serde_json::json!({"model": "", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -21750,7 +21769,9 @@ async fn trace_context_every_outcome_and_surface_e2e() {
         .post(format!("{base}/v1/chat/completions"))
         .bearer_auth("sk-secret")
         .header("traceparent", &tp)
-        .json(&serde_json::json!({"model": "bad/m", "messages": []}))
+        .json(
+            &serde_json::json!({"model": "bad/m", "messages": [{"role": "user", "content": "hi"}]}),
+        )
         .send()
         .await
         .unwrap();
@@ -21957,7 +21978,7 @@ async fn trace_context_failover_early_commit_and_disconnect_e2e() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("traceparent", traceparent_in("01"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -21974,7 +21995,7 @@ async fn trace_context_failover_early_commit_and_disconnect_e2e() {
     let mut resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("traceparent", traceparent_in("01"))
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -22283,7 +22304,7 @@ async fn client_deadline_parse_matrix_clamp_echo_and_counters_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-deadline-ms", "2000")
-        .json(&serde_json::json!({"model": "", "messages": []}))
+        .json(&serde_json::json!({"model": "", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -22532,7 +22553,7 @@ async fn client_deadline_slow_primary_backup_and_exhaustion_e2e() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-deadline-ms", "2000")
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -22561,7 +22582,7 @@ async fn client_deadline_slow_primary_backup_and_exhaustion_e2e() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-deadline-ms", "200")
-        .json(&serde_json::json!({"model": "resilient", "messages": []}))
+        .json(&serde_json::json!({"model": "resilient", "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -22655,7 +22676,7 @@ async fn client_deadline_stream_outlives_and_early_commit_echoes_e2e() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-deadline-ms", "5000")
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -22670,7 +22691,7 @@ async fn client_deadline_stream_outlives_and_early_commit_echoes_e2e() {
     let resp = client()
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-deadline-ms", "300")
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();
@@ -23556,7 +23577,7 @@ async fn request_tags_stream_cache_early_error_and_surfaces_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-tags", "env=prod")
-        .json(&serde_json::json!({"messages": []}))
+        .json(&serde_json::json!({"messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
         .unwrap();
@@ -23566,7 +23587,7 @@ async fn request_tags_stream_cache_early_error_and_surfaces_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .json(&serde_json::json!({
-            "messages": [], "metadata": {"tags": ["team=a"]}
+            "messages": [{"role": "user", "content": "hi"}], "metadata": {"tags": ["team=a"]}
         }))
         .send()
         .await
@@ -23651,7 +23672,7 @@ async fn request_tags_stream_cache_early_error_and_surfaces_e2e() {
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
         .header("x-vibe-tags", "env=prod")
-        .json(&serde_json::json!({"model": "good/m", "messages": [], "stream": true}))
+        .json(&serde_json::json!({"model": "good/m", "messages": [{"role": "user", "content": "hi"}], "stream": true}))
         .send()
         .await
         .unwrap();

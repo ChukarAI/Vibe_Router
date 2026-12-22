@@ -30,6 +30,56 @@ impl PriceMicros {
     }
 }
 
+/// Stated per-unit price of a side operation, in
+/// micro-dollars (wave 86 batch B): per returned image,
+/// per 1M speech input characters, per transcription
+/// second, per rerank search unit. Persisted operator
+/// rates are the only source (declared `price_micros`
+/// never states unit sides); a `None` side is unstated,
+/// never free, and an explicit `0` states that side
+/// free. Advertised beside `price_micros` so a
+/// unit-priced model never reads as a bare zero token
+/// price.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitPriceMicros {
+    /// Micro-dollars per returned image, when stated.
+    pub image: Option<u64>,
+    /// Micro-dollars per 1M speech input characters,
+    /// when stated.
+    pub speech_char: Option<u64>,
+    /// Micro-dollars per transcription second, when
+    /// stated.
+    pub transcription_second: Option<u64>,
+    /// Micro-dollars per rerank search unit, when
+    /// stated.
+    pub search_unit: Option<u64>,
+}
+
+impl UnitPriceMicros {
+    /// True when any stated side prices above zero: the
+    /// model meter-bills by unit whatever its token
+    /// price says.
+    pub fn is_nonzero(&self) -> bool {
+        [
+            self.image,
+            self.speech_char,
+            self.transcription_second,
+            self.search_unit,
+        ]
+        .iter()
+        .any(|side| side.is_some_and(|rate| rate > 0))
+    }
+
+    /// True when no side is stated at all.
+    pub fn is_unstated(&self) -> bool {
+        self.image.is_none()
+            && self.speech_char.is_none()
+            && self.transcription_second.is_none()
+            && self.search_unit.is_none()
+    }
+}
+
 /// Stated quality tier of a model, as declared by a catalog/config
 /// source (Vibe Radar benchmark/coding signals, operator declaration).
 ///
