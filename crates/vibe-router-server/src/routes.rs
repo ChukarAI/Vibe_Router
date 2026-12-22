@@ -3527,6 +3527,20 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                     if !part.is_object() {
                         return Some(format!("`messages[{i}].content[{j}]` must be an object"));
                     }
+                    // Wave 90 batch C: a part with a missing
+                    // / non-string / empty `type` fell into
+                    // the unknown-part arm and vanished
+                    // toward native converters. Unknown
+                    // string types stay verbatim.
+                    if !part
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| !kind.is_empty())
+                    {
+                        return Some(format!(
+                            "`messages[{i}].content[{j}].type` must be a non-empty string"
+                        ));
+                    }
                     if let Some(message) =
                         cache_control_error(part, &format!("messages[{i}].content[{j}]."))
                     {
@@ -4319,6 +4333,22 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
     fn validate_blocks(blocks: &[Value], label: &str) -> Option<String> {
         for (i, block) in blocks.iter().enumerate() {
             let label = format!("{label}[{i}]");
+            // Wave 90 batch C: a non-object block or one
+            // with a missing / non-string / empty `type`
+            // fell into the unknown-type arm below and
+            // degraded to placeholder text upstream. A
+            // block is an object with a non-empty string
+            // type; an unknown string type stays verbatim.
+            if !block.is_object() {
+                return Some(format!("`{label}` must be an object"));
+            }
+            if !block
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| !kind.is_empty())
+            {
+                return Some(format!("`{label}.type` must be a non-empty string"));
+            }
             // Wave 84 batch A: block-level
             // cache_control/citations types were
             // unchecked on every block type, known or
@@ -4398,10 +4428,24 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
                         None
                     }
                 }
-                Some("search_result") => block
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .and_then(|nested| validate_blocks(nested, &format!("{label}.content"))),
+                Some("search_result") => {
+                    // Wave 90 batch C: wrong-typed content
+                    // read as no nested blocks and the
+                    // result body vanished in translation.
+                    if block
+                        .get("content")
+                        .is_some_and(|v| !v.is_array() && !v.is_null())
+                    {
+                        Some(format!(
+                            "`{label}.content` must be an array of content blocks"
+                        ))
+                    } else {
+                        block
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .and_then(|nested| validate_blocks(nested, &format!("{label}.content")))
+                    }
+                }
                 _ => None,
             };
             if let Some(message) = bad {
@@ -6882,36 +6926,42 @@ pub async fn anthropic_count_tokens(
             attach_route_headers(&mut resp, 0, Some(&candidate), count_combo_strategy);
             resp
         }
-        Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, mut body }) => {
-            // The upstream's own Anthropic error, verbatim when
-            // it carries that shape; otherwise the envelope
-            // around its message. Either way `error.message`
-            // is credential-scrubbed first (wave 89 batch A):
-            // verbatim relayed an echoed key to the client.
-            if let Some(message) = body.pointer_mut("/error/message") {
-                if let Some(text) = message.as_str() {
-                    *message = Value::String(vibe_router_core::scrub_upstream_error_message(text));
-                }
-            }
-            let mut resp = if body.get("type").and_then(Value::as_str) == Some("error")
-                && body.get("error").is_some_and(Value::is_object)
-            {
-                (
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-                    Json(body),
-                )
-                    .into_response()
-            } else {
-                let message = body
-                    .pointer("/error/message")
+        Ok(vibe_router_routing::CountTokensOutcome::UpstreamError { status, body }) => {
+            // A clean envelope reconstructed from the
+            // upstream error (wave 90 batch C): only a
+            // validated Anthropic error type and the
+            // credential-scrubbed message relay. The old
+            // verbatim relay scrubbed `error.message`
+            // alone (wave 89 batch A) and let sibling
+            // fields — `error.detail`, top-level extras —
+            // carry an echoed key to the client.
+            let stated_type =
+                body.pointer("/error/type")
                     .and_then(Value::as_str)
-                    .unwrap_or("upstream count_tokens request failed");
-                anthropic_error(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
-                    anthropic_error_type(status),
-                    message,
-                )
-            };
+                    .filter(|stated| {
+                        matches!(
+                            *stated,
+                            "invalid_request_error"
+                                | "authentication_error"
+                                | "permission_error"
+                                | "not_found_error"
+                                | "request_too_large"
+                                | "rate_limit_error"
+                                | "overloaded_error"
+                                | "api_error"
+                                | "billing_error"
+                        )
+                    });
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(vibe_router_core::scrub_upstream_error_message)
+                .unwrap_or_else(|| "upstream count_tokens request failed".to_string());
+            let mut resp = anthropic_error(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+                stated_type.unwrap_or_else(|| anthropic_error_type(status)),
+                &message,
+            );
             attach_guardrails_headers(&mut resp, guardrails_stats);
             resp
         }
@@ -8108,7 +8158,10 @@ fn validate_side_shape(operation: UpstreamOperation, body: &Value) -> Option<Str
         }
         UpstreamOperation::ImagesGenerations => {
             match body.get("prompt").and_then(Value::as_str) {
-                Some(prompt) if !prompt.is_empty() => {
+                // Wave 90 batch C: whitespace-only forwarded
+                // here while edits rejected it; same verdict,
+                // same message. Real text keeps its spaces.
+                Some(prompt) if !prompt.trim().is_empty() => {
                     if prompt.chars().count() > MAX_IMAGE_PROMPT_CHARS {
                         return Some(format!(
                             "`prompt` exceeds {MAX_IMAGE_PROMPT_CHARS} characters"
@@ -15256,9 +15309,16 @@ async fn models_data(
             // Rate-limit state is per concrete model. Combos advertise
             // null here — member quotas are separate and a summed figure
             // would promise capacity failover cannot guarantee; members
-            // carry their own values. Aliases read their target's state.
+            // carry their own values. Aliases read their target's state,
+            // except an alias onto a combo (wave 90 batch C): it
+            // advertised rpm_used 0, a measured-looking zero, where
+            // the combo itself advertises null.
             let health_key = if m.owned_by == "alias" {
-                alias_targets.get(&m.id).map(String::as_str)
+                alias_targets.get(&m.id).map(String::as_str).filter(|t| {
+                    by_id
+                        .get(*t)
+                        .is_none_or(|target| target.owned_by != "combo")
+                })
             } else if m.owned_by == "combo" {
                 None
             } else {
@@ -16340,15 +16400,12 @@ fn validate_runtime_provider(
             rp.id, rp.id
         ));
     }
-    let url = rp.base_url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"));
-    let host_ok = rest.is_some_and(|r| {
-        let host = r.split(['/', '?', '#']).next().unwrap_or("");
-        !host.is_empty() && !host.chars().any(char::is_whitespace)
-    });
-    if !host_ok || url.chars().any(char::is_whitespace) {
+    // Config parity (wave 90 batch C): the same verdict
+    // the TOML loader gives a provider base_url. The old
+    // prefix check accepted impossible authorities
+    // (`:99999`, an unterminated `[::1`, a backslash path)
+    // and rejected a valid uppercase scheme.
+    if !vibe_router_config::valid_http_url(&rp.base_url) {
         return Err("base_url must be a valid http:// or https:// URL with a host".into());
     }
     if let Some(format) = &rp.format {
@@ -29395,6 +29452,218 @@ mod wave90_models_degrade_tests {
         assert!(
             vibe_router_core::ModelRegistry::measured_stats(&*state.registry, "p/m").is_some(),
             "error-shaped empty feed must not wipe measured stats"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave90_batch_c_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    async fn open_state() -> Arc<AppState> {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        Arc::new(AppState::build(&cfg, None).await.expect("state builds"))
+    }
+
+    async fn request(state: Arc<AppState>, path: &str, body: Value) -> Response {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::HOST, "127.0.0.1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        router(state).oneshot(req).await.unwrap()
+    }
+
+    async fn body_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        serde_json::from_slice(&bytes).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn anthropic_typeless_blocks_are_loud_wave90c() {
+        // Wave 90 batch C: a non-object block, a block with
+        // no `type`, or a non-string `type` passed
+        // validation and degraded to placeholder text
+        // upstream. Same loud named 400 on messages and
+        // count_tokens, in messages, system, and nested
+        // tool_result content; an unknown string type
+        // stays verbatim-valid.
+        let state = open_state().await;
+        for (content, needle) in [
+            (json!([42]), "messages[0].content[0]"),
+            (json!([{"text": "hi"}]), "messages[0].content[0].type"),
+            (json!([{"type": 42}]), "messages[0].content[0].type"),
+            (json!([{"type": ""}]), "messages[0].content[0].type"),
+            (
+                json!([{"type": "tool_result", "tool_use_id": "t1",
+                        "content": [42]}]),
+                "messages[0].content[0].content[0]",
+            ),
+            (
+                json!([{"type": "search_result", "title": "Hit",
+                        "source": "https://x.test", "content": "text"}]),
+                "messages[0].content[0].content",
+            ),
+            (
+                json!([{"type": "search_result", "title": "Hit",
+                        "source": "https://x.test", "content": 42}]),
+                "messages[0].content[0].content",
+            ),
+        ] {
+            let body = json!({"model": "a/m", "max_tokens": 16,
+                              "messages": [{"role": "user", "content": content}]});
+            for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+                let resp = request(state.clone(), path, body.clone()).await;
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+                let value = body_json(resp).await;
+                let message = value["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(needle), "{path} {body}: {message}");
+            }
+        }
+        // System blocks share the rule.
+        let body = json!({"model": "a/m", "max_tokens": 16,
+                          "system": [{"text": "hi"}],
+                          "messages": [{"role": "user", "content": "hi"}]});
+        let message = validate_anthropic_shape(&body).expect("typeless system block rejected");
+        assert!(message.contains("system[0].type"), "{message}");
+        // Unknown future block type: valid, verbatim.
+        let body = json!({"model": "a/m", "max_tokens": 16,
+                          "messages": [{"role": "user", "content": [
+                              {"type": "future_block_v9", "payload": {"x": 1}},
+                              {"type": "text", "text": "hi"}]}]});
+        assert_eq!(validate_anthropic_shape(&body), None, "{body}");
+    }
+
+    #[test]
+    fn chat_typeless_parts_are_loud_wave90c() {
+        for part in [
+            json!({"text": "hi"}),
+            json!({"type": 42}),
+            json!({"type": ""}),
+        ] {
+            let body = json!({"model": "a/m", "messages": [
+                {"role": "user", "content": [part]}]});
+            let message = validate_chat_shape(&body).unwrap_or_else(|| panic!("{body} accepted"));
+            assert!(
+                message.contains("messages[0].content[0].type"),
+                "{body}: {message}"
+            );
+        }
+        let body = json!({"model": "a/m", "messages": [
+            {"role": "user", "content": [
+                {"type": "future_part_v9", "payload": 1}]}]});
+        assert_eq!(validate_chat_shape(&body), None, "{body}");
+    }
+
+    #[test]
+    fn runtime_provider_url_matches_config_wave90c() {
+        let provider = |base_url: &str| vibe_router_storage::RuntimeProvider {
+            id: "p".into(),
+            display_name: None,
+            base_url: base_url.into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: None,
+            api_keys: vec![],
+            key_strategy: None,
+            headers: vec![],
+            models: vec![],
+            passthrough: false,
+            billing: None,
+            data_policy: None,
+            enabled: Some(true),
+            last_health_check: None,
+        };
+        for bad in [
+            "https://api.example.test:99999/v1",
+            "https://[::1/v1",
+            "https://api.example.test\\v1",
+            "https://api.example.test:0/v1",
+        ] {
+            assert!(
+                validate_runtime_provider(&provider(bad), true).is_err(),
+                "{bad} accepted"
+            );
+        }
+        assert!(
+            validate_runtime_provider(&provider("HTTPS://api.example.test/v1"), true).is_ok(),
+            "uppercase scheme is valid, as in config"
+        );
+    }
+
+    #[tokio::test]
+    async fn alias_to_combo_rpm_is_null_wave90c() {
+        // Wave 90 batch C: an alias onto a combo reported
+        // rpm_used 0 (a measured-looking zero) while the
+        // combo itself reports null. Alias-to-model keeps
+        // the target's numbers.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers.models]]\nid = \"n\"\n\
+             [[combos]]\nname = \"crew\"\nmodels = [\"p/m\", \"p/n\"]\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_alias("crew-alias", "crew");
+        state.registry.set_alias("model-alias", "p/m");
+        let data = models_data(&state, &ModelFilters::default())
+            .await
+            .expect("listing builds");
+        let entry = |id: &str| {
+            data.iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("{id} listed in {data:?}"))
+                .clone()
+        };
+        for id in ["crew", "crew-alias"] {
+            let e = entry(id);
+            assert!(e["rpm_used"].is_null(), "{id}: {e}");
+            assert!(e["rpm_limit"].is_null(), "{id}: {e}");
+            assert!(e["rpm_reset_after_ms"].is_null(), "{id}: {e}");
+            assert!(e["observed_limit"].is_null(), "{id}: {e}");
+        }
+        assert_eq!(entry("model-alias")["rpm_used"], 0);
+        // Retrieve answers exactly as the listing does.
+        let resp = model_retrieve(
+            State(state.clone()),
+            axum::http::HeaderMap::new(),
+            OriginalUri("/v1/models/crew-alias".parse().unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let value = body_json(resp).await;
+        assert!(value["rpm_used"].is_null(), "{value}");
+        assert!(value["rpm_limit"].is_null(), "{value}");
+    }
+
+    #[test]
+    fn image_generations_whitespace_prompt_wave90c() {
+        // Edits already rejected a whitespace-only prompt;
+        // generations forwarded it upstream.
+        for prompt in ["", "   ", "\n\t "] {
+            let body = json!({"model": "img/m", "prompt": prompt});
+            let message = validate_side_shape(UpstreamOperation::ImagesGenerations, &body)
+                .unwrap_or_else(|| panic!("{body} accepted"));
+            assert_eq!(
+                message, "`prompt` is required and must be a non-empty string",
+                "{body}"
+            );
+        }
+        let body = json!({"model": "img/m", "prompt": "  a cat  "});
+        assert_eq!(
+            validate_side_shape(UpstreamOperation::ImagesGenerations, &body),
+            None,
+            "real text with surrounding spaces passes verbatim"
         );
     }
 }

@@ -11491,6 +11491,22 @@ id = "m"
                 }
             }
         }
+        // Wave 90 batch C: request bodies are json.dumps
+        // with the model via the environment, never shell
+        // interpolation into a JSON string; the streaming
+        // step requires content + finish/[DONE] with no
+        // error frame, and a curl timeout fails.
+        assert!(
+            proof.contains("json.dumps") && proof.contains("PROOF_MODEL_VALUE"),
+            "proof bodies built with json.dumps: {proof}"
+        );
+        assert!(
+            !proof.contains("\\\"$MODEL\\\""),
+            "model interpolated into a JSON body: {proof}"
+        );
+        for needle in ["[DONE]", "finish_reason", "error-frame", "STREAM_CURL"] {
+            assert!(proof.contains(needle), "stream verdict checks {needle}");
+        }
 
         // 5. demo.sh: trap before temp/exits, wait on
         // cleanup, numeric port validation.

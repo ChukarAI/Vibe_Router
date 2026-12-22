@@ -5,8 +5,9 @@
 # ready to execute the moment real provider keys land:
 #   health probes -> assignment (roles + readiness) -> catalog
 #   counts (models / stated tier / stated latency) -> one real
-#   completion -> /v1/responses -> /v1/messages -> streaming first
-#   content -> usage row recorded for the completion's request-id.
+#   completion -> /v1/responses -> /v1/messages -> streaming
+#   content + clean termination -> usage row recorded for the
+#   completion's request-id.
 #
 # Usage:
 #   scripts/proof.sh [model]
@@ -63,7 +64,8 @@ ADMIN_KEY="${VIBE_ROUTER_ADMIN_KEY:-${VIBE_ROUTER_API_KEY:-}}"
 # response headers in $HDRS (temp file). One attempt, bounded.
 HDRS="$(mktemp)"
 STATUS_FILE="$(mktemp)"
-trap 'rm -f "$HDRS" "$STATUS_FILE"' EXIT
+STREAM_FILE="$(mktemp)"
+trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE"' EXIT
 STATUS=""
 req() {
   local method="$1" path="$2" body="${3:-}"
@@ -83,6 +85,29 @@ json_get() { # stdin JSON, python expression over d
 try: d=json.load(sys.stdin)
 except Exception: sys.exit(3)
 print($1)" 2>/dev/null
+}
+
+# Request bodies are built with json.dumps, the model
+# travelling via the environment (wave 90 batch C): string
+# interpolation broke on a model name carrying a quote or
+# backslash, and could state a different body than intended.
+json_body() { # kind: chat|responses|messages|stream
+  PROOF_MODEL_VALUE="$MODEL" python3 -c '
+import json, os, sys
+model = os.environ["PROOF_MODEL_VALUE"]
+prompt = "Reply with exactly: OK"
+bodies = {
+    "chat": {"model": model, "max_tokens": 512,
+             "messages": [{"role": "user", "content": prompt}]},
+    "responses": {"model": model, "input": prompt,
+                  "max_output_tokens": 512},
+    "messages": {"model": model, "max_tokens": 512,
+                 "messages": [{"role": "user", "content": prompt}]},
+    "stream": {"model": model, "stream": True, "max_tokens": 512,
+               "messages": [{"role": "user", "content": prompt}]},
+}
+print(json.dumps(bodies[sys.argv[1]]))
+' "$1"
 }
 
 echo "== Vibe Router proof: $BASE model=$MODEL =="
@@ -119,7 +144,7 @@ fi
 # reasoning model can spend a tiny cap thinking and return empty
 # content with finish_reason=length, which proves nothing.
 REQ_ID=""
-BODY="$(req POST /v1/chat/completions "{\"model\":\"$MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: OK\"}],\"max_tokens\":512}")"; STATUS="$(cat "$STATUS_FILE")"
+BODY="$(req POST /v1/chat/completions "$(json_body chat)")"; STATUS="$(cat "$STATUS_FILE")"
 REQ_ID="$(grep -i '^x-vibe-request-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
 if [ "$STATUS" = 200 ]; then
   CONTENT="$(printf '%s' "$BODY" | json_get "(d.get('choices') or [{}])[0].get('message',{}).get('content') or ''")"
@@ -132,7 +157,7 @@ else
 fi
 
 # 5. Responses surface (Codex path).
-BODY="$(req POST /v1/responses "{\"model\":\"$MODEL\",\"input\":\"Reply with exactly: OK\",\"max_output_tokens\":512}")"; STATUS="$(cat "$STATUS_FILE")"
+BODY="$(req POST /v1/responses "$(json_body responses)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
   TEXT="$(printf '%s' "$BODY" | json_get "d.get('output_text') or ''.join(c.get('text','') for o in d.get('output',[]) for c in o.get('content',[]) if isinstance(c,dict))")"
   [ -n "$TEXT" ] && pass "responses 200 with text" || fail "responses 200 but empty text"
@@ -142,7 +167,7 @@ else
 fi
 
 # 6. Anthropic surface (Claude Code path).
-BODY="$(req POST /v1/messages "{\"model\":\"$MODEL\",\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: OK\"}]}")"; STATUS="$(cat "$STATUS_FILE")"
+BODY="$(req POST /v1/messages "$(json_body messages)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
   TEXT="$(printf '%s' "$BODY" | json_get "''.join(b.get('text','') for b in d.get('content',[]) if isinstance(b,dict))")"
   [ -n "$TEXT" ] && pass "messages 200 with text" || fail "messages 200 but empty text"
@@ -151,16 +176,68 @@ else
   fail "messages status=$STATUS type=${CODE:-?}"
 fi
 
-# 7. Streaming: first content chunk arrives, stream terminates.
-STREAM_OUT="$(curl -sS -m "$TIMEOUT" -N ${AUTH[@]+"${AUTH[@]}"} -H 'Content-Type: application/json' \
-  -d "{\"model\":\"$MODEL\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Reply with exactly: OK\"}],\"max_tokens\":512}" \
-  "$BASE/v1/chat/completions" 2>/dev/null | head -c 65536)"
-if printf '%s' "$STREAM_OUT" | grep -q '"content":"[^"]'; then
-  pass "stream delivered content"
-elif printf '%s' "$STREAM_OUT" | grep -q 'data:'; then
-  fail "stream delivered frames but no content"
+# 7. Streaming: content arrives AND the stream terminates
+# cleanly. Wave 90 batch C: any content chunk used to PASS,
+# so a truncated stream and a stream that errored after
+# first content both proved nothing. PASS now requires
+# HTTP 200, curl success (a timeout is a FAIL, never a
+# partial pass), at least one content delta, a finish
+# reason or [DONE], and no error frame anywhere.
+STREAM_STATUS="$(curl -sS -m "$TIMEOUT" --max-filesize 4194304 -N ${AUTH[@]+"${AUTH[@]}"} -H 'Content-Type: application/json' \
+  -d "$(json_body stream)" -o "$STREAM_FILE" -w '%{http_code}' \
+  "$BASE/v1/chat/completions" 2>/dev/null)"
+STREAM_CURL=$?
+STREAM_VERDICT="$(python3 - "$STREAM_FILE" <<'PYEOF2'
+import json, sys
+try:
+    text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except Exception:
+    print("unreadable"); sys.exit(0)
+content = finish = done = error = False
+for line in text.splitlines():
+    line = line.strip()
+    if not line.startswith("data:"):
+        continue
+    payload = line[5:].strip()
+    if payload == "[DONE]":
+        done = True
+        continue
+    try:
+        frame = json.loads(payload)
+    except Exception:
+        continue
+    if not isinstance(frame, dict):
+        continue
+    if frame.get("error") or frame.get("type") == "error":
+        error = True
+    for choice in frame.get("choices") or []:
+        if not isinstance(choice, dict):
+            continue
+        delta = choice.get("delta") or {}
+        if isinstance(delta, dict) and delta.get("content"):
+            content = True
+        if choice.get("finish_reason"):
+            finish = True
+if error:
+    print("error-frame")
+elif content and (finish or done):
+    print("ok")
+elif content:
+    print("truncated")
+elif finish or done:
+    print("no-content")
+else:
+    print("empty")
+PYEOF2
+)"
+if [ "$STREAM_CURL" -ne 0 ]; then
+  fail "stream curl exit=$STREAM_CURL status=${STREAM_STATUS:-000} verdict=${STREAM_VERDICT:-?} (timeout/transport failure is not a pass)"
+elif [ "$STREAM_STATUS" != 200 ]; then
+  fail "stream status=$STREAM_STATUS verdict=${STREAM_VERDICT:-?}"
+elif [ "$STREAM_VERDICT" = ok ]; then
+  pass "stream delivered content and terminated cleanly"
 else
-  fail "stream delivered nothing usable"
+  fail "stream verdict=${STREAM_VERDICT:-?} (want content + finish/[DONE], no error frame)"
 fi
 
 # 8. Usage row recorded for the completion request-id.

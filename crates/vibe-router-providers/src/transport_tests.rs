@@ -6315,3 +6315,94 @@ async fn body_stated_wait_cools_429_key_wave90() {
         "body-stated 3600s hint cools the key (capped), got {cooldown:?}"
     );
 }
+
+#[tokio::test]
+async fn bare_v1_base_url_derives_chat_endpoint_wave90c() {
+    // Wave 90 batch C: a bare `.../v1` base_url posted
+    // chat to `/v1` itself, while side/count/catalog
+    // derivation already appended their suffix. OpenAI
+    // gains `/chat/completions`, Anthropic `/messages`,
+    // query preserved; a full or custom endpoint stays
+    // verbatim.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let origin = mock_origin(&mock);
+    let resp = HttpUpstream::new(registry_for(provider(
+        "mock",
+        &format!("{origin}/v1?api-version=2024-01-01"),
+        "",
+    )))
+    .execute(req("mock", false, Duration::from_secs(5)))
+    .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        text.starts_with("POST /v1/chat/completions?api-version=2024-01-01 "),
+        "{text}"
+    );
+
+    // Trailing slash on the bare base derives the same.
+    let mut mock =
+        MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+    let origin = mock_origin(&mock);
+    let resp = HttpUpstream::new(registry_for(provider(
+        "mock",
+        &format!("{origin}/openai/v1/"),
+        "",
+    )))
+    .execute(req("mock", false, Duration::from_secs(5)))
+    .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        text.starts_with("POST /openai/v1/chat/completions "),
+        "{text}"
+    );
+
+    // Anthropic gains `/messages`.
+    let mut mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"type":"message","id":"msg_1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#,
+    )
+    .await;
+    let origin = mock_origin(&mock);
+    let resp = HttpUpstream::new(registry_for(anthropic_provider(&format!(
+        "{origin}/v1?beta=true"
+    ))))
+    .execute(req("mock", false, Duration::from_secs(5)))
+    .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "{resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(text.starts_with("POST /v1/messages?beta=true "), "{text}");
+
+    // Full and custom endpoints stay verbatim: no suffix
+    // is appended to a path that is not exactly bare /v1.
+    for path in ["/v1/chat/completions", "/custom/generate", "/v1beta"] {
+        let mut mock =
+            MockUpstream::json(200, "OK", r#"{"choices":[{"message":{"content":"hi"}}]}"#).await;
+        let origin = mock_origin(&mock);
+        let resp = HttpUpstream::new(registry_for(provider(
+            "mock",
+            &format!("{origin}{path}"),
+            "",
+        )))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "{path}: {resp:?}"
+        );
+        let text = mock.request_text(0).await;
+        assert!(text.starts_with(&format!("POST {path} ")), "{path}: {text}");
+    }
+}

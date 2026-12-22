@@ -955,9 +955,12 @@ impl RouterConfig {
             // as a connect failure on every request instead of
             // a config error at startup.
             if !valid_http_url(&p.base_url) {
+                // Wave 90 batch C: the stated URL rode
+                // verbatim, userinfo/query secret included.
                 return Err(ConfigError::invalid(format!(
                     "provider `{}` base_url `{}` is not a valid http(s) URL",
-                    p.id, p.base_url
+                    p.id,
+                    vibe_router_core::redact_url_for_log(&p.base_url)
                 )));
             }
             // Declared prices obey the same ceiling the
@@ -1630,7 +1633,8 @@ impl RouterConfig {
         if let Some(url) = &self.server.remote_catalog_url {
             if !valid_http_url(url) {
                 return Err(ConfigError::invalid(format!(
-                    "server.remote_catalog_url `{url}` is not a valid http(s) URL"
+                    "server.remote_catalog_url `{}` is not a valid http(s) URL",
+                    vibe_router_core::redact_url_for_log(url)
                 )));
             }
         }
@@ -1977,8 +1981,10 @@ impl RouterConfig {
 /// and newlines and treats `\` as `/` in special schemes,
 /// which would let a stated authority differ from the one
 /// actually contacted. Shared by provider `base_url` and
-/// `server.remote_catalog_url` validation.
-fn valid_http_url(url: &str) -> bool {
+/// `server.remote_catalog_url` validation, and (wave 90
+/// batch C) the runtime-provider admin API, whose own
+/// prefix check had drifted from this verdict.
+pub fn valid_http_url(url: &str) -> bool {
     let url = url.trim();
     if url.is_empty()
         || url
@@ -5588,6 +5594,17 @@ id = "gpt-x"
             RouterConfig::parse_str(&toml)
                 .unwrap_or_else(|e| panic!("valid base_url parses: {good}: {e}"));
         }
+        // Wave 90 batch C: the invalid-URL error echoed the
+        // stated base_url verbatim, userinfo/query secret
+        // included. The error names the provider and the
+        // redacted URL only.
+        let secret = "s3cr3t-value-wave90c";
+        let toml = format!(
+            "[[providers]]\nid = \"openai\"\nbase_url = \"https://user:{secret}@api.example.com:99999/v1?key={secret}\"\n"
+        );
+        let err = RouterConfig::parse_str(&toml).expect_err("must reject");
+        assert!(err.to_string().contains("not a valid http(s) URL"), "{err}");
+        assert!(!err.to_string().contains(secret), "secret echoed: {err}");
     }
 
     #[test]

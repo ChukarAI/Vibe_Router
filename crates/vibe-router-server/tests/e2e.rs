@@ -25785,3 +25785,165 @@ async fn chat_role_validates_before_guardrails_scan_wave87() {
     );
     assert_eq!(mock.request_count(), 0);
 }
+
+/// Wave 90 batch C: typeless / non-object Anthropic blocks
+/// are a local named 400 with zero upstream contact on
+/// messages and count_tokens; an unknown future block type
+/// is preserved verbatim toward the Anthropic upstream.
+#[tokio::test]
+async fn anthropic_typeless_blocks_local_400_wave90c() {
+    let mut mock = MockUpstream::sequence(vec![
+        Reply::Json(
+            200,
+            r#"{"type":"message","id":"msg_1","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":1}}"#
+                .into(),
+        ),
+        Reply::Json(200, r#"{"input_tokens":7}"#.into()),
+    ])
+    .await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    for content in [
+        serde_json::json!([42]),
+        serde_json::json!([{"text": "hi"}]),
+        serde_json::json!([{"type": 42}]),
+    ] {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let resp = client()
+                .post(format!("{base}{path}"))
+                .json(&serde_json::json!({
+                    "model": "good/m", "max_tokens": 16,
+                    "messages": [{"role": "user", "content": content}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{path} {content}");
+            let v: serde_json::Value = resp.json().await.unwrap();
+            assert_eq!(v["type"], "error", "{v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("messages[0].content[0]"),
+                "{path} {content}: {v}"
+            );
+        }
+    }
+    assert_eq!(mock.request_count(), 0, "local 400, zero upstream");
+    // Unknown future block: served, and the upstream saw it
+    // verbatim on both surfaces.
+    let body = serde_json::json!({
+        "model": "good/m", "max_tokens": 16,
+        "messages": [{"role": "user", "content": [
+            {"type": "future_block_v9", "payload": {"x": 1}},
+            {"type": "text", "text": "hi"}]}]
+    });
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "{path}");
+    }
+    assert_eq!(mock.request_count(), 2);
+    for nth in 0..2 {
+        let sent = mock.request_text(nth).await;
+        assert!(sent.contains("future_block_v9"), "request {nth}: {sent}");
+        assert!(sent.contains("\"x\":1"), "request {nth}: {sent}");
+    }
+}
+
+/// Wave 90 batch C: a native count_tokens upstream error
+/// relayed only `error.message` scrubbed; sibling fields
+/// (error.detail, top-level extras) rode verbatim, echoed
+/// key included. The relay is a clean envelope now.
+#[tokio::test]
+async fn count_tokens_upstream_error_siblings_scrubbed_wave90c() {
+    let key = format!("sk-{}", "abc123_def456-ghi789_jkl012-mno345");
+    let error_body = serde_json::json!({
+        "type": "error",
+        "request_id": format!("req-{key}"),
+        "error": {"type": "invalid_request_error",
+                  "message": format!("quota exceeded for key {key}"),
+                  "detail": format!("key {key} rejected"),
+                  "extra": {"echo": key}}
+    })
+    .to_string();
+    let anthropic = MockUpstream::json(400, "Bad Request", &error_body).await;
+    let mut cfg = combo_cfg(&anthropic.url(), &anthropic.url());
+    cfg.providers[1].format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    cfg.router.providers = cfg.providers.clone();
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({
+            "model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["type"], "error", "{v}");
+    assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    assert_eq!(
+        v["error"]["message"], "quota exceeded for key [redacted]",
+        "{v}"
+    );
+    assert!(!v.to_string().contains("abc123"), "no sibling leak: {v}");
+    assert!(v.get("request_id").is_none(), "{v}");
+    assert!(v["error"].get("detail").is_none(), "{v}");
+    assert!(v["error"].get("extra").is_none(), "{v}");
+}
+
+/// Wave 90 batch C: a whitespace-only images/generations
+/// prompt is a local 400 with zero upstream contact (the
+/// edits rule); real text with surrounding spaces passes.
+#[tokio::test]
+async fn images_generations_whitespace_prompt_local_400_wave90c() {
+    let mock = MockUpstream::json(
+        200,
+        "OK",
+        r#"{"data":[{"url":"https://example.test/i.png"}]}"#,
+    )
+    .await;
+    let cfg = side_cfg(
+        vec![capable_provider(
+            "img",
+            &mock.url(),
+            &["images_generations"],
+        )],
+        vec![],
+    );
+    let (base, _state) = spawn_server(&cfg).await;
+    let resp = client()
+        .post(format!("{base}/v1/images/generations"))
+        .json(&serde_json::json!({"model": "img/m", "prompt": "   "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("`prompt` is required and must be a non-empty string"),
+        "{v}"
+    );
+    assert_eq!(mock.request_count(), 0, "local 400, zero upstream");
+    let resp = client()
+        .post(format!("{base}/v1/images/generations"))
+        .json(&serde_json::json!({"model": "img/m", "prompt": "  a cat  "}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(mock.request_count(), 1);
+}

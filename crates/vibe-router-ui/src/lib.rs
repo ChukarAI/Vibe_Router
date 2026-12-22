@@ -1246,4 +1246,39 @@ mod tests {
             "label may shrink/wrap instead of overflowing"
         );
     }
+
+    #[test]
+    fn combo_and_stat_rows_wrap_at_portrait_width_wave90c() {
+        // Wave 90 batch C: at 390px a long combo name/chain
+        // (min-width 120px, unbreakable mono) forced
+        // horizontal scroll; a long card value and the
+        // token-stat row had the same automatic-minimum
+        // overflow. Each may shrink and wrap anywhere.
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+        let rule = |selector: &str| {
+            let start = css
+                .find(selector)
+                .unwrap_or_else(|| panic!("{selector} rule"));
+            let end = css[start..].find('}').map(|end| start + end).unwrap();
+            css[start..end].to_string()
+        };
+        for selector in [
+            ".combo .name {",
+            ".combo .chain {",
+            ".card .value {",
+            ".token-stat {",
+        ] {
+            let rule = rule(selector);
+            assert!(rule.contains("min-width: 0"), "{selector}: {rule}");
+            assert!(
+                rule.contains("overflow-wrap: anywhere"),
+                "{selector}: {rule}"
+            );
+        }
+        assert!(
+            rule(".token-stat {").contains("flex-wrap: wrap"),
+            "token-stat wraps"
+        );
+        assert!(!css.contains("min-width: 120px"), "combo name floor gone");
+    }
 }

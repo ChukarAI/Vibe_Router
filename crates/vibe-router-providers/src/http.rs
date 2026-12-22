@@ -2551,9 +2551,10 @@ impl UpstreamClient for HttpUpstream {
                         ));
                     }
                 },
-                WireFormat::OpenAi | WireFormat::Anthropic | WireFormat::Ollama => {
-                    provider.transport.base_url.clone()
+                WireFormat::OpenAi | WireFormat::Anthropic => {
+                    chat_endpoint_url(&provider.transport.base_url, format)
                 }
+                WireFormat::Ollama => provider.transport.base_url.clone(),
             };
             (body, base_url)
         };
@@ -5385,6 +5386,34 @@ async fn read_capped_text(
     cap: usize,
 ) -> Result<String, ReadBodyError> {
     Ok(String::from_utf8_lossy(&read_capped_bytes(response, cap).await?).into_owned())
+}
+
+/// The chat endpoint for an OpenAI/Anthropic provider
+/// (wave 90 batch C): a bare `…/v1` base gains the
+/// format's chat suffix (`/chat/completions` /
+/// `/messages`), exactly as side/count/catalog derivation
+/// already treated that spelling — chat used to post to
+/// `/v1` itself. Only a final path segment of exactly
+/// `v1` derives; a full endpoint (`…/v1/chat/completions`,
+/// `…/v1/messages`) or a custom path (`…/v1beta`,
+/// `…/custom/generate`) is the operator's stated endpoint
+/// and stays verbatim. A query string is preserved; an
+/// unparseable URL stays verbatim for the transport's own
+/// error path.
+pub(crate) fn chat_endpoint_url(base_url: &str, format: WireFormat) -> String {
+    let suffix = match format {
+        WireFormat::Anthropic => "messages",
+        _ => "chat/completions",
+    };
+    let Ok(mut url) = url::Url::parse(base_url.trim()) else {
+        return base_url.to_string();
+    };
+    let path = url.path().trim_end_matches('/').to_string();
+    if !path.ends_with("/v1") {
+        return base_url.to_string();
+    }
+    url.set_path(&format!("{path}/{suffix}"));
+    url.to_string()
 }
 
 /// Derive a side-endpoint URL from the provider's configured
