@@ -38,7 +38,14 @@
 //! price-ceiling floor (`strategy.max_price_*_per_mtok`)
 //! binds the same way, with basis
 //! `price_ceiling_ineligible` when it is the excluding
-//! floor.
+//! floor. Member readiness is health AND
+//! credential-servable (wave 90 batch B): a whole key
+//! pool cooling reads `cooling` with the key reopen as
+//! retry-after, and an unresolvable/empty credential
+//! (including an unresolvable static header secret on a
+//! keyless provider) reads `unavailable` status and
+//! basis — the existing vocabulary, no new state —
+//! never `ready` / `observed_success`.
 //!
 //! Each role also carries additive `tier` / `quality_score`
 //! fields: the picked model's *stated* metadata (a combo's
@@ -69,6 +76,7 @@ use vibe_router_core::{
     DataPolicyRequirement, ModelInfo, ModelRegistry, PriceCeiling, QualityTier, Resolution,
 };
 use vibe_router_health::{ReadinessEvidence, Usability};
+use vibe_router_providers::CredentialServability;
 use vibe_router_storage::ModelUsageAggregate;
 
 use crate::routes::{check_auth_readonly_surface, reject_unknown_query, surface_of, Surface};
@@ -288,12 +296,82 @@ struct ModelSnapshot {
     ranked_proven: bool,
 }
 
+/// Per-assignment-call credential verdict cache, keyed by
+/// provider id (wave 90 batch B): judging a credential may
+/// read secret files, and one assignment call snapshots
+/// every advertised model — without the cache each model
+/// of a provider re-read the same secrets. First verdict
+/// per provider wins for the whole call, like the
+/// snapshot cache beside it.
+type CredentialCache = std::cell::RefCell<HashMap<String, CredentialServability>>;
+
+fn credential_of(member: &str, state: &AppState, cache: &CredentialCache) -> CredentialServability {
+    let provider_id = member.split('/').next().unwrap_or(member);
+    if let Some(cached) = cache.borrow().get(provider_id) {
+        return *cached;
+    }
+    // An absent provider states no credential verdict
+    // (resolvable members have one; this is defensive).
+    let verdict = state
+        .registry
+        .provider(provider_id)
+        .map_or(CredentialServability::Servable, |provider| {
+            provider.credential_servability()
+        });
+    cache.borrow_mut().insert(provider_id.to_string(), verdict);
+    verdict
+}
+
+/// One member's effective readiness state (wave 90 batch
+/// B): health usability AND credential servability. A
+/// member is ready only when both admit; a whole-pool
+/// key cooldown is `Cooling` with its reopen (maxed with
+/// any health reopen), an unresolvable/empty credential
+/// is `Unavailable` (no expiry fixes it — the existing
+/// `unavailable` status/basis vocabulary, so consumers
+/// need no new state to tell "not ready"; the remedy is
+/// fixing the secret, which the basis deliberately does
+/// not spell out beyond unavailable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemberState {
+    Ready,
+    RateLimited(std::time::Duration),
+    Cooling(std::time::Duration),
+    Unavailable,
+}
+
+fn member_state(evidence: &ReadinessEvidence, credential: CredentialServability) -> MemberState {
+    match credential {
+        CredentialServability::Unavailable => MemberState::Unavailable,
+        CredentialServability::Servable => match evidence.usability {
+            Usability::Ready => MemberState::Ready,
+            Usability::RateLimited(_) => {
+                MemberState::RateLimited(evidence.cooldown_remaining.unwrap_or_default())
+            }
+            Usability::Cooldown(_) => {
+                MemberState::Cooling(evidence.cooldown_remaining.unwrap_or_default())
+            }
+        },
+        CredentialServability::Cooling(key_reopen) => {
+            // The member reopens when both gates reopen.
+            let reopen = evidence
+                .cooldown_remaining
+                .map_or(key_reopen, |health| health.max(key_reopen));
+            match evidence.usability {
+                Usability::RateLimited(_) => MemberState::RateLimited(reopen),
+                Usability::Ready | Usability::Cooldown(_) => MemberState::Cooling(reopen),
+            }
+        }
+    }
+}
+
 fn model_snapshot(
     model_str: &str,
     state: &AppState,
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
     aggregates: &HashMap<String, ModelUsageAggregate>,
+    credential_cache: &CredentialCache,
 ) -> ModelSnapshot {
     let unavailable = |basis: &str| ModelSnapshot {
         status: "unavailable".to_string(),
@@ -323,18 +401,23 @@ fn model_snapshot(
     let members = eligible;
     let evidence: Vec<ReadinessEvidence> =
         members.iter().map(|m| state.health.evidence(m)).collect();
-    let is_ready = |e: &ReadinessEvidence| matches!(e.usability, Usability::Ready);
-    let status = if evidence.iter().any(is_ready) {
-        "ready"
-    } else if evidence
+    // Member ready = health AND credential-servable (wave
+    // 90 batch B): a dead key pool read ready /
+    // observed_success on health alone.
+    let states: Vec<MemberState> = members
         .iter()
-        .any(|e| matches!(e.usability, Usability::RateLimited(_)))
+        .zip(&evidence)
+        .map(|(m, e)| member_state(e, credential_of(m, state, credential_cache)))
+        .collect();
+    let is_ready = |state: &MemberState| matches!(state, MemberState::Ready);
+    let status = if states.iter().any(is_ready) {
+        "ready"
+    } else if states
+        .iter()
+        .any(|s| matches!(s, MemberState::RateLimited(_)))
     {
         "rate_limited"
-    } else if evidence
-        .iter()
-        .any(|e| matches!(e.usability, Usability::Cooldown(_)))
-    {
+    } else if states.iter().any(|s| matches!(s, MemberState::Cooling(_))) {
         "cooling"
     } else {
         "unavailable"
@@ -356,13 +439,14 @@ fn model_snapshot(
     let ready_member_proven = members
         .iter()
         .zip(&evidence)
-        .any(|(m, e)| is_ready(e) && member_proven(m, e));
+        .zip(&states)
+        .any(|((m, e), s)| is_ready(s) && member_proven(m, e));
     let is_combo = state
         .registry
         .combo(&state.registry.resolve_alias(model_str))
         .is_some();
     let ranked_proven = if is_combo {
-        ready_member_proven || (own_proves_ready && evidence.iter().any(is_ready))
+        ready_member_proven || (own_proves_ready && states.iter().any(is_ready))
     } else {
         persisted_own
             || members
@@ -371,7 +455,12 @@ fn model_snapshot(
                 .any(|(m, e)| member_proven(m, e))
     };
 
-    let ready: Vec<&ReadinessEvidence> = evidence.iter().filter(|e| is_ready(e)).collect();
+    let ready: Vec<&ReadinessEvidence> = evidence
+        .iter()
+        .zip(&states)
+        .filter(|(_, s)| is_ready(s))
+        .map(|(e, _)| e)
+        .collect();
     let freshest_success =
         |pool: &[&ReadinessEvidence]| pool.iter().filter_map(|e| e.last_success_age).min();
     let last_error = evidence
@@ -395,8 +484,8 @@ fn model_snapshot(
         let persisted_ready = own_proves_ready
             || members
                 .iter()
-                .zip(&evidence)
-                .any(|(m, e)| is_ready(e) && aggregate_proven(m));
+                .zip(&states)
+                .any(|(m, s)| is_ready(s) && aggregate_proven(m));
         let persisted_any = persisted_own || members.iter().any(|m| aggregate_proven(m));
         let (basis, age) = match ready_success {
             Some(age) => ("observed_success", Some(age)),
@@ -425,13 +514,13 @@ fn model_snapshot(
         // retry-after is the soonest reopening among members
         // in that state.
         let soonest = |want_rate_limited: bool| {
-            evidence
+            states
                 .iter()
-                .filter(|e| {
-                    matches!(e.usability, Usability::RateLimited(_)) == want_rate_limited
-                        && !is_ready(e)
+                .filter_map(|s| match s {
+                    MemberState::RateLimited(retry) if want_rate_limited => Some(*retry),
+                    MemberState::Cooling(retry) if !want_rate_limited => Some(*retry),
+                    _ => None,
                 })
-                .filter_map(|e| e.cooldown_remaining)
                 .min()
         };
         let any_success = freshest_success(&evidence.iter().collect::<Vec<_>>());
@@ -440,7 +529,10 @@ fn model_snapshot(
         } else if let Some(retry) = soonest(false) {
             readiness_json("cooling", any_success, last_error, Some(retry))
         } else {
-            readiness_json("unavailable", None, None, None)
+            // Credential-unavailable (or defensively, no
+            // state at all): the existing unavailable basis;
+            // observed evidence still rides along.
+            readiness_json("unavailable", any_success, last_error, None)
         }
     };
     ModelSnapshot {
@@ -468,7 +560,15 @@ pub fn get_model_status(
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
 ) -> String {
-    model_snapshot(model_str, state, floor, ceiling, &HashMap::new()).status
+    model_snapshot(
+        model_str,
+        state,
+        floor,
+        ceiling,
+        &HashMap::new(),
+        &CredentialCache::default(),
+    )
+    .status
 }
 
 /// Readiness evidence for a model or combo (see module docs):
@@ -497,7 +597,15 @@ pub fn get_model_readiness(
     ceiling: &PriceCeiling,
     aggregates: &HashMap<String, ModelUsageAggregate>,
 ) -> serde_json::Value {
-    model_snapshot(model_str, state, floor, ceiling, aggregates).readiness
+    model_snapshot(
+        model_str,
+        state,
+        floor,
+        ceiling,
+        aggregates,
+        &CredentialCache::default(),
+    )
+    .readiness
 }
 
 /// Assemble the `readiness` object. Ages floor to whole seconds
@@ -831,11 +939,23 @@ pub async fn get_assignment(
     // wins for the whole call, role statuses included.
     let snapshot_cache: std::cell::RefCell<HashMap<String, std::rc::Rc<ModelSnapshot>>> =
         std::cell::RefCell::new(HashMap::new());
+    // Credential verdicts cached per provider for the
+    // whole call (wave 90 batch B): secret-file reads are
+    // paid once per provider, however many of its models
+    // the ranked scan snapshots.
+    let credential_cache = CredentialCache::default();
     let snapshot_of = |id: &str| -> std::rc::Rc<ModelSnapshot> {
         if let Some(cached) = snapshot_cache.borrow().get(id) {
             return cached.clone();
         }
-        let snapshot = std::rc::Rc::new(model_snapshot(id, &state, &floor, &ceiling, &aggregates));
+        let snapshot = std::rc::Rc::new(model_snapshot(
+            id,
+            &state,
+            &floor,
+            &ceiling,
+            &aggregates,
+            &credential_cache,
+        ));
         snapshot_cache
             .borrow_mut()
             .insert(id.to_string(), snapshot.clone());
@@ -2906,7 +3026,15 @@ mod tests {
         let ceiling = PriceCeiling::default();
         let aggregates: HashMap<String, ModelUsageAggregate> = HashMap::new();
         let proven = |id: &str, aggregates: &HashMap<String, ModelUsageAggregate>| {
-            model_snapshot(id, &state, &floor, &ceiling, aggregates).ranked_proven
+            model_snapshot(
+                id,
+                &state,
+                &floor,
+                &ceiling,
+                aggregates,
+                &CredentialCache::default(),
+            )
+            .ranked_proven
         };
         assert!(!proven("chain", &aggregates), "no success observed yet");
         assert!(!proven("q/m", &aggregates));
@@ -3103,5 +3231,107 @@ mod tests {
         assert!(r["last_success_age_secs"].is_null());
         assert!(r["last_error_status"].is_null());
         assert!(r["retry_after_secs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn readiness_dead_key_pool_is_not_ready_wave90() {
+        // Wave 90 batch B (F2): readiness judged health
+        // alone, so a role whose whole key pool was cooling
+        // (or whose secret could not resolve) still read
+        // ready / observed_success. Member ready is now
+        // health AND credential-servable: key-cooled reads
+        // cooling with retry-after, unresolvable reads
+        // unavailable, a healthy second key stays ready, a
+        // keyless provider stays ready, and a combo is
+        // ready only through a servable member.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             auth = { scheme = \"Bearer\", secret = \"sk-p-one\", secrets = [\"sk-p-two\"] }\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             auth = { scheme = \"Bearer\", secret = \"env:VIBE_ROUTER_TEST_UNSET_WAVE90\" }\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"r\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/m\", \"r/m\"]\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"q/m\"\n\
+             [roles.debug]\nmodel = \"chain\"\n\
+             [roles.chat]\nmodel = \"r/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // Proven success on p/m, then one of two keys cools:
+        // still ready through the healthy key.
+        state
+            .health
+            .record("p/m", vibe_router_core::Outcome::Success);
+        let pool = state.registry.provider("p").expect("p").key_pool.clone();
+        assert_eq!(pool.total_keys(), 2);
+        pool.mark_cooldown(0, Some(std::time::Duration::from_secs(600)));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "ready", "{v}");
+        assert_eq!(
+            v["roles"]["boss"]["readiness"]["basis"], "observed_success",
+            "{v}"
+        );
+        // Keyless r/m stays ready; unresolvable q/m does not.
+        assert_eq!(v["roles"]["chat"]["status"], "ready", "{v}");
+        assert_eq!(v["roles"]["code"]["status"], "unavailable", "{v}");
+        assert_eq!(
+            v["roles"]["code"]["readiness"]["basis"], "unavailable",
+            "{v}"
+        );
+        assert!(v["roles"]["code"]["readiness"]["retry_after_secs"].is_null());
+
+        // Whole pool cooling: boss reads cooling (not
+        // ready, not observed_success) with a retry-after;
+        // the combo stays ready through keyless r/m, and
+        // its basis is not proven-ready (the proven member
+        // is the key-cooled one).
+        pool.mark_cooldown(1, Some(std::time::Duration::from_secs(600)));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "cooling", "{v}");
+        let r = &v["roles"]["boss"]["readiness"];
+        assert_eq!(r["basis"], "cooling", "{r}");
+        assert!(
+            r["retry_after_secs"].as_u64().is_some_and(|s| s >= 1),
+            "{r}"
+        );
+        assert_eq!(v["roles"]["debug"]["status"], "ready", "{v}");
+        assert_eq!(
+            v["roles"]["debug"]["readiness"]["basis"], "observed_success_not_ready_member",
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_unresolvable_static_header_is_not_ready_wave90() {
+        // Wave 90 batch B (F3): an Auth::None provider whose
+        // static header carries an unresolvable secret
+        // reference fails every attempt locally
+        // (NoCredential in build_request) yet read ready.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             headers = [[\"x-api-key\", \"env:VIBE_ROUTER_TEST_UNSET_WAVE90_HDR\"]]\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [roles.boss]\nmodel = \"p/m\"\n\
+             [roles.code]\nmodel = \"q/m\"\n\
+             [roles.debug]\nmodel = \"q/m\"\n\
+             [roles.chat]\nmodel = \"q/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "unavailable", "{v}");
+        assert_eq!(
+            v["roles"]["boss"]["readiness"]["basis"], "unavailable",
+            "{v}"
+        );
+        assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
     }
 }

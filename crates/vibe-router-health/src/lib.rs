@@ -1177,6 +1177,31 @@ impl HealthState {
         blocked_usability(provider_gate, cooldown, rpm).unwrap_or(Usability::Ready)
     }
 
+    /// Cooldown-only non-consuming read (wave 90 batch B):
+    /// circuit / provider-scope / model cooldown blockers,
+    /// with the RPM window deliberately excluded. The
+    /// count_tokens walk skips a candidate health knows is
+    /// dead, but an RPM-full window alone does not skip
+    /// (owner call: a count books no RPM slot, and the
+    /// window is pacing, not a dead route) — `peek` cannot
+    /// separate the two when the RPM reopen is the maximum
+    /// blocker, so this read never consults it. Returns
+    /// the reopen instant when cooldown-blocked.
+    pub fn peek_cooldown(&self, model: &str) -> Option<Instant> {
+        let provider = provider_of(model);
+        let mut cg = self.circuits.write();
+        let circuit = cg.get_mut(provider).and_then(circuit_blocker);
+        let pg = self.provider_cooldowns.read();
+        let provider_block = provider_cooldown_blocker(&pg, provider, Instant::now());
+        drop(pg);
+        let provider_gate = [circuit, provider_block].into_iter().flatten().max();
+        let g = self.inner.read();
+        let (cooldown, _rpm) = g
+            .get(model)
+            .map_or((None, None), |e| entry_blockers(e, Instant::now(), false));
+        [provider_gate, cooldown].into_iter().flatten().max()
+    }
+
     /// Readiness evidence for one model, without consuming a
     /// slot and without minting an entry for a model this process
     /// has never seen: current usability, how long ago a success
@@ -2524,6 +2549,18 @@ pub trait HealthView: Send + Sync {
         )
     }
     fn peek(&self, candidate: &Candidate) -> Usability;
+    /// Cooldown-only blocker read (see
+    /// [`HealthState::peek_cooldown`]): `Some(reopen)` when
+    /// a circuit / provider / model cooldown blocks, RPM
+    /// excluded. The default derives it from `peek`, which
+    /// cannot separate a shorter cooldown behind a longer
+    /// RPM window; views with the separated state override.
+    fn peek_cooldown(&self, candidate: &Candidate) -> Option<Instant> {
+        match self.peek(candidate) {
+            Usability::Cooldown(until) => Some(until),
+            Usability::Ready | Usability::RateLimited(_) => None,
+        }
+    }
     fn record(&self, candidate: &Candidate, outcome: Outcome);
     /// Record with the attempt's start instant, so stale
     /// concurrent verdicts cannot overwrite newer state (see
@@ -2646,6 +2683,9 @@ impl HealthView for HealthState {
     }
     fn peek(&self, candidate: &Candidate) -> Usability {
         self.peek(&candidate.model)
+    }
+    fn peek_cooldown(&self, candidate: &Candidate) -> Option<Instant> {
+        self.peek_cooldown(&candidate.model)
     }
     fn record(&self, candidate: &Candidate, outcome: Outcome) {
         self.record(&candidate.model, outcome)

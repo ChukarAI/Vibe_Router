@@ -1117,6 +1117,11 @@ where
     /// (`POST /v1/messages/count_tokens`, wave 44).
     ///
     /// Selection is the head of the existing candidate chain
+    /// that is not known dead (wave 90 batch B: a
+    /// cooldown-blocked or credential-dead head is skipped
+    /// in chain order, RPM alone does not skip, and an
+    /// all-blocked chain estimates locally with zero
+    /// contact),
     /// for the requested model/alias/combo — the candidate a
     /// generating request would try first — after the
     /// data-policy eligibility gate (a native forward sends
@@ -1565,7 +1570,7 @@ where
         if openai_beta.is_some() {
             estimate_dropped.push("openai-beta".to_string());
         }
-        let Some(selected) = eligible.into_iter().next() else {
+        if eligible.is_empty() {
             // No eligible candidate: estimate locally without
             // sending the prompt anywhere. The count still
             // describes the requested model; privacy and
@@ -1574,6 +1579,40 @@ where
                 input_tokens: estimate_count_tokens(&body),
                 native: false,
                 candidate: requested,
+                dropped_fields: estimate_dropped,
+            });
+        }
+        // Known-dead skip (wave 90 batch B): the head used
+        // to receive the native forward even when health
+        // knew it dead (provider/model/circuit cooling) or
+        // its whole key pool was cooling/unresolvable,
+        // every call, never failing over — the generating
+        // walk would not contact it either. Walk the
+        // eligible chain in order to the first candidate
+        // that is not cooldown-blocked and whose credential
+        // can serve; RPM alone does not skip (owner call:
+        // a count books no RPM slot, pacing is not a dead
+        // route). All blocked estimates locally with zero
+        // contact. Peeks book nothing, as before.
+        // Credential verdicts cache per provider for this
+        // call (secret resolution may read files).
+        let mut credential_cache: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
+        let head_model = eligible[0].model.clone();
+        let selected = eligible.into_iter().find(|cand| {
+            if self.health.peek_cooldown(cand).is_some() {
+                return false;
+            }
+            let provider_id = cand.model.split('/').next().unwrap_or(&cand.model);
+            *credential_cache
+                .entry(provider_id.to_string())
+                .or_insert_with(|| self.registry.credential_servable(cand))
+        });
+        let Some(selected) = selected else {
+            return Ok(CountTokensOutcome::Counted {
+                input_tokens: estimate_count_tokens(&body),
+                native: false,
+                candidate: head_model,
                 dropped_fields: estimate_dropped,
             });
         };

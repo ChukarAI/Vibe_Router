@@ -35,7 +35,7 @@ pub use http::{default_client, HttpUpstream};
 pub(crate) mod ssrf;
 
 pub mod pool;
-pub use pool::{InFlightGuard, KeySlot, ProviderKeyPool};
+pub use pool::{CredentialServability, InFlightGuard, KeySlot, ProviderKeyPool};
 
 pub mod proxy;
 pub use proxy::{
@@ -114,6 +114,48 @@ pub struct ConfigProvider {
     /// rather than exempting — or silently reclassifying — the
     /// new target.
     pub discovery_claim_base: Option<String>,
+}
+
+impl ConfigProvider {
+    /// Whether this provider's credential can serve right
+    /// now (wave 90 batch B), mirroring `build_request`'s
+    /// local-failure verdicts: an unresolvable static
+    /// header secret fails every attempt before auth is
+    /// even judged, so it is `Unavailable` whatever the
+    /// pool says; keyless `Auth::None` with resolvable
+    /// headers is `Servable`; Bearer/Header judge the
+    /// live key pool (healthy resolvable key servable,
+    /// all-cooling cooling with the earliest reopen,
+    /// empty/unresolvable unavailable). An empty live
+    /// pool beside a configured auth secret judges that
+    /// secret: the transport's single-attempt path falls
+    /// back to it. May read secret files — callers
+    /// judging many models cache per provider per call.
+    pub fn credential_servability(&self) -> CredentialServability {
+        for (_name, value) in &self.transport.headers {
+            if let Some(reference) = vibe_router_core::parse_secret_reference(value) {
+                if !pool::header_secret_resolvable(&reference) {
+                    return CredentialServability::Unavailable;
+                }
+            }
+        }
+        match &self.auth {
+            vibe_router_core::Auth::None => CredentialServability::Servable,
+            vibe_router_core::Auth::Bearer { key_pool }
+            | vibe_router_core::Auth::Header { key_pool, .. } => {
+                if self.key_pool.is_empty() {
+                    match key_pool.first() {
+                        Some(secret) if pool::secret_resolvable(secret) => {
+                            CredentialServability::Servable
+                        }
+                        _ => CredentialServability::Unavailable,
+                    }
+                } else {
+                    self.key_pool.servability()
+                }
+            }
+        }
+    }
 }
 
 /// The live registry. Cloned cheaply (Arc inside); swapped wholesale on
@@ -2250,6 +2292,17 @@ impl ModelRegistry for Registry {
         let (provider_id, _) = candidate.model.split_once('/')?;
         self.provider(provider_id)
             .map(|provider| provider.transport.format)
+    }
+
+    fn credential_servable(&self, candidate: &Candidate) -> bool {
+        let Some((provider_id, _)) = candidate.model.split_once('/') else {
+            return false;
+        };
+        // An absent provider states no credential verdict;
+        // the format gate already refuses to forward to it.
+        self.provider(provider_id).is_none_or(|provider| {
+            provider.credential_servability() == CredentialServability::Servable
+        })
     }
 }
 

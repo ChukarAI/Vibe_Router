@@ -120,7 +120,7 @@ pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 /// value. The shared core reader refuses a FIFO/device
 /// before open (wave 80 batch C), so the probe never
 /// blocks.
-fn secret_resolvable(secret: &SecretRef) -> bool {
+pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
     match secret {
         // The safe lookup: an invalid name (`env:A=B` in a
         // stored/code-built pool) is unresolvable, never a
@@ -133,6 +133,48 @@ fn secret_resolvable(secret: &SecretRef) -> bool {
         SecretRef::Literal(value) => vibe_router_config::presentable_server_key(value),
         SecretRef::Empty => false,
     }
+}
+
+/// Whether a static-header secret reference would resolve
+/// to a sendable header value right now (wave 90 batch B):
+/// present, non-empty after trim, and header-presentable
+/// (visible ASCII plus interior space/tab — a beta-flag
+/// pin may carry spaces, unlike an auth key). Mirrors
+/// `build_request`'s resolve-then-set-header verdict
+/// without returning or logging the value.
+pub(crate) fn header_secret_resolvable(secret: &SecretRef) -> bool {
+    let presentable = |v: &str| {
+        let v = v.trim();
+        !v.is_empty() && v.bytes().all(|b| (0x20..=0x7e).contains(&b) || b == b'\t')
+    };
+    match secret {
+        SecretRef::Env(name) => {
+            vibe_router_core::lookup_env_var(name).is_some_and(|v| presentable(&v))
+        }
+        SecretRef::File(path) => {
+            vibe_router_core::read_secret_file(path).is_ok_and(|v| presentable(&v))
+        }
+        SecretRef::Literal(value) => presentable(value),
+        SecretRef::Empty => false,
+    }
+}
+
+/// Whether a provider's credential can serve right now
+/// (wave 90 batch B): the readiness/count verdict behind
+/// `ConfigProvider::credential_servability`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialServability {
+    /// A key (or keyless auth) can serve now.
+    Servable,
+    /// Every resolvable key is cooling/paced; the
+    /// earliest reopen among resolvable keys.
+    Cooling(Duration),
+    /// No credential can serve and no cooldown expiry
+    /// fixes it: a credential-required empty pool, every
+    /// secret unresolvable, or an unresolvable static
+    /// header secret. Operator action (fix the secret),
+    /// not waiting, is the remedy.
+    Unavailable,
 }
 
 impl Default for ProviderKeyPool {
@@ -523,6 +565,41 @@ impl ProviderKeyPool {
             .min()
     }
 
+    /// Credential servability of this pool alone (wave 90
+    /// batch B): servable when an unblocked key's secret
+    /// resolves; cooling when only blocked resolvable keys
+    /// remain (earliest reopen among those — an
+    /// unresolvable key's expiry proves nothing); else
+    /// unavailable (empty pool, or every secret
+    /// unresolvable). Secret resolution runs after the
+    /// lock drops, like `healthy_keys`.
+    pub fn servability(&self) -> CredentialServability {
+        let now = Instant::now();
+        let slots: Vec<(SecretRef, Option<Instant>)> = self
+            .slots
+            .lock()
+            .iter()
+            .map(|s| (s.secret_ref.clone(), s.blocked_until().filter(|t| *t > now)))
+            .collect();
+        let mut earliest: Option<Duration> = None;
+        for (secret, blocked_until) in &slots {
+            if !secret_resolvable(secret) {
+                continue;
+            }
+            match blocked_until {
+                None => return CredentialServability::Servable,
+                Some(until) => {
+                    let remaining = until.duration_since(now);
+                    earliest = Some(earliest.map_or(remaining, |e| e.min(remaining)));
+                }
+            }
+        }
+        match earliest {
+            Some(remaining) => CredentialServability::Cooling(remaining),
+            None => CredentialServability::Unavailable,
+        }
+    }
+
     /// All secret references currently in the pool.
     pub fn all_keys(&self) -> Vec<SecretRef> {
         self.slots
@@ -545,6 +622,50 @@ fn extend_cooldown(slot: &mut KeySlot, until: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servability_empty_unresolvable_cooling_healthy_wave90() {
+        // Wave 90 batch B: pool servability separates
+        // cooling (expiry fixes it, earliest resolvable
+        // reopen) from unavailable (empty pool / every
+        // secret unresolvable — operator action fixes it).
+        assert_eq!(
+            ProviderKeyPool::empty().servability(),
+            CredentialServability::Unavailable
+        );
+        let unresolvable = ProviderKeyPool::new(
+            vec![SecretRef::Env("VIBE_ROUTER_TEST_UNSET_WAVE90_POOL".into())],
+            KeySelectionStrategy::RoundRobin,
+        );
+        assert_eq!(
+            unresolvable.servability(),
+            CredentialServability::Unavailable
+        );
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::Literal("sk-one".into()),
+                SecretRef::Literal("sk-two".into()),
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        assert_eq!(pool.servability(), CredentialServability::Servable);
+        pool.mark_cooldown(0, Some(Duration::from_secs(600)));
+        assert_eq!(
+            pool.servability(),
+            CredentialServability::Servable,
+            "healthy second key serves"
+        );
+        pool.mark_cooldown(1, Some(Duration::from_secs(300)));
+        match pool.servability() {
+            CredentialServability::Cooling(reopen) => {
+                assert!(
+                    reopen > Duration::from_secs(240) && reopen <= Duration::from_secs(300),
+                    "earliest reopen: {reopen:?}"
+                );
+            }
+            other => panic!("expected cooling, got {other:?}"),
+        }
+    }
 
     #[test]
     fn test_rotation_distribution_round_robin() {

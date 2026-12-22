@@ -58,6 +58,9 @@ pub struct MapRegistry {
     absent_formats: Vec<String>,
     /// Providers with no key pool (wave 89 batch B).
     pool_less_providers: Vec<String>,
+    /// Providers whose credential cannot serve (wave 90
+    /// batch B: whole pool cooling / unresolvable).
+    credential_blocked_providers: Vec<String>,
 }
 
 impl MapRegistry {
@@ -77,11 +80,17 @@ impl MapRegistry {
             formats: HashMap::new(),
             absent_formats: Vec::new(),
             pool_less_providers: Vec::new(),
+            credential_blocked_providers: Vec::new(),
         }
     }
 
     pub fn with_pool_less_providers(mut self, providers: Vec<String>) -> Self {
         self.pool_less_providers = providers;
+        self
+    }
+
+    pub fn with_credential_blocked_providers(mut self, providers: Vec<String>) -> Self {
+        self.credential_blocked_providers = providers;
         self
     }
 
@@ -223,6 +232,18 @@ impl ModelRegistry for MapRegistry {
 
     fn measured_stats(&self, model: &str) -> Option<MeasuredStats> {
         self.measured.get(model).copied()
+    }
+
+    fn credential_servable(&self, candidate: &Candidate) -> bool {
+        let provider = candidate
+            .model
+            .split('/')
+            .next()
+            .unwrap_or(&candidate.model);
+        !self
+            .credential_blocked_providers
+            .iter()
+            .any(|p| p == provider)
     }
 
     fn candidate_format(&self, candidate: &Candidate) -> Option<vibe_router_core::WireFormat> {
@@ -11269,4 +11290,201 @@ async fn all_error_finished_keeps_typed_retry_after_wave90() {
     assert_eq!(err.status(), 429, "got {}: {}", err.status(), err.message());
     let retry = err.retry_after_secs().expect("typed wait advertised");
     assert!((3500..=3600).contains(&retry), "retry-after {retry}");
+}
+
+#[tokio::test]
+async fn count_tokens_skips_known_dead_head_wave90() {
+    // Wave 90 batch B (F1): count_tokens forwarded to the
+    // eligible head even when health knew it dead
+    // (provider-scope cooling), every call, never failing
+    // over. The count walk must skip cooldown-blocked
+    // candidates (RPM alone does not skip: owner call) and
+    // estimate locally with zero contact when all are
+    // blocked, booking nothing either way.
+    use super::CountTokensOutcome;
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    formats.insert("b/y".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 11}))],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 22}))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(1800),
+    ));
+    // Provider-scope cooling on a/x: the whole provider is
+    // known dead, not just the model.
+    health.record(
+        "a/x",
+        Outcome::Fallback(
+            vibe_router_core::Fallback::new(429)
+                .with_scope(vibe_router_core::CooldownScope::Provider)
+                .with_cooldown(Duration::from_secs(600)),
+        ),
+    );
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let body = serde_json::json!({
+        "model": "chain",
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let outcome = r
+        .count_tokens(
+            body.clone(),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            input_tokens,
+            native,
+            candidate,
+            ..
+        } => {
+            assert!(native, "healthy second counts natively");
+            assert_eq!(input_tokens, 22);
+            assert_eq!(candidate, "b/y");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "known-dead head never contacted"
+    );
+    assert_eq!(upstream.seen_bodies.lock()[0]["model"], "y");
+
+    // Sole candidate cooling: local estimate, zero contact,
+    // repeated calls stay zero-contact (nothing booked, the
+    // cooldown is not refreshed by counting).
+    let mut chains = HashMap::new();
+    chains.insert("solo".to_string(), vec!["a/x".to_string()]);
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    for _ in 0..3 {
+        let outcome = r
+            .count_tokens(
+                serde_json::json!({
+                    "model": "solo",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            CountTokensOutcome::Counted { native, .. } => {
+                assert!(!native, "all blocked estimates locally")
+            }
+            other => panic!("expected counted, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        1,
+        "sole cooling candidate never contacted"
+    );
+}
+
+#[tokio::test]
+async fn count_tokens_pooled_all_keys_cooled_forwards_second_wave90() {
+    // Wave 90 batch B (F1, pooled twin): the head's whole
+    // key pool cooling (credential not servable) skips to
+    // the healthy second Anthropic candidate natively;
+    // the head is never contacted.
+    use super::CountTokensOutcome;
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    formats.insert("b/y".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(
+        MapRegistry::new(chains)
+            .with_formats(formats)
+            .with_credential_blocked_providers(vec!["a".to_string()]),
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 11}))],
+    );
+    scripts.insert(
+        "y".to_string(),
+        vec![Script::Json(200, serde_json::json!({"input_tokens": 22}))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "chain",
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            input_tokens,
+            native,
+            candidate,
+            ..
+        } => {
+            assert!(native);
+            assert_eq!(input_tokens, 22);
+            assert_eq!(candidate, "b/y");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(upstream.seen_bodies.lock()[0]["model"], "y");
 }

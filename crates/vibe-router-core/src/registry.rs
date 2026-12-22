@@ -205,6 +205,21 @@ pub trait ModelRegistry: Send + Sync {
         None
     }
 
+    /// Whether the candidate's provider credential can
+    /// serve right now (wave 90 batch B): a healthy
+    /// resolvable key, or keyless auth with resolvable
+    /// static headers. `false` = known-dead credential
+    /// (whole pool cooling, secret unresolvable,
+    /// credential-required empty pool) — the count_tokens
+    /// walk skips such a candidate instead of forwarding
+    /// to a route that cannot serve. Default `true`:
+    /// registries without credential state state nothing.
+    /// May read secret files; callers walking a chain
+    /// cache per provider.
+    fn credential_servable(&self, _candidate: &Candidate) -> bool {
+        true
+    }
+
     fn provider_of(&self, candidate: &Candidate) -> Option<String> {
         let (provider, _) = candidate.model.split_once('/')?;
         Some(provider.to_string())
