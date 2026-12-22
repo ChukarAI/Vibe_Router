@@ -89,6 +89,17 @@ pub struct Candidate {
     /// whose stated subset does not contain the requested
     /// effort instead of coercing/stripping it.
     pub effort_levels: Option<Vec<String>>,
+    /// The serving provider has no key pool (catalog/keyless
+    /// or otherwise credential-less), copied at resolve time
+    /// (wave 89 batch B). Provider-scope quota cooling is
+    /// gated to these candidates: a pooled provider rotates
+    /// keys/accounts inside one attempt, so one key's quota
+    /// verdict must not cool the whole provider, while a
+    /// pool-less provider has exactly one account state and
+    /// its siblings share a dead allowance. `false` is the
+    /// safe default for candidates built without resolve
+    /// knowledge (unknown = pooled = model scope only).
+    pub provider_pool_less: bool,
 }
 
 impl Candidate {
@@ -109,6 +120,7 @@ impl Candidate {
             context_length: None,
             stated_latency_p50_ms: None,
             effort_levels: None,
+            provider_pool_less: false,
         }
     }
 
@@ -129,6 +141,7 @@ impl Candidate {
             context_length: None,
             stated_latency_p50_ms: None,
             effort_levels: None,
+            provider_pool_less: false,
         }
     }
 
@@ -215,6 +228,13 @@ impl Candidate {
     /// levels, for `provider.require_parameters`.
     pub fn with_effort_levels(mut self, effort_levels: Option<Vec<String>>) -> Self {
         self.effort_levels = effort_levels;
+        self
+    }
+
+    /// Attach whether the serving provider is pool-less
+    /// (see [`Candidate::provider_pool_less`]).
+    pub fn with_provider_pool_less(mut self, pool_less: bool) -> Self {
+        self.provider_pool_less = pool_less;
         self
     }
 

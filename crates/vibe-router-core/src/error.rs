@@ -557,10 +557,35 @@ pub enum Outcome {
     TimedOut,
 }
 
+/// How widely a fallback cooldown applies (wave 89 batch B).
+///
+/// `Model` (the default) cools only the candidate that failed:
+/// a model-specific rate limit, a dead catalog entry, a
+/// content refusal. `Provider` is reserved for clear
+/// account/provider quota evidence (free allowance exhausted,
+/// account/org/project quota, inference/account blocked or
+/// suspended, insufficient credits/balance, billing disabled,
+/// bare 402): every sibling model on that provider shares the
+/// dead account, so health cools the provider and the driver
+/// skips siblings in the same walk instead of burning the
+/// attempt cap contacting each one. Provider scope is gated
+/// to pool-less candidates at record time (see the driver):
+/// a pooled provider rotates keys/accounts inside one attempt,
+/// so one key's quota verdict must not cool the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CooldownScope {
+    #[default]
+    Model,
+    Provider,
+}
+
 /// Why a candidate should step aside, and for how long.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fallback {
     pub status: u16,
+    /// Whether the cooldown cools this model only or the
+    /// whole provider account (see [`CooldownScope`]).
+    pub scope: CooldownScope,
     /// `None` means "no rule-specific duration; the health store applies its
     /// transient default".
     pub cooldown: Option<Duration>,
@@ -573,6 +598,7 @@ impl Fallback {
     pub fn new(status: u16) -> Self {
         Self {
             status,
+            scope: CooldownScope::Model,
             cooldown: None,
             backoff_level: None,
         }
@@ -587,6 +613,17 @@ impl Fallback {
         self.backoff_level = Some(level);
         self
     }
+
+    pub fn with_scope(mut self, scope: CooldownScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// True when this verdict cools the whole provider
+    /// account, not just the candidate model.
+    pub fn is_provider_scope(&self) -> bool {
+        self.scope == CooldownScope::Provider
+    }
 }
 
 impl Outcome {
@@ -596,6 +633,25 @@ impl Outcome {
 
     pub fn is_success(&self) -> bool {
         matches!(self, Outcome::Success)
+    }
+
+    /// True when this is a provider-scope fallback verdict
+    /// (see [`CooldownScope::Provider`]).
+    pub fn is_provider_scope_fallback(&self) -> bool {
+        matches!(self, Outcome::Fallback(f) if f.is_provider_scope())
+    }
+
+    /// Downgrade a provider-scope fallback to model scope:
+    /// the pooled-provider gate (key rotation may still find
+    /// a healthy account, so the provider must not cool).
+    /// Every other verdict is unchanged.
+    pub fn downgrade_to_model_scope(self) -> Self {
+        match self {
+            Outcome::Fallback(f) if f.is_provider_scope() => {
+                Outcome::Fallback(f.with_scope(CooldownScope::Model))
+            }
+            other => other,
+        }
     }
 
     /// The status code to surface if nothing else works.

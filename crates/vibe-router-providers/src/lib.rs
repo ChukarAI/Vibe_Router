@@ -1117,6 +1117,13 @@ impl Registry {
         vibe_router_core::persisted_rate_for(&self.persisted_rates.read(), provider, served)
     }
 
+    /// Whether `server.auto_free_only` is on (wave 89 batch
+    /// B: daily-free assembly and assignment picks judge
+    /// against it, not only auto-combo generation).
+    pub fn auto_free_only(&self) -> bool {
+        self.auto_free_only.load(Ordering::Relaxed)
+    }
+
     pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
         {
             let mut refreshed = self.measured_refreshed.write();
@@ -1928,6 +1935,11 @@ impl ModelRegistry for Registry {
                     let provider_policy = provider.and_then(|p| p.data_policy.clone());
                     let subscription =
                         provider.is_some_and(|p| p.billing == Some(ProviderBilling::Subscription));
+                    // Pool-less = no key pool to rotate (wave
+                    // 89 batch B): provider-scope quota cooling
+                    // gates on this. An absent provider is not
+                    // pool-less (unknown = pooled = model scope).
+                    let pool_less = provider.is_some_and(|p| p.key_pool.is_empty());
                     // The persisted operator rate rides every
                     // candidate too (declared or passthrough):
                     // the ceiling judges declared + persisted.
@@ -1939,6 +1951,7 @@ impl ModelRegistry for Registry {
                         .with_index(i)
                         .with_strategy(combo.strategy)
                         .with_data_policy(provider_policy)
+                        .with_provider_pool_less(pool_less)
                         .with_persisted_rate(persisted);
                     match declared_spec(&data, m) {
                         Some(spec) => cand
@@ -1982,6 +1995,7 @@ impl ModelRegistry for Registry {
             let subscription = p.billing == Some(ProviderBilling::Subscription);
             let cand = Candidate::direct(target)
                 .with_data_policy(p.data_policy.clone())
+                .with_provider_pool_less(p.key_pool.is_empty())
                 .with_persisted_rate(self.persisted_rate(provider_id, target));
             let cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand

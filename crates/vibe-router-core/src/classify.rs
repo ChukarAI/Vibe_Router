@@ -195,6 +195,11 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
 /// ranking) judges it exactly like the same error returned
 /// pre-stream: an explicit numeric `code`/`status` wins, then
 /// the known type/code vocabulary (Anthropic `overloaded_error`
+/// (wave 89 batch B: a generic numeric 400/409/422 does not
+/// override a typed quota/billing vocabulary, and typed
+/// `context_length_exceeded` / `invalid_model` stand for the
+/// 400 the classifier judges as candidate-scoped context
+/// overflow / invalid model, not a generic 502),
 /// is 529, Gemini `RESOURCE_EXHAUSTED` is 429, …), then the
 /// message's own rate-limit/overload wording, else 502. A
 /// stated `retry_after` (seconds) rides along for the retry
@@ -215,6 +220,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         // an absurd stated wait (1e300), and the error layer
         // caps the advertised wait at one day anyway.
         .map(|secs| Duration::from_secs_f64(secs.min(86_400.0)));
+    let vocabulary = ["type", "code", "status"]
+        .iter()
+        .filter_map(|field| error.get(field).and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     for field in ["code", "status"] {
         let numeric = error.get(field).and_then(|v| {
             v.as_u64()
@@ -222,16 +233,29 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         });
         if let Some(code) = numeric {
             if (400..=599).contains(&code) {
+                // A generic client-error numeric does not
+                // override a typed quota/billing verdict
+                // (wave 89 batch B): `{"code":400,"type":
+                // "insufficient_quota"}` is the account quota
+                // fault, and judging it as a plain 400 made
+                // it terminal. Typed context/invalid-model
+                // vocabulary under a 400 stays 400 below via
+                // the detail text, exactly as pre-stream.
+                if matches!(code, 400 | 409 | 422) {
+                    if vocabulary.contains("quota")
+                        || vocabulary.contains("rate_limit")
+                        || vocabulary.contains("resource_exhausted")
+                    {
+                        return (429, retry_after);
+                    }
+                    if vocabulary.contains("billing") || vocabulary.contains("payment") {
+                        return (402, retry_after);
+                    }
+                }
                 return (code as u16, retry_after);
             }
         }
     }
-    let vocabulary = ["type", "code", "status"]
-        .iter()
-        .filter_map(|field| error.get(field).and_then(serde_json::Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
     // A string-shaped error (the Ollama spelling, and some
     // OpenAI-shaped gateways) states no type/code: its own
     // wording is the message evidence, exactly as the
@@ -259,6 +283,19 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         403
     } else if vocabulary.contains("billing") || vocabulary.contains("payment") {
         402
+    } else if vocabulary.contains("context_length_exceeded")
+        || vocabulary.contains("context_window_exceeded")
+        || vocabulary.contains("invalid_model")
+        || vocabulary.contains("unknown_model")
+        || vocabulary.contains("invalid_alias")
+        || vocabulary.contains("unknown_alias")
+    {
+        // Candidate-scoped 400 shapes (wave 89 batch B): the
+        // classifier's context-overflow / invalid-model
+        // wording judges the detail text, which carries this
+        // vocabulary as its code. A generic 502 here cooled
+        // the candidate as a provider fault instead.
+        400
     } else if vocabulary.contains("not_found") {
         404
     } else if vocabulary.contains("invalid_request") || vocabulary.contains("invalid_argument") {
@@ -367,6 +404,27 @@ mod in_stream_error_status_tests {
             in_stream_error_status(&json!({"type": "api_error", "message": "boom"})),
             (502, None)
         );
+    }
+
+    #[test]
+    fn typed_context_invalid_model_and_quota_vocabulary() {
+        // Wave 89 batch B: typed in-stream vocabulary for
+        // candidate-scoped shapes, and a numeric 400 must not
+        // override a typed quota/billing verdict.
+        for (error, want) in [
+            (json!({"type": "context_length_exceeded"}), 400),
+            (json!({"code": "context_length_exceeded"}), 400),
+            (json!({"type": "invalid_model"}), 400),
+            (json!({"code": "unknown_model"}), 400),
+            (json!({"code": 400, "type": "insufficient_quota"}), 429),
+            (json!({"code": 422, "type": "billing_error"}), 402),
+            (json!({"code": 400, "type": "context_length_exceeded"}), 400),
+            (json!({"code": 400, "type": "invalid_model"}), 400),
+            // A specific numeric still wins over generic type.
+            (json!({"code": 503, "type": "api_error"}), 503),
+        ] {
+            assert_eq!(in_stream_error_status(&error), (want, None), "{error}");
+        }
     }
 
     #[test]

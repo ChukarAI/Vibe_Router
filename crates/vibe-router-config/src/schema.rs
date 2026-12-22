@@ -2127,7 +2127,7 @@ pub(crate) const QUOTA_NEEDLES: &[&str] = &[
 /// wins outright.
 pub(crate) const QUOTA_COOLDOWN_FLOOR_MS: u64 = 10 * 60_000;
 
-fn default_error_rules() -> Vec<ErrorRule> {
+pub(crate) fn default_error_rules() -> Vec<ErrorRule> {
     fn text_backoff(needle: &str) -> ErrorRule {
         ErrorRule {
             match_: ErrorRuleMatch::Text(needle.into()),
@@ -3941,7 +3941,7 @@ pub struct RetryEntry {
 // ---------------------------------------------------------------------------
 
 /// One rule in the ordered classification table.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorRule {
     #[serde(rename = "match")]

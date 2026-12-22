@@ -2570,6 +2570,91 @@ async fn daily_free_chain_rejects_auto_model_members() {
 }
 
 #[tokio::test]
+async fn daily_free_final_assembly_drops_stated_paid_members() {
+    // Wave 89 batch B: the legacy feed chain is only a claim;
+    // a member whose current spec states paid (free: false or
+    // a positive price) must not join daily-free whatever
+    // source listed it. Known-free and unknown-price members
+    // keep joining on the collection's claim (free-only off).
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.42/v1/chat/completions",
+                 "models":[
+                    {"id":"paid-flag","free":false},
+                    {"id":"paid-price","price_micros":{"prompt":1000000,"completion":2000000}},
+                    {"id":"free-one","free":true},
+                    {"id":"unknown-one"}
+                 ]}
+            ],
+            "daily_free_chain": ["catpub/paid-flag","catpub/paid-price","catpub/free-one","catpub/unknown-one"]
+        }),
+    )
+    .await;
+    let models = registry
+        .combo("daily-free")
+        .expect("daily-free built")
+        .models;
+    assert!(
+        !models.iter().any(|m| m.contains("paid")),
+        "stated-paid dropped: {models:?}"
+    );
+    assert!(
+        models.contains(&"catpub/free-one".to_string()),
+        "{models:?}"
+    );
+    assert!(
+        models.contains(&"catpub/unknown-one".to_string()),
+        "unknown keeps the collection claim when free-only is off: {models:?}"
+    );
+}
+
+#[tokio::test]
+async fn daily_free_free_only_drops_unknown_price_members() {
+    // Wave 89 batch B: with server.auto_free_only on, the
+    // daily-free assembly also drops unknown-price members;
+    // known-free (stated free, or zero price) stays.
+    let mut cfg = AppConfig::minimal();
+    cfg.server.auto_free_only = true;
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.43/v1/chat/completions",
+                 "models":[
+                    {"id":"free-one","free":true},
+                    {"id":"zero-price","price_micros":{"prompt":0,"completion":0}},
+                    {"id":"unknown-one"},
+                    {"id":"paid-one","free":false}
+                 ]}
+            ],
+            "daily_free_chain": ["catpub/unknown-one","catpub/paid-one","catpub/free-one","catpub/zero-price"]
+        }),
+    )
+    .await;
+    let mut models = registry
+        .combo("daily-free")
+        .expect("daily-free built")
+        .models;
+    models.sort();
+    assert_eq!(
+        models,
+        vec![
+            "catpub/free-one".to_string(),
+            "catpub/zero-price".to_string()
+        ],
+        "free-only daily-free keeps known-free only"
+    );
+}
+
+#[tokio::test]
 async fn keyless_endpoint_does_not_overwrite_credentialed_provider() {
     let registry = empty_registry();
     let mut tracked = CatalogTracked::default();

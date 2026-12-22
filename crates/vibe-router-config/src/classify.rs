@@ -38,11 +38,12 @@
 use std::time::Duration;
 
 use vibe_router_core::{
-    floor_fallback_cooldown, parse_stated_wait, ErrorClassifier, Fallback, Outcome, RetryHint,
+    floor_fallback_cooldown, parse_stated_wait, CooldownScope, ErrorClassifier, Fallback, Outcome,
+    RetryHint,
 };
 
 use crate::schema::{
-    ErrorRule, ErrorRuleMatch, LimitsConfig, RetryConfig, StrategyConfig,
+    default_error_rules, ErrorRule, ErrorRuleMatch, LimitsConfig, RetryConfig, StrategyConfig,
     ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS, QUOTA_NEEDLES,
 };
 
@@ -50,6 +51,13 @@ use crate::schema::{
 #[derive(Debug, Clone)]
 pub struct ConfigClassifier {
     rules: Vec<ErrorRule>,
+    /// The built-in default table, kept to tell a default
+    /// verdict (which may carry provider scope, wave 89
+    /// batch B) from an operator custom rule (always model
+    /// scope: the operator stated a candidate verdict, not
+    /// an account verdict). A custom rule byte-identical to
+    /// a default is the default verdict.
+    defaults: Vec<ErrorRule>,
     transient_ms: u64,
     max_ms: u64,
     backoff_base_ms: u64,
@@ -62,6 +70,7 @@ impl ConfigClassifier {
     pub fn new(limits: &LimitsConfig, strategy: &StrategyConfig, rules: Vec<ErrorRule>) -> Self {
         Self {
             rules,
+            defaults: default_error_rules(),
             transient_ms: limits.cooldown.transient_ms,
             max_ms: limits.cooldown.max_ms,
             backoff_base_ms: limits.backoff.base_ms,
@@ -71,7 +80,12 @@ impl ConfigClassifier {
         }
     }
 
-    fn verdict(&self, rule: &ErrorRule, status: u16, prev_level: u32) -> Outcome {
+    fn verdict(&self, rule: &ErrorRule, status: u16, prev_level: u32, lower: &str) -> Outcome {
+        let scope = if self.defaults.iter().any(|d| d == rule) {
+            scope_for(status, lower)
+        } else {
+            CooldownScope::Model
+        };
         if rule.failover_without_cooldown {
             return Outcome::FailoverNoCooldown { status };
         }
@@ -95,6 +109,7 @@ impl ConfigClassifier {
                 .max(1);
             return Outcome::Fallback(
                 Fallback::new(status)
+                    .with_scope(scope)
                     .with_cooldown(self.capped(Duration::from_millis(delay)))
                     .with_backoff(level),
             );
@@ -106,7 +121,40 @@ impl ConfigClassifier {
         // No `with_backoff`: a fixed-cooldown fallback leaves the
         // stored exponential-backoff level untouched — only a
         // success resets it, and only a backoff rule raises it.
-        Outcome::Fallback(Fallback::new(status).with_cooldown(self.capped(cooldown)))
+        Outcome::Fallback(
+            Fallback::new(status)
+                .with_scope(scope)
+                .with_cooldown(self.capped(cooldown)),
+        )
+    }
+
+    /// Account-blocked verdict: long cooldown, scope from
+    /// the wording (account evidence is provider scope
+    /// unless it states a per-model limit).
+    fn account_blocked_verdict(&self, status: u16, lower: &str) -> Outcome {
+        Outcome::Fallback(
+            Fallback::new(status)
+                .with_scope(scope_for(status, lower))
+                .with_cooldown(self.capped(Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS))),
+        )
+    }
+
+    /// Quota/free-allowance verdict: exponential backoff
+    /// floored at the quota floor, scope from the wording.
+    fn quota_verdict(&self, status: u16, lower: &str, prev_level: u32) -> Outcome {
+        let level = (prev_level + 1).min(self.backoff_max_levels);
+        let delay = self
+            .backoff_base_ms
+            .saturating_mul(1u64 << level.saturating_sub(1).min(20))
+            .min(self.backoff_max_ms)
+            .max(QUOTA_COOLDOWN_FLOOR_MS)
+            .max(1);
+        Outcome::Fallback(
+            Fallback::new(status)
+                .with_scope(scope_for(status, lower))
+                .with_cooldown(self.capped(Duration::from_millis(delay)))
+                .with_backoff(level),
+        )
     }
 
     /// Cooldown for a dead-catalog candidate fault (404 /
@@ -129,15 +177,17 @@ impl ConfigClassifier {
         // on an account status backs off the same way.
         // Narrow needles only — a content-filter 403 and a
         // generic dead key keep the verdict below.
-        if matches!(status, 401..=403)
+        // Wave 89 batch B: the same account evidence on
+        // 408/429/5xx (text-rule-plausible statuses) is the
+        // same account fault; with defaults replaced it fell
+        // to the transient window at model scope and siblings
+        // re-burned the cap.
+        if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
             && ACCOUNT_BLOCKED_NEEDLES
                 .iter()
                 .any(|needle| lower.contains(needle))
         {
-            return Outcome::Fallback(
-                Fallback::new(status)
-                    .with_cooldown(self.capped(Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS))),
-            );
+            return self.account_blocked_verdict(status, lower);
         }
         // 429 included (batch B2): with the defaults
         // replaced and no operator 429 rule, canonical
@@ -145,22 +195,15 @@ impl ConfigClassifier {
         // instead of the floored quota verdict the default
         // text rules give. An explicit operator rule still
         // wins (checked earlier).
-        if matches!(status, 402 | 403 | 429)
+        if (matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500)
             && (lower.contains("quota exceeded")
-                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle)))
+                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+                // Billing-only wording on a bare 402 keeps
+                // the account-blocked verdict below, not the
+                // quota floor.
+                || (status != 402 && is_provider_scope_wording(lower)))
         {
-            let level = (prev_level + 1).min(self.backoff_max_levels);
-            let delay = self
-                .backoff_base_ms
-                .saturating_mul(1u64 << level.saturating_sub(1).min(20))
-                .min(self.backoff_max_ms)
-                .max(QUOTA_COOLDOWN_FLOOR_MS)
-                .max(1);
-            return Outcome::Fallback(
-                Fallback::new(status)
-                    .with_cooldown(self.capped(Duration::from_millis(delay)))
-                    .with_backoff(level),
-            );
+            return self.quota_verdict(status, lower, prev_level);
         }
         // Account-scoped 4xx keep their configured rules (401/402/403/429);
         // a bare 4xx that matched nothing is the caller's problem.
@@ -176,10 +219,11 @@ impl ConfigClassifier {
         // account-blocked scale, not the transient window.
         // An explicit operator 402 rule still wins.
         if status == 402 {
-            return Outcome::Fallback(
-                Fallback::new(status)
-                    .with_cooldown(self.capped(Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS))),
-            );
+            // Provider scope (wave 89 batch B), gated to
+            // pool-less candidates by the driver: a pooled
+            // 402 does not rotate, so its other keys are
+            // untested and the provider must not cool.
+            return self.account_blocked_verdict(status, lower);
         }
         // Upstream 404 is a candidate fault, not a client fault:
         // the client asked for a combo/auto model (or a declared
@@ -226,10 +270,34 @@ impl ConfigClassifier {
         // not hammered every request. Narrow wording only —
         // a generic 400 (bad params, …) stays a client error
         // below.
-        if status == 400 && is_invalid_model_wording(lower) {
+        if matches!(status, 400 | 409 | 422) && is_invalid_model_wording(lower) {
             return Outcome::Fallback(
                 Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
             );
+        }
+        // Quota/billing/account wording on 400/409/422 is
+        // the same candidate fault in client-error clothing
+        // (wave 89 batch B): some gateways state an exhausted
+        // free allowance or a blocked account as a 400, and
+        // the terminal client-error verdict stopped the whole
+        // daily-free chain on one dead member. Narrow wording
+        // only — a generic 400/409/422 stays a client error
+        // below, and an explicit operator status rule still
+        // wins (checked earlier).
+        if matches!(status, 400 | 409 | 422)
+            && (ACCOUNT_BLOCKED_NEEDLES
+                .iter()
+                .any(|needle| lower.contains(needle))
+                || is_billing_wording(lower))
+        {
+            return self.account_blocked_verdict(status, lower);
+        }
+        if matches!(status, 400 | 409 | 422)
+            && (lower.contains("quota exceeded")
+                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+                || is_provider_scope_wording(lower))
+        {
+            return self.quota_verdict(status, lower, prev_level);
         }
         // Context-window overflow (400, or 413 from gateways
         // that phrase it as payload-too-large) is scoped to
@@ -246,7 +314,7 @@ impl ConfigClassifier {
         // honest terminal 400 when no larger (or unknown)
         // window remains, so this never makes a genuinely
         // oversized request retry pointlessly.
-        if matches!(status, 400 | 413) && is_context_overflow_wording(lower) {
+        if matches!(status, 400 | 409 | 413 | 422) && is_context_overflow_wording(lower) {
             return Outcome::ContextOverflow { status };
         }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
@@ -262,6 +330,122 @@ impl ConfigClassifier {
     fn capped(&self, d: Duration) -> Duration {
         let ms = d.as_millis() as u64;
         Duration::from_millis(ms.min(self.max_ms.max(1)))
+    }
+}
+
+/// Clear account/provider quota wording (wave 89 batch B):
+/// the evidence names the account, organisation, project,
+/// free allowance, credits/balance, or billing state — every
+/// sibling model on the provider shares it. Deliberately
+/// absent: bare `quota_exceeded` / `quota exceeded`, generic
+/// rate limit, capacity, overloaded, and per-model limits
+/// (see [`is_model_scope_wording`]) — those cool one model.
+/// `insufficient_quota` is included: it states the account
+/// has no quota left (the billing fault), unlike the bare
+/// `quota_exceeded` a per-model window also states.
+fn is_provider_scope_wording(lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "free allowance",
+        "free-tier allowance",
+        "free tier allowance",
+        "allowance exhausted",
+        "allowance has been exhausted",
+        "allowance is exhausted",
+        "daily free",
+        "daily_free",
+        "daily allowance",
+        "insufficient_quota",
+        "insufficient quota",
+        "account quota",
+        "account's quota",
+        "quota for this account",
+        "quota for your account",
+        "organization quota",
+        "organisation quota",
+        "organization's quota",
+        "organisation's quota",
+        "org quota",
+        "project quota",
+        "project's quota",
+        "quota for this project",
+        "quota for your project",
+        "workspace quota",
+        "organization blocked",
+        "organisation blocked",
+        "organization is blocked",
+        "organisation is blocked",
+        "project blocked",
+        "project is blocked",
+        "project suspended",
+        "project is suspended",
+        "billing_error",
+        "billing error",
+        "payment required",
+        "payment_required",
+        "add credits",
+    ];
+    ACCOUNT_BLOCKED_NEEDLES
+        .iter()
+        .chain(NEEDLES.iter())
+        .any(|needle| lower.contains(needle))
+}
+
+/// Wording that scopes a quota/allowance fault to one model
+/// (wave 89 batch B): it wins over provider wording in the
+/// same message, because the upstream stated the narrower
+/// fault. Model TPM/RPM windows are the canonical case.
+fn is_model_scope_wording(lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "per-model",
+        "per model",
+        "model quota",
+        "quota for this model",
+        "quota for the model",
+        "model's quota",
+        "model allowance",
+        "allowance for this model",
+        "tokens per minute",
+        "token per minute",
+        "requests per minute",
+        "request per minute",
+        "tpm limit",
+        "rpm limit",
+        "model tpm",
+        "model rpm",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Narrow billing wording for the 400/409/422 candidate-fault
+/// arm (wave 89 batch B). The account-blocked needles cover
+/// credits/balance/billing-disabled; this adds the machine
+/// billing shapes a gateway states on a client-error status.
+fn is_billing_wording(lower: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "billing_error",
+        "billing error",
+        "payment required",
+        "payment_required",
+        "add credits",
+        "add a payment method",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// The cooldown scope a default/builtin verdict carries for
+/// this status + wording (wave 89 batch B). Provider only
+/// on clear account/provider evidence or a bare 402 (the
+/// billing fault without wording; the driver gates it to
+/// pool-less candidates). Dead-catalog 404/410 and stated
+/// per-model limits are always model scope.
+fn scope_for(status: u16, lower: &str) -> CooldownScope {
+    if matches!(status, 404 | 410) || is_model_scope_wording(lower) {
+        return CooldownScope::Model;
+    }
+    if status == 402 || is_provider_scope_wording(lower) {
+        CooldownScope::Provider
+    } else {
+        CooldownScope::Model
     }
 }
 
@@ -477,7 +661,7 @@ impl ErrorClassifier for ConfigClassifier {
             for rule in &self.rules {
                 if let ErrorRuleMatch::Text(needle) = &rule.match_ {
                     if !lower.is_empty() && lower.contains(&needle.to_ascii_lowercase()) {
-                        return self.verdict(rule, status, prev_level);
+                        return self.verdict(rule, status, prev_level, &lower);
                     }
                 }
             }
@@ -485,7 +669,7 @@ impl ErrorClassifier for ConfigClassifier {
         for rule in &self.rules {
             if let ErrorRuleMatch::Status(s) = &rule.match_ {
                 if *s == status {
-                    return self.verdict(rule, status, prev_level);
+                    return self.verdict(rule, status, prev_level, &lower);
                 }
             }
         }
@@ -898,13 +1082,12 @@ mod tests {
             c.classify(400, "Invalid model or alias: x/y", 0),
             Outcome::ClientError { status: 400 }
         );
-        // Wording on other statuses does not widen: 422 stays
-        // client, 404 already falls over by status alone.
+        // Wave 89 batch B widened the candidate-fault
+        // statuses to 400/409/422 (gateways state a gone
+        // model as any of them); 404 already falls over by
+        // status alone.
         let c = classifier(vec![]);
-        assert_eq!(
-            c.classify(422, "unknown model", 0),
-            Outcome::ClientError { status: 422 }
-        );
+        assert_eq!(fb(&c.classify(422, "unknown model", 0)).status, 422);
     }
 
     #[test]
@@ -947,8 +1130,9 @@ mod tests {
             // Rate-limit size wording is not overflow: 429
             // keeps its backoff rule, bare 413 stays client.
             (413, "Request too large for model x on tokens per minute (TPM): Limit 30000, Requested 40000"),
-            // Wording on other statuses does not widen.
-            (422, "prompt is too long"),
+            // 404 is a dead-candidate fallback by status,
+            // never an overflow verdict. (422 overflow
+            // wording widened in wave 89 batch B.)
             (404, "prompt is too long"),
         ] {
             let o = c.classify(status, body, 0);
@@ -1304,6 +1488,146 @@ mod tests {
         assert_eq!(
             fb(&c.classify(503, "upstream went away", 0)).cooldown,
             Some(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn provider_scope_only_on_clear_account_quota_wording() {
+        // Wave 89 batch B: provider scope cools every sibling
+        // on the provider, so only clear account/provider
+        // quota evidence earns it. Bare quota, generic rate
+        // limit/capacity/overload, per-model limits, dead
+        // catalog, and content faults stay model scope, and
+        // an operator custom rule is always model scope.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        let scope = |status: u16, body: &str| fb(&c.classify(status, body, 0)).scope;
+        for (status, body) in [
+            (429, "daily free allowance exhausted"),
+            (429, "free allowance exhausted for this account"),
+            (429, "allowance exhausted"),
+            (429, "account quota exceeded"),
+            (429, "organization quota exceeded"),
+            (429, "project quota exceeded"),
+            (429, "insufficient_quota"),
+            (403, "Inference is blocked on this account"),
+            (403, "account suspended"),
+            (403, "insufficient credits"),
+            (402, "credits exhausted"),
+            (402, "insufficient balance"),
+            (402, "billing disabled"),
+            (402, "payment required"),
+            (400, "daily free allowance exhausted"),
+        ] {
+            assert_eq!(
+                scope(status, body),
+                CooldownScope::Provider,
+                "{status} {body}"
+            );
+        }
+        for (status, body) in [
+            (429, "request failed (code: quota_exceeded)"),
+            (429, "quota exceeded"),
+            (429, "rate limit exceeded"),
+            (429, "too many requests"),
+            (503, "overloaded"),
+            (503, "capacity exceeded"),
+            (429, "per-model quota exceeded"),
+            (429, "model quota exceeded: tokens per minute limit"),
+            (429, "free allowance for this model exhausted"),
+            (404, "model_not_found: gone"),
+            (410, "gone"),
+            (400, "Invalid model or alias: foo/bar"),
+        ] {
+            assert_eq!(scope(status, body), CooldownScope::Model, "{status} {body}");
+        }
+        // Content-filter / dead-key 403 is not a fallback at
+        // all, so it can never cool the provider.
+        assert_eq!(
+            c.classify(403, "content_filter: flagged", 0),
+            Outcome::FailoverNoCooldown { status: 403 }
+        );
+        // Defaults replaced: builtin scope agrees.
+        let c = classifier(vec![]);
+        assert_eq!(
+            fb(&c.classify(429, "daily free allowance exhausted", 0)).scope,
+            CooldownScope::Provider
+        );
+        assert_eq!(
+            fb(&c.classify(402, "payment required", 0)).scope,
+            CooldownScope::Provider,
+            "bare 402 is provider scope (driver gates pool-less)"
+        );
+        assert_eq!(
+            fb(&c.classify(429, "quota_exceeded", 0)).scope,
+            CooldownScope::Model
+        );
+        // Operator custom rule: model scope even on provider
+        // wording (the operator stated a candidate verdict).
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Text("free allowance".into()),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        let o = c.classify(429, "free allowance exhausted", 0);
+        assert_eq!(fb(&o).scope, CooldownScope::Model);
+        assert_eq!(fb(&o).cooldown, Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn candidate_fault_wording_on_400_409_422_fails_over_generic_stays_terminal() {
+        // Wave 89 batch B: quota/billing/account, invalid-model,
+        // and context wording arriving on 400/409/422 was a
+        // terminal client error, so one dead daily-free member
+        // stopped the whole chain. Narrow candidate-fault
+        // wording fails over; a generic bad request on the
+        // same statuses stays terminal.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for status in [400, 409, 422] {
+            for body in [
+                "daily free allowance exhausted (code: quota_exceeded)",
+                "insufficient credits: add credits to continue",
+                "Inference is blocked on this account",
+                "billing disabled for this account",
+                "Invalid model or alias: foo/bar",
+                "unknown model: foo/bar",
+            ] {
+                let o = c.classify(status, body, 0);
+                assert_eq!(o.status(), status, "{status} {body}");
+                assert!(
+                    fb(&o).cooldown.is_some(),
+                    "candidate fault cools: {status} {body}"
+                );
+            }
+            for body in [
+                "context_length_exceeded: prompt is too long",
+                "This model's maximum context length is 8192 tokens",
+            ] {
+                assert_eq!(
+                    c.classify(status, body, 0),
+                    Outcome::ContextOverflow { status },
+                    "{status} {body}"
+                );
+            }
+            for body in ["invalid parameter: temperature", "bad params", ""] {
+                assert_eq!(
+                    c.classify(status, body, 0),
+                    Outcome::ClientError { status },
+                    "generic stays terminal: {status} {body}"
+                );
+            }
+        }
+        // Defaults replaced: the builtin agrees.
+        let c = classifier(vec![]);
+        assert!(fb(&c.classify(422, "insufficient credits", 0))
+            .cooldown
+            .is_some());
+        assert_eq!(
+            c.classify(409, "bad params", 0),
+            Outcome::ClientError { status: 409 }
         );
     }
 }

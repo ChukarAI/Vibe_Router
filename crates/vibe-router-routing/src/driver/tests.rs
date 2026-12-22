@@ -56,6 +56,8 @@ pub struct MapRegistry {
     formats: HashMap<String, vibe_router_core::WireFormat>,
     /// Models whose provider is absent: no wire format.
     absent_formats: Vec<String>,
+    /// Providers with no key pool (wave 89 batch B).
+    pool_less_providers: Vec<String>,
 }
 
 impl MapRegistry {
@@ -74,7 +76,13 @@ impl MapRegistry {
             efforts: HashMap::new(),
             formats: HashMap::new(),
             absent_formats: Vec::new(),
+            pool_less_providers: Vec::new(),
         }
+    }
+
+    pub fn with_pool_less_providers(mut self, providers: Vec<String>) -> Self {
+        self.pool_less_providers = providers;
+        self
     }
 
     pub fn with_strategies(
@@ -174,7 +182,12 @@ impl MapRegistry {
         let latency = self.latencies.get(&cand.model).copied();
         let cand = cand.with_stated_latency_p50_ms(latency);
         let efforts = self.efforts.get(&cand.model).cloned().unwrap_or_default();
-        cand.with_effort_levels(efforts)
+        let cand = cand.with_effort_levels(efforts);
+        let pool_less = cand
+            .model
+            .split_once('/')
+            .is_some_and(|(provider, _)| self.pool_less_providers.iter().any(|p| p == provider));
+        cand.with_provider_pool_less(pool_less)
     }
 }
 
@@ -438,7 +451,29 @@ impl ErrorClassifier for TestClassifier {
             400 if !(body.contains("model_not_found") || body.contains("unknown model")) => {
                 Outcome::ClientError { status }
             }
-            _ => Outcome::fallback(status),
+            _ => {
+                // Provider scope only on clear account quota
+                // wording (wave 89 batch B), mirroring the
+                // config classifier: bare quota_exceeded and
+                // per-model limits stay model scope.
+                let lower = body.to_ascii_lowercase();
+                let provider = !lower.contains("per-model")
+                    && (lower.contains("free allowance")
+                        || lower.contains("allowance exhausted")
+                        || lower.contains("account blocked")
+                        || lower.contains("inference is blocked")
+                        || lower.contains("insufficient credits")
+                        || lower.contains("billing disabled"));
+                if provider {
+                    Outcome::Fallback(
+                        vibe_router_core::Fallback::new(status)
+                            .with_scope(vibe_router_core::CooldownScope::Provider)
+                            .with_cooldown(Duration::from_secs(600)),
+                    )
+                } else {
+                    Outcome::fallback(status)
+                }
+            }
         }
     }
     fn retry_for(&self, status: u16) -> Option<RetryHint> {
@@ -702,6 +737,293 @@ async fn attempt_cap_spent_on_distinct_candidates() {
         distinct.len(),
         "distinct candidates: {models:?}"
     );
+}
+
+#[tokio::test]
+async fn quota_dead_provider_sibling_skipped_without_cap_charge() {
+    // Wave 89 batch B: pool-less provider `a` states its
+    // daily free allowance is exhausted; sibling a/y must
+    // not be contacted (or charged the cap), and distinct
+    // provider b/z serves within cap 2.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("daily free allowance exhausted"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 2,
+            ..quick_policy()
+        },
+    );
+    let (routed, explain) =
+        explained(&r, serde_json::json!({"model": "chain", "messages": []})).await;
+    let routed = routed.expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        2,
+        "sibling not contacted"
+    );
+    assert!(
+        outcomes(&explain).contains(&"blocked_cooldown"),
+        "sibling explained blocked_cooldown: {:?}",
+        outcomes(&explain)
+    );
+}
+
+#[tokio::test]
+async fn quota_dead_twenty_siblings_cap16_contacts_distinct_providers_only() {
+    // Wave 89 batch B scale case: one dead provider with 20
+    // siblings ahead of 20 distinct providers, cap 16 —
+    // every contacted send is a distinct provider.
+    let mut chain = vec!["dead/a0".to_string()];
+    chain.extend((1..=20).map(|i| format!("dead/a{i}")));
+    chain.extend((0..20).map(|i| format!("p{i}/d{i}")));
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), chain);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "a0".to_string(),
+        vec![Script::Json(
+            403,
+            err_body("Inference is blocked on this account"),
+        )],
+    );
+    for i in 1..=20 {
+        scripts.insert(format!("a{i}"), vec![Script::Json(200, ok_body("a"))]);
+    }
+    for i in 0..20 {
+        scripts.insert(format!("d{i}"), vec![Script::Json(503, err_body("down"))]);
+    }
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["dead".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_attempts: 16,
+            ..quick_policy()
+        },
+    );
+    let err = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .unwrap_err();
+    assert!(
+        err.message().contains("attempt cap 16"),
+        "{}",
+        err.message()
+    );
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 16);
+    let models: Vec<String> = upstream
+        .seen_bodies
+        .lock()
+        .iter()
+        .map(|b| b["model"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(models.first().map(String::as_str), Some("a0"));
+    assert!(
+        models[1..].iter().all(|m| m.starts_with('d')),
+        "no dead sibling contacted: {models:?}"
+    );
+    let mut distinct = models.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(models.len(), distinct.len(), "distinct only: {models:?}");
+}
+
+#[tokio::test]
+async fn model_specific_429_sibling_still_contacted() {
+    // Bare quota_exceeded is model scope: the sibling on the
+    // same pool-less provider still gets its attempt.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("request failed (code: quota_exceeded)"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .expect("sibling serves");
+    assert_eq!(routed.candidate.model, "a/y");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pooled_provider_quota_429_skips_sibling_but_does_not_cool_provider() {
+    // Pooled 429 provider-scope wording surfaces only after
+    // key rotation exhausted healthy keys: siblings skip
+    // this walk, but health records model scope only (other
+    // keys/accounts may serve the next request).
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("daily free allowance exhausted"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(1800),
+    ));
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .expect("distinct provider serves");
+    assert_eq!(routed.candidate.model, "b/z");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        health.peek("a/y").is_ready(),
+        "pooled provider not health-cooled"
+    );
+}
+
+#[tokio::test]
+async fn pooled_402_sibling_still_contacted() {
+    // Pooled 402 does not rotate keys, so other keys are
+    // untested: the sibling still gets its attempt and the
+    // provider is not cooled.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(402, err_body("insufficient credits"))],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(1800),
+    ));
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let routed = r
+        .route(serde_json::json!({"model": "chain", "messages": []}))
+        .await
+        .expect("sibling serves on another key");
+    assert_eq!(routed.candidate.model, "a/y");
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn pool_less_provider_cooldown_blocks_sibling_next_request() {
+    // Health provider cooling carries across requests for a
+    // pool-less provider: the second walk contacts only b/z.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "a/y".to_string(), "b/z".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(
+            429,
+            err_body("daily free allowance exhausted"),
+        )],
+    );
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    scripts.insert(
+        "z".to_string(),
+        vec![
+            Script::Json(200, ok_body("z")),
+            Script::Json(200, ok_body("z")),
+        ],
+    );
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_pool_less_providers(vec!["a".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(1800),
+    ));
+    let r = Router::new(
+        registry,
+        health.clone(),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    for _ in 0..2 {
+        let routed = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .expect("b/z serves");
+        assert_eq!(routed.candidate.model, "b/z");
+    }
+    assert_eq!(
+        upstream.calls.load(Ordering::SeqCst),
+        3,
+        "second walk contacts only b/z"
+    );
+    assert!(!health.peek("a/y").is_ready(), "sibling health-cooling");
 }
 
 #[tokio::test]

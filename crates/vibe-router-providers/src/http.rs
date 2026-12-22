@@ -5202,6 +5202,16 @@ impl StreamCompletion {
             };
             (outcome, KeyAction::None)
         };
+        // Provider-scope quota cooling is pool-less only
+        // (wave 89 batch B): `guard.is_none()` is the
+        // pool-less signal — a pooled stream's key verdict
+        // downgrades to model scope so other keys/accounts
+        // are not cooled by one key's dead allowance.
+        let outcome = if self.guard.is_none() {
+            outcome
+        } else {
+            outcome.downgrade_to_model_scope()
+        };
         if let Some(health) = &self.health {
             health.record_since_claim_owned(
                 &self.model,

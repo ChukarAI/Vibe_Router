@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use vibe_router_core::{Candidate, Outcome};
+use vibe_router_core::{Candidate, CooldownScope, Outcome};
 
 mod observed;
 mod ratelimit;
@@ -105,6 +105,9 @@ pub struct HealthCounters {
     pub entry_ephemeral_refusals: u64,
     /// Circuit mints refused, same shape.
     pub circuit_ephemeral_refusals: u64,
+    /// Tracked provider-scope quota cooldowns right now
+    /// (wave 89 batch B; bounded by `circuit_cap`).
+    pub provider_cooldowns: usize,
 }
 
 /// The cap counters as atomics: minting happens under the map
@@ -490,6 +493,36 @@ impl Entry {
     }
 }
 
+/// A provider-scope quota cooldown (wave 89 batch B): the
+/// account/provider allowance is dead until `until`, so every
+/// sibling model on the provider blocks, not just the model
+/// that recorded the verdict. Written only from a
+/// provider-scope fallback (the driver/stream gate that to
+/// pool-less candidates); a success never erases it — one
+/// sibling serving (or a stale in-flight success) does not
+/// revive an exhausted allowance, and only expiry (or a
+/// manual circuit reset) reopens the provider.
+#[derive(Debug, Clone, Copy)]
+struct ProviderCooldown {
+    until: Instant,
+    last_touched: Instant,
+}
+
+impl ProviderCooldown {
+    fn active_until(&self, now: Instant) -> Option<Instant> {
+        (self.until > now).then_some(self.until)
+    }
+}
+
+/// The provider-scope blocking reopen instant, when active.
+fn provider_cooldown_blocker(
+    map: &BTreeMap<String, ProviderCooldown>,
+    provider: &str,
+    now: Instant,
+) -> Option<Instant> {
+    map.get(provider).and_then(|c| c.active_until(now))
+}
+
 /// The circuit's blocking reopen instant, when it blocks:
 /// an Open breaker reopens at its trip expiry, a HalfOpen
 /// breaker with a live canary at the canary lease expiry
@@ -559,6 +592,11 @@ pub struct HealthState {
     // hash order.
     inner: Arc<RwLock<BTreeMap<String, Entry>>>,
     circuits: Arc<RwLock<BTreeMap<String, CircuitBreaker>>>,
+    /// Provider-scope quota cooldowns beside the circuits
+    /// (wave 89 batch B), bounded by the circuit cap and
+    /// pruned on expiry. Lock order everywhere: circuits,
+    /// then provider cooldowns, then inner.
+    provider_cooldowns: Arc<RwLock<BTreeMap<String, ProviderCooldown>>>,
     circuit_threshold: u32,
     circuit_cooldown: Duration,
     /// Transient/max cooldown bounds, shared across clones and
@@ -631,6 +669,7 @@ impl CooldownBounds {
 struct PruneCursors {
     entries: Option<String>,
     circuits: Option<String>,
+    provider_cooldowns: Option<String>,
 }
 
 /// Map size above which reserve/record run an amortized prune
@@ -660,6 +699,7 @@ impl Default for HealthState {
         Self {
             inner: Arc::new(RwLock::new(BTreeMap::new())),
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
+            provider_cooldowns: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
             cooldown_bounds: Arc::new(CooldownBounds::new(
@@ -693,6 +733,7 @@ impl HealthState {
         Self {
             inner: Arc::new(RwLock::new(BTreeMap::new())),
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
+            provider_cooldowns: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: 3,
             circuit_cooldown: Duration::from_secs(30),
             cooldown_bounds: Arc::new(CooldownBounds::new(transient, max_cooldown)),
@@ -715,6 +756,7 @@ impl HealthState {
         Self {
             inner: Arc::new(RwLock::new(BTreeMap::new())),
             circuits: Arc::new(RwLock::new(BTreeMap::new())),
+            provider_cooldowns: Arc::new(RwLock::new(BTreeMap::new())),
             circuit_threshold: failure_threshold.max(1),
             circuit_cooldown: bounded_duration(recovery_cooldown),
             cooldown_bounds: Arc::new(CooldownBounds::new(transient, max_cooldown)),
@@ -760,8 +802,9 @@ impl HealthState {
     /// entry map — bounded by the cap plus pinned excess, and
     /// only paid by whoever scrapes metrics/status.
     pub fn counters(&self) -> HealthCounters {
-        // Lock order circuits before inner, as everywhere.
+        // Lock order circuits, provider cooldowns, inner.
         let cg = self.circuits.read();
+        let pg = self.provider_cooldowns.read();
         let g = self.inner.read();
         HealthCounters {
             entries: g.len(),
@@ -773,6 +816,7 @@ impl HealthState {
             circuit_cap_evictions: self.cap_counters.circuit_evictions.load(Ordering::Relaxed),
             entry_ephemeral_refusals: self.cap_counters.entry_refusals.load(Ordering::Relaxed),
             circuit_ephemeral_refusals: self.cap_counters.circuit_refusals.load(Ordering::Relaxed),
+            provider_cooldowns: pg.len(),
         }
     }
 
@@ -1023,15 +1067,24 @@ impl HealthState {
         let mut cb = self.ensure_circuit(&mut cg, provider);
         let circuit = cb.as_deref_mut().and_then(circuit_blocker);
         let half_open = matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
+        // Provider-scope quota cooldown (wave 89 batch B):
+        // a sibling's dead allowance blocks this candidate
+        // before any entry mint or RPM booking, exactly like
+        // an open circuit.
+        let pg = self.provider_cooldowns.read();
+        let provider_block = provider_cooldown_blocker(&pg, provider, Instant::now());
+        drop(pg);
+        let provider_gate = [circuit, provider_block].into_iter().flatten().max();
         let mut g = self.inner.write();
-        if circuit.is_some() {
-            // Blocked by the circuit: still report the max
-            // reopen across cooldown/RPM, but mint no entry
-            // for a model the circuit already refuses.
+        if provider_gate.is_some() {
+            // Blocked by the circuit/provider cooldown: still
+            // report the max reopen across cooldown/RPM, but
+            // mint no entry for a model already refused.
             let (cooldown, rpm) = g
                 .get(model)
                 .map_or((None, None), |e| entry_blockers(e, Instant::now(), true));
-            let usability = blocked_usability(circuit, cooldown, rpm).expect("circuit blocks");
+            let usability =
+                blocked_usability(provider_gate, cooldown, rpm).expect("provider gate blocks");
             return (usability, Reservation::default());
         }
         let Some(e) = self.ensure_entry(&mut g, model) else {
@@ -1113,11 +1166,15 @@ impl HealthState {
         // verdict instead of three first-blocker reads.
         let mut cg = self.circuits.write();
         let circuit = cg.get_mut(provider).and_then(circuit_blocker);
+        let pg = self.provider_cooldowns.read();
+        let provider_block = provider_cooldown_blocker(&pg, provider, Instant::now());
+        drop(pg);
+        let provider_gate = [circuit, provider_block].into_iter().flatten().max();
         let g = self.inner.read();
         let (cooldown, rpm) = g
             .get(model)
             .map_or((None, None), |e| entry_blockers(e, Instant::now(), true));
-        blocked_usability(circuit, cooldown, rpm).unwrap_or(Usability::Ready)
+        blocked_usability(provider_gate, cooldown, rpm).unwrap_or(Usability::Ready)
     }
 
     /// Readiness evidence for one model, without consuming a
@@ -1140,11 +1197,18 @@ impl HealthState {
         let provider = provider_of(model);
         let mut cg = self.circuits.write();
         let circuit = cg.get_mut(provider).and_then(circuit_blocker);
-        let g = self.inner.read();
         let now = Instant::now();
+        // Provider-scope cooldown is readiness evidence too
+        // (wave 89 batch B): assignment must report a sibling
+        // cooling, not ready, while the allowance is dead.
+        let pg = self.provider_cooldowns.read();
+        let provider_block = provider_cooldown_blocker(&pg, provider, now);
+        drop(pg);
+        let provider_gate = [circuit, provider_block].into_iter().flatten().max();
+        let g = self.inner.read();
         let entry = g.get(model);
         let (cooldown, rpm) = entry.map_or((None, None), |e| entry_blockers(e, now, true));
-        let usability = blocked_usability(circuit, cooldown, rpm).unwrap_or(Usability::Ready);
+        let usability = blocked_usability(provider_gate, cooldown, rpm).unwrap_or(Usability::Ready);
         let cooldown_remaining = match usability {
             Usability::Ready => None,
             Usability::Cooldown(until) | Usability::RateLimited(until) => {
@@ -1313,14 +1377,24 @@ impl HealthState {
         };
         let half_open =
             !live_owner && matches!(&cb, Some(cb) if cb.state == CircuitState::HalfOpen);
+        // Provider-scope quota cooldown refuses the extra
+        // send too (wave 89 batch B), live canary owner
+        // included: the allowance is dead whoever probes it,
+        // and the previous contacted verdict stands. (The
+        // model cooldown stays exempt for the live owner.)
+        let pg = self.provider_cooldowns.read();
+        let provider_block = provider_cooldown_blocker(&pg, provider, Instant::now());
+        drop(pg);
+        let provider_gate = [circuit, provider_block].into_iter().flatten().max();
         let mut g = self.inner.write();
-        if circuit.is_some() {
+        if provider_gate.is_some() {
             // Report the max reopen; mint no entry and claim
-            // nothing for a send the circuit already refuses.
+            // nothing for a send the gate already refuses.
             let (cooldown, rpm) = g.get(model).map_or((None, None), |e| {
                 entry_blockers(e, Instant::now(), charge_rpm)
             });
-            let reopen = match blocked_usability(circuit, cooldown, rpm) {
+            let cooldown = if live_owner { None } else { cooldown };
+            let reopen = match blocked_usability(provider_gate, cooldown, rpm) {
                 Some(Usability::Cooldown(t) | Usability::RateLimited(t)) => t,
                 _ => Instant::now(),
             };
@@ -1570,6 +1644,45 @@ impl HealthState {
             }
         }
 
+        // Provider-scope quota verdict (wave 89 batch B):
+        // cool the whole provider account beside the
+        // circuits, max(existing, now + capped cooldown) —
+        // a shorter later verdict never shrinks a longer
+        // dead-allowance window, and a success (handled
+        // below, model entry only) never erases it. Bounded
+        // by the circuit cap: at the cap, expired entries
+        // give way first; a still-full map refuses the new
+        // provider (the driver's same-walk quota-dead set
+        // still skips its siblings this request).
+        if let Outcome::Fallback(f) = &outcome {
+            if f.scope == CooldownScope::Provider {
+                let (transient, max_cooldown) = self.cooldown_bounds.get();
+                let cooldown = capped(f.cooldown.unwrap_or(transient), max_cooldown);
+                let now = Instant::now();
+                let until = instant_plus(now, cooldown);
+                let mut pg = self.provider_cooldowns.write();
+                if let Some(existing) = pg.get_mut(provider) {
+                    if existing.until < until {
+                        existing.until = until;
+                    }
+                    existing.last_touched = now;
+                } else if provider.len() <= MAX_HEALTH_KEY_BYTES {
+                    if pg.len() >= self.max_circuits {
+                        pg.retain(|_, c| c.until > now);
+                    }
+                    if pg.len() < self.max_circuits {
+                        pg.insert(
+                            provider.to_string(),
+                            ProviderCooldown {
+                                until,
+                                last_touched: now,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
         let mut g = self.inner.write();
         let Some(e) = self.ensure_entry(&mut g, model) else {
             // Ephemeral entry: the per-model verdict
@@ -1808,12 +1921,18 @@ impl HealthState {
         cb.last_touched = Instant::now();
     }
 
-    /// Reset a provider's circuit breaker to CLOSED.
+    /// Reset a provider's circuit breaker to CLOSED. A
+    /// manual reset also clears the provider-scope quota
+    /// cooldown (wave 89 batch B): the operator is stating
+    /// the provider may serve again. An observed success
+    /// never does this — only expiry or this reset reopens
+    /// a dead allowance.
     pub fn reset_circuit(&self, provider: &str) {
         let mut cg = self.circuits.write();
         if let Some(cb) = cg.get_mut(provider) {
             cb.record_success(None);
         }
+        self.provider_cooldowns.write().remove(provider);
     }
 
     /// Collect circuit breaker snapshots across all tracked providers.
@@ -1854,10 +1973,19 @@ impl HealthState {
 
     /// Snapshot for the UI and `status`.
     pub fn snapshot(&self) -> Vec<ModelHealth> {
+        // Lock order provider cooldowns before inner.
+        let pg = self.provider_cooldowns.read();
         let g = self.inner.read();
         let now = Instant::now();
         g.iter()
-            .map(|(model, e)| model_health(model, e, now))
+            .map(|(model, e)| {
+                model_health(
+                    model,
+                    e,
+                    now,
+                    provider_cooldown_blocker(&pg, provider_of(model), now),
+                )
+            })
             .collect()
     }
 
@@ -1868,11 +1996,21 @@ impl HealthState {
     /// tracked set is only prune-age bounded, so its size is
     /// client-controlled within that window).
     pub fn snapshot_for(&self, models: &[&str]) -> Vec<ModelHealth> {
+        let pg = self.provider_cooldowns.read();
         let g = self.inner.read();
         let now = Instant::now();
         models
             .iter()
-            .filter_map(|m| g.get(*m).map(|e| model_health(m, e, now)))
+            .filter_map(|m| {
+                g.get(*m).map(|e| {
+                    model_health(
+                        m,
+                        e,
+                        now,
+                        provider_cooldown_blocker(&pg, provider_of(m), now),
+                    )
+                })
+            })
             .collect()
     }
 
@@ -1955,14 +2093,20 @@ impl HealthState {
     pub fn prune(&self) -> usize {
         let now = Instant::now();
         let age = self.prune_age();
-        // Lock order circuits-before-inner, as everywhere.
+        // Lock order circuits, provider cooldowns, inner.
         let mut cg = self.circuits.write();
         let circuits_before = cg.len();
         cg.retain(|_, cb| !circuit_prunable(cb, now, age));
+        // Expired provider cooldowns are history, not state.
+        let mut pg = self.provider_cooldowns.write();
+        let provider_before = pg.len();
+        pg.retain(|_, c| c.until > now);
+        let provider_removed = provider_before - pg.len();
+        drop(pg);
         let mut g = self.inner.write();
         let entries_before = g.len();
         g.retain(|_, e| !entry_prunable(e, now, age));
-        (circuits_before - cg.len()) + (entries_before - g.len())
+        (circuits_before - cg.len()) + provider_removed + (entries_before - g.len())
     }
 
     /// Amortized prune for the request path: when either map
@@ -1977,6 +2121,7 @@ impl HealthState {
     fn maybe_prune(&self) {
         if self.inner.read().len() <= PRUNE_MAP_THRESHOLD
             && self.circuits.read().len() <= PRUNE_MAP_THRESHOLD
+            && self.provider_cooldowns.read().len() <= PRUNE_MAP_THRESHOLD
         {
             return;
         }
@@ -1997,6 +2142,11 @@ impl HealthState {
             });
         }
         drop(cg);
+        {
+            let mut pg = self.provider_cooldowns.write();
+            let mut cursors = self.prune_cursors.lock();
+            prune_slice(&mut pg, &mut cursors.provider_cooldowns, |c| c.until <= now);
+        }
         let mut g = self.inner.write();
         let mut cursors = self.prune_cursors.lock();
         prune_slice(&mut g, &mut cursors.entries, |e| {
@@ -2006,10 +2156,20 @@ impl HealthState {
 }
 
 /// One tracked entry as a [`ModelHealth`] snapshot row.
-fn model_health(model: &str, e: &Entry, now: Instant) -> ModelHealth {
+fn model_health(
+    model: &str,
+    e: &Entry,
+    now: Instant,
+    provider_cooling_until: Option<Instant>,
+) -> ModelHealth {
     ModelHealth {
         model: model.to_string(),
-        cooling_until: e.active_cooldown(now),
+        // A provider-scope quota cooldown cools every
+        // sibling in the snapshot too (wave 89 batch B).
+        cooling_until: [e.active_cooldown(now), provider_cooling_until]
+            .into_iter()
+            .flatten()
+            .max(),
         backoff_level: e.backoff_level,
         in_flight: e.in_flight,
         rpm_used: e.rpm.used(),
@@ -2583,6 +2743,98 @@ impl HealthView for NoopHealth {
 mod tests {
     use super::*;
     use vibe_router_core::Fallback;
+
+    #[test]
+    fn provider_scope_cooldown_blocks_siblings_success_does_not_erase() {
+        // Wave 89 batch B: a provider-scope quota verdict
+        // cools every sibling model on the provider in
+        // reserve/peek/evidence/charge-retry, a success does
+        // not erase the dead allowance, and a model-scope
+        // verdict leaves siblings ready.
+        use vibe_router_core::Fallback;
+        let h = HealthState::new(Duration::from_secs(30), Duration::from_secs(30 * 60));
+        let provider_fallback = |secs: u64| {
+            Outcome::Fallback(
+                Fallback::new(429)
+                    .with_scope(CooldownScope::Provider)
+                    .with_cooldown(Duration::from_secs(secs)),
+            )
+        };
+        h.record("alpha/m1", provider_fallback(600));
+        assert!(
+            matches!(h.peek("alpha/m2"), Usability::Cooldown(_)),
+            "peek sibling"
+        );
+        assert!(
+            matches!(h.reserve("alpha/m2"), Usability::Cooldown(_)),
+            "reserve sibling"
+        );
+        let evidence = h.evidence("alpha/m3");
+        assert!(
+            matches!(evidence.usability, Usability::Cooldown(_)),
+            "evidence sibling"
+        );
+        assert!(
+            evidence
+                .cooldown_remaining
+                .is_some_and(|d| d > Duration::from_secs(500)),
+            "evidence reopen: {:?}",
+            evidence.cooldown_remaining
+        );
+        assert!(
+            h.charge_retry("alpha/m2", None, true).is_err(),
+            "charge-retry sibling refused"
+        );
+        assert!(h.peek("beta/m1").is_ready(), "other provider unaffected");
+        // Snapshot shows the sibling cooling.
+        h.record("alpha/m2", Outcome::ClientError { status: 400 });
+        let row = h
+            .snapshot()
+            .into_iter()
+            .find(|m| m.model == "alpha/m2")
+            .expect("sibling row");
+        assert!(row.is_cooling(), "snapshot sibling cooling");
+        // A success on a sibling does not erase it.
+        h.record("alpha/m2", Outcome::Success);
+        assert!(
+            matches!(h.peek("alpha/m3"), Usability::Cooldown(_)),
+            "success must not erase provider cooldown"
+        );
+        // A shorter provider verdict never shrinks it.
+        let before = match h.peek("alpha/m3") {
+            Usability::Cooldown(t) => t,
+            other => panic!("cooling, got {other:?}"),
+        };
+        h.record("alpha/m1", provider_fallback(5));
+        let after = match h.peek("alpha/m3") {
+            Usability::Cooldown(t) => t,
+            other => panic!("cooling, got {other:?}"),
+        };
+        assert!(after >= before, "max(existing, new)");
+        // Manual reset reopens; model scope leaves siblings.
+        h.reset_circuit("alpha");
+        assert!(h.peek("alpha/m3").is_ready(), "manual reset reopens");
+        h.record(
+            "alpha/m1",
+            Outcome::Fallback(Fallback::new(429).with_cooldown(Duration::from_secs(600))),
+        );
+        assert!(matches!(h.peek("alpha/m1"), Usability::Cooldown(_)));
+        assert!(h.peek("alpha/m2").is_ready(), "model scope sibling ready");
+        // Expired provider cooldowns prune away.
+        let h = HealthState::new(Duration::from_millis(1), Duration::from_millis(1));
+        h.record(
+            "gamma/m1",
+            Outcome::Fallback(
+                Fallback::new(429)
+                    .with_scope(CooldownScope::Provider)
+                    .with_cooldown(Duration::from_millis(1)),
+            ),
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(h.peek("gamma/m2").is_ready(), "expired admits");
+        h.prune();
+        assert_eq!(h.counters().provider_cooldowns, 0, "pruned");
+    }
 
     #[test]
     fn circuit_breaker_trips_to_open_after_threshold_5xx() {

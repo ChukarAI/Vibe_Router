@@ -236,6 +236,34 @@ fn floor_eligible_model(
     !floor_members(model_str, state, floor, ceiling).1.is_empty()
 }
 
+/// Known-free / subscription judgement for assignment
+/// picks under `server.auto_free_only` (wave 89 batch B),
+/// mirroring auto generation's unmetered rule: known-free
+/// or operator-declared subscription, and no nonzero
+/// persisted operator rate meter-billing it. Unknown price
+/// is not free.
+fn unmetered_info(state: &AppState, id: &str, free: Option<bool>, subscription: bool) -> bool {
+    (free == Some(true) || subscription)
+        && !state
+            .registry
+            .persisted_rate(id.split_once('/').map_or("", |(p, _)| p), id)
+            .is_some_and(|rate| rate.is_nonzero())
+}
+
+/// True when every resolvable member is unmetered (see
+/// [`unmetered_info`]), judged from the resolved candidate
+/// like the floors. A combo pick routes through any member,
+/// so one paid/unknown member disqualifies the combo.
+fn free_eligible_model(model_str: &str, state: &AppState) -> bool {
+    let members = resolvable_members(model_str, state);
+    !members.is_empty()
+        && members.iter().all(|m| {
+            matches!(state.registry.resolve(m), Ok(Resolution::Single(cand))
+            if unmetered_info(state, m, cand.free, cand.subscription)
+                && !cand.persisted_rate().is_some_and(|rate| rate.is_nonzero()))
+        })
+}
+
 /// One consistent assignment snapshot for a model/combo
 /// (wave 88 batch C): status, readiness, and the ranked-pick
 /// proven verdict all derive from the same per-member health
@@ -752,7 +780,14 @@ pub async fn get_assignment(
     // so a combo whose guarantee states nothing is not
     // ranked — its eligible members rank as themselves).
     // No floor: rank the list as-is, no clone.
-    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() && ceiling.is_empty() {
+    // server.auto_free_only binds unconfigured picks too
+    // (wave 89 batch B): ranked picks must not land on a
+    // stated-paid or unknown-price tail member while a
+    // known-free/subscription candidate exists. Configured
+    // roles are untouched (auto_free_only is a generation
+    // filter, not a driver gate).
+    let free_only = state.registry.auto_free_only();
+    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() && ceiling.is_empty() && !free_only {
         Vec::new()
     } else {
         models_list
@@ -774,11 +809,12 @@ pub async fn get_assignment(
                             m.subscription,
                         )
                         .is_ok()
+                    && (!free_only || unmetered_info(&state, &m.id, m.free, m.subscription))
             })
             .cloned()
             .collect()
     };
-    let ranked_infos: &[ModelInfo] = if floor.is_empty() && ceiling.is_empty() {
+    let ranked_infos: &[ModelInfo] = if floor.is_empty() && ceiling.is_empty() && !free_only {
         &models_list
     } else {
         &eligible_infos
@@ -827,8 +863,9 @@ pub async fn get_assignment(
     let pick_unconfigured = |role: Role, heuristic: String| -> String {
         ranked_pick(role, ranked_infos, &aggregates, &ready, &proven, &heuristic)
             .or_else(|| {
-                floor_eligible_model(&heuristic, &state, &floor, &ceiling)
-                    .then(|| heuristic.clone())
+                (floor_eligible_model(&heuristic, &state, &floor, &ceiling)
+                    && (!free_only || free_eligible_model(&heuristic, &state)))
+                .then(|| heuristic.clone())
             })
             .or_else(|| {
                 ranked_infos
@@ -2283,6 +2320,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_provider_scope_cools_sibling_roles() {
+        // Wave 89 batch B: a provider-scope quota verdict on
+        // p/m cools sibling p/n in assignment status/readiness
+        // through health evidence; a combo with a distinct
+        // provider member stays ready.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers.models]]\nid = \"n\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[combos]]\nname = \"chain\"\nmodels = [\"p/n\", \"q/m\"]\n\
+             [roles.boss]\nmodel = \"p/n\"\n\
+             [roles.code]\nmodel = \"q/m\"\n\
+             [roles.debug]\nmodel = \"chain\"\n\
+             [roles.chat]\nmodel = \"p/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.health.record(
+            "p/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(429)
+                    .with_scope(vibe_router_core::CooldownScope::Provider)
+                    .with_cooldown(std::time::Duration::from_secs(600)),
+            ),
+        );
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["status"], "cooling", "{v}");
+        assert_eq!(v["roles"]["boss"]["readiness"]["basis"], "cooling");
+        assert!(
+            v["roles"]["boss"]["readiness"]["retry_after_secs"]
+                .as_u64()
+                .is_some_and(|s| s >= 1),
+            "{v}"
+        );
+        assert_eq!(v["roles"]["chat"]["status"], "cooling");
+        assert_eq!(v["roles"]["code"]["status"], "ready");
+        assert_eq!(v["roles"]["debug"]["status"], "ready", "combo via q/m");
+    }
+
+    #[tokio::test]
     async fn readiness_rate_limited_basis() {
         let state = readiness_state().await;
         state.health.set_rpm("p/m", 1, 0);
@@ -2660,6 +2740,34 @@ mod tests {
         assert_eq!(r["basis"], "price_ceiling_ineligible", "{r}");
         assert_eq!(v["roles"]["code"]["status"], "ready", "{v}");
         assert_eq!(v["roles"]["debug"]["status"], "ready", "{v}");
+    }
+
+    #[tokio::test]
+    async fn assignment_free_only_pick_never_chooses_paid_or_unknown() {
+        // Wave 89 batch B: server.auto_free_only binds the
+        // unconfigured assignment picks too — a stated-strong
+        // paid model and a stated-strong unknown-price model
+        // must not outrank the known-free weak one.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_free_only = true\nauto_combos = false\n\
+             [[providers]]\nid = \"paid\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.95\nfree = false\n\
+             [[providers]]\nid = \"unknown\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\n\
+             [[providers]]\nid = \"free\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"weak\"\nquality_score = 0.3\nfree = true\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "free/m",
+                "{role} free-only pick: {v}"
+            );
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
     }
 
     #[tokio::test]

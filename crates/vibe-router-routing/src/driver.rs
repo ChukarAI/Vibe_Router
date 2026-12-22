@@ -443,6 +443,13 @@ struct AttemptFailure {
     /// left it is the honest terminal 400, like a client
     /// error.
     context_overflow: bool,
+    /// Provider-scope quota verdict (wave 89 batch B):
+    /// the provider account is dead until this reopen,
+    /// so the walk skips later same-provider siblings
+    /// as blocked_cooldown without contacting them or
+    /// charging the attempt cap. `None` for every
+    /// other failure.
+    quota_dead_reopen: Option<Instant>,
     /// The upstream's stated wait (`Retry-After` / reset hint)
     /// on a contacted error response, when it sent one.
     /// Terminal selection preserves it for the client.
@@ -3123,6 +3130,21 @@ where
         let mut blocked_records: std::collections::HashMap<String, (bool, Instant)> =
             std::collections::HashMap::new();
         let mut overflow_seen = false;
+        // Providers proven quota-dead in this walk (wave 89
+        // batch B): provider -> reopen. A provider-scope
+        // failure (pool-less, or pooled 429/403 rotation
+        // exhausted) dead-marks the provider, and later
+        // same-provider candidates are explained
+        // blocked_cooldown and skipped before reserve — no
+        // send, no attempt-cap charge. Removal only: free /
+        // price / capability gates already ran and are
+        // untouched, and a distinct provider is never
+        // affected. (Health provider cooling covers the
+        // next request for pool-less providers; this set
+        // covers pooled rotation-exhausted and any health
+        // refusal at its cap, within this walk.)
+        let mut quota_dead_providers: std::collections::HashMap<String, Instant> =
+            std::collections::HashMap::new();
 
         // Bounded wait passes: staggered reopens may need more
         // than one wait (the earliest reopen can move, or a
@@ -3299,6 +3321,33 @@ where
                     pos += 1;
                     continue;
                 }
+                // Quota-dead provider sibling (wave 89 batch
+                // B): skip before reserve, explained as
+                // blocked_cooldown with the reopen, charging
+                // neither a send nor the attempt cap.
+                if let Some((provider_id, _)) = split_model(&cand.model) {
+                    if let Some(&until) = quota_dead_providers.get(provider_id) {
+                        if until > Instant::now() {
+                            blocked_records.insert(cand.model.clone(), (false, until));
+                            blocked_cooldown =
+                                Some(blocked_cooldown.map_or(until, |x| x.min(until)));
+                            blocked_this_pass.insert(cand.model.clone());
+                            blocked_ever.insert(cand.model.clone());
+                            let mut entry =
+                                explain_entry(&cand, AttemptOutcomeCode::BlockedCooldown);
+                            entry.blocked_for_ms = Some(ms_until(until));
+                            explain_push!(entry);
+                            if let Some(plan) = &mut affinity {
+                                if plan.prior.as_deref() == Some(cand.model.as_str()) {
+                                    plan.prior_blocked = true;
+                                }
+                            }
+                            pos += 1;
+                            continue;
+                        }
+                        quota_dead_providers.remove(provider_id);
+                    }
+                }
                 // Lazy reservation: a slot is consumed only when we are about
                 // to execute this candidate, never upfront for the whole chain.
                 let attempt_started = Instant::now();
@@ -3387,6 +3436,11 @@ where
                     && tail.iter().any(|c| {
                         c.model != cand.model
                             && !attempted.contains(&c.model)
+                            && split_model(&c.model).is_none_or(|(p, _)| {
+                                quota_dead_providers
+                                    .get(p)
+                                    .is_none_or(|until| *until <= Instant::now())
+                            })
                             && split_model(&c.model).is_some()
                             && tier_rank(c) <= current_tier
                             && c.context_length
@@ -3601,6 +3655,16 @@ where
                             return Err(err);
                         }
                         explain_push!((*f.explanation).clone());
+                        if let Some(until) = f.quota_dead_reopen {
+                            if let Some((provider_id, _)) = split_model(&cand.model) {
+                                let entry = quota_dead_providers
+                                    .entry(provider_id.to_string())
+                                    .or_insert(until);
+                                if *entry < until {
+                                    *entry = until;
+                                }
+                            }
+                        }
                         if let Some(plan) = &mut affinity {
                             if plan.prior.as_deref() == Some(cand.model.as_str()) {
                                 if f.context_overflow {
@@ -4205,6 +4269,7 @@ where
                     budget: false,
                     format_mismatch: false,
                     context_overflow: false,
+                    quota_dead_reopen: None,
                     contacted: false,
                     blocked_until: None,
                     retry_after: None,
@@ -4417,6 +4482,7 @@ where
                         budget: false,
                         format_mismatch: false,
                         context_overflow: false,
+                        quota_dead_reopen: None,
                         contacted: false,
                         blocked_until: None,
                         retry_after: None,
@@ -4465,6 +4531,7 @@ where
                             budget: true,
                             format_mismatch: false,
                             context_overflow: false,
+                            quota_dead_reopen: None,
                             contacted: false,
                             blocked_until: None,
                             retry_after: None,
@@ -4784,6 +4851,7 @@ where
                             retry_after: None,
                             format_mismatch,
                             context_overflow: false,
+                            quota_dead_reopen: None,
                             deadline_exhausted: false,
                             upstream: Box::default(),
                             explanation,
@@ -4917,9 +4985,38 @@ where
                 other => other,
             }
         };
+        // Provider-scope quota verdict (wave 89 batch B):
+        // remember it before the pooled gate downgrades the
+        // health record to model scope. The provider is
+        // quota-dead for this walk when the candidate is
+        // pool-less (one account state, siblings share it)
+        // or a pooled 429/403 surfaced only after key
+        // rotation exhausted every healthy key. A pooled
+        // 402/400/5xx does not rotate, so its other keys are
+        // untested and siblings still get their attempt.
+        let quota_dead_reopen = match &outcome {
+            Outcome::Fallback(f)
+                if f.is_provider_scope()
+                    && (cand.provider_pool_less || matches!(f.status, 429 | 403)) =>
+            {
+                let wait = f
+                    .cooldown
+                    .or(upstream_retry_after)
+                    .unwrap_or(std::time::Duration::from_secs(600));
+                Some(instant_plus(Instant::now(), wait))
+            }
+            _ => None,
+        };
+        // Health provider cooling is pool-less only: a pooled
+        // provider's other keys/accounts may still serve.
+        let recorded = if cand.provider_pool_less {
+            outcome.clone()
+        } else {
+            outcome.clone().downgrade_to_model_scope()
+        };
         self.health.record_since_claim_owned(
             cand,
-            outcome.clone(),
+            recorded,
             attempt_started,
             gate.claim,
             gate.in_flight_owned,
@@ -4956,6 +5053,7 @@ where
                 budget: true,
                 format_mismatch: false,
                 context_overflow: false,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
@@ -4988,6 +5086,7 @@ where
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
@@ -5024,6 +5123,7 @@ where
                 budget: false,
                 format_mismatch: false,
                 context_overflow: true,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
@@ -5063,6 +5163,7 @@ where
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
@@ -5097,6 +5198,7 @@ where
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
@@ -5130,6 +5232,7 @@ where
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,
@@ -5156,6 +5259,7 @@ where
                 budget: false,
                 format_mismatch: false,
                 context_overflow: false,
+                quota_dead_reopen,
                 contacted: true,
                 blocked_until,
                 retry_after: upstream_retry_after,

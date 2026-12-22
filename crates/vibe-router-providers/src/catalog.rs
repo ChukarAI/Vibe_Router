@@ -1480,6 +1480,59 @@ where
 /// spawned task with no in-flight flag to reset, so an unwinding
 /// panic would kill that task and catalog sync would silently
 /// stop for the life of the process.
+/// Final daily-free judgement against the member's current
+/// spec (wave 89 batch B): the candidate lists are claims
+/// from their source collections (legacy feed chain,
+/// provider_models, keyless, providers_catalog, retained
+/// tails), and a member whose current spec states paid —
+/// `free: false`, a positive stated price, or a nonzero
+/// persisted operator rate — must not join daily-free
+/// whatever source listed it. That leak let stated-paid
+/// tail members burn the daily-free attempt cap (and bill).
+/// Known-free and unknown-price members keep joining on the
+/// collection's claim, except under `server.auto_free_only`,
+/// which also drops unknown-price members (known-free or
+/// operator-declared subscription only, mirroring auto
+/// generation's unmetered rule). A subscription member's
+/// list price does not disqualify it: its marginal cost is
+/// zero. An unresolvable or non-single member is not
+/// eligible (the concrete-member check already ran).
+fn daily_free_member_eligible(registry: &Registry, entry: &str, free_only: bool) -> bool {
+    let Ok(vibe_router_core::Resolution::Single(cand)) = registry.resolve(entry) else {
+        return false;
+    };
+    if cand.persisted_rate().is_some_and(|rate| rate.is_nonzero()) {
+        return false;
+    }
+    // The spec's own statements, not only the candidate's
+    // effective free state: a zero price wins over
+    // `free: false` in effective-free, but the explicit
+    // paid flag is still a stated-paid route claim.
+    let spec_paid = entry
+        .split_once('/')
+        .and_then(|(provider_id, model_id)| {
+            registry
+                .provider(provider_id)?
+                .models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| {
+                    m.free == Some(false) || m.price_micros.is_some_and(|price| !price.is_zero())
+                })
+        })
+        .unwrap_or(false);
+    let stated_paid = spec_paid
+        || cand.free == Some(false)
+        || cand.price_micros.is_some_and(|price| !price.is_zero());
+    if stated_paid && !cand.subscription {
+        return false;
+    }
+    if free_only {
+        return cand.free == Some(true) || cand.subscription;
+    }
+    true
+}
+
 pub async fn sync_remote_catalog(
     client: &reqwest::Client,
     registry: &Registry,
@@ -3475,10 +3528,19 @@ async fn apply_catalog_doc(
                 && registry.resolve(entry).is_ok()
         };
         let mut seen = HashSet::new();
+        // Re-judge every member against its current spec
+        // (wave 89 batch B, see `daily_free_member_eligible`):
+        // stated-paid members drop from any source, and
+        // auto_free_only also drops unknown-price members.
+        let free_only = registry.auto_free_only();
         let mut chain: Vec<(usize, String)> = candidates
             .into_iter()
             .enumerate()
-            .filter(|(_, entry)| seen.insert(entry.clone()) && is_concrete_member(entry))
+            .filter(|(_, entry)| {
+                seen.insert(entry.clone())
+                    && is_concrete_member(entry)
+                    && daily_free_member_eligible(registry, entry, free_only)
+            })
             .collect();
         chain.sort_by(|(ia, a), (ib, b)| {
             let key = |entry: &str| {
