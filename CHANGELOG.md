@@ -6,6 +6,65 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 87 audit fixes + external VM deploy** (batches A-D).
+  Proof-and-launch focus continues: no marginal features.
+  Batch A: beta dropped-field signals + loud beta/version
+  validation, `openai-beta` forwarding, `count_tokens`
+  guardrails/tool parity + nested marker strip, malformed
+  `Authorization` loud `400`, `anthropic-version` default,
+  role validated before the guardrails scan. Batch B:
+  stream deadlines anchor to usable output not transport
+  bytes, Anthropic/Responses heartbeat resets only on sent
+  frames, usage estimate counts all output carriers,
+  `healthy_keys` resolves secrets outside the pool lock.
+  Batch C: FIFO-safe regular-file opens, readiness
+  identity + ping connection, symlink config anchor,
+  watcher chmod/secret-mode poll, instance-lock races,
+  permission wording + parent-dir warning, entrypoint
+  noclobber, dashboard header 390 + page-age label.
+  Batch D: numbers/docs sync, local + external VM
+  redeploy, demo re-run, delta. Suspicion verdicts:
+  anthropic-beta signal CLOSED, count_tokens guardrails
+  parity CLOSED, auth fallthrough CLOSED (malformed
+  header is a loud `400`), readiness ping within-scope
+  CLOSED (zero-provider owner), FIFO race CLOSED, header
+  390 CLOSED, symlink anchor CLOSED, watcher chmod
+  CLOSED, unknown message/block keys CLOSED per audit
+  (no reachable loss). Deferred owner-decision list
+  unchanged (failed-attempt usage booking, 402/content-
+  filter key fault scope, literal-key admin repoint,
+  shared prompt cache default, auto-discovery default,
+  credential/named-client budgets, weighted combos +
+  per-combo budgets, per-model TPM pacing, failure-rate
+  webhook definition).
+  External VM `vibe-router1`: wave-87 binary deployed
+  2026-12-22 (sha256-verified chunked upload to
+  `/root/vibe-router.staged-wave87`, in-guest `sha256sum`
+  matched, staged config validate passed via the guest
+  loader before swap, wave-86 binary kept as
+  `vibe-router.bak-pre-wave87`, auth stayed on),
+  authenticated assignment `200` with tier in the role
+  view (boss/debug strong `gemini/gemini-3.8-flash`
+  0.635, code strong `nararouter/glm-5.3-flash-free`
+  0.605, chat standard `gemini/gemini-3.1-flash-lite`
+  0.548, all ready, readiness basis `never_observed`
+  after the restart, no traffic through the VM yet this
+  wave), unauthenticated `401`; no bounded completion
+  was run this wave. Local redeploy: assignment `200`,
+  catalog 61 entries (25 stated tier strong 8/standard
+  13/weak 4, 48 latency), all roles strong
+  `gemma-4-31b` 0.575, all `observed_success`, all
+  ready (wave-86 binary kept as
+  `vibe-router.bak-pre-wave87` in the deploy directory).
+  Numbers (wave 87): binary 14,836,216 bytes (14.84 MB /
+  14.15 MiB, sha256 `0429089e...80bb376`), 2469 tests
+  (2468 pass, 1 expected sandbox UDP fail), 87 waves,
+  sampler 4936 one-minute samples (4892 assignment 200,
+  44 non-200 rows), RSS mean 15.14 MiB, live catalog 61
+  entries (25 stated tier strong 8/standard 13/weak 4,
+  48 latency; feed-dependent, wave 86 was 61/25/47),
+  Rust 223,355 lines, zero-key demo 12 beats exit 0.
+
 - **Wave 86 audit fixes + external VM deploy** (batches A-D).
   Proof-and-launch focus continues: no marginal features.
   Batch A: multi-choice stream mixed verdict (one shared
