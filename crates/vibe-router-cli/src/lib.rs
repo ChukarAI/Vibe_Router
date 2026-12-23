@@ -4845,6 +4845,15 @@ fn config_model_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
                 "rpm_used": null,
                 "rpm_limit": null,
                 "models": m.models,
+                // Additive stated offer, mirroring
+                // GET /v1/models (wave 95 batch C): the
+                // same {type, grant_tokens_total, note}
+                // object, or null when nothing stated one.
+                "offer": m.stated_offer.as_ref().map(|offer| serde_json::json!({
+                    "type": offer.kind.as_str(),
+                    "grant_tokens_total": offer.grant_tokens_total,
+                    "note": offer.note,
+                })),
             })
         })
         .collect()
@@ -4888,8 +4897,8 @@ fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
 fn render_models_table(entries: &[serde_json::Value]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<38} {:<14} {:<22} {:<6} {:<12} {}\n",
-        "MODEL ID", "OWNER", "PRICE µ$/1M p/c", "FREE", "RPM used/lim", "TIER"
+        "{:<38} {:<14} {:<22} {:<6} {:<12} {:<10} {}\n",
+        "MODEL ID", "OWNER", "PRICE µ$/1M p/c", "FREE", "RPM used/lim", "TIER", "OFFER"
     ));
     out.push_str(&format!("{}\n", "-".repeat(104)));
     if entries.is_empty() {
@@ -4917,14 +4926,29 @@ fn render_models_table(entries: &[serde_json::Value]) -> String {
             _ => "—".to_string(),
         };
         let tier = sanitize_terminal(m["tier"].as_str().unwrap_or("—"));
+        // Stated offer (wave 95 batch C): a one-time
+        // credit grant is labelled as such, size only
+        // where stated, never as recurring free.
+        let offer = match m["offer"]["type"].as_str() {
+            Some("one_time_credit") => match m["offer"]["grant_tokens_total"].as_u64() {
+                Some(grant) => format!("one-time credit ({grant} tokens)"),
+                None => "one-time credit (grant size not stated)".to_string(),
+            },
+            Some("free_tier") => "free tier".to_string(),
+            Some("card_or_deposit") => "card/deposit".to_string(),
+            Some("unknown") => "offer unknown".to_string(),
+            Some(other) => sanitize_terminal(other),
+            None => "—".to_string(),
+        };
         out.push_str(&format!(
-            "{:<38} {:<14} {:<22} {:<6} {:<12} {}\n",
+            "{:<38} {:<14} {:<22} {:<6} {:<12} {:<10} {}\n",
             truncate_chars(&id, 38),
             truncate_chars(&owner, 14),
             price,
             free,
             rpm,
-            tier
+            truncate_chars(&tier, 10),
+            offer
         ));
     }
     out
@@ -11712,6 +11736,113 @@ id = "m"
             );
         }
 
+        // Wave 95 batch C: a base URL pasted with
+        // trailing slashes and/or one trailing `/v1`
+        // (the OpenAI base-URL spelling) used to mangle
+        // every path (`/v1/v1/models`, `//health`). The
+        // script strips them; request paths stay exact.
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Write};
+            for suffix in ["/", "///", "/v1", "/v1/", "/v1///"] {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let (tx, rx) = std::sync::mpsc::channel::<String>();
+                std::thread::spawn(move || {
+                    // Eight bounded requests (usage skips:
+                    // no request-id header is served).
+                    for _ in 0..8 {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            return;
+                        };
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let mut want = usize::MAX;
+                        loop {
+                            match stream.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&chunk[..n]);
+                                    let text = String::from_utf8_lossy(&buf);
+                                    if let Some(head_end) = text.find("\r\n\r\n") {
+                                        let head = &text[..head_end];
+                                        let len = head
+                                            .lines()
+                                            .find_map(|line| {
+                                                line.to_ascii_lowercase()
+                                                    .strip_prefix("content-length:")
+                                                    .and_then(|v| v.trim().parse::<usize>().ok())
+                                            })
+                                            .unwrap_or(0);
+                                        want = head_end + 4 + len;
+                                    }
+                                    if buf.len() >= want {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let text = String::from_utf8_lossy(&buf).into_owned();
+                        let path = text
+                            .split_whitespace()
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        let _ = tx.send(path);
+                        let body = "{}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                });
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .env(
+                        "VIBE_ROUTER_URL",
+                        format!("http://127.0.0.1:{port}{suffix}"),
+                    )
+                    .env("PROOF_TIMEOUT", "5")
+                    .env_remove("VIBE_ROUTER_API_KEY")
+                    .env_remove("VIBE_ROUTER_ADMIN_KEY")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                let paths: Vec<String> = (0..8)
+                    .map(|_| {
+                        rx.recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap_or_else(|_| {
+                                panic!(
+                                    "proof.sh {suffix}: request paths missing; stdout: {}",
+                                    String::from_utf8_lossy(&out.stdout)
+                                )
+                            })
+                    })
+                    .collect();
+                assert_eq!(
+                    paths,
+                    vec![
+                        "/health/live",
+                        "/health/ready",
+                        "/v1/assignment",
+                        "/v1/models",
+                        "/v1/chat/completions",
+                        "/v1/responses",
+                        "/v1/messages",
+                        "/v1/chat/completions",
+                    ],
+                    "proof.sh base suffix {suffix:?} keeps exact paths"
+                );
+                let _ = out;
+            }
+        }
+
         // 5. demo.sh: trap before temp/exits, wait on
         // cleanup, numeric port validation.
         let demo = read("examples/demo/demo.sh");
@@ -12274,6 +12405,53 @@ models = ["deepseek/deepseek-chat"]
         assert!(out.contains("STRATEGY"), "{out}");
         assert!(out.contains("round_robin x2"), "{out}");
         assert!(out.contains("fallback"), "{out}");
+    }
+
+    #[test]
+    fn models_table_and_config_entries_state_offer_wave95() {
+        // Wave 95 batch C: config entries mirror the
+        // /v1/models additive `offer` object (null when
+        // nothing stated one), and the table labels a
+        // one-time credit grant as such, size only where
+        // stated, never as recurring free.
+        let dir = temp_dir("models-offer");
+        let config = live_fixture_config(&dir);
+        let cfg = load_cli_config(&config).unwrap().cfg;
+        let entries = config_model_entries(&cfg);
+        assert!(!entries.is_empty());
+        for entry in &entries {
+            assert!(
+                entry.get("offer").is_some_and(|offer| offer.is_null()),
+                "config entry states offer:null: {entry}"
+            );
+        }
+        let out = render_models_table(&[
+            serde_json::json!({
+                "id": "apmix/hy4-flash-free", "owned_by": "apmix",
+                "free": false, "tier": "strong",
+                "offer": {"type": "one_time_credit",
+                          "grant_tokens_total": 5_000_000,
+                          "note": "weighted tokens"}
+            }),
+            serde_json::json!({
+                "id": "cline/m", "owned_by": "cline", "free": false,
+                "offer": {"type": "one_time_credit",
+                          "grant_tokens_total": null, "note": null}
+            }),
+            serde_json::json!({
+                "id": "free/m", "owned_by": "free", "free": true,
+                "offer": {"type": "free_tier",
+                          "grant_tokens_total": null, "note": null}
+            }),
+        ]);
+        assert!(out.contains("OFFER"), "{out}");
+        assert!(out.contains("one-time credit (5000000 tokens)"), "{out}");
+        assert!(
+            out.contains("one-time credit (grant size not stated)"),
+            "{out}"
+        );
+        assert!(out.contains("free tier"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

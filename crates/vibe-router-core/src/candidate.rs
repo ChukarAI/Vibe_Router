@@ -299,13 +299,16 @@ impl Candidate {
     /// one-time credit offer demotes `free` to known-paid
     /// here as well as in `ModelSpec::effective_free`, so
     /// a candidate built from raw parts cannot read
-    /// budget-exempt beside a finite grant.
+    /// budget-exempt beside a finite grant. An
+    /// unrecognized offer (wave 95 batch C) demotes a
+    /// known-free claim to unknown, never known-free.
     pub fn with_stated_offer(mut self, stated_offer: Option<StatedOffer>) -> Self {
-        if stated_offer
-            .as_ref()
-            .is_some_and(StatedOffer::is_one_time_credit)
-        {
-            self.free = Some(false);
+        match stated_offer.as_ref().map(|offer| offer.kind) {
+            Some(crate::StatedOfferKind::OneTimeCredit) => self.free = Some(false),
+            Some(crate::StatedOfferKind::Unknown) if self.free == Some(true) => {
+                self.free = None;
+            }
+            _ => {}
         }
         self.stated_offer = stated_offer.map(Box::new);
         self
@@ -319,14 +322,24 @@ impl Candidate {
             .is_some_and(StatedOffer::is_one_time_credit)
     }
 
+    /// True when the stated offer blocks every known-free
+    /// / unmetered reading (one-time credit or
+    /// unrecognized vocabulary).
+    pub fn offer_blocks_known_free(&self) -> bool {
+        self.stated_offer
+            .as_deref()
+            .is_some_and(StatedOffer::blocks_known_free)
+    }
+
     /// The persisted rate ceiling/budget judges may use:
     /// an all-zero persisted rate beside a one-time credit
-    /// grant states the grant window, not recurring free,
-    /// so it reads as no stated rate. A nonzero rate (the
-    /// post-grant price) judges normally.
+    /// grant (or unrecognized offer vocabulary) states
+    /// the grant window, not recurring free, so it reads
+    /// as no stated rate. A nonzero rate (the post-grant
+    /// price) judges normally.
     pub fn persisted_rate_for_ceiling(&self) -> Option<PersistedRate> {
         self.persisted_rate()
-            .filter(|rate| !(self.is_one_time_credit() && !rate.is_nonzero()))
+            .filter(|rate| !(self.offer_blocks_known_free() && !rate.is_nonzero()))
     }
 
     pub fn with_index(mut self, index: usize) -> Self {

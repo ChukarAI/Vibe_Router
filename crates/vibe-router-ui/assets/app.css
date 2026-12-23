@@ -567,6 +567,15 @@ h3 {
   margin-top: 4px;
 }
 
+/* Stated-offer badge on a role card (wave 95 batch C):
+   the offer line is a sentence, so it wraps inside the
+   card instead of widening it past a phone viewport. */
+.role-offer-badge {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .role-class-badge {
   background: var(--panel-hover);
   border: 1px solid var(--border);

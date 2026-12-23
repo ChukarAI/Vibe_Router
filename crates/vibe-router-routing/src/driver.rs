@@ -2407,7 +2407,7 @@ where
                     cand.free,
                     // One-time credit is never unmetered
                     // (wave 94 batch E), subscription or not.
-                    cand.subscription && !cand.is_one_time_credit(),
+                    cand.subscription && !cand.offer_blocks_known_free(),
                     operation,
                 ) {
                     Ok(()) => eligible.push(cand),
@@ -3640,7 +3640,7 @@ where
                             // subscription with no nonzero
                             // persisted rate, as at execution.
                             && (!c.require_unmetered
-                                || (!c.is_one_time_credit()
+                                || (!c.offer_blocks_known_free()
                                     && (c.free == Some(true) || c.subscription)
                                     && !c
                                         .persisted_rate

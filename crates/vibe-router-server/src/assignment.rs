@@ -261,7 +261,7 @@ fn floor_members(
                         cand.price_micros,
                         cand.persisted_rate_for_ceiling(),
                         cand.free,
-                        cand.subscription && !cand.is_one_time_credit(),
+                        cand.subscription && !cand.offer_blocks_known_free(),
                     )
                     .is_ok()
             }
@@ -299,11 +299,13 @@ fn unmetered_info(
     id: &str,
     free: Option<bool>,
     subscription: bool,
-    one_time_credit: bool,
+    offer_blocks_known_free: bool,
 ) -> bool {
-    // Wave 94 batch E: one-time credit is never unmetered
-    // for free-only picks, regardless of free/subscription.
-    !one_time_credit
+    // Wave 94 batch E / wave 95 batch C: one-time credit
+    // and unrecognized offer vocabulary are never
+    // unmetered for free-only picks, regardless of
+    // free/subscription claims beside them.
+    !offer_blocks_known_free
         && (free == Some(true) || subscription)
         && !state
             .registry
@@ -325,7 +327,7 @@ fn free_eligible_model(model_str: &str, state: &AppState) -> bool {
                 m,
                 cand.free,
                 cand.subscription,
-                cand.is_one_time_credit(),
+                cand.offer_blocks_known_free(),
             )
                 && !cand.persisted_rate().is_some_and(|rate| rate.is_nonzero()))
         })
@@ -1519,7 +1521,7 @@ fn assignment_payload_sync(
                                 .persisted_rate(m.id.split_once('/').map_or("", |(p, _)| p), &m.id)
                                 .filter(|rate| {
                                     !(m.stated_offer.as_ref().is_some_and(|offer| {
-                                        offer.is_one_time_credit()
+                                        offer.blocks_known_free()
                                     }) && !rate.is_nonzero())
                                 }),
                             m.free,
@@ -1527,7 +1529,7 @@ fn assignment_payload_sync(
                                 && !m
                                     .stated_offer
                                     .as_ref()
-                                    .is_some_and(|offer| offer.is_one_time_credit()),
+                                    .is_some_and(|offer| offer.blocks_known_free()),
                         )
                         .is_ok()
                     // Wave 91 batch A (M5): judge every

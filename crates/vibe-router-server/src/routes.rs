@@ -3746,6 +3746,17 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                     // format/data of the wrong type (Gemini
                     // fabricated a `wav` default).
                     match part.get("type").and_then(Value::as_str) {
+                        // Wave 95 batch C: an empty nested
+                        // text part is empty content in part
+                        // spelling (Anthropic parity), sole
+                        // or beside a real part.
+                        Some("text" | "input_text" | "output_text")
+                            if part.get("text").and_then(Value::as_str) == Some("") =>
+                        {
+                            return Some(format!(
+                                "`messages[{i}].content[{j}].text` must not be empty"
+                            ));
+                        }
                         Some("text" | "input_text" | "output_text")
                             if !part.get("text").is_some_and(Value::is_string) =>
                         {
@@ -15685,20 +15696,34 @@ async fn models_data(
                 prompt: rate.effective_input_micros(),
                 completion: rate.completion_micros,
             };
-            // Wave 94 batch E: an all-zero persisted rate
-            // beside a one-time credit grant states the
-            // grant window, not recurring free — advertise
-            // no zero price and never `free: true`.
+            // Wave 94 batch E / wave 95 batch C: an
+            // all-zero persisted rate beside a one-time
+            // credit grant (or unrecognized offer
+            // vocabulary) states the grant window, not
+            // recurring free — advertise no zero price
+            // and never `free: true`. One-time reads
+            // known-paid; unknown reads unknown.
             let one_time = info
                 .stated_offer
                 .as_ref()
                 .is_some_and(|offer| offer.is_one_time_credit());
-            info.price_micros = if token_price.is_zero() && (rate.has_nonzero_unit() || one_time) {
+            let blocks_free = info
+                .stated_offer
+                .as_ref()
+                .is_some_and(|offer| offer.blocks_known_free());
+            info.price_micros = if token_price.is_zero() && (rate.has_nonzero_unit() || blocks_free)
+            {
                 None
             } else {
                 Some(token_price)
             };
-            info.free = Some(!rate.is_nonzero() && !one_time);
+            info.free = if rate.is_nonzero() || one_time {
+                Some(false)
+            } else if blocks_free {
+                None
+            } else {
+                Some(true)
+            };
         }
     }
 
@@ -15741,15 +15766,16 @@ async fn models_data(
         {
             info.price_micros = None;
         }
-        // Stated offer re-aggregates like price (wave 94
-        // batch E): identical on every member, or null.
-        let mut offers = members
-            .iter()
-            .map(|m| m.and_then(|i| i.stated_offer.as_ref()));
-        info.stated_offer = match offers.next() {
-            Some(Some(first)) if offers.all(|o| o == Some(first)) => Some(first.clone()),
-            _ => None,
-        };
+        // Stated offer re-aggregates worst-case (wave 95
+        // batch C), mirroring the registry aggregation:
+        // any one-time member makes the combo one-time
+        // credit; grant/note only when identical.
+        info.stated_offer = vibe_router_core::StatedOffer::aggregate_combo(
+            &members
+                .iter()
+                .map(|m| m.and_then(|i| i.stated_offer.as_ref()))
+                .collect::<Vec<_>>(),
+        );
     }
 
     // Aliases advertise their resolved target's metadata: an alias is the
@@ -19767,7 +19793,7 @@ fn free_tiers_json(
                 // A one-time credit set states no recurring
                 // monthly estimate, whatever rate limits
                 // sit beside the grant (wave 94 batch E).
-                let one_time = offer.is_some_and(|offer| offer.is_one_time_credit());
+                let one_time = offer.is_some_and(|offer| offer.blocks_known_free());
                 json!({
                     "limits": limits.map(stated_limits_json),
                     "offer": offer_json(*offer),
@@ -19797,7 +19823,7 @@ fn free_tiers_json(
         // and never for a one-time credit set.
         let single = (sets.len() == 1).then(|| (sets[0].0, sets[0].1));
         let single_limits = single.and_then(|(limits, offer)| {
-            (!offer.is_some_and(|offer| offer.is_one_time_credit()))
+            (!offer.is_some_and(|offer| offer.blocks_known_free()))
                 .then_some(limits)
                 .flatten()
         });
@@ -28696,6 +28722,20 @@ mod wave77_batch_b_tests {
             json!([{"role": "assistant", "content": [],
                     "tool_calls": [{"id": "c1", "type": "function",
                         "function": {"name": "f", "arguments": "{}"}}]},
+                   {"role": "user", "content": "hi"}]),
+            // Wave 95 batch C: an empty nested text part
+            // is empty content in part spelling, sole or
+            // beside a real part (Anthropic parity).
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": ""}]}]),
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "hi"},
+                {"type": "text", "text": ""}]}]),
+            json!([{"role": "user", "content": [
+                {"type": "input_text", "text": ""}]}]),
+            json!([{"role": "assistant", "content": [
+                {"type": "output_text", "text": "hi"},
+                {"type": "output_text", "text": ""}]},
                    {"role": "user", "content": "hi"}]),
         ] {
             let message = chat(messages.clone())

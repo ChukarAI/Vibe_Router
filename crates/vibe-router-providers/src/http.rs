@@ -2629,7 +2629,7 @@ impl UpstreamClient for HttpUpstream {
             {
                 Some("provider is no longer known-free")
             } else if req.require_unmetered
-                && (spec.is_some_and(|m| m.is_one_time_credit())
+                && (spec.is_some_and(|m| m.offer_blocks_known_free())
                     || (spec.and_then(|m| m.effective_free()) != Some(true)
                         && provider.billing != Some(ProviderBilling::Subscription))
                     || self
@@ -2712,10 +2712,11 @@ impl UpstreamClient for HttpUpstream {
                     self.registry
                         .persisted_rate(&req.provider_id, &req.model)
                         .filter(|rate| {
-                            !(spec.is_some_and(|m| m.is_one_time_credit()) && !rate.is_nonzero())
+                            !(spec.is_some_and(|m| m.offer_blocks_known_free())
+                                && !rate.is_nonzero())
                         }),
                     spec.and_then(|m| m.effective_free()),
-                    subscription && !spec.is_some_and(|m| m.is_one_time_credit()),
+                    subscription && !spec.is_some_and(|m| m.offer_blocks_known_free()),
                     req.operation,
                 )
                 .is_err()

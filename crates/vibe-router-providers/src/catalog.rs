@@ -603,8 +603,9 @@ pub struct FeedLimits {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FeedBilling {
     /// `free_credits` / `free_tier` / `card_or_deposit` / …
-    /// (stated, verbatim; unknown vocabulary states
-    /// nothing in [`StatedOffer::derive`]).
+    /// (stated, verbatim; spaced spellings normalize and
+    /// unknown vocabulary derives an unknown offer,
+    /// fail-closed, in [`StatedOffer::derive`]).
     #[serde(default, deserialize_with = "de_opt_string")]
     pub offer_type: Option<String>,
     #[serde(default, deserialize_with = "de_opt_bool")]
@@ -883,7 +884,7 @@ impl RadarProviderModel {
                 self.limits.as_ref(),
                 self.claim_url.as_deref(),
             )
-            .is_some_and(|offer| offer.is_one_time_credit())
+            .is_some_and(|offer| offer.blocks_known_free())
     }
 
     fn to_spec(&self) -> Option<ModelSpec> {
@@ -1791,7 +1792,7 @@ fn daily_free_member_eligible(registry: &Registry, entry: &str, free_only: bool)
     // naming a credits-only provider included) and whatever
     // free/subscription claim sits beside the grant. Normal
     // direct/combo/auto routing is untouched.
-    if cand.is_one_time_credit() {
+    if cand.offer_blocks_known_free() {
         return false;
     }
     if cand.persisted_rate().is_some_and(|rate| rate.is_nonzero()) {

@@ -2777,6 +2777,23 @@ function renderRoleCard(roleKey, roleData) {
   if (roleData.recommended_ticket_size) {
     meta.appendChild(badge(t("ticket_n", { n: roleData.recommended_ticket_size }), "role-class-badge"));
   }
+  // Wave 95 batch C: the role's stated offer rides the
+  // card meta through the same offerLine as free-tiers
+  // (fa/en strings reused), so a one-time credit role
+  // is labelled here too, never as recurring free. The
+  // note, when stated, is the badge title verbatim.
+  const roleOfferLine = offerLine(roleData.offer);
+  if (roleOfferLine) {
+    meta.appendChild(
+      badge(
+        roleOfferLine,
+        roleData.offer.type === "one_time_credit"
+          ? "warn role-offer-badge"
+          : "role-class-badge role-offer-badge",
+        roleData.offer.note ? ltr(roleData.offer.note) : undefined
+      )
+    );
+  }
   card.appendChild(meta);
 
   return card;

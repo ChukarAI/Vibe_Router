@@ -224,6 +224,12 @@ impl AutoMember {
             .is_some_and(StatedOffer::is_one_time_credit)
     }
 
+    fn offer_blocks_known_free(&self) -> bool {
+        self.stated_offer
+            .as_ref()
+            .is_some_and(StatedOffer::blocks_known_free)
+    }
+
     fn chat_capable(&self) -> bool {
         self.capabilities.is_empty()
             || self.capabilities.iter().any(|cap| {
@@ -250,7 +256,7 @@ fn unmetered(member: &AutoMember) -> bool {
     // A one-time credit grant is finite (wave 94 batch E):
     // never unmetered, regardless of operator free or
     // subscription claims beside it.
-    !member.is_one_time_credit()
+    !member.offer_blocks_known_free()
         && (effective_free(member) == Some(true) || member.subscription)
         && !member.persisted_rate.is_some_and(|rate| rate.is_nonzero())
 }
@@ -268,9 +274,9 @@ fn judged_price(member: &AutoMember) -> Option<PriceMicros> {
     // states the grant window, not recurring free.
     let persisted = member
         .persisted_rate
-        .filter(|rate| !(member.is_one_time_credit() && !rate.is_nonzero()));
+        .filter(|rate| !(member.offer_blocks_known_free() && !rate.is_nonzero()));
     vibe_router_core::judged_price(member.price_micros, persisted)
-        .filter(|price| !(member.is_one_time_credit() && price.is_zero()))
+        .filter(|price| !(member.offer_blocks_known_free() && price.is_zero()))
 }
 
 /// Effective free state under the judged price (wave 83
@@ -287,9 +293,15 @@ fn effective_free(member: &AutoMember) -> Option<bool> {
     if member.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
         return Some(false);
     }
-    judged_price(member)
+    let free = judged_price(member)
         .map(|price| price.is_zero())
-        .or(member.free)
+        .or(member.free);
+    // Unrecognized offer vocabulary (wave 95 batch C)
+    // demotes a known-free reading to unknown.
+    if free == Some(true) && member.offer_blocks_known_free() {
+        return None;
+    }
+    free
 }
 
 /// Description suffix stating the free-only filter, so a chain
@@ -345,12 +357,12 @@ fn ceiling_eligible(ceiling: &vibe_router_core::PriceCeiling, member: &AutoMembe
         .check_judged(
             member
                 .price_micros
-                .filter(|price| !(member.is_one_time_credit() && price.is_zero())),
+                .filter(|price| !(member.offer_blocks_known_free() && price.is_zero())),
             member
                 .persisted_rate
-                .filter(|rate| !(member.is_one_time_credit() && !rate.is_nonzero())),
+                .filter(|rate| !(member.offer_blocks_known_free() && !rate.is_nonzero())),
             effective_free(member),
-            member.subscription && !member.is_one_time_credit(),
+            member.subscription && !member.offer_blocks_known_free(),
         )
         .is_ok()
 }
@@ -933,7 +945,7 @@ fn tiered_class(member: &AutoMember) -> u8 {
     // subscription is already paid.
     if member.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
         1
-    } else if member.subscription && !member.is_one_time_credit() {
+    } else if member.subscription && !member.offer_blocks_known_free() {
         0
     } else if judged_price(member).is_some_and(|p| p.prompt.saturating_add(p.completion) > 0) {
         1

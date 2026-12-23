@@ -2044,6 +2044,16 @@ fn translate_part(part: &Value, param: &str) -> Result<Value> {
                     format!("{param}.text"),
                 )
             })?;
+            // Wave 95 batch C: an empty nested text part
+            // is empty content in part spelling (chat /
+            // Anthropic parity), sole or beside a real
+            // part, named by entry.
+            if text.is_empty() {
+                return Err(ResponsesError::new(
+                    format!("`{param}.text` must not be empty"),
+                    format!("{param}.text"),
+                ));
+            }
             Ok(json!({"type": "text", "text": text}))
         }
         "refusal" => {
@@ -4280,6 +4290,49 @@ mod tests {
         );
         assert_eq!(ctx.instructions.as_deref(), Some("be terse"));
         assert!(ctx.response_id.starts_with("resp_"));
+    }
+
+    #[test]
+    fn empty_nested_text_part_rejected_wave95() {
+        // Wave 95 batch C: an empty text part is empty
+        // content in part spelling (chat/Anthropic
+        // parity), sole or beside a real part, and the
+        // error names the entry.
+        for (body, param) in [
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": ""}]}]}),
+                "input[0].content[0].text",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "hi"},
+                        {"type": "input_text", "text": ""}]}]}),
+                "input[0].content[1].text",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "message", "role": "assistant", "content": [
+                        {"type": "output_text", "text": ""}]},
+                    {"type": "message", "role": "user", "content": "hi"}]}),
+                "input[0].content[0].text",
+            ),
+            (
+                json!({"model": "m", "input": [
+                    {"type": "function_call", "call_id": "c1",
+                     "name": "f", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1",
+                     "output": [{"type": "input_text", "text": "ok"},
+                                {"type": "input_text", "text": ""}]}]}),
+                "input[1].output[1].text",
+            ),
+        ] {
+            let err = reject(body);
+            assert_eq!(err.param.as_deref(), Some(param), "{}", err.message);
+            assert!(err.message.contains("must not be empty"), "{}", err.message);
+        }
     }
 
     #[test]

@@ -496,9 +496,9 @@ impl Registry {
                                 &provider_id,
                                 &format!("{provider_id}/{}", m.id),
                             )
-                            .filter(|rate| !(m.is_one_time_credit() && !rate.is_nonzero())),
+                            .filter(|rate| !(m.offer_blocks_known_free() && !rate.is_nonzero())),
                             m.effective_free(),
-                            subscription && !m.is_one_time_credit(),
+                            subscription && !m.offer_blocks_known_free(),
                         )
                     })
                 })
@@ -1827,21 +1827,28 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
         declared.stated_limits = catalog.stated_limits.clone();
     }
     // Stated offer fills unknown like stated limits, with
-    // one precedence exception (wave 94 batch E): a
-    // one-time credit statement wins over a free-tier /
-    // card label an earlier overlay source filled, so a
-    // grant can never be masked by merge order. Between
-    // two one-time statements, missing fields fill.
+    // worst-case precedence (wave 94 batch E, wave 95
+    // batch C): one-time credit wins over every other
+    // label, unrecognized vocabulary wins over card/free
+    // labels, and card/deposit wins over free tier, so a
+    // grant or an unknown offer can never be masked by
+    // merge order. Between two statements of the same
+    // kind, missing fields fill.
+    fn offer_rank(offer: &vibe_router_core::StatedOffer) -> u8 {
+        use vibe_router_core::StatedOfferKind as Kind;
+        match offer.kind {
+            Kind::OneTimeCredit => 3,
+            Kind::Unknown => 2,
+            Kind::CardOrDeposit => 1,
+            Kind::FreeTier => 0,
+        }
+    }
     match (&mut declared.stated_offer, &catalog.stated_offer) {
         (slot @ None, Some(offer)) => *slot = Some(offer.clone()),
-        (Some(existing), Some(offer))
-            if offer.is_one_time_credit() && !existing.is_one_time_credit() =>
-        {
+        (Some(existing), Some(offer)) if offer_rank(offer) > offer_rank(existing) => {
             *existing = offer.clone();
         }
-        (Some(existing), Some(offer))
-            if existing.is_one_time_credit() && offer.is_one_time_credit() =>
-        {
+        (Some(existing), Some(offer)) if existing.kind == offer.kind => {
             if existing.grant_tokens_total.is_none() {
                 existing.grant_tokens_total = offer.grant_tokens_total;
             }
@@ -2111,7 +2118,7 @@ pub(crate) fn daily_free_member_eligible_in(
     }
     // Wave 94 batch E: one-time credit never re-judges
     // into daily-free on a rebuild, subscription or not.
-    if spec.is_some_and(|m| m.is_one_time_credit()) {
+    if spec.is_some_and(|m| m.offer_blocks_known_free()) {
         return false;
     }
     let subscription = provider.billing == Some(ProviderBilling::Subscription);
@@ -2512,17 +2519,16 @@ impl ModelRegistry for Registry {
                     _ => None,
                 }
             };
-            // Stated offer aggregates like price (wave 94
-            // batch E): identical on every member, or none.
-            let stated_offer = {
-                let mut offers = members
+            // Stated offer aggregates worst-case (wave 95
+            // batch C): any one-time member makes the
+            // combo one-time credit; grant/note only when
+            // identical on every member.
+            let stated_offer = vibe_router_core::StatedOffer::aggregate_combo(
+                &members
                     .iter()
-                    .map(|m| m.and_then(|i| i.stated_offer.as_ref()));
-                match offers.next() {
-                    Some(Some(first)) if offers.all(|o| o == Some(first)) => Some(first.clone()),
-                    _ => None,
-                }
-            };
+                    .map(|m| m.and_then(|i| i.stated_offer.as_ref()))
+                    .collect::<Vec<_>>(),
+            );
             out.push(ModelInfo {
                 id: c.name.clone(),
                 owned_by: "combo".to_string(),
@@ -4926,6 +4932,130 @@ mod tests {
         fill_unknown_metadata(&mut declared, &priced_spec(Some(false), Some((0, 0))));
         assert_eq!(declared.effective_free(), Some(false));
         assert_eq!(declared.price_micros, None);
+    }
+
+    #[test]
+    fn combo_offer_aggregation_worst_case_wave95() {
+        // Wave 95 batch C: a mixed combo used to advertise
+        // no offer at all (identical-or-none), so a
+        // free-tier + one-time-credit chain read as
+        // unlabelled. Worst case wins: any one-time member
+        // makes the combo one-time credit, card/deposit
+        // sits below one-time, and the grant/note survive
+        // only when every member states them identically.
+        let offer =
+            |access: Option<&str>, kind: Option<&str>, grant: Option<u64>, note: Option<&str>| {
+                vibe_router_core::StatedOffer::derive(
+                    access,
+                    kind,
+                    Some(true),
+                    grant,
+                    note.map(str::to_string),
+                    None,
+                    None,
+                    None,
+                )
+            };
+        let registry_with = |members: Vec<(&str, Option<vibe_router_core::StatedOffer>)>| {
+            let names: Vec<String> = members.iter().map(|(id, _)| format!("{id}/m")).collect();
+            let r = Registry::from_config(&cfg(
+                vec![],
+                vec![ComboConfig {
+                    name: "mixed".into(),
+                    description: None,
+                    models: names,
+                    ..Default::default()
+                }],
+            ));
+            for (id, stated) in members {
+                let mut p = build_provider(&provider(id, vec!["m"], false));
+                p.models[0].free = Some(true);
+                p.models[0].stated_offer = stated;
+                r.set_runtime_provider(p);
+            }
+            r.list()
+                .into_iter()
+                .find(|m| m.id == "mixed")
+                .expect("combo listed")
+                .stated_offer
+        };
+        // Mixed free + one-time: one-time, no grant/note
+        // (not identical across members).
+        let mixed = registry_with(vec![
+            (
+                "a",
+                offer(Some("truly_free"), Some("free_tier"), None, None),
+            ),
+            (
+                "b",
+                offer(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    Some(5_000_000),
+                    Some("weighted"),
+                ),
+            ),
+        ])
+        .expect("mixed combo states an offer");
+        assert_eq!(mixed.kind.as_str(), "one_time_credit");
+        assert_eq!(mixed.grant_tokens_total, None);
+        assert_eq!(mixed.note, None);
+        // Identical one-time members keep grant + note.
+        let identical = registry_with(vec![
+            (
+                "a",
+                offer(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    Some(500_000),
+                    Some("per model"),
+                ),
+            ),
+            (
+                "b",
+                offer(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    Some(500_000),
+                    Some("per model"),
+                ),
+            ),
+        ])
+        .expect("identical combo states an offer");
+        assert_eq!(identical.kind.as_str(), "one_time_credit");
+        assert_eq!(identical.grant_tokens_total, Some(500_000));
+        assert_eq!(identical.note.as_deref(), Some("per model"));
+        // Differing grants: one-time, grant/note dropped.
+        let differing = registry_with(vec![
+            (
+                "a",
+                offer(None, Some("free_credits"), Some(500_000), Some("x")),
+            ),
+            (
+                "b",
+                offer(None, Some("free_credits"), Some(5_000_000), Some("y")),
+            ),
+        ])
+        .expect("differing combo states an offer");
+        assert_eq!(differing.kind.as_str(), "one_time_credit");
+        assert_eq!(differing.grant_tokens_total, None);
+        assert_eq!(differing.note, None);
+        // Card/deposit below one-time, above free tier.
+        let card = registry_with(vec![
+            (
+                "a",
+                offer(Some("truly_free"), Some("free_tier"), None, None),
+            ),
+            ("b", offer(Some("card_or_deposit"), None, None, None)),
+        ])
+        .expect("card combo states an offer");
+        assert_eq!(card.kind.as_str(), "card_or_deposit");
+        let card_credit = registry_with(vec![
+            ("a", offer(Some("card_or_deposit"), None, None, None)),
+            ("b", offer(None, Some("signup credits"), None, None)),
+        ])
+        .expect("card+credit combo states an offer");
+        assert_eq!(card_credit.kind.as_str(), "one_time_credit");
     }
 
     #[test]

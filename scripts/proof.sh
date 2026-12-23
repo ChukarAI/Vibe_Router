@@ -94,7 +94,39 @@ case "$BASE" in
     exit 1
     ;;
 esac
-BASE="${BASE%/}"
+# A pasted base URL often carries trailing slashes
+# and/or one trailing `/v1` (the OpenAI base-URL
+# spelling); both mangle every request path
+# (`//health`, `/v1/v1/models`; wave 95 batch C).
+# Strip trailing slashes, then one trailing `/v1`
+# path segment, then any slashes that exposes. The
+# scheme's `//` is never eaten, and a query/fragment
+# still refuses above.
+strip_trailing_slashes() {
+  while :; do
+    case "$BASE" in
+      *://) break ;;
+      */) BASE="${BASE%/}" ;;
+      *) break ;;
+    esac
+  done
+}
+strip_trailing_slashes
+# Only a `/v1` path segment strips: a host literally
+# named `v1` (`http://v1`) is an authority, not a path.
+case "$BASE" in
+  *://*/*)
+    case "$BASE" in
+      */v1) BASE="${BASE%/v1}" ;;
+    esac
+    ;;
+  /*/v1|v1)
+    case "$BASE" in
+      */v1) BASE="${BASE%/v1}" ;;
+    esac
+    ;;
+esac
+strip_trailing_slashes
 MODEL="${1:-${PROOF_MODEL:-daily-free}}"
 TIMEOUT="${PROOF_TIMEOUT:-120}"
 

@@ -145,12 +145,14 @@ pub struct ModelInfo {
     /// as unmetered only when every landing is unmetered).
     pub subscription: bool,
     /// Stated offer (wave 94 batch E): one-time credit /
-    /// free tier / card-or-deposit, when a catalog source
-    /// stated one. For a combo: present only when every
-    /// member states the identical offer, like
-    /// `price_micros`; differing grants have no honest
-    /// single value. A one-time credit entry never
-    /// advertises `free: true`.
+    /// free tier / card-or-deposit / unknown vocabulary,
+    /// when a catalog source stated one. For a combo:
+    /// worst-case aggregation (wave 95 batch C) — any
+    /// one-time member makes the combo one-time credit,
+    /// and the grant/note survive only when identical on
+    /// every member. A one-time credit entry never
+    /// advertises `free: true`; an unknown-offer entry
+    /// advertises unknown free state.
     pub stated_offer: Option<StatedOffer>,
 }
 

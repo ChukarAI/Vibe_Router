@@ -612,10 +612,12 @@ fn stated_price_key(cand: &Candidate) -> Option<(u64, u64)> {
     // window, not zero marginal price; only a nonzero
     // judged price orders it, otherwise unknown (last).
     let judged = judged_price(cand.price_micros, cand.persisted_rate_for_ceiling())
-        .filter(|price| !(cand.is_one_time_credit() && price.is_zero()));
+        .filter(|price| !(cand.offer_blocks_known_free() && price.is_zero()));
     match judged {
         Some(price) => Some((price.prompt.saturating_add(price.completion), price.prompt)),
-        None if !cand.is_one_time_credit() && (cand.free == Some(true) || cand.subscription) => {
+        None if !cand.offer_blocks_known_free()
+            && (cand.free == Some(true) || cand.subscription) =>
+        {
             Some((0, 0))
         }
         None => None,

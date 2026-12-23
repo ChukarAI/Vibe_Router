@@ -451,29 +451,40 @@ fn monthly_estimate(daily: Option<u64>, monthly: Option<u64>) -> Option<MonthlyE
 /// a one-time credit grant is finite and exhausts, so it is
 /// never daily/recurring free quota, however the source
 /// labels the route (`free: true`, `truly_free`, a zero
-/// stated price).
+/// stated price). Wave 95 batch C: vocabulary the router
+/// does not recognize is `Unknown`, fail-closed the same
+/// way, never a guessed free tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatedOfferKind {
     /// Finite one-time credit grant (stated grant size, a
-    /// `free_credits` billing offer, or a `credits_only`
-    /// access section). Grant presence wins over every
-    /// free/truly-free label beside it.
+    /// `free_credits` / `signup_credits` billing offer, or
+    /// a `credits_only` access section). Grant presence
+    /// wins over every free/truly-free label beside it.
     OneTimeCredit,
     /// Recurring free tier (stated truly-free access or a
-    /// free-tier billing offer, with no grant stated).
+    /// free-tier billing offer, with no grant stated and
+    /// no unrecognized vocabulary beside it).
     FreeTier,
     /// Access gated on a card or deposit.
     CardOrDeposit,
+    /// A non-empty offer/access vocabulary the router does
+    /// not recognize (`trial_credits`, a mystery section).
+    /// It states something the router cannot classify, so
+    /// it blocks every known-free reading beside it
+    /// (daily-free, budget, free-only) without claiming
+    /// the route is paid or one-time credit.
+    Unknown,
 }
 
 impl StatedOfferKind {
     /// Wire name (`one_time_credit` / `free_tier` /
-    /// `card_or_deposit`).
+    /// `card_or_deposit` / `unknown`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::OneTimeCredit => "one_time_credit",
             Self::FreeTier => "free_tier",
             Self::CardOrDeposit => "card_or_deposit",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -498,15 +509,99 @@ impl StatedOffer {
         self.kind == StatedOfferKind::OneTimeCredit
     }
 
+    /// True when this offer must never read as known-free /
+    /// unmetered: a finite one-time grant, or vocabulary
+    /// the router cannot classify (wave 95 batch C). The
+    /// daily-free, budget, free-only, price-ceiling, and
+    /// subscription-bypass guards all key on this, so an
+    /// unrecognized offer beside `free: true`, a zero
+    /// price, a zero persisted rate, or a subscription
+    /// declaration cannot slip through any of them.
+    pub fn blocks_known_free(&self) -> bool {
+        matches!(
+            self.kind,
+            StatedOfferKind::OneTimeCredit | StatedOfferKind::Unknown
+        )
+    }
+
+    /// Worst-case combo aggregation (wave 95 batch C): a
+    /// combo may land on any member, so any one-time
+    /// credit member makes the combo one-time credit,
+    /// card/deposit sits below one-time (and below an
+    /// unrecognized offer, which blocks known-free), and
+    /// a free tier is claimed only when every member
+    /// states one. The grant size and note survive only
+    /// when every member states them identically; the
+    /// card/deposit gates and claim URL likewise. An
+    /// empty member list, or members stating nothing at
+    /// all, aggregates to `None`.
+    pub fn aggregate_combo(members: &[Option<&StatedOffer>]) -> Option<Self> {
+        if members.is_empty() || members.iter().all(Option::is_none) {
+            return None;
+        }
+        let any = |kind: StatedOfferKind| {
+            members
+                .iter()
+                .any(|offer| offer.is_some_and(|offer| offer.kind == kind))
+        };
+        let kind = if any(StatedOfferKind::OneTimeCredit) {
+            StatedOfferKind::OneTimeCredit
+        } else if any(StatedOfferKind::Unknown) {
+            StatedOfferKind::Unknown
+        } else if any(StatedOfferKind::CardOrDeposit) {
+            StatedOfferKind::CardOrDeposit
+        } else if members
+            .iter()
+            .all(|offer| offer.is_some_and(|offer| offer.kind == StatedOfferKind::FreeTier))
+        {
+            StatedOfferKind::FreeTier
+        } else {
+            // Some members state a free tier, others state
+            // nothing: no honest single label.
+            return None;
+        };
+        // A field survives only when every member states
+        // it identically (a member stating nothing breaks
+        // identity, so a mixed combo drops grant/note).
+        fn identical<T: PartialEq + Clone>(
+            members: &[Option<&StatedOffer>],
+            field: impl Fn(&StatedOffer) -> T,
+        ) -> Option<T> {
+            let first = field(members.first().copied()??);
+            members
+                .iter()
+                .all(|offer| offer.is_some_and(|offer| field(offer) == first))
+                .then_some(first)
+        }
+        Some(Self {
+            kind,
+            grant_tokens_total: if kind == StatedOfferKind::OneTimeCredit {
+                identical(members, |offer| offer.grant_tokens_total).flatten()
+            } else {
+                None
+            },
+            note: identical(members, |offer| offer.note.clone()).flatten(),
+            requires_card: identical(members, |offer| offer.requires_card).flatten(),
+            requires_deposit: identical(members, |offer| offer.requires_deposit).flatten(),
+            claim_url: identical(members, |offer| offer.claim_url.clone()).flatten(),
+        })
+    }
+
     /// Derive an offer from the stated parts a feed carries,
-    /// fail-closed: unknown vocabulary states nothing, and
-    /// nothing stated is `None`, never a guessed kind.
-    /// Precedence, most honest label first: a stated grant
-    /// (or a credits offer/access section) is one-time
-    /// credit even beside `free: true` / `truly_free`; a
-    /// stated card/deposit gate beats a free-tier label;
-    /// only then does stated free access read as a
-    /// recurring free tier.
+    /// fail-closed: unrecognized non-empty vocabulary is
+    /// `Unknown` (never a free tier beside `free: true`),
+    /// and nothing stated is `None`, never a guessed kind.
+    /// Spelling is normalized (trim, lowercase, `-`/space
+    /// runs to `_`), so `free credits`, `one time credit`,
+    /// `credits only`, and `signup credits` read as their
+    /// underscored forms. Precedence, most honest label
+    /// first: a stated grant (or a credits offer/access
+    /// section) is one-time credit even beside
+    /// `free: true` / `truly_free`; unrecognized
+    /// vocabulary beats a free-tier label; a stated
+    /// card/deposit gate beats a free-tier label; only
+    /// then does stated free access read as a recurring
+    /// free tier.
     #[allow(clippy::too_many_arguments)]
     pub fn derive(
         access_section: Option<&str>,
@@ -519,31 +614,62 @@ impl StatedOffer {
         claim_url: Option<String>,
     ) -> Option<Self> {
         fn norm(value: Option<&str>) -> Option<String> {
-            value
-                .map(|v| v.trim().to_ascii_lowercase().replace('-', "_"))
-                .filter(|v| !v.is_empty())
+            let value = value?.trim().to_ascii_lowercase();
+            let mut out = String::with_capacity(value.len());
+            let mut separator = false;
+            for ch in value.chars() {
+                if ch == '-' || ch.is_whitespace() {
+                    separator = !out.is_empty();
+                } else {
+                    if separator {
+                        out.push('_');
+                        separator = false;
+                    }
+                    out.push(ch);
+                }
+            }
+            (!out.is_empty()).then_some(out)
         }
+        // The recognized vocabulary, shared by both fields:
+        // a word recognized in one field is recognized in
+        // the other, so only genuinely new vocabulary
+        // reads unknown.
+        const ONE_TIME: &[&str] = &[
+            "free_credits",
+            "free_credit",
+            "one_time_credit",
+            "one_time_credits",
+            "credits",
+            "credit",
+            "credits_only",
+            "signup_credits",
+            "signup_credit",
+            "sign_up_credits",
+        ];
+        const CARD: &[&str] = &["card_or_deposit", "card", "deposit"];
+        const FREE_TIER: &[&str] = &["free_tier", "truly_free", "free"];
         let access = norm(access_section);
         let offer = norm(offer_type);
         let grant = grant_tokens_total.filter(|&g| g > 0);
-        let one_time = grant.is_some()
-            || matches!(
-                offer.as_deref(),
-                Some("free_credits" | "one_time_credit" | "credits" | "credit" | "credits_only")
-            )
-            || access.as_deref() == Some("credits_only");
-        let card_gate = requires_card == Some(true)
-            || requires_deposit == Some(true)
-            || matches!(
-                offer.as_deref(),
-                Some("card_or_deposit" | "card" | "deposit")
-            )
-            || access.as_deref() == Some("card_or_deposit");
-        let free_tier = matches!(offer.as_deref(), Some("free_tier" | "truly_free" | "free"))
-            || access.as_deref() == Some("truly_free")
-            || stated_free == Some(true);
+        let stated = [access.as_deref(), offer.as_deref()];
+        let in_vocab = |vocab: &[&str]| {
+            stated
+                .iter()
+                .any(|word| word.is_some_and(|word| vocab.contains(&word)))
+        };
+        let unknown_vocab = stated.iter().any(|word| {
+            word.is_some_and(|word| {
+                !ONE_TIME.contains(&word) && !CARD.contains(&word) && !FREE_TIER.contains(&word)
+            })
+        });
+        let one_time = grant.is_some() || in_vocab(ONE_TIME);
+        let card_gate =
+            requires_card == Some(true) || requires_deposit == Some(true) || in_vocab(CARD);
+        let free_tier = in_vocab(FREE_TIER) || stated_free == Some(true);
         let kind = if one_time {
             StatedOfferKind::OneTimeCredit
+        } else if unknown_vocab {
+            StatedOfferKind::Unknown
         } else if card_gate {
             StatedOfferKind::CardOrDeposit
         } else if free_tier {
@@ -673,7 +799,20 @@ impl ModelSpec {
         if self.is_one_time_credit() {
             return Some(false);
         }
-        self.price_micros.map(|p| p.is_zero()).or(self.free)
+        let free = self.price_micros.map(|p| p.is_zero()).or(self.free);
+        // Wave 95 batch C: unrecognized offer vocabulary
+        // beside a free claim / zero price is unknown,
+        // never known-free; a concrete paid statement
+        // (positive price, free: false) still stands.
+        if free == Some(true)
+            && self
+                .stated_offer
+                .as_ref()
+                .is_some_and(StatedOffer::blocks_known_free)
+        {
+            return None;
+        }
+        free
     }
 
     /// True when a catalog source states this model rides a
@@ -684,14 +823,24 @@ impl ModelSpec {
             .is_some_and(StatedOffer::is_one_time_credit)
     }
 
+    /// True when the stated offer blocks every known-free
+    /// reading (one-time credit or unrecognized
+    /// vocabulary; see [`StatedOffer::blocks_known_free`]).
+    pub fn offer_blocks_known_free(&self) -> bool {
+        self.stated_offer
+            .as_ref()
+            .is_some_and(StatedOffer::blocks_known_free)
+    }
+
     /// The stated price consumers may judge/advertise: a
     /// zero stated price beside a one-time credit grant
-    /// describes the grant window, not a recurring zero
-    /// price, so it reads unknown rather than free. A
-    /// positive stated price (the post-grant price) stands.
+    /// (or unrecognized offer vocabulary) describes the
+    /// grant window, not a recurring zero price, so it
+    /// reads unknown rather than free. A positive stated
+    /// price (the post-grant price) stands.
     pub fn effective_price_micros(&self) -> Option<PriceMicros> {
         self.price_micros
-            .filter(|price| !(self.is_one_time_credit() && price.is_zero()))
+            .filter(|price| !(self.offer_blocks_known_free() && price.is_zero()))
     }
 }
 
@@ -1275,7 +1424,7 @@ mod tests {
         assert_eq!(offer.grant_tokens_total, None);
         assert_eq!(offer.requires_card, Some(true));
         // A card gate beats a free-tier label; unknown
-        // vocabulary states nothing.
+        // vocabulary states unknown (wave 95 batch C).
         let offer = StatedOffer::derive(
             Some("truly_free"),
             Some("free_tier"),
@@ -1298,9 +1447,110 @@ mod tests {
                 None,
                 None,
                 None
-            ),
-            None
+            )
+            .unwrap()
+            .kind,
+            StatedOfferKind::Unknown
         );
+    }
+
+    #[test]
+    fn stated_offer_vocabulary_fail_closed_wave95() {
+        // Wave 95 batch C: spaced spellings normalize to
+        // underscores and the signup/credits-only vocabulary
+        // is one-time credit; an unrecognized non-empty
+        // offer/access beside `free: true` is unknown, never
+        // a recurring free tier (trial_credits is the audit
+        // case: a finite trial must not read daily-free).
+        let derive = |access: Option<&str>, offer: Option<&str>, free: Option<bool>| {
+            StatedOffer::derive(access, offer, free, None, None, None, None, None)
+        };
+        for (access, offer) in [
+            (None, Some("free credits")),
+            (None, Some("one time credit")),
+            (None, Some("credits only")),
+            (None, Some("signup credits")),
+            (None, Some("SignUp Credits")),
+            (Some("free credits"), None),
+            (Some("credits only"), Some("free_tier")),
+            (Some("signup credits"), None),
+        ] {
+            let offer = derive(access, offer, Some(true))
+                .unwrap_or_else(|| panic!("{access:?}/{offer:?} states an offer"));
+            assert_eq!(
+                offer.kind.as_str(),
+                "one_time_credit",
+                "{access:?}/{offer:?}"
+            );
+            assert_eq!(offer.grant_tokens_total, None, "size never invented");
+        }
+        for (access, offer) in [
+            (None, Some("trial_credits")),
+            (Some("trial"), None),
+            (Some("truly_free"), Some("trial_credits")),
+            (Some("mystery_section"), Some("free_tier")),
+            (None, Some("promotional_balance")),
+        ] {
+            let offer = derive(access, offer, Some(true))
+                .unwrap_or_else(|| panic!("{access:?}/{offer:?} states an unknown offer"));
+            assert_eq!(offer.kind.as_str(), "unknown", "{access:?}/{offer:?}");
+        }
+        // Unknown vocabulary alone states unknown, not
+        // nothing; truly nothing stated stays None.
+        assert_eq!(
+            derive(Some("mystery"), Some("???"), None)
+                .unwrap()
+                .kind
+                .as_str(),
+            "unknown"
+        );
+        assert_eq!(derive(None, None, None), None);
+        assert_eq!(derive(Some("  "), Some(""), None), None);
+        // Known free vocabulary still reads free tier, in
+        // either field, spaced or underscored.
+        for (access, offer) in [
+            (Some("truly_free"), None),
+            (None, Some("free tier")),
+            (Some("free tier"), None),
+        ] {
+            assert_eq!(
+                derive(access, offer, Some(true)).unwrap().kind.as_str(),
+                "free_tier",
+                "{access:?}/{offer:?}"
+            );
+        }
+        // An unknown offer beside free:true / a zero price
+        // is not known-free and states no zero price.
+        let mut spec = ModelSpec {
+            id: "m".into(),
+            name: None,
+            context: None,
+            max_output: None,
+            capabilities: Vec::new(),
+            effort_levels: None,
+            supports_tools: None,
+            supports_vision: None,
+            free: Some(true),
+            price_micros: Some(PriceMicros {
+                prompt: 0,
+                completion: 0,
+            }),
+            quality: None,
+            stated_latency: None,
+            stated_limits: None,
+            stated_offer: derive(None, Some("trial_credits"), Some(true)),
+        };
+        assert_eq!(spec.effective_free(), None);
+        assert_eq!(spec.effective_price_micros(), None);
+        spec.price_micros = Some(PriceMicros {
+            prompt: 100,
+            completion: 200,
+        });
+        assert_eq!(spec.effective_price_micros(), spec.price_micros);
+        // A positive stated price still reads known-paid:
+        // unknown vocabulary blocks known-free, it does
+        // not erase a concrete price.
+        assert_eq!(spec.effective_free(), Some(false));
     }
 
     #[test]

@@ -5525,3 +5525,85 @@ async fn one_time_credit_unregistered_catalog_offers_and_atria_grant_wins() {
     assert_eq!(cands[0].free, Some(false));
     assert!(cands[0].is_one_time_credit());
 }
+
+#[tokio::test]
+async fn unknown_offer_vocabulary_never_daily_free_wave95() {
+    // Wave 95 batch C: `trial_credits` beside free:true
+    // used to derive a recurring free tier and join
+    // daily-free. Unknown vocabulary is fail-closed: the
+    // route still serves directly, but it is not
+    // known-free and never joins daily-free, legacy chain
+    // naming it included. Spaced `signup credits` is
+    // one-time credit with no invented grant size.
+    let mut cfg = AppConfig::minimal();
+    let mut trial = file_provider(
+        "trial",
+        "https://93.184.216.50/v1/chat/completions",
+        "env:TRIAL_API_KEY",
+        vec!["m"],
+    );
+    trial.models[0].free = Some(true);
+    cfg.providers = vec![trial];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    sync_feed(
+        &registry,
+        &mut tracked,
+        serde_json::json!({
+            "providers": [
+                {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+                 "models":[{"id":"m1"}]}
+            ],
+            "daily_free_chain": ["trial/m", "catpub/m1"],
+            "providers_catalog": [{
+                "provider_id":"trial","name":"Trial",
+                "base_url":"https://93.184.216.50/v1",
+                "access_section":"truly_free","requires_key":true,
+                "wire_format":"openai_compat",
+                "models":[{
+                    "id":"m","free":true,
+                    "billing":{"offer_type":"trial_credits"}
+                }]
+            },{
+                "provider_id":"signup","name":"Signup",
+                "base_url":"https://93.184.216.51/v1",
+                "access_section":"credits only","requires_key":true,
+                "wire_format":"openai_compat",
+                "models":[{
+                    "id":"m","free":true,
+                    "billing":{"offer_type":"signup credits"}
+                }]
+            }]
+        }),
+    )
+    .await;
+    let spec = &registry.provider("trial").expect("registered").models[0];
+    assert_eq!(spec.stated_offer.as_ref().unwrap().kind.as_str(), "unknown");
+    assert_eq!(spec.effective_free(), None);
+    let info = registry
+        .list()
+        .into_iter()
+        .find(|m| m.id == "trial/m")
+        .expect("listed");
+    assert_eq!(info.free, None);
+    let cands = registry
+        .resolve("trial/m")
+        .expect("direct routes")
+        .into_candidates();
+    assert_eq!(cands[0].free, None);
+    let daily = registry.combo("daily-free").expect("daily-free combo");
+    assert_eq!(
+        daily.models,
+        vec!["catpub/m1".to_string()],
+        "unknown offer excluded from daily-free"
+    );
+    // The signup-credits provider is unregistered
+    // credits-only: catalog_offers labels it one-time,
+    // grant size not stated.
+    let offers = registry.catalog_offers();
+    let signup = offers
+        .iter()
+        .find(|o| o.provider_id == "signup")
+        .expect("signup in catalog_offers");
+    assert_eq!(signup.grant_tokens_total(), None);
+}

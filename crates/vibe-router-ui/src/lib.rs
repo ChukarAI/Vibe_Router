@@ -1003,6 +1003,22 @@ mod tests {
         ] {
             assert_eq!(js.matches(key).count(), 2, "{key} in both languages");
         }
+        // Wave 95 batch C: assignment role cards render
+        // the role's stated offer through the same
+        // offerLine badge/meta as free-tiers (fa/en
+        // strings reused, no new copy), so a one-time
+        // credit role is labelled on Roles too.
+        let role_card = js
+            .split("function renderRoleCard")
+            .nth(1)
+            .expect("renderRoleCard present");
+        let role_card = &role_card[..role_card
+            .find("\nasync function loadAssignment")
+            .unwrap_or(role_card.len())];
+        assert!(
+            role_card.contains("offerLine(roleData.offer)"),
+            "role card renders offerLine(roleData.offer): {role_card}"
+        );
         assert!(html.contains("id=\"free-tiers-catalog-offers\""));
         assert!(html.contains("id=\"free-tiers-catalog-grid\""));
         assert!(html.contains("One-time credit in the catalog (not registered)"));
