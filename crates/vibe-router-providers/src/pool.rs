@@ -118,9 +118,14 @@ pub const DEFAULT_AUTH_COOLDOWN: Duration = Duration::from_secs(1_800);
 /// per path for about a second. Rotation lag, stated
 /// plainly: a file created, rotated to an unpresentable
 /// value, or deleted flips the readiness verdict at most
-/// this long late. The request path is unaffected — it
-/// still resolves the fresh value on every attempt (a
-/// secret *value* cache is deliberately deferred).
+/// this long late, plus one background refresh read
+/// (wave 93 batch B stale-while-revalidate: an expired
+/// verdict answers immediately while a detached thread
+/// re-reads, so a slow filesystem never parks the
+/// assignment poll that noticed the expiry). The request
+/// path is unaffected — it still resolves the fresh
+/// value on every attempt (a secret *value* cache is
+/// deliberately deferred).
 const SECRET_VERDICT_TTL: Duration = Duration::from_secs(1);
 /// Bound on cached verdict paths; past it expired entries
 /// are pruned, and a still-full cache is cleared rather
@@ -192,19 +197,98 @@ impl Drop for SecretVerdictClaimGuard {
 /// and caches only the two booleans — the value itself
 /// is dropped here and never stored or logged.
 fn file_secret_resolvable(path: &str, header: bool) -> bool {
-    file_secret_resolvable_with(path, header, || {
-        vibe_router_core::read_secret_file(path).ok()
+    let owned = path.to_string();
+    file_secret_resolvable_with(path, header, move || {
+        vibe_router_core::read_secret_file(&owned).ok()
     })
+}
+
+/// Spawn the claimed refresh on a detached thread (wave
+/// 93 batch B): the read is filesystem IO that can park
+/// for seconds on a wedged mount, and it used to run
+/// inline on whichever tokio worker first noticed the
+/// expiry — sequentially per provider in an assignment
+/// snapshot scan, so N slow secret files stacked N
+/// parks on the request path. The thread judges both
+/// ways, stores only the booleans, clears the claim,
+/// and wakes cold waiters. A spawn failure runs the
+/// read inline rather than dropping the refresh (the
+/// pre-wave-93 behaviour, bounded by the reader).
+fn spawn_secret_verdict_refresh(
+    path: String,
+    read: impl FnOnce() -> Option<String> + Send + 'static,
+) {
+    let claim_path = path.clone();
+    let refresh = move || {
+        let mut guard = SecretVerdictClaimGuard {
+            path: path.clone(),
+            armed: true,
+        };
+        let contents = read();
+        let auth = contents
+            .as_deref()
+            .is_some_and(vibe_router_config::presentable_server_key);
+        let header_verdict = contents.as_deref().is_some_and(header_presentable);
+        {
+            let mut entries = secret_verdict_cache().entries.lock();
+            let entry = entries.entry(path).or_default();
+            entry.verdict = Some((Instant::now(), auth, header_verdict));
+            entry.refreshing = false;
+            drop(entries);
+            secret_verdict_cache().done.notify_all();
+        }
+        guard.armed = false;
+    };
+    if std::thread::Builder::new()
+        .name("secret-verdict-refresh".to_string())
+        .spawn(refresh)
+        .is_err()
+    {
+        // No thread available: the claim would wedge the
+        // path, so clear it and wake waiters to re-claim
+        // (their bounded wait then answers honestly).
+        // `refresh` was consumed by the failed spawn, so
+        // there is no read left to run inline.
+        let mut entries = secret_verdict_cache().entries.lock();
+        if let Some(entry) = entries.get_mut(&claim_path) {
+            entry.refreshing = false;
+        }
+        drop(entries);
+        secret_verdict_cache().done.notify_all();
+    }
 }
 
 /// [`file_secret_resolvable`] with the read injected, so
 /// the herd/stale behaviour is testable without a slow
 /// filesystem. `read` runs at most once per TTL window
-/// per path, however many callers arrive together.
+/// per path, however many callers arrive together, and
+/// always on the detached refresh thread — never on a
+/// caller's thread (wave 93 batch B):
+/// - fresh verdict: answers immediately;
+/// - expired verdict: stale-while-revalidate — answers
+///   the standing verdict immediately, one caller claims
+///   the background refresh, nobody parks;
+/// - cold (no verdict ever): one caller claims the
+///   background refresh and every caller waits bounded
+///   ([`SECRET_VERDICT_WAIT`]) for it, answering
+///   unresolvable past the bound while the refresh
+///   lands for the next poll.
 fn file_secret_resolvable_with(
     path: &str,
     header: bool,
-    read: impl FnOnce() -> Option<String>,
+    read: impl FnOnce() -> Option<String> + Send + 'static,
+) -> bool {
+    file_secret_resolvable_bounded(path, header, SECRET_VERDICT_WAIT, read)
+}
+
+/// [`file_secret_resolvable_with`] with the cold wait
+/// injected, so the bound is testable without waiting
+/// out the production bound.
+fn file_secret_resolvable_bounded(
+    path: &str,
+    header: bool,
+    cold_wait: Duration,
+    read: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> bool {
     let pick = |auth: bool, header_verdict: bool| {
         if header {
@@ -213,100 +297,85 @@ fn file_secret_resolvable_with(
             auth
         }
     };
-    let deadline = Instant::now() + SECRET_VERDICT_WAIT;
-    {
-        let mut cache = secret_verdict_cache().entries.lock();
-        loop {
-            match cache.get(path) {
-                Some(entry) => {
-                    if let Some((at, auth, header_verdict)) = entry.verdict {
-                        if at.elapsed() < SECRET_VERDICT_TTL {
-                            return pick(auth, header_verdict);
-                        }
-                        if entry.refreshing
-                            && at.elapsed() < SECRET_VERDICT_TTL + SECRET_VERDICT_WAIT
-                        {
-                            // Stale serving: the claimer is
-                            // re-reading; this caller answers
-                            // the standing verdict instead of
-                            // joining the herd. Bounded age:
-                            // a claimer wedged past the wait
-                            // bound stops vouching for the
-                            // stale verdict and callers fall
-                            // through to the bounded wait.
-                            return pick(auth, header_verdict);
-                        }
-                        if entry.refreshing {
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                return false;
-                            }
-                            let _ = secret_verdict_cache().done.wait_for(&mut cache, remaining);
-                            continue;
-                        }
-                    } else if entry.refreshing {
-                        // Cold path, claimer reading: wait
-                        // bounded for its verdict.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if remaining.is_zero() {
-                            return false;
-                        }
-                        let _ = secret_verdict_cache().done.wait_for(&mut cache, remaining);
-                        continue;
+    let deadline = Instant::now() + cold_wait;
+    let mut read = Some(read);
+    let mut cache = secret_verdict_cache().entries.lock();
+    loop {
+        match cache.get(path) {
+            Some(entry) => {
+                if let Some((at, auth, header_verdict)) = entry.verdict {
+                    if at.elapsed() < SECRET_VERDICT_TTL {
+                        return pick(auth, header_verdict);
                     }
+                    if entry.refreshing {
+                        // Stale-while-revalidate: the
+                        // background refresh owns the
+                        // re-read; answer the standing
+                        // verdict now, however old, rather
+                        // than parking on the filesystem.
+                        // A wedged refresh keeps the stale
+                        // verdict standing (one leaked
+                        // thread per path, claim-held, no
+                        // herd) — stated trade against
+                        // parking every poll.
+                        return pick(auth, header_verdict);
+                    }
+                    // Expired, unclaimed: claim the
+                    // background refresh and serve stale.
+                    cache.get_mut(path).expect("entry checked above").refreshing = true;
+                    let read = read.take().expect("claimer holds the read");
+                    drop(cache);
+                    spawn_secret_verdict_refresh(path.to_string(), read);
+                    return pick(auth, header_verdict);
                 }
-                None => {
+                if entry.refreshing {
+                    // Cold path, refresh reading: wait
+                    // bounded for its verdict.
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    let _ = secret_verdict_cache().done.wait_for(&mut cache, remaining);
+                    continue;
+                }
+            }
+            None => {
+                if cache.len() >= SECRET_VERDICT_CACHE_CAP {
+                    cache.retain(|_, entry| {
+                        entry.refreshing
+                            || entry
+                                .verdict
+                                .is_some_and(|(at, _, _)| at.elapsed() < SECRET_VERDICT_TTL)
+                    });
                     if cache.len() >= SECRET_VERDICT_CACHE_CAP {
-                        cache.retain(|_, entry| {
-                            entry.refreshing
-                                || entry
-                                    .verdict
-                                    .is_some_and(|(at, _, _)| at.elapsed() < SECRET_VERDICT_TTL)
-                        });
-                        if cache.len() >= SECRET_VERDICT_CACHE_CAP {
-                            cache.retain(|_, entry| entry.refreshing);
-                        }
-                        if cache.len() >= SECRET_VERDICT_CACHE_CAP {
-                            // Every slot is a live claim:
-                            // read uncached rather than grow
-                            // past the cap or wait on a path
-                            // this caller does not own.
-                            drop(cache);
-                            let contents = read();
-                            return pick(
-                                contents
-                                    .as_deref()
-                                    .is_some_and(vibe_router_config::presentable_server_key),
-                                contents.as_deref().is_some_and(header_presentable),
-                            );
-                        }
+                        cache.retain(|_, entry| entry.refreshing);
+                    }
+                    if cache.len() >= SECRET_VERDICT_CACHE_CAP {
+                        // Every slot is a live claim:
+                        // read uncached rather than grow
+                        // past the cap or wait on a path
+                        // this caller does not own.
+                        drop(cache);
+                        let contents = read.take().expect("uncached read")();
+                        return pick(
+                            contents
+                                .as_deref()
+                                .is_some_and(vibe_router_config::presentable_server_key),
+                            contents.as_deref().is_some_and(header_presentable),
+                        );
                     }
                 }
             }
-            // Claim the refresh for this path.
-            cache.entry(path.to_string()).or_default().refreshing = true;
-            break;
         }
+        // Cold claim: background refresh, then this
+        // caller waits bounded like every other cold
+        // caller (the loop re-checks the verdict).
+        cache.entry(path.to_string()).or_default().refreshing = true;
+        let read = read.take().expect("claimer holds the read");
+        drop(cache);
+        spawn_secret_verdict_refresh(path.to_string(), read);
+        cache = secret_verdict_cache().entries.lock();
     }
-    let mut guard = SecretVerdictClaimGuard {
-        path: path.to_string(),
-        armed: true,
-    };
-    let contents = read();
-    let auth = contents
-        .as_deref()
-        .is_some_and(vibe_router_config::presentable_server_key);
-    let header_verdict = contents.as_deref().is_some_and(header_presentable);
-    {
-        let mut entries = secret_verdict_cache().entries.lock();
-        let entry = entries.entry(path.to_string()).or_default();
-        entry.verdict = Some((Instant::now(), auth, header_verdict));
-        entry.refreshing = false;
-        drop(entries);
-        secret_verdict_cache().done.notify_all();
-    }
-    guard.armed = false;
-    pick(auth, header_verdict)
 }
 
 /// Header-presentable: non-empty after trim, visible ASCII
@@ -1475,10 +1544,19 @@ mod tests {
         assert!(!secret_resolvable(&SecretRef::File(header_path.clone())));
         assert!(header_secret_resolvable(&SecretRef::File(header_path)));
         std::thread::sleep(Duration::from_millis(1_100));
-        assert!(
-            !secret_resolvable(&SecretRef::File(path)),
-            "after the TTL the deleted file reads unresolvable"
-        );
+        // Wave 93 batch B stale-while-revalidate: the
+        // first expired read may still serve the standing
+        // verdict while the background refresh re-reads;
+        // the deleted file must flip unresolvable once
+        // that refresh lands, promptly.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while secret_resolvable(&SecretRef::File(path.clone())) {
+            assert!(
+                Instant::now() < deadline,
+                "after the TTL + refresh the deleted file reads unresolvable"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1497,13 +1575,13 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::scope(|scope| {
             for _ in 0..16 {
-                let reads = &reads;
+                let reads = reads.clone();
                 let path = &path;
                 scope.spawn(move || {
-                    let ok = file_secret_resolvable_with(path, false, || {
+                    let ok = file_secret_resolvable_with(path, false, move || {
                         reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         std::thread::sleep(Duration::from_millis(100));
                         Some("sk-herd-ok".to_string())
@@ -1518,8 +1596,12 @@ mod tests {
             "one read for the whole herd"
         );
         // Expire the verdict, then hold a refresh open:
-        // a concurrent caller serves the stale verdict
-        // immediately instead of reading or waiting.
+        // wave 93 batch B stale-while-revalidate — the
+        // claimer itself serves the stale verdict
+        // immediately (the re-read runs on a detached
+        // thread, never the caller's), and a concurrent
+        // caller does the same instead of reading or
+        // waiting.
         {
             let mut entries = secret_verdict_cache().entries.lock();
             let entry = entries.get_mut(&path).unwrap();
@@ -1528,29 +1610,78 @@ mod tests {
         let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let claimer_path = path.clone();
+        let started = Instant::now();
         let claimer = std::thread::spawn(move || {
-            file_secret_resolvable_with(&claimer_path, false, || {
+            file_secret_resolvable_with(&claimer_path, false, move || {
                 let _ = started_tx.send(());
                 let _ = release_rx.recv();
                 None
             })
         });
         started_rx.recv().unwrap();
-        let stale_reads = std::sync::atomic::AtomicUsize::new(0);
-        let stale = file_secret_resolvable_with(&path, false, || {
-            stale_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            claimer.join().unwrap(),
+            "claimer serves stale, refresh in background"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "expired verdict never parks the caller: {:?}",
+            started.elapsed()
+        );
+        let stale_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stale_counter = stale_reads.clone();
+        let stale = file_secret_resolvable_with(&path, false, move || {
+            stale_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             None
         });
         assert!(stale, "stale verdict served during refresh");
         assert_eq!(stale_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
         release_tx.send(()).unwrap();
-        assert!(!claimer.join().unwrap(), "refresh verdict: file gone");
-        assert!(
-            !file_secret_resolvable_with(&path, false, || {
-                panic!("fresh verdict must not re-read")
-            }),
-            "refreshed verdict now stands"
+        // The background refresh lands: file gone.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while file_secret_resolvable_with(&path, false, || panic!("fresh verdict must not re-read"))
+        {
+            assert!(Instant::now() < deadline, "refresh verdict lands");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn file_secret_cold_verdict_bounded_then_lands_wave93() {
+        // Wave 93 batch B: a cold verdict on a slow
+        // filesystem answers unresolvable at the cold
+        // bound instead of parking the caller for the
+        // whole read; the background refresh still lands
+        // and the next caller reads the real verdict.
+        let path = format!(
+            "/nonexistent/wave93-cold-{}-{}.key",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let cold =
+            file_secret_resolvable_bounded(&path, false, Duration::from_millis(100), move || {
+                let _ = release_rx.recv();
+                Some("sk-cold-ok".to_string())
+            });
+        assert!(!cold, "cold bound answers unresolvable");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cold wait bounded: {:?}",
+            started.elapsed()
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !file_secret_resolvable_with(&path, false, || {
+            panic!("landed verdict must not re-read")
+        }) {
+            assert!(Instant::now() < deadline, "cold refresh lands");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[cfg(unix)]

@@ -15275,7 +15275,6 @@ async fn models_data(
     filters: &ModelFilters,
 ) -> Result<Vec<Value>, Box<Response>> {
     let registry = router_registry(state);
-    let mut list = registry.list();
 
     // TTL-cached + single-flight (45s): the 24h aggregate scan
     // is O(rows in window) and /v1/models is polled by clients.
@@ -15293,23 +15292,29 @@ async fn models_data(
     // registry (it would wipe the measured stats
     // ordering relies on); augmentation joins role names
     // only, exactly as on assignment.
-    let (aggregates, aggregates_available) = match state.model_aggregates_cached().await {
+    // Wave 93 batch B: aggregates + all-history proven
+    // keys (wave 92 batch B) fetch in parallel under one
+    // shared cold bound, exactly as on assignment — the
+    // sequential pair stacked both 10s claimer bounds on
+    // the first listing after a restart. The registry
+    // lists after the waits, so catalog metadata landing
+    // mid-wait is reflected in this listing.
+    let evidence = state.model_evidence_cached().await;
+    let (aggregates, aggregates_available) = match evidence.aggregates {
         Ok(aggregates) => (aggregates, true),
         Err(e) => {
             tracing::warn!("models aggregates unavailable, measured fields null: {e}");
             (Arc::new(HashMap::new()), false)
         }
     };
-    // All-history proven keys (wave 92 batch B), same
-    // degradation: a cold-cache error augments from the
-    // aggregates/role names only, never a 500.
-    let proven_history = match state.proven_model_keys_cached().await {
+    let proven_history = match evidence.proven {
         Ok(keys) => keys,
         Err(e) => {
             tracing::warn!("models proven history unavailable: {e}");
             Arc::new(std::collections::HashSet::new())
         }
     };
+    let mut list = registry.list();
     augment_advertised_models(
         &mut list,
         state,
@@ -18950,7 +18955,13 @@ pub async fn api_health(
         .unwrap_or(0);
     // TTL-cached + single-flight (45s), shared with
     // /v1/models: the 5s dashboard poll costs no scan.
-    let (aggregates, measured_available) = match state.model_aggregates_cached().await {
+    // Cold cache waits only the shared cold bound (wave
+    // 93 batch B), degrading measured to unavailable
+    // while the flight lands its snapshot.
+    let (aggregates, measured_available) = match state
+        .model_aggregates_cached_bounded(crate::state::COLD_EVIDENCE_BOUND)
+        .await
+    {
         Ok(aggregates) => (Some(aggregates), true),
         Err(e) => {
             tracing::warn!(

@@ -81,6 +81,24 @@
 //! hard cap and the guardrail secret-shape screen, so a
 //! proven passthrough route is rankable at all. See
 //! `augment_advertised_models`.
+//!
+//! Cold-start discipline (wave 93 batch B): aggregates
+//! and proven history fetch in parallel under one
+//! shared 2s cold bound (a standing snapshot serves
+//! stale immediately; past the bound the basis reads
+//! `evidence_unavailable` while the flights land their
+//! snapshots for the next poll, and serve start warms
+//! both flights from boot). The registry re-lists after
+//! the evidence waits, so catalog metadata landing
+//! mid-wait is reflected in tier/quality. Concurrent
+//! polls share one payload computation (no TTL serving
+//! past the flight), its synchronous segment runs on
+//! the blocking pool, credential verdicts judge in
+//! parallel under one total deadline with expired
+//! verdicts stale-served behind a background refresh,
+//! and health evidence batch-fetches under one lock
+//! set. Each computation logs its phase durations and
+//! cold/stale/fresh evidence state.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -354,6 +372,48 @@ struct ModelSnapshot {
 /// snapshot cache beside it.
 type CredentialCache = std::cell::RefCell<HashMap<String, CredentialServability>>;
 
+/// Per-assignment-call health evidence cache, keyed by
+/// member id (wave 93 batch B): members are judged in
+/// one batched `evidence_many` pass (one circuits write
+/// lock for the batch) instead of one `evidence` call
+/// — one circuits write lock — per member per snapshot.
+/// Prefetched for every member the payload may snapshot;
+/// a member missed by the prefetch (catalog landed
+/// mid-compute) batch-fetches with its snapshot's other
+/// missing members on first use. First verdict per
+/// member wins for the whole call, like the snapshot
+/// cache beside it.
+type EvidenceCache = std::cell::RefCell<HashMap<String, ReadinessEvidence>>;
+
+/// Evidence for `members` through the per-call cache,
+/// batch-fetching the missing ones in one lock set.
+fn evidence_of(
+    members: &[String],
+    state: &AppState,
+    cache: &EvidenceCache,
+) -> Vec<ReadinessEvidence> {
+    let missing: Vec<&str> = {
+        let cache = cache.borrow();
+        members
+            .iter()
+            .map(String::as_str)
+            .filter(|m| !cache.contains_key(*m))
+            .collect()
+    };
+    if !missing.is_empty() {
+        let fetched = state.health.evidence_many(&missing);
+        let mut cache = cache.borrow_mut();
+        for (member, evidence) in missing.into_iter().zip(fetched) {
+            cache.insert(member.to_string(), evidence);
+        }
+    }
+    let cache = cache.borrow();
+    members
+        .iter()
+        .map(|m| *cache.get(m).expect("evidence fetched above"))
+        .collect()
+}
+
 fn credential_of(member: &str, state: &AppState, cache: &CredentialCache) -> CredentialServability {
     let provider_id = member.split('/').next().unwrap_or(member);
     if let Some(cached) = cache.borrow().get(provider_id) {
@@ -369,6 +429,133 @@ fn credential_of(member: &str, state: &AppState, cache: &CredentialCache) -> Cre
         });
     cache.borrow_mut().insert(provider_id.to_string(), verdict);
     verdict
+}
+
+/// Total deadline for one parallel credential-verdict
+/// pass (wave 93 batch B): cold secret-file verdicts
+/// park up to the pool's 2s cold wait each, and judging
+/// providers sequentially in the snapshot scan stacked
+/// that per provider. Verdicts now judge in parallel
+/// under this one deadline; a provider whose verdict
+/// has not landed by it reads `Unavailable` for this
+/// payload (the same verdict a cold-wait expiry always
+/// gave) while its background refresh lands for the
+/// next poll. Expired verdicts never reach this wait:
+/// the pool stale-serves them with a background
+/// refresh.
+const CREDENTIAL_JUDGE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// Parallelism cap for one credential pass: catalogs
+/// carry hundreds of providers, and a thread per
+/// provider per poll is its own herd. Batches judge
+/// under the shared deadline; providers past the
+/// deadline read `Unavailable` for this payload.
+const CREDENTIAL_JUDGE_BATCH: usize = 64;
+
+/// Judge credential verdicts for `provider_ids` in
+/// parallel under one total `deadline` (wave 93 batch
+/// B), returning a verdict for every id. `judge` runs
+/// on detached threads; a verdict that misses the
+/// deadline is `Unavailable` here and lands in the
+/// pool's verdict cache for the next poll. Only the
+/// verdict enum crosses back — secret values are never
+/// read, cached, or logged by this pass.
+fn judge_credentials_parallel(
+    provider_ids: Vec<String>,
+    deadline: std::time::Duration,
+    judge: impl Fn(&str) -> CredentialServability + Send + Sync + 'static,
+) -> HashMap<String, CredentialServability> {
+    let judge = Arc::new(judge);
+    let mut verdicts: HashMap<String, CredentialServability> =
+        HashMap::with_capacity(provider_ids.len());
+    let started = std::time::Instant::now();
+    for batch in provider_ids.chunks(CREDENTIAL_JUDGE_BATCH) {
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            for id in batch {
+                verdicts.insert(id.clone(), CredentialServability::Unavailable);
+            }
+            continue;
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<(String, CredentialServability)>();
+        for id in batch {
+            let tx = tx.clone();
+            let judge = judge.clone();
+            let judge_id = id.clone();
+            let spawned = std::thread::Builder::new()
+                .name("credential-judge".to_string())
+                .spawn(move || {
+                    let verdict = judge(&judge_id);
+                    let _ = tx.send((judge_id, verdict));
+                });
+            if spawned.is_err() {
+                verdicts.insert(id.clone(), CredentialServability::Unavailable);
+            }
+        }
+        drop(tx);
+        let batch_deadline = std::time::Instant::now() + remaining;
+        let target = verdicts.len()
+            + batch
+                .iter()
+                .filter(|id| !verdicts.contains_key(*id))
+                .count();
+        while verdicts.len() < target {
+            let wait = batch_deadline.saturating_duration_since(std::time::Instant::now());
+            if wait.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(wait) {
+                Ok((id, verdict)) => {
+                    verdicts.insert(id, verdict);
+                }
+                Err(_) => break,
+            }
+        }
+        for id in batch {
+            verdicts
+                .entry(id.clone())
+                .or_insert(CredentialServability::Unavailable);
+        }
+    }
+    verdicts
+}
+
+/// Provider ids whose credential verdicts a payload
+/// over `model_ids` may snapshot: every resolvable
+/// member's provider, deduplicated, role members first
+/// is the caller's ordering concern — here list order
+/// stands.
+fn credential_provider_ids(model_ids: &[String], state: &AppState) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut providers = Vec::new();
+    for model in model_ids {
+        for member in resolvable_members(model, state) {
+            let provider = member.split('/').next().unwrap_or(&member).to_string();
+            if seen.insert(provider.clone()) {
+                providers.push(provider);
+            }
+        }
+    }
+    providers
+}
+
+/// Prefetch credential verdicts for `provider_ids` into
+/// a fresh cache, judged in parallel under
+/// [`CREDENTIAL_JUDGE_DEADLINE`] (wave 93 batch B).
+/// Runs on the blocking pool beside the evidence wait
+/// so a cold secret filesystem overlaps the cold
+/// evidence bound instead of stacking behind it.
+fn prefetch_credentials(
+    state: &AppState,
+    provider_ids: Vec<String>,
+) -> HashMap<String, CredentialServability> {
+    let registry = state.registry.clone();
+    judge_credentials_parallel(provider_ids, CREDENTIAL_JUDGE_DEADLINE, move |id| {
+        registry
+            .provider(id)
+            .map_or(CredentialServability::Servable, |provider| {
+                provider.credential_servability()
+            })
+    })
 }
 
 /// One member's effective readiness state (wave 90 batch
@@ -446,6 +633,7 @@ fn model_snapshot(
     gates: &SnapshotGates<'_>,
     persisted: &SnapshotEvidence<'_>,
     credential_cache: &CredentialCache,
+    evidence_cache: &EvidenceCache,
 ) -> ModelSnapshot {
     let aggregates = persisted.aggregates;
     let aggregates_available = persisted.available;
@@ -498,8 +686,7 @@ fn model_snapshot(
     } else {
         eligible
     };
-    let evidence: Vec<ReadinessEvidence> =
-        members.iter().map(|m| state.health.evidence(m)).collect();
+    let evidence: Vec<ReadinessEvidence> = evidence_of(&members, state, evidence_cache);
     // Member ready = health AND credential-servable (wave
     // 90 batch B): a dead key pool read ready /
     // observed_success on health alone.
@@ -691,6 +878,7 @@ pub fn get_model_status(
             available: true,
         },
         &CredentialCache::default(),
+        &EvidenceCache::default(),
     )
     .status
     .to_string()
@@ -737,6 +925,7 @@ pub fn get_model_readiness(
             available: true,
         },
         &CredentialCache::default(),
+        &EvidenceCache::default(),
     )
     .readiness
 }
@@ -987,6 +1176,9 @@ pub async fn get_assignment(
     // check_auth_readonly_surface. The failure envelope follows
     // the surface: /api/assignment is admin, /v1/assignment is
     // OpenAI — the OpenAI envelope used to leak onto /api.
+    // Auth and query validation run per request, before
+    // the single-flight: a shared payload never answers
+    // an unauthenticated or malformed poll.
     let admin_surface = surface_of(uri.path()) == Surface::Admin;
     if let Some(err) = check_auth_readonly_surface(&state, &headers, admin_surface) {
         return err;
@@ -994,9 +1186,213 @@ pub async fn get_assignment(
     if let Some(err) = reject_unknown_query(&uri, admin_surface) {
         return err;
     }
+    // Concurrent polls share one payload computation
+    // (wave 93 batch B): the synchronous snapshot /
+    // ranking segment used to re-run per poll on a tokio
+    // worker, so a herd under load multiplied the very
+    // CPU that made assignment slow. No TTL serving past
+    // the flight — the next poll after it lands
+    // recomputes, bounding staleness by the flight.
+    let payload = state
+        .assignment_payload(|| {
+            let state = state.clone();
+            async move { compute_assignment_payload(state).await }
+        })
+        .await;
+    (StatusCode::OK, Json((*payload).clone())).into_response()
+}
 
+/// One assignment payload computation (the single-flight
+/// claimer's work, wave 93 batch B): evidence pair and
+/// credential verdicts fetch in parallel under their
+/// shared bounds, the registry re-lists after the waits
+/// so catalog metadata landing mid-wait is reflected,
+/// and the synchronous segment runs on the blocking
+/// pool with owned inputs so it never parks a tokio
+/// worker (timers, health, and inference keep moving).
+async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Value> {
+    let started = std::time::Instant::now();
+    // Credential providers from the standing registry /
+    // roles, judged on the blocking pool beside the
+    // evidence wait: a cold secret filesystem overlaps
+    // the cold evidence bound instead of stacking behind
+    // it. Providers a catalog landing adds mid-wait are
+    // judged in a second bounded pass in the sync
+    // segment (missing-only).
+    let roles_initial = state.roles.read().clone();
+    let credential_state = state.clone();
+    let credential_task = tokio::task::spawn_blocking(move || {
+        let model_ids = if all_roles_configured(&roles_initial) {
+            configured_role_model_names(&roles_initial)
+        } else {
+            credential_state
+                .registry
+                .list()
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        let providers = credential_provider_ids(&model_ids, &credential_state);
+        prefetch_credentials(&credential_state, providers)
+    });
+    // Measured aggregates feed the ranked picks AND the
+    // readiness basis (wave 78 batch E): a configured
+    // role whose route succeeded before a restart must
+    // not read never_observed just because in-process
+    // health is fresh, so evidence is fetched even when
+    // every role is configured. All-history proven keys
+    // ride beside the 24h aggregates (wave 92 batch B)
+    // so proven evidence does not evaporate past the
+    // measured window. Wave 93 batch B: the pair fetches
+    // in parallel under one shared cold bound
+    // (`COLD_EVIDENCE_BOUND`, 2s) — sequentially under
+    // the 10s claimer bound each, the first poll after a
+    // restart stacked 20s+ and degraded anyway. Past
+    // the bound the missing side reads
+    // evidence_unavailable (never never-observed) while
+    // its flight lands the snapshot for the next poll;
+    // a standing snapshot serves stale immediately.
+    let evidence_started = std::time::Instant::now();
+    let (evidence, credential_verdicts) = tokio::join!(state.model_evidence_cached(), async {
+        match credential_task.await {
+            Ok(verdicts) => verdicts,
+            Err(e) => {
+                tracing::warn!("assignment credential prefetch failed: {e}");
+                HashMap::new()
+            }
+        }
+    });
+    let evidence_ms = evidence_started.elapsed().as_millis() as u64;
+    let crate::state::ModelEvidence {
+        aggregates,
+        proven,
+        aggregates_state,
+        proven_state,
+    } = evidence;
+    // Borrow the cached aggregates through their Arc:
+    // ranking and readiness only read them, so cloning
+    // the whole map per poll was pure waste. An
+    // error-shaped empty map is never fed to the
+    // registry below: it would wipe measured stats.
+    let (aggregates, aggregates_available) = match aggregates {
+        Ok(aggregates) => {
+            // The aggregates are also the registry's
+            // measured-stats feed (auto-combo member
+            // ordering + combo latency ordering): an
+            // assignment read must not leave ordering
+            // starved until someone lists /v1/models.
+            // Throttled inside the registry, deferred off
+            // the request path.
+            state.feed_measured_stats_deferred(aggregates.clone());
+            (aggregates, true)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "assignment aggregates unavailable, using heuristic picks \
+                 and health-only readiness: {e}"
+            );
+            (Arc::new(HashMap::new()), false)
+        }
+    };
+    let (proven_history, proven_available) = match proven {
+        Ok(keys) => (keys, true),
+        Err(e) => {
+            tracing::warn!("assignment proven history unavailable: {e}");
+            (Arc::new(HashSet::new()), false)
+        }
+    };
+    let evidence_available = aggregates_available && proven_available;
+    // Re-list after the evidence waits (wave 93 batch
+    // B): the list used to be captured before them, so
+    // a catalog replay landing during a slow cold scan
+    // left tier/quality null in that payload even though
+    // the metadata had arrived by answer time. Roles
+    // re-read with it, one generation for the payload.
     let roles_cfg = state.roles.read().clone();
-    let mut models_list = state.registry.list();
+    let models_list = state.registry.list();
+    let model_count = models_list.len();
+    let all_configured = all_roles_configured(&roles_cfg);
+    let compute_started = std::time::Instant::now();
+    let sync_state = state.clone();
+    let payload = tokio::task::spawn_blocking(move || {
+        assignment_payload_sync(
+            &sync_state,
+            roles_cfg,
+            models_list,
+            aggregates,
+            proven_history,
+            evidence_available,
+            credential_verdicts,
+        )
+    })
+    .await
+    .expect("assignment compute task");
+    let compute_ms = compute_started.elapsed().as_millis() as u64;
+    let total_ms = started.elapsed().as_millis() as u64;
+    // Phase timing (wave 93 batch B): one bounded line
+    // per computation (the herd shares it), so the next
+    // slow-assignment incident decomposes into evidence
+    // wait vs sync compute and cold/stale/fresh state
+    // instead of one opaque duration. Counts and states
+    // only — no model names, no secrets. Debug always;
+    // info when the computation crossed the cold bound
+    // or degraded, the incident shape.
+    if total_ms >= 2_000 || !evidence_available {
+        tracing::info!(
+            evidence_ms,
+            compute_ms,
+            total_ms,
+            aggregates_state,
+            proven_state,
+            models = model_count,
+            all_configured,
+            "assignment payload computed"
+        );
+    } else {
+        tracing::debug!(
+            evidence_ms,
+            compute_ms,
+            total_ms,
+            aggregates_state,
+            proven_state,
+            models = model_count,
+            all_configured,
+            "assignment payload computed"
+        );
+    }
+    Arc::new(payload)
+}
+
+/// Whether every role is operator-configured: ranked
+/// picks, augmentation, and the eligible/all-ids scans
+/// exist only for unconfigured roles, so a fully
+/// configured payload skips them (wave 93 batch B).
+fn all_roles_configured(roles: &Option<vibe_router_config::RolesConfig>) -> bool {
+    roles.as_ref().is_some_and(|roles| {
+        roles.boss.is_some()
+            && roles.code.is_some()
+            && roles.debug.is_some()
+            && roles.chat.is_some()
+    })
+}
+
+/// The synchronous assignment segment, run on the
+/// blocking pool with owned inputs (wave 93 batch B):
+/// augmentation, eligibility, snapshot-all ranking, and
+/// payload assembly. `credential_verdicts` carries the
+/// parallel prefetch; providers it missed (catalog
+/// landed mid-wait) judge in one more bounded parallel
+/// pass here, never sequentially in the snapshot scan.
+fn assignment_payload_sync(
+    state: &AppState,
+    roles_cfg: Option<vibe_router_config::RolesConfig>,
+    mut models_list: Vec<ModelInfo>,
+    aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
+    proven_history: Arc<HashSet<String>>,
+    evidence_available: bool,
+    credential_verdicts: HashMap<String, CredentialServability>,
+) -> serde_json::Value {
+    let all_configured = all_roles_configured(&roles_cfg);
     // Operator data-policy floor snapshot (wave 40 audit A2):
     // statuses, readiness, and unconfigured picks all judge
     // against the same floor the driver partitions candidates
@@ -1004,69 +1400,6 @@ pub async fn get_assignment(
     let floor = state.router().policy().data_policy_requirement.clone();
     // Operator price-ceiling floor snapshot, same discipline.
     let ceiling = state.router().policy().price_ceiling;
-    // Measured aggregates feed the ranked picks below AND the
-    // readiness basis (wave 78 batch E): a configured role
-    // whose route succeeded before a restart must not read
-    // never_observed just because in-process health is fresh,
-    // so aggregates are fetched even when every role is
-    // configured. Cost stays sane: TTL-cached + single-flight
-    // in AppState (one O(24h rows) scan per TTL window however
-    // often orchestrators poll), the same cache /v1/models
-    // already pays.
-    let mut fetched_aggregates: Option<Arc<HashMap<String, ModelUsageAggregate>>> = None;
-    // Borrow the cached aggregates through their Arc: ranking
-    // and readiness only read them, so cloning the whole map
-    // per poll was pure waste.
-    let (aggregates, aggregates_available): (Arc<HashMap<String, ModelUsageAggregate>>, bool) =
-        match state.model_aggregates_cached().await {
-            Ok(aggregates) => {
-                fetched_aggregates = Some(aggregates.clone());
-                (aggregates, true)
-            }
-            // Ranking falls back to the heuristic and readiness
-            // to health evidence alone, but the empty map must
-            // not be fed to the registry below: an error-shaped
-            // empty feed would wipe measured stats. Readiness
-            // basis reads evidence_unavailable, never
-            // never_observed, while persisted success is
-            // unknown (wave 90 incident batch D).
-            Err(e) => {
-                tracing::warn!(
-                    "assignment aggregates unavailable, using heuristic picks \
-                     and health-only readiness: {e}"
-                );
-                (Arc::new(HashMap::new()), false)
-            }
-        };
-    // The aggregates just fetched are also the registry's measured
-    // stats feed (auto-combo member ordering + combo latency
-    // ordering): an assignment read must not leave ordering
-    // starved until someone lists /v1/models. Throttled inside
-    // the registry, so this is cheap on repeat reads. Only fed
-    // when actually fetched — a storage error must not clear
-    // the stats with an empty map.
-    if let Some(aggregates) = fetched_aggregates {
-        // Off the request path: the remerge is O(models) CPU.
-        state.feed_measured_stats_deferred(aggregates);
-    }
-    // All-history proven keys beside the 24h aggregates
-    // (wave 92 batch B): proven evidence must not evaporate
-    // when the last success ages past the measured window
-    // or a restart clears health — that flip handed every
-    // role to a never-observed higher-quality route while
-    // usage history proved the incumbent. TTL-cached +
-    // single-flight like the aggregates; a cold-cache error
-    // marks persisted evidence unavailable (basis
-    // `evidence_unavailable`), never never-observed.
-    let (proven_history, proven_available): (Arc<HashSet<String>>, bool) =
-        match state.proven_model_keys_cached().await {
-            Ok(keys) => (keys, true),
-            Err(e) => {
-                tracing::warn!("assignment proven history unavailable: {e}");
-                (Arc::new(HashSet::new()), false)
-            }
-        };
-    let evidence_available = aggregates_available && proven_available;
     // Bounded observed/role augmentation (wave 82 batch
     // C): an undeclared passthrough model with recorded
     // successes (or named by a configured role) joins the
@@ -1074,14 +1407,21 @@ pub async fn get_assignment(
     // never-observed instead of being invisible. On an
     // aggregates storage error the map is empty and only
     // role names augment — ranking still never invents a
-    // route from health alone.
-    augment_advertised_models(
-        &mut models_list,
-        &state,
-        &aggregates,
-        &proven_history,
-        &configured_role_model_names(&roles_cfg),
-    );
+    // route from health alone. Skipped when every role
+    // is configured (wave 93 batch B): augmentation
+    // exists for ranked picks, and an augmented entry's
+    // unknown metadata cannot change a configured
+    // role's tier/name/status, so screening up to 512
+    // observed names per poll was pure cost there.
+    if !all_configured {
+        augment_advertised_models(
+            &mut models_list,
+            state,
+            &aggregates,
+            &proven_history,
+            &configured_role_model_names(&roles_cfg),
+        );
+    }
     // Ranked picks rank only floor-eligible entries (a combo
     // entry's advertised policy is its guarantee aggregation,
     // so a combo whose guarantee states nothing is not
@@ -1098,14 +1438,18 @@ pub async fn get_assignment(
     // unconfigured picks and every snapshot below, judged
     // once for the whole call like the floors.
     let over_budget = state.budget.over_budget();
-    let eligible_infos: Vec<ModelInfo> =
-        if floor.is_empty() && ceiling.is_empty() && !free_only && !over_budget {
-            Vec::new()
-        } else {
-            models_list
-                .iter()
-                .filter(|m| {
-                    floor.check(m.data_policy.as_deref()).is_ok()
+    // Eligible-filter and all-ids scans exist only for
+    // unconfigured picks; fully configured payloads skip
+    // both (wave 93 batch B).
+    let eligible_infos: Vec<ModelInfo> = if all_configured
+        || (floor.is_empty() && ceiling.is_empty() && !free_only && !over_budget)
+    {
+        Vec::new()
+    } else {
+        models_list
+            .iter()
+            .filter(|m| {
+                floor.check(m.data_policy.as_deref()).is_ok()
                     && ceiling
                         .check_judged(
                             m.price_micros,
@@ -1126,25 +1470,72 @@ pub async fn get_assignment(
                     // a combo entry matches no persisted
                     // rate key, so a rate-paid member leaked
                     // a ranked combo under free-only.
-                    && (!free_only || free_eligible_model(&m.id, &state))
-                    && (!over_budget || budget_eligible_model(&m.id, &state))
-                })
-                .cloned()
-                .collect()
-        };
-    let ranked_infos: &[ModelInfo] =
-        if floor.is_empty() && ceiling.is_empty() && !free_only && !over_budget {
-            &models_list
-        } else {
-            &eligible_infos
-        };
+                    && (!free_only || free_eligible_model(&m.id, state))
+                    && (!over_budget || budget_eligible_model(&m.id, state))
+            })
+            .cloned()
+            .collect()
+    };
+    let ranked_infos: &[ModelInfo] = if all_configured
+        || (floor.is_empty() && ceiling.is_empty() && !free_only && !over_budget)
+    {
+        &models_list
+    } else {
+        &eligible_infos
+    };
     // Lowercased once per assignment call (wave 91 batch
     // B): the name heuristics used to lowercase every id
     // again for every pattern of every role.
-    let all_ids: Vec<(&str, String)> = models_list
-        .iter()
-        .map(|m| (m.id.as_str(), m.id.to_ascii_lowercase()))
+    let all_ids: Vec<(&str, String)> = if all_configured {
+        Vec::new()
+    } else {
+        models_list
+            .iter()
+            .map(|m| (m.id.as_str(), m.id.to_ascii_lowercase()))
+            .collect()
+    };
+
+    // Members this payload may snapshot: role models
+    // always, plus every listed model when a ranked
+    // pick may scan them (wave 93 batch B). Health
+    // evidence batch-fetches under one lock set and
+    // credential verdicts the parallel prefetch missed
+    // (catalog landed mid-wait) judge in one bounded
+    // parallel pass — neither multiplies per member or
+    // per provider inside the snapshot scan.
+    let snapshot_model_ids: Vec<String> = if all_configured {
+        configured_role_model_names(&roles_cfg)
+    } else {
+        let mut ids: Vec<String> = models_list.iter().map(|m| m.id.clone()).collect();
+        ids.extend(configured_role_model_names(&roles_cfg));
+        ids
+    };
+    let mut credential_verdicts = credential_verdicts;
+    let missing_providers: Vec<String> = credential_provider_ids(&snapshot_model_ids, state)
+        .into_iter()
+        .filter(|id| !credential_verdicts.contains_key(id))
         .collect();
+    if !missing_providers.is_empty() {
+        credential_verdicts.extend(prefetch_credentials(state, missing_providers));
+    }
+    let evidence_cache = EvidenceCache::default();
+    {
+        let mut members: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for model in &snapshot_model_ids {
+            for member in resolvable_members(model, state) {
+                if seen.insert(member.clone()) {
+                    members.push(member);
+                }
+            }
+        }
+        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
+        let fetched = state.health.evidence_many(&member_refs);
+        let mut cache = evidence_cache.borrow_mut();
+        for (member, evidence) in members.into_iter().zip(fetched) {
+            cache.insert(member, evidence);
+        }
+    }
 
     // Snapshot each model once per assignment call (wave 88
     // batch C): status, readiness, and the ranked-pick
@@ -1157,17 +1548,18 @@ pub async fn get_assignment(
     let snapshot_cache: std::cell::RefCell<HashMap<String, std::rc::Rc<ModelSnapshot>>> =
         std::cell::RefCell::new(HashMap::new());
     // Credential verdicts cached per provider for the
-    // whole call (wave 90 batch B): secret-file reads are
-    // paid once per provider, however many of its models
-    // the ranked scan snapshots.
-    let credential_cache = CredentialCache::default();
+    // whole call (wave 90 batch B), prefilled by the
+    // parallel prefetch (wave 93 batch B): secret-file
+    // reads are paid once per provider, however many of
+    // its models the ranked scan snapshots.
+    let credential_cache = CredentialCache::new(credential_verdicts);
     let snapshot_of = |id: &str| -> std::rc::Rc<ModelSnapshot> {
         if let Some(cached) = snapshot_cache.borrow().get(id) {
             return cached.clone();
         }
         let snapshot = std::rc::Rc::new(model_snapshot(
             id,
-            &state,
+            state,
             &SnapshotGates {
                 floor: &floor,
                 ceiling: &ceiling,
@@ -1179,6 +1571,7 @@ pub async fn get_assignment(
                 available: evidence_available,
             },
             &credential_cache,
+            &evidence_cache,
         ));
         snapshot_cache
             .borrow_mut()
@@ -1208,7 +1601,7 @@ pub async fn get_assignment(
         free_only
             && !configured
             && status_of(model) == "ready"
-            && !free_eligible_model(model, &state)
+            && !free_eligible_model(model, state)
     };
     let role_status = |configured: bool, model: &str| -> &'static str {
         if free_only_fallback(configured, model) {
@@ -1255,9 +1648,9 @@ pub async fn get_assignment(
         };
         ranked_pick(role, ranked_infos, &aggregates, &ready, &proven, &heuristic)
             .or_else(|| {
-                (floor_eligible_model(&heuristic, &state, &floor, &ceiling)
-                    && (!free_only || free_eligible_model(&heuristic, &state))
-                    && (!over_budget || budget_eligible_model(&heuristic, &state)))
+                (floor_eligible_model(&heuristic, state, &floor, &ceiling)
+                    && (!free_only || free_eligible_model(&heuristic, state))
+                    && (!over_budget || budget_eligible_model(&heuristic, state)))
                 .then(|| heuristic.clone())
             })
             .or_else(|| {
@@ -1274,7 +1667,7 @@ pub async fn get_assignment(
     let boss_model = boss_cfg
         .as_ref()
         .map(|c| c.model.clone())
-        .unwrap_or_else(|| pick_unconfigured(Role::Boss, pick_boss_model(&all_ids, &state)));
+        .unwrap_or_else(|| pick_unconfigured(Role::Boss, pick_boss_model(&all_ids, state)));
     let boss_class = boss_cfg
         .as_ref()
         .and_then(|c| c.class.clone())
@@ -1287,7 +1680,7 @@ pub async fn get_assignment(
     let boss_context_known = boss_cfg
         .as_ref()
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window_eligible(&boss_model, &state, &floor, &ceiling));
+        .or_else(|| resolve_context_window_eligible(&boss_model, state, &floor, &ceiling));
     let boss_context = boss_context_known.unwrap_or(131072);
     let boss_status = role_status(boss_cfg.is_some(), &boss_model);
 
@@ -1297,7 +1690,7 @@ pub async fn get_assignment(
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| {
-            pick_unconfigured(Role::Code, pick_code_model(&all_ids, &boss_model, &state))
+            pick_unconfigured(Role::Code, pick_code_model(&all_ids, &boss_model, state))
         });
     let code_class = code_cfg
         .as_ref()
@@ -1306,7 +1699,7 @@ pub async fn get_assignment(
     let code_context_known = code_cfg
         .as_ref()
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window_eligible(&code_model, &state, &floor, &ceiling));
+        .or_else(|| resolve_context_window_eligible(&code_model, state, &floor, &ceiling));
     let code_context = code_context_known.unwrap_or(65536);
     let code_ticket = code_cfg
         .as_ref()
@@ -1320,7 +1713,7 @@ pub async fn get_assignment(
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| {
-            pick_unconfigured(Role::Debug, pick_debug_model(&all_ids, &boss_model, &state))
+            pick_unconfigured(Role::Debug, pick_debug_model(&all_ids, &boss_model, state))
         });
     let debug_class = debug_cfg
         .as_ref()
@@ -1334,7 +1727,7 @@ pub async fn get_assignment(
         .as_ref()
         .map(|c| c.model.clone())
         .unwrap_or_else(|| {
-            pick_unconfigured(Role::Chat, pick_chat_model(&all_ids, &boss_model, &state))
+            pick_unconfigured(Role::Chat, pick_chat_model(&all_ids, &boss_model, state))
         });
     let chat_class = chat_cfg
         .as_ref()
@@ -1439,7 +1832,7 @@ pub async fn get_assignment(
     let debug_configured = debug_cfg.is_some();
     let debug_context = debug_cfg
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window_eligible(&debug_model, &state, &floor, &ceiling));
+        .or_else(|| resolve_context_window_eligible(&debug_model, state, &floor, &ceiling));
     let debug_obj = json!({
         "model": debug_present,
         "name": display_name(&debug_present),
@@ -1454,7 +1847,7 @@ pub async fn get_assignment(
     let chat_configured = chat_cfg.is_some();
     let chat_context = chat_cfg
         .and_then(|c| c.context_window)
-        .or_else(|| resolve_context_window_eligible(&chat_model, &state, &floor, &ceiling));
+        .or_else(|| resolve_context_window_eligible(&chat_model, state, &floor, &ceiling));
     let chat_obj = json!({
         "model": chat_present,
         "name": display_name(&chat_present),
@@ -1478,7 +1871,7 @@ pub async fn get_assignment(
         "offline_fallback_recommended": offline_fallback
     });
 
-    (StatusCode::OK, Json(payload)).into_response()
+    payload
 }
 
 /// The four assignment roles, for ranked picking.
@@ -3632,6 +4025,7 @@ mod tests {
                     available: true,
                 },
                 &CredentialCache::default(),
+                &EvidenceCache::default(),
             )
             .ranked_proven
         };
@@ -4071,6 +4465,343 @@ mod tests {
         );
         assert_eq!(
             v["roles"]["code"]["readiness"]["basis"], "evidence_unavailable",
+            "{v}"
+        );
+    }
+
+    /// Barrier-hung evidence backend (wave 93 batch B):
+    /// aggregates and proven reads park until released,
+    /// simulating a restart whose first evidence scans
+    /// crawl under load. Once released both answer with
+    /// p/m proven by recorded success.
+    struct BarrierEvidenceBackend {
+        released: std::sync::atomic::AtomicBool,
+        aggregates_calls: std::sync::atomic::AtomicUsize,
+        proven_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl BarrierEvidenceBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                released: std::sync::atomic::AtomicBool::new(false),
+                aggregates_calls: std::sync::atomic::AtomicUsize::new(0),
+                proven_calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        async fn wait_released(&self) {
+            while !self.released.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl vibe_router_storage::StorageBackend for BarrierEvidenceBackend {
+        async fn get_providers(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Provider>> {
+            unimplemented!()
+        }
+        async fn save_provider(
+            &self,
+            _p: &vibe_router_storage::Provider,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_provider(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_combos(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::Combo>> {
+            unimplemented!()
+        }
+        async fn save_combo(
+            &self,
+            _c: &vibe_router_storage::Combo,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_combo(&self, _id: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn get_aliases(&self) -> vibe_router_storage::BackendResult<HashMap<String, String>> {
+            unimplemented!()
+        }
+        async fn save_alias(&self, _a: &str, _t: &str) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_alias(&self, _a: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_proxies(
+            &self,
+        ) -> vibe_router_storage::BackendResult<Vec<vibe_router_storage::ProxyRecord>> {
+            unimplemented!()
+        }
+        async fn save_proxy(
+            &self,
+            _p: &vibe_router_storage::ProxyRecord,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_proxy(&self, _id: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn record_usage(
+            &self,
+            _s: &vibe_router_storage::UsageRecord,
+        ) -> vibe_router_storage::BackendResult<Option<u64>> {
+            unimplemented!()
+        }
+        async fn get_usage_metrics(
+            &self,
+        ) -> vibe_router_storage::BackendResult<vibe_router_storage::UsageMetricsSummary> {
+            unimplemented!()
+        }
+        async fn get_model_usage_aggregates(
+            &self,
+            _w: std::time::Duration,
+        ) -> vibe_router_storage::BackendResult<
+            HashMap<String, vibe_router_storage::ModelUsageAggregate>,
+        > {
+            self.aggregates_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.wait_released().await;
+            let mut map = HashMap::new();
+            map.insert(
+                "p/m".to_string(),
+                vibe_router_storage::ModelUsageAggregate {
+                    model: "p/m".into(),
+                    latency_p50_ms: Some(100),
+                    success_rate: 1.0,
+                    samples: 10,
+                    success_samples: 10,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
+                },
+            );
+            Ok(map)
+        }
+        async fn get_proven_model_keys(
+            &self,
+        ) -> vibe_router_storage::BackendResult<HashSet<String>> {
+            self.proven_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.wait_released().await;
+            Ok(HashSet::from(["p/m".to_string()]))
+        }
+        async fn get_spend_micros_since(&self, _s: i64) -> vibe_router_storage::BackendResult<u64> {
+            unimplemented!()
+        }
+        async fn get_cost_breakdown(
+            &self,
+        ) -> vibe_router_storage::BackendResult<vibe_router_storage::CostBreakdown> {
+            unimplemented!()
+        }
+        async fn set_rate(
+            &self,
+            _m: &str,
+            _r: vibe_router_storage::Rates,
+        ) -> vibe_router_storage::BackendResult<()> {
+            unimplemented!()
+        }
+        async fn delete_rate(&self, _m: &str) -> vibe_router_storage::BackendResult<bool> {
+            unimplemented!()
+        }
+        async fn get_rates(
+            &self,
+        ) -> vibe_router_storage::BackendResult<HashMap<String, vibe_router_storage::Rates>>
+        {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[test]
+    fn credential_judging_parallel_one_total_deadline_wave93() {
+        // Wave 93 batch B: slow secret files judged
+        // sequentially stacked the cold-verdict park per
+        // provider. Parallel judging under one total
+        // deadline answers every provider inside ~the
+        // deadline, missing verdicts reading Unavailable
+        // for this payload.
+        let providers: Vec<String> = (0..32).map(|i| format!("p{i}")).collect();
+        let started = std::time::Instant::now();
+        let verdicts = judge_credentials_parallel(
+            providers.clone(),
+            std::time::Duration::from_millis(150),
+            |_| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                CredentialServability::Servable
+            },
+        );
+        let wall = started.elapsed();
+        assert_eq!(verdicts.len(), providers.len());
+        assert!(
+            verdicts
+                .values()
+                .all(|v| *v == CredentialServability::Unavailable),
+            "every slow verdict misses the one deadline honestly"
+        );
+        assert!(
+            wall < std::time::Duration::from_millis(400),
+            "total deadline, not 32 x park: {wall:?}"
+        );
+        // Fast verdicts land inside the deadline.
+        let verdicts =
+            judge_credentials_parallel(providers, std::time::Duration::from_secs(2), |id| {
+                if id == "p7" {
+                    CredentialServability::Unavailable
+                } else {
+                    CredentialServability::Servable
+                }
+            });
+        assert_eq!(verdicts["p7"], CredentialServability::Unavailable);
+        assert_eq!(verdicts["p0"], CredentialServability::Servable);
+    }
+
+    async fn barrier_state() -> (Arc<AppState>, Arc<BarrierEvidenceBackend>) {
+        let cfg = vibe_router_config::AppConfig::parse_str(READINESS_TOML).expect("fixture");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        let backend = BarrierEvidenceBackend::new();
+        state.backend = backend.clone();
+        (Arc::new(state), backend)
+    }
+
+    #[tokio::test]
+    async fn cold_assignment_herd_bounded_degraded_then_proven_wave93() {
+        // Wave 93 batch B (live 2026-12-23): after a
+        // restart the first assignment poll stacked the
+        // aggregates claimer bound (10s) and then the
+        // proven claimer bound (10s) sequentially, and a
+        // herd of polls each paid it — 40s assignment,
+        // tier/quality null, evidence_unavailable. Cold
+        // evidence now waits ONE shared bound in
+        // parallel, concurrent polls share one payload
+        // computation and one flight per scan, degrade
+        // honestly, and the snapshot lands when the scan
+        // completes so the next poll is proven.
+        let (state, backend) = barrier_state().await;
+        let started = std::time::Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            handles.push(tokio::spawn(async move { assignment_json(&state).await }));
+        }
+        let payloads = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            let mut out = Vec::new();
+            for handle in handles {
+                out.push(handle.await.expect("poll task"));
+            }
+            out
+        })
+        .await
+        .expect("cold herd completes inside the shared cold bound, not 10s+10s");
+        let wall = started.elapsed();
+        assert!(
+            wall < std::time::Duration::from_secs(4),
+            "cold herd wall {wall:?} must sit inside one cold bound plus compute"
+        );
+        for v in &payloads {
+            assert_eq!(
+                v["roles"]["boss"]["readiness"]["basis"], "evidence_unavailable",
+                "cold degraded honestly: {v}"
+            );
+        }
+        assert_eq!(
+            backend
+                .aggregates_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one aggregates flight for the herd"
+        );
+        assert_eq!(
+            backend
+                .proven_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "one proven flight for the herd"
+        );
+        // Release the scans: the flights land their
+        // snapshots and a later poll reads proven.
+        backend
+            .released
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let v = assignment_json(&state).await;
+            if v["roles"]["boss"]["readiness"]["basis"] == "observed_success" {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "proven evidence lands after release: {v}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_landing_mid_evidence_wait_reflected_in_tier_wave93() {
+        // Wave 93 batch B: the registry list was captured
+        // before the evidence waits, so a catalog replay
+        // landing during a slow cold scan left tier /
+        // quality null in that payload even though the
+        // metadata had arrived by answer time. The list
+        // is re-read after the evidence waits.
+        let (state, backend) = barrier_state().await;
+        let poll = {
+            let state = state.clone();
+            tokio::spawn(async move { assignment_json(&state).await })
+        };
+        // Wait until the evidence flight is parked, then
+        // land catalog metadata for p/m mid-wait.
+        for _ in 0..200 {
+            if backend
+                .aggregates_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+                >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        state.registry.set_catalog_models(
+            "p",
+            vec![vibe_router_core::ModelSpec {
+                id: "m".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                capabilities: Vec::new(),
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: None,
+                price_micros: None,
+                quality: Some(vibe_router_core::QualitySignal {
+                    tier: Some(QualityTier::Strong),
+                    score_milli: Some(900),
+                    source: Some("catalog".into()),
+                }),
+                stated_latency: None,
+                stated_limits: None,
+            }],
+        );
+        backend
+            .released
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let v = tokio::time::timeout(std::time::Duration::from_secs(6), poll)
+            .await
+            .expect("poll completes")
+            .expect("poll task");
+        assert_eq!(v["roles"]["boss"]["tier"], "strong", "{v}");
+        assert_eq!(v["roles"]["boss"]["quality_score"], 0.9, "{v}");
+        assert_eq!(
+            v["roles"]["boss"]["readiness"]["basis"], "observed_success",
             "{v}"
         );
     }

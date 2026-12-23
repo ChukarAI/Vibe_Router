@@ -1211,45 +1211,71 @@ impl HealthState {
     /// never probes the upstream, so a `Ready` usability with no
     /// last success means "not known to be down", not "proven".
     pub fn evidence(&self, model: &str) -> ReadinessEvidence {
-        // One lock pair for the whole snapshot (wave 88
-        // batch C): usability used to come from `peek`
-        // (circuits + inner), then last-success/last-error
-        // from a second inner read, so a verdict recorded
-        // between them tore the evidence — Ready beside the
-        // error that just cooled it, or cooling with no
-        // error on record. Lock order circuits before
-        // inner, as in `peek`.
-        let provider = provider_of(model);
+        self.evidence_many(&[model])
+            .into_iter()
+            .next()
+            .expect("one model, one evidence")
+    }
+
+    /// Batched [`Self::evidence`] (wave 93 batch B): one
+    /// circuits write lock, one provider-cooldown read,
+    /// and one inner read judge every model, with each
+    /// provider's gate computed once. Assignment
+    /// snapshots every advertised model per poll; the
+    /// per-member `evidence` call took the circuits
+    /// *write* lock once per member, serializing the
+    /// whole snapshot scan against every health writer
+    /// and multiplying lock traffic by the catalog size.
+    /// Same verdicts, same lock order (circuits before
+    /// inner, as in `peek`), one consistent `now` for
+    /// the batch — a verdict recorded mid-batch cannot
+    /// tear one member's evidence from its sibling's.
+    /// Duplicate ids answer per occurrence.
+    pub fn evidence_many(&self, models: &[&str]) -> Vec<ReadinessEvidence> {
+        // One lock set for the whole batch (wave 88 batch
+        // C discipline, extended): usability and
+        // last-success/last-error come from the same
+        // locked instant, never two reads a recorded
+        // verdict could tear apart.
         let mut cg = self.circuits.write();
-        let circuit = cg.get_mut(provider).and_then(circuit_blocker);
         let now = Instant::now();
         // Provider-scope cooldown is readiness evidence too
         // (wave 89 batch B): assignment must report a sibling
         // cooling, not ready, while the allowance is dead.
         let pg = self.provider_cooldowns.read();
-        let provider_block = provider_cooldown_blocker(&pg, provider, now);
-        drop(pg);
-        let provider_gate = [circuit, provider_block].into_iter().flatten().max();
         let g = self.inner.read();
-        let entry = g.get(model);
-        let (cooldown, rpm) = entry.map_or((None, None), |e| entry_blockers(e, now, true));
-        let usability = blocked_usability(provider_gate, cooldown, rpm).unwrap_or(Usability::Ready);
-        let cooldown_remaining = match usability {
-            Usability::Ready => None,
-            Usability::Cooldown(until) | Usability::RateLimited(until) => {
-                Some(until.saturating_duration_since(now))
-            }
-        };
-        ReadinessEvidence {
-            usability,
-            last_success_age: entry
-                .and_then(|e| e.last_success_at)
-                .map(|at| now.saturating_duration_since(at)),
-            last_error: entry
-                .and_then(|e| e.last_error.as_ref())
-                .map(|err| (err.status, now.saturating_duration_since(err.at))),
-            cooldown_remaining,
-        }
+        let mut provider_gates: HashMap<&str, Option<Instant>> = HashMap::new();
+        models
+            .iter()
+            .map(|model| {
+                let provider = provider_of(model);
+                let provider_gate = *provider_gates.entry(provider).or_insert_with(|| {
+                    let circuit = cg.get_mut(provider).and_then(circuit_blocker);
+                    let provider_block = provider_cooldown_blocker(&pg, provider, now);
+                    [circuit, provider_block].into_iter().flatten().max()
+                });
+                let entry = g.get(*model);
+                let (cooldown, rpm) = entry.map_or((None, None), |e| entry_blockers(e, now, true));
+                let usability =
+                    blocked_usability(provider_gate, cooldown, rpm).unwrap_or(Usability::Ready);
+                let cooldown_remaining = match usability {
+                    Usability::Ready => None,
+                    Usability::Cooldown(until) | Usability::RateLimited(until) => {
+                        Some(until.saturating_duration_since(now))
+                    }
+                };
+                ReadinessEvidence {
+                    usability,
+                    last_success_age: entry
+                        .and_then(|e| e.last_success_at)
+                        .map(|at| now.saturating_duration_since(at)),
+                    last_error: entry
+                        .and_then(|e| e.last_error.as_ref())
+                        .map(|err| (err.status, now.saturating_duration_since(err.at))),
+                    cooldown_remaining,
+                }
+            })
+            .collect()
     }
 
     /// Give back the RPM slot booked under `generation` by
@@ -4220,6 +4246,47 @@ mod tests {
         assert!(e.cooldown_remaining.is_some_and(|d| !d.is_zero()));
         assert_eq!(e.last_error.map(|(status, _)| status), Some(503));
         assert!(e.last_success_age.is_some());
+    }
+
+    #[test]
+    fn evidence_many_matches_evidence_per_model_wave93() {
+        // Wave 93 batch B: assignment snapshots judge the
+        // whole catalog under one lock set; the batched
+        // verdicts must equal the per-model reads across
+        // ready / cooling / never-observed members,
+        // duplicates included, and mint nothing.
+        let h = HealthState::default();
+        h.record("p/ok", Outcome::Success);
+        h.record("p/down", Outcome::fallback(503));
+        h.record("q/ok", Outcome::Success);
+        let models = ["p/ok", "p/down", "p/never", "q/ok", "p/ok"];
+        let batch = h.evidence_many(&models);
+        assert_eq!(batch.len(), models.len());
+        for (model, batched) in models.iter().zip(&batch) {
+            let single = h.evidence(model);
+            assert_eq!(
+                std::mem::discriminant(&batched.usability),
+                std::mem::discriminant(&single.usability),
+                "{model} usability"
+            );
+            assert_eq!(
+                batched.last_success_age.is_some(),
+                single.last_success_age.is_some(),
+                "{model} success evidence"
+            );
+            assert_eq!(
+                batched.last_error.map(|(status, _)| status),
+                single.last_error.map(|(status, _)| status),
+                "{model} error evidence"
+            );
+            assert_eq!(
+                batched.cooldown_remaining.is_some(),
+                single.cooldown_remaining.is_some(),
+                "{model} cooldown evidence"
+            );
+        }
+        assert!(h.last_touched("p/never").is_none(), "batch must not mint");
+        assert!(h.evidence_many(&[]).is_empty());
     }
 
     #[test]

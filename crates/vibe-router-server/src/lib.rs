@@ -163,6 +163,12 @@ pub async fn serve_many(
     // The reload auth guard judges the actual listeners, not
     // just the configured host string.
     state.record_bound_addrs(&addrs);
+    // Warm the assignment/models evidence flights from
+    // boot (wave 93 batch B): the aggregates + proven
+    // scans start now instead of on the first poll after
+    // a restart, which then paid the cold bound with no
+    // snapshot to serve stale.
+    state.warm_model_evidence();
     let app = routes::router(state.clone());
 
     // Readiness flips to `503 draining` the moment the

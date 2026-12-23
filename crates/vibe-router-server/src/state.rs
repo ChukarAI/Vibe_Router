@@ -380,6 +380,21 @@ pub struct AppState {
     /// permit rides inside the blocking task; a second
     /// caller fails fast degraded instead of queueing.
     usage_scan_gate: Arc<tokio::sync::Semaphore>,
+    /// One-scan gate across daily-series keys (wave 93
+    /// batch B): each `(days, today)` key single-flights
+    /// its own scan, but a herd polling distinct day
+    /// counts minted one flight per key and piled every
+    /// scan onto the connection mutex as parked blocking
+    /// threads. Flights now queue on this permit inside
+    /// the supervisor (async park, no thread) and scans
+    /// run one at a time; caller bounds degrade as
+    /// before while queued.
+    daily_scan_gate: Arc<tokio::sync::Semaphore>,
+    /// In-flight assignment payload computation (wave 93
+    /// batch B; see [`AssignmentFlight`]): concurrent
+    /// polls share one computation instead of each
+    /// re-running the synchronous snapshot/ranking scan.
+    assignment_flight: AssignmentFlight,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -991,6 +1006,21 @@ const STORAGE_WAITER_BOUND: Duration = Duration::from_secs(2);
 /// snapshot to re-stamp: callers inside it share the
 /// failure instead of each re-entering a wedged store.
 const STORAGE_ERROR_BACKOFF: Duration = Duration::from_secs(5);
+/// Shared cold-evidence bound for request-path reads
+/// (wave 93 batch B): how long an assignment/models
+/// poll waits, in total, for cold aggregates + proven
+/// history before degrading honestly
+/// (`evidence_unavailable` / measured fields null)
+/// while the flights keep scanning and land their
+/// snapshots for the next poll. The pair is fetched in
+/// parallel under this one bound — the same 2s a cold
+/// waiter already waited — instead of sequentially
+/// under the 10s claimer bound each, which stacked to
+/// 20s+ on the first poll after a restart (live
+/// 2026-12-23: 40s assignment under load). A standing
+/// snapshot never waits at all (stale-while-revalidate);
+/// only a cold cache pays this bound, once.
+pub(crate) const COLD_EVIDENCE_BOUND: Duration = STORAGE_WAITER_BOUND;
 
 /// Brief readiness storage-verdict cache with
 /// single-flight (wave 92 batch B). Every probe used to
@@ -1301,6 +1331,20 @@ impl<T, K> FlightCache<T, K> {
     fn has_active_flight(&self) -> bool {
         self.shared.inner.lock().flight.is_some()
     }
+
+    /// Standing-snapshot state for phase logging (wave
+    /// 93 batch B): `fresh` inside the TTL, `stale` past
+    /// it (served immediately under
+    /// stale-while-revalidate), `cold` with no snapshot
+    /// (the caller waits the cold bound). Keyless caches
+    /// only; keyed callers do not log this.
+    fn state_label(&self, ttl: Duration) -> &'static str {
+        match &self.shared.inner.lock().snapshot {
+            Some((at, _, _)) if at.elapsed() < ttl => "fresh",
+            Some(_) => "stale",
+            None => "cold",
+        }
+    }
 }
 
 impl<T, K> FlightCache<T, K>
@@ -1321,10 +1365,11 @@ where
         Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
     {
         // Waiters share the flight result when it lands
-        // inside the bound; the bound never exceeds the
-        // claimer's own by design (a short test bound
-        // still lets waiters see the claimer's verdict).
-        let waiter_bound = STORAGE_WAITER_BOUND.min(timeout + Duration::from_secs(1));
+        // inside the bound. Wave 93 batch B: the waiter
+        // bound never exceeds the caller's own bound —
+        // the shared cold-evidence bound is a total for
+        // claimer and herd alike, not claimer plus slack.
+        let waiter_bound = STORAGE_WAITER_BOUND.min(timeout);
         let waiter_deadline = Instant::now() + waiter_bound;
         let mut fetch = Some(fetch);
         let mut waited = false;
@@ -1517,6 +1562,134 @@ impl<T, K> Drop for FlightGuard<T, K> {
             self.shared.done.notify_waiters();
         }
     }
+}
+
+/// Single-flight assignment payload computation (wave
+/// 93 batch B). Assignment polls arrive in herds
+/// (orchestrator + dashboard + keepalive), and each one
+/// used to re-run the whole synchronous segment —
+/// credential verdicts, per-member health evidence,
+/// augment screening, snapshot-all ranking — on a tokio
+/// worker, multiplying CPU exactly when the box was
+/// already loaded. Now concurrent polls share one
+/// computation: the claimer computes (its synchronous
+/// segment on the blocking pool, see the assignment
+/// handler), waiters park on a watch channel and answer
+/// the same payload. There is deliberately no TTL
+/// serving past the flight: a poll arriving after the
+/// computation lands recomputes, so readiness staleness
+/// is bounded by the flight's own duration, never by a
+/// cache window. A claimer that panics or disconnects
+/// clears the flight and one waiter re-claims.
+struct AssignmentFlight {
+    inner: Mutex<AssignmentFlightInner>,
+}
+
+struct AssignmentFlightInner {
+    flight: Option<(
+        u64,
+        tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>,
+    )>,
+    next_id: u64,
+}
+
+impl AssignmentFlight {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(AssignmentFlightInner {
+                flight: None,
+                next_id: 0,
+            }),
+        }
+    }
+
+    async fn get_or_compute<Fut>(&self, compute: impl FnOnce() -> Fut) -> Arc<serde_json::Value>
+    where
+        Fut: std::future::Future<Output = Arc<serde_json::Value>>,
+    {
+        loop {
+            enum Role {
+                Claimer(
+                    u64,
+                    tokio::sync::watch::Sender<Option<Arc<serde_json::Value>>>,
+                ),
+                Waiter(tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>),
+            }
+            let role = {
+                let mut inner = self.inner.lock();
+                match &inner.flight {
+                    Some((_, receiver)) => Role::Waiter(receiver.clone()),
+                    None => {
+                        inner.next_id = inner.next_id.wrapping_add(1);
+                        let id = inner.next_id;
+                        let (sender, receiver) = tokio::sync::watch::channel(None);
+                        inner.flight = Some((id, receiver));
+                        Role::Claimer(id, sender)
+                    }
+                }
+            };
+            match role {
+                Role::Waiter(mut receiver) => {
+                    match receiver.wait_for(|value| value.is_some()).await {
+                        Ok(value) => {
+                            return value.as_ref().expect("wait_for matched Some").clone();
+                        }
+                        // Claimer died without a payload
+                        // (panic/disconnect): loop and one
+                        // waiter re-claims.
+                        Err(_) => continue,
+                    }
+                }
+                Role::Claimer(id, sender) => {
+                    struct FlightGuard<'a> {
+                        flight: &'a AssignmentFlight,
+                        id: u64,
+                        armed: bool,
+                    }
+                    impl Drop for FlightGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                let mut inner = self.flight.inner.lock();
+                                if matches!(&inner.flight, Some((id, _)) if *id == self.id) {
+                                    inner.flight = None;
+                                }
+                            }
+                        }
+                    }
+                    let mut guard = FlightGuard {
+                        flight: self,
+                        id,
+                        armed: true,
+                    };
+                    let payload = compute().await;
+                    // Publish before clearing: waiters hold
+                    // receiver clones and read the payload
+                    // even after the flight slot clears.
+                    let _ = sender.send(Some(payload.clone()));
+                    {
+                        let mut inner = self.inner.lock();
+                        if matches!(&inner.flight, Some((flight_id, _)) if *flight_id == id) {
+                            inner.flight = None;
+                        }
+                    }
+                    guard.armed = false;
+                    return payload;
+                }
+            }
+        }
+    }
+}
+
+/// The assignment/models evidence pair (see
+/// [`AppState::model_evidence_cached`]): trailing-24h
+/// aggregates plus all-history proven keys, each side
+/// independently degraded on its storage error, with
+/// the pre-fetch snapshot state for phase logging.
+pub(crate) struct ModelEvidence {
+    pub aggregates: Result<Arc<HashMap<String, ModelUsageAggregate>>, String>,
+    pub proven: Result<Arc<HashSet<String>>, String>,
+    pub aggregates_state: &'static str,
+    pub proven_state: &'static str,
 }
 
 /// How long the 24h aggregates may be served from cache.
@@ -2904,6 +3077,8 @@ impl AppState {
             totals_cache: FlightCache::new(),
             daily_caches: Mutex::new(DailyCaches::new()),
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            daily_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            assignment_flight: AssignmentFlight::new(),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -3726,7 +3901,7 @@ impl AppState {
             .await
     }
 
-    async fn model_aggregates_cached_bounded(
+    pub(crate) async fn model_aggregates_cached_bounded(
         &self,
         timeout: Duration,
     ) -> Result<Arc<HashMap<String, ModelUsageAggregate>>, String> {
@@ -3770,13 +3945,21 @@ impl AppState {
     /// caller reads evidence as unavailable, never as
     /// never-observed.
     pub async fn proven_model_keys_cached(&self) -> Result<Arc<HashSet<String>>, String> {
+        self.proven_model_keys_cached_bounded(STORAGE_READ_TIMEOUT)
+            .await
+    }
+
+    async fn proven_model_keys_cached_bounded(
+        &self,
+        timeout: Duration,
+    ) -> Result<Arc<HashSet<String>>, String> {
         let backend = self.backend.clone();
         self.proven_cache
             .get_or_fetch(
                 (),
                 PROVEN_CACHE_TTL,
-                STORAGE_READ_TIMEOUT,
-                format!("proven model keys query timed out after {STORAGE_READ_TIMEOUT:?}"),
+                timeout,
+                format!("proven model keys query timed out after {timeout:?}"),
                 true,
                 move || async move {
                     backend
@@ -3787,6 +3970,100 @@ impl AppState {
                 },
             )
             .await
+    }
+
+    /// The assignment/models evidence pair under one
+    /// shared cold bound (wave 93 batch B): aggregates
+    /// and proven history fetch in parallel, each
+    /// single-flight + stale-while-revalidate as before,
+    /// so a cold poll waits at most
+    /// [`COLD_EVIDENCE_BOUND`] in total — never the two
+    /// 10s claimer bounds stacked sequentially. Past the
+    /// bound the missing side degrades as its error
+    /// (callers read evidence unavailable, never
+    /// never-observed) while its flight keeps scanning
+    /// and lands the snapshot for the next poll. The
+    /// state labels name what stood before the fetch
+    /// (`fresh` / `stale` / `cold`, or `degraded` when
+    /// the fetch answered its error) for phase logging.
+    pub(crate) async fn model_evidence_cached(&self) -> ModelEvidence {
+        self.model_evidence_cached_bounded(COLD_EVIDENCE_BOUND)
+            .await
+    }
+
+    async fn model_evidence_cached_bounded(&self, bound: Duration) -> ModelEvidence {
+        let aggregates_state = self.aggregates_cache.state_label(AGGREGATES_CACHE_TTL);
+        let proven_state = self.proven_cache.state_label(PROVEN_CACHE_TTL);
+        let (aggregates, proven) = tokio::join!(
+            self.model_aggregates_cached_bounded(bound),
+            self.proven_model_keys_cached_bounded(bound)
+        );
+        ModelEvidence {
+            aggregates_state: if aggregates.is_err() {
+                "degraded"
+            } else {
+                aggregates_state
+            },
+            proven_state: if proven.is_err() {
+                "degraded"
+            } else {
+                proven_state
+            },
+            aggregates,
+            proven,
+        }
+    }
+
+    /// Startup evidence warm (wave 93 batch B): spawn
+    /// the aggregates + proven flights at serve start so
+    /// the scans run from boot instead of starting on
+    /// the first poll after a restart, which then paid
+    /// the cold bound (or, pre-fix, 10s+10s) with no
+    /// snapshot to serve stale. Fire-and-forget: the
+    /// flights own the scans past any caller bound, a
+    /// failure arms the usual error backoff, and the
+    /// measured-stats feed rides the aggregates when it
+    /// lands. Must be called from within the tokio
+    /// runtime (`serve_many` does).
+    pub fn warm_model_evidence(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let evidence = state
+                .model_evidence_cached_bounded(STORAGE_READ_TIMEOUT)
+                .await;
+            match &evidence.aggregates {
+                Ok(aggregates) => {
+                    if state.measured_stats_feed_enabled.load(Ordering::Relaxed) {
+                        state.feed_measured_stats_deferred(aggregates.clone());
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("startup evidence warm: aggregates unavailable: {e}");
+                }
+            }
+            if let Err(e) = &evidence.proven {
+                tracing::warn!("startup evidence warm: proven history unavailable: {e}");
+            }
+            tracing::debug!(
+                aggregates_state = evidence.aggregates_state,
+                proven_state = evidence.proven_state,
+                "startup evidence warm complete"
+            );
+        });
+    }
+
+    /// Assignment payload through the single-flight
+    /// (wave 93 batch B; see [`AssignmentFlight`]):
+    /// concurrent polls share one computation, a poll
+    /// after it lands recomputes.
+    pub(crate) async fn assignment_payload<Fut>(
+        &self,
+        compute: impl FnOnce() -> Fut,
+    ) -> Arc<serde_json::Value>
+    where
+        Fut: std::future::Future<Output = Arc<serde_json::Value>>,
+    {
+        self.assignment_flight.get_or_compute(compute).await
     }
 
     /// Cost breakdown + usage metrics, TTL-cached and
@@ -3900,6 +4177,7 @@ impl AppState {
         // so the next same-key caller minted a fresh one
         // and duplicated the scan the flight was running.
         let cache = self.daily_caches.lock().cache_for(days, today_start_ts);
+        let gate = self.daily_scan_gate.clone();
         cache
             .get_or_fetch(
                 (),
@@ -3908,6 +4186,16 @@ impl AppState {
                 format!("usage daily query timed out after {timeout:?}"),
                 false,
                 move || async move {
+                    // One daily scan at a time across keys
+                    // (wave 93 batch B): distinct-day
+                    // flights queue here on an async
+                    // permit instead of piling parked
+                    // blocking threads on the connection
+                    // mutex. The permit rides the scan.
+                    let _permit = gate
+                        .acquire_owned()
+                        .await
+                        .map_err(|_| "usage daily scan gate closed".to_string())?;
                     sqlite.flush().await.map_err(|e| e.to_string())?;
                     tokio::task::spawn_blocking(move || {
                         store.daily_usage(from, today_start_ts + 86_400)
@@ -5983,6 +6271,18 @@ mod tests {
         hang_aggregates: AtomicBool,
         hang_costs: AtomicBool,
         aggregates_calls: AtomicUsize,
+        /// Evidence-pair controls (wave 93 batch B):
+        /// proven keys + call count, per-side delay,
+        /// release barriers (false parks the read), and
+        /// failure switches.
+        proven: Mutex<HashSet<String>>,
+        proven_calls: AtomicUsize,
+        aggregates_delay: Mutex<Duration>,
+        proven_delay: Mutex<Duration>,
+        aggregates_released: AtomicBool,
+        proven_released: AtomicBool,
+        fail_aggregates: AtomicBool,
+        fail_proven: AtomicBool,
     }
 
     impl StubBackend {
@@ -5999,6 +6299,14 @@ mod tests {
                 hang_aggregates: AtomicBool::new(false),
                 hang_costs: AtomicBool::new(false),
                 aggregates_calls: AtomicUsize::new(0),
+                proven: Mutex::new(HashSet::new()),
+                proven_calls: AtomicUsize::new(0),
+                aggregates_delay: Mutex::new(Duration::ZERO),
+                proven_delay: Mutex::new(Duration::ZERO),
+                aggregates_released: AtomicBool::new(true),
+                proven_released: AtomicBool::new(true),
+                fail_aggregates: AtomicBool::new(false),
+                fail_proven: AtomicBool::new(false),
             })
         }
 
@@ -6090,7 +6398,31 @@ mod tests {
             if self.hang_aggregates.load(Ordering::Relaxed) {
                 std::future::pending::<()>().await
             }
+            while !self.aggregates_released.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let delay = *self.aggregates_delay.lock();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if self.fail_aggregates.load(Ordering::Relaxed) {
+                return Err(BackendError::Unavailable("stub aggregates down".into()));
+            }
             Ok(self.aggregates.lock().clone())
+        }
+        async fn get_proven_model_keys(&self) -> BackendResult<HashSet<String>> {
+            self.proven_calls.fetch_add(1, Ordering::Relaxed);
+            while !self.proven_released.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let delay = *self.proven_delay.lock();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            if self.fail_proven.load(Ordering::Relaxed) {
+                return Err(BackendError::Unavailable("stub proven down".into()));
+            }
+            Ok(self.proven.lock().clone())
         }
         async fn get_cost_breakdown(&self) -> BackendResult<vibe_router_storage::CostBreakdown> {
             if self.hang_costs.load(Ordering::Relaxed) {
@@ -6896,6 +7228,268 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn evidence_pair_fetches_in_parallel_wave93() {
+        // Wave 93 batch B: aggregates and proven were
+        // awaited sequentially, so cold latency was the
+        // sum of both scans (and of both 10s claimer
+        // bounds when wedged). The pair now joins in
+        // parallel: wall is ~max, not sum.
+        let stub = StubBackend::new(vec![]);
+        *stub.aggregates_delay.lock() = Duration::from_millis(300);
+        *stub.proven_delay.lock() = Duration::from_millis(300);
+        stub.proven.lock().insert("p/m".to_string());
+        let state = state_with_stub(&stub).await;
+        let started = Instant::now();
+        let evidence = state
+            .model_evidence_cached_bounded(Duration::from_secs(5))
+            .await;
+        let wall = started.elapsed();
+        assert!(evidence.aggregates.is_ok());
+        assert!(evidence.proven.expect("proven").contains("p/m"));
+        assert_eq!(evidence.aggregates_state, "cold");
+        assert_eq!(evidence.proven_state, "cold");
+        assert!(
+            wall < Duration::from_millis(500),
+            "parallel pair wall {wall:?} must be ~max(300ms), not sum(600ms)"
+        );
+    }
+
+    #[tokio::test]
+    async fn evidence_cold_herd_one_flight_bounded_then_lands_wave93() {
+        // Wave 93 batch B restart herd: barrier-hung
+        // scans, fresh state, concurrent polls all
+        // degrade inside the one shared cold bound with
+        // exactly one flight per side; after release the
+        // snapshots land and the next read is proven.
+        let stub = StubBackend::new(vec![]);
+        stub.aggregates_released.store(false, Ordering::Relaxed);
+        stub.proven_released.store(false, Ordering::Relaxed);
+        stub.proven.lock().insert("p/m".to_string());
+        let state = state_with_stub(&stub).await;
+        let bound = Duration::from_millis(200);
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let state = state.clone();
+            handles.push(tokio::spawn(async move {
+                state.model_evidence_cached_bounded(bound).await
+            }));
+        }
+        for handle in handles {
+            let evidence = handle.await.expect("poll task");
+            assert!(evidence.aggregates.is_err(), "cold degraded");
+            assert!(evidence.proven.is_err(), "cold degraded");
+            assert_eq!(evidence.aggregates_state, "degraded");
+            assert_eq!(evidence.proven_state, "degraded");
+        }
+        let wall = started.elapsed();
+        assert!(
+            wall < Duration::from_secs(1),
+            "herd wall {wall:?} inside one cold bound, not stacked bounds"
+        );
+        assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(stub.proven_calls.load(Ordering::Relaxed), 1);
+        stub.aggregates_released.store(true, Ordering::Relaxed);
+        stub.proven_released.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let evidence = state.model_evidence_cached_bounded(bound).await;
+            if let Ok(proven) = &evidence.proven {
+                if proven.contains("p/m") && evidence.aggregates.is_ok() {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "snapshots land after release");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            stub.aggregates_calls.load(Ordering::Relaxed),
+            1,
+            "landing reuses the owned flight, no duplicate scan"
+        );
+        assert_eq!(stub.proven_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn evidence_stale_preserved_on_flight_error_wave93() {
+        // Stale snapshots stand through a failing
+        // revalidation flight and its error backoff:
+        // the pair answers stale immediately, never the
+        // storage error, while the flight fails behind it.
+        let stub = StubBackend::new(vec![]);
+        stub.fail_aggregates.store(true, Ordering::Relaxed);
+        stub.fail_proven.store(true, Ordering::Relaxed);
+        let state = state_with_stub(&stub).await;
+        let stale_agg = Instant::now()
+            .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
+            .expect("monotonic clock past TTL");
+        state.aggregates_cache.shared.inner.lock().snapshot =
+            Some((stale_agg, (), Arc::new(HashMap::new())));
+        let stale_proven = Instant::now()
+            .checked_sub(PROVEN_CACHE_TTL + Duration::from_secs(1))
+            .expect("monotonic clock past TTL");
+        let mut proven = HashSet::new();
+        proven.insert("p/m".to_string());
+        state.proven_cache.shared.inner.lock().snapshot =
+            Some((stale_proven, (), Arc::new(proven)));
+        for round in 0..3 {
+            let started = Instant::now();
+            let evidence = state
+                .model_evidence_cached_bounded(Duration::from_secs(5))
+                .await;
+            assert!(evidence.aggregates.is_ok(), "stale aggregates stand");
+            assert!(
+                evidence
+                    .proven
+                    .expect("stale proven stands")
+                    .contains("p/m"),
+                "stale proven stands"
+            );
+            // First round serves the stale snapshot; the
+            // failing flight then re-stamps it as the
+            // error backoff, so later rounds may label
+            // the standing snapshot fresh. Either way it
+            // serves immediately, never the error.
+            if round == 0 {
+                assert_eq!(evidence.aggregates_state, "stale");
+                assert_eq!(evidence.proven_state, "stale");
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "stale served immediately"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_warm_starts_evidence_flights_wave93() {
+        // Serve start warms both evidence flights so the
+        // scans run from boot; the first poll then joins
+        // the owned flights instead of starting them cold.
+        let stub = StubBackend::new(vec![]);
+        stub.aggregates_released.store(false, Ordering::Relaxed);
+        stub.proven_released.store(false, Ordering::Relaxed);
+        stub.proven.lock().insert("p/m".to_string());
+        let state = state_with_stub(&stub).await;
+        state.warm_model_evidence();
+        for _ in 0..200 {
+            if stub.aggregates_calls.load(Ordering::Relaxed) == 1
+                && stub.proven_calls.load(Ordering::Relaxed) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(stub.proven_calls.load(Ordering::Relaxed), 1);
+        stub.aggregates_released.store(true, Ordering::Relaxed);
+        stub.proven_released.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let evidence = state
+                .model_evidence_cached_bounded(Duration::from_millis(200))
+                .await;
+            if evidence.aggregates.is_ok()
+                && evidence
+                    .proven
+                    .as_ref()
+                    .is_ok_and(|proven| proven.contains("p/m"))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "warmed snapshots land");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(stub.proven_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn assignment_flight_shares_one_computation_wave93() {
+        // Concurrent warm polls share one payload
+        // computation; a poll after it lands recomputes
+        // (no TTL staleness past the flight).
+        let flight = Arc::new(AssignmentFlight::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            let released = released.clone();
+            handles.push(tokio::spawn(async move {
+                flight
+                    .get_or_compute(|| async move {
+                        computes.fetch_add(1, Ordering::Relaxed);
+                        while !released.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Arc::new(serde_json::json!({"n": 1}))
+                    })
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        released.store(true, Ordering::Relaxed);
+        let mut payloads = Vec::new();
+        for handle in handles {
+            payloads.push(handle.await.expect("poll task"));
+        }
+        assert_eq!(computes.load(Ordering::Relaxed), 1, "one computation");
+        assert!(
+            payloads.iter().all(|p| Arc::ptr_eq(p, &payloads[0])),
+            "herd answers the same payload"
+        );
+        let again = flight
+            .get_or_compute(|| async {
+                computes.fetch_add(1, Ordering::Relaxed);
+                Arc::new(serde_json::json!({"n": 2}))
+            })
+            .await;
+        assert_eq!(again["n"], 2);
+        assert_eq!(computes.load(Ordering::Relaxed), 2, "sequential recompute");
+    }
+
+    #[tokio::test]
+    async fn daily_scan_gate_serializes_distinct_keys_wave93() {
+        // Distinct-day flights queue on the one-scan
+        // gate instead of piling scans on the connection
+        // mutex: with the permit held, a daily read
+        // degrades at its caller bound; released, it
+        // answers.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let permit = state
+            .daily_scan_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("gate permit");
+        let today = utc_day_start(now_unix_secs());
+        let degraded = state
+            .daily_usage_cached_bounded(7, today, Duration::from_millis(200))
+            .await;
+        assert!(degraded.is_err(), "queued scan degrades at the bound");
+        drop(permit);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if state
+                .daily_usage_cached_bounded(7, today, Duration::from_secs(5))
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daily answers after gate release"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
     async fn readiness_cache_single_flight_and_false_red_grace_wave92() {
         // Wave 92 batch B: every probe pinged storage
         // itself, so a herd contended the ping connection
@@ -7055,6 +7649,9 @@ mod tests {
             .expect("claimer timeout serves stale");
         assert_eq!(claimer, 7);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+        // The waiter's own bound covers the release
+        // below (wave 93 batch B: waiter bound is the
+        // caller's bound, no slack past it).
         let waiter = {
             let cache = cache.clone();
             tokio::spawn(async move {
@@ -7062,7 +7659,7 @@ mod tests {
                     .get_or_fetch(
                         (),
                         Duration::from_secs(10),
-                        Duration::from_millis(100),
+                        Duration::from_secs(2),
                         "timed out".to_string(),
                         false,
                         fetch,

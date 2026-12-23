@@ -3861,167 +3861,233 @@ impl StorageBackend for SqliteStore {
         }
     }
 
+    // CRUD reads/writes run on the blocking pool (wave
+    // 93 batch B): each takes the connection mutex, and
+    // a long evidence/dashboard scan holding it parked
+    // the async worker that happened to run an admin
+    // CRUD call behind the whole scan. Owned inputs
+    // cross to the blocking task; semantics (including
+    // mark-dirty and NotFound) are unchanged. Admin
+    // mutations serialize above this layer, so the hop
+    // cannot reorder a validate+persist+publish chain.
     async fn get_providers(&self) -> BackendResult<Vec<Provider>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT payload FROM providers ORDER BY id")
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
-            let provider: Provider = serde_json::from_str(&payload)
-                .map_err(|e| BackendError::Invalid(format!("provider row: {e}")))?;
-            out.push(provider);
-        }
-        Ok(out)
+        let conn = self.conn.clone();
+        run_blocking_backend("providers load", move || {
+            let conn = conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT payload FROM providers ORDER BY id")
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
+                let provider: Provider = serde_json::from_str(&payload)
+                    .map_err(|e| BackendError::Invalid(format!("provider row: {e}")))?;
+                out.push(provider);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn save_provider(&self, provider: &Provider) -> BackendResult<()> {
         let payload = serde_json::to_string(provider)
             .map_err(|e| BackendError::Invalid(format!("encode provider: {e}")))?;
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO providers (id, payload) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET payload = ?2",
-            rusqlite::params![provider.id, payload],
-        )
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        Ok(())
+        let id = provider.id.clone();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("provider save", move || {
+            let conn = conn.lock();
+            conn.execute(
+                "INSERT INTO providers (id, payload) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET payload = ?2",
+                rusqlite::params![id, payload],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_provider(&self, id: &str) -> BackendResult<()> {
-        let conn = self.conn.lock();
-        let changed = conn
-            .execute("DELETE FROM providers WHERE id = ?1", [id])
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        if changed == 0 {
-            return Err(BackendError::NotFound {
-                entity: "provider",
-                id: id.to_string(),
-            });
-        }
-        Ok(())
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("provider delete", move || {
+            let conn = conn.lock();
+            let changed = conn
+                .execute("DELETE FROM providers WHERE id = ?1", [&id])
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            if changed == 0 {
+                return Err(BackendError::NotFound {
+                    entity: "provider",
+                    id,
+                });
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn get_combos(&self) -> BackendResult<Vec<Combo>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT payload FROM combos ORDER BY name")
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
-            let combo: Combo = serde_json::from_str(&payload)
-                .map_err(|e| BackendError::Invalid(format!("combo row: {e}")))?;
-            out.push(combo);
-        }
-        Ok(out)
+        let conn = self.conn.clone();
+        run_blocking_backend("combos load", move || {
+            let conn = conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT payload FROM combos ORDER BY name")
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            let mut out = Vec::new();
+            for row in rows {
+                let payload = row.map_err(|e| BackendError::Query(e.to_string()))?;
+                let combo: Combo = serde_json::from_str(&payload)
+                    .map_err(|e| BackendError::Invalid(format!("combo row: {e}")))?;
+                out.push(combo);
+            }
+            Ok(out)
+        })
+        .await
     }
 
     async fn save_combo(&self, combo: &Combo) -> BackendResult<()> {
         let mut combo = combo.clone();
-        let now = now_secs();
-        let conn = self.conn.lock();
-        if combo.created_at.is_none() {
-            combo.created_at = existing_combo(&conn, &combo.name)
-                .and_then(|c| c.created_at)
-                .or(Some(now));
-        }
-        combo.updated_at = Some(now);
-        let payload = serde_json::to_string(&combo)
-            .map_err(|e| BackendError::Invalid(format!("encode combo: {e}")))?;
-        conn.execute(
-            "INSERT INTO combos (name, payload) VALUES (?1, ?2)
-             ON CONFLICT(name) DO UPDATE SET payload = ?2",
-            rusqlite::params![combo.name, payload],
-        )
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        Ok(())
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("combo save", move || {
+            let now = now_secs();
+            let conn = conn.lock();
+            if combo.created_at.is_none() {
+                combo.created_at = existing_combo(&conn, &combo.name)
+                    .and_then(|c| c.created_at)
+                    .or(Some(now));
+            }
+            combo.updated_at = Some(now);
+            let payload = serde_json::to_string(&combo)
+                .map_err(|e| BackendError::Invalid(format!("encode combo: {e}")))?;
+            conn.execute(
+                "INSERT INTO combos (name, payload) VALUES (?1, ?2)
+                 ON CONFLICT(name) DO UPDATE SET payload = ?2",
+                rusqlite::params![combo.name, payload],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_combo(&self, id: &str) -> BackendResult<()> {
-        let conn = self.conn.lock();
-        let changed = conn
-            .execute("DELETE FROM combos WHERE name = ?1", [id])
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        if changed == 0 {
-            return Err(BackendError::NotFound {
-                entity: "combo",
-                id: id.to_string(),
-            });
-        }
-        Ok(())
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("combo delete", move || {
+            let conn = conn.lock();
+            let changed = conn
+                .execute("DELETE FROM combos WHERE name = ?1", [&id])
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            if changed == 0 {
+                return Err(BackendError::NotFound {
+                    entity: "combo",
+                    id,
+                });
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn get_aliases(&self) -> BackendResult<HashMap<String, String>> {
-        let conn = self.conn.lock();
-        aliases_conn(&conn)
+        let conn = self.conn.clone();
+        run_blocking_backend("aliases load", move || aliases_conn(&conn.lock())).await
     }
 
     async fn save_alias(&self, alias: &str, target: &str) -> BackendResult<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO aliases (alias, target) VALUES (?1, ?2)
-             ON CONFLICT(alias) DO UPDATE SET target = ?2",
-            rusqlite::params![alias, target],
-        )
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        Ok(())
+        let alias = alias.to_string();
+        let target = target.to_string();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("alias save", move || {
+            let conn = conn.lock();
+            conn.execute(
+                "INSERT INTO aliases (alias, target) VALUES (?1, ?2)
+                 ON CONFLICT(alias) DO UPDATE SET target = ?2",
+                rusqlite::params![alias, target],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_alias(&self, alias: &str) -> BackendResult<bool> {
-        let conn = self.conn.lock();
-        let changed = conn
-            .execute("DELETE FROM aliases WHERE alias = ?1", [alias])
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        Ok(changed > 0)
+        let alias = alias.to_string();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("alias delete", move || {
+            let conn = conn.lock();
+            let changed = conn
+                .execute("DELETE FROM aliases WHERE alias = ?1", [&alias])
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(changed > 0)
+        })
+        .await
     }
 
     async fn get_proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
-        proxies_conn(&self.conn.lock())
+        let conn = self.conn.clone();
+        run_blocking_backend("proxies load", move || proxies_conn(&conn.lock())).await
     }
 
     async fn save_proxy(&self, proxy: &ProxyRecord) -> BackendResult<()> {
         let payload = serde_json::to_string(proxy)
             .map_err(|e| BackendError::Invalid(format!("encode proxy: {e}")))?;
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO proxies (id, payload) VALUES (?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET payload = ?2",
-            rusqlite::params![proxy.id, payload],
-        )
-        .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        Ok(())
+        let id = proxy.id.clone();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("proxy save", move || {
+            let conn = conn.lock();
+            conn.execute(
+                "INSERT INTO proxies (id, payload) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET payload = ?2",
+                rusqlite::params![id, payload],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_proxy(&self, id: &str) -> BackendResult<bool> {
-        let conn = self.conn.lock();
-        let changed = conn
-            .execute("DELETE FROM proxies WHERE id = ?1", [id])
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        drop(conn);
-        self.mark_dirty();
-        Ok(changed > 0)
+        let id = id.to_string();
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("proxy delete", move || {
+            let conn = conn.lock();
+            let changed = conn
+                .execute("DELETE FROM proxies WHERE id = ?1", [&id])
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            drop(conn);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(changed > 0)
+        })
+        .await
     }
 
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<Option<u64>> {
@@ -6323,6 +6389,45 @@ mod tests {
         store.ping().await.expect("live store pings");
         store.ping().await.expect("ping is repeatable");
         assert_eq!(store.totals().unwrap().requests, 0, "ping wrote nothing");
+    }
+
+    /// Wave 93 batch B: CRUD reads/writes take the
+    /// connection mutex on the blocking pool, so a scan
+    /// holding it cannot park the async worker running
+    /// an admin CRUD call. Current-thread runtime: an
+    /// inline lock wait would stall the timer itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn crud_does_not_park_async_worker_wave93() {
+        let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let read = {
+            let store = store.clone();
+            tokio::spawn(async move { store.get_providers().await })
+        };
+        // The timer fires while the CRUD read queues on
+        // the blocking pool behind the held mutex.
+        tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await
+        .expect("async worker stays free while CRUD queues");
+        assert!(!read.is_finished(), "read still queued behind the lock");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let providers = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("read completes after release")
+            .expect("read task")
+            .expect("providers load");
+        assert!(providers.is_empty());
     }
 
     /// Wave 63 audit, revised wave 87 batch C: the

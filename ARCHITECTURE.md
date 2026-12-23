@@ -932,6 +932,22 @@ so an abandoned blocking scan is never duplicated.
 Model aggregates go further: stale-while-revalidate, so
 the assignment read serves the standing snapshot
 immediately and only a cold cache waits the bound.
+Assignment and models fetch aggregates + proven history
+in parallel under one shared 2s cold bound (wave 93):
+past it the read degrades honestly
+(`evidence_unavailable` / measured fields null) while
+the flights land their snapshots for the next poll, and
+serve start warms both flights from boot so a restart's
+first poll rarely pays the bound. The registry re-lists
+after the evidence waits, so catalog metadata landing
+mid-wait is reflected in tier/quality. Concurrent
+assignment polls share one payload computation (no TTL
+serving past the flight), its synchronous segment runs
+on the blocking pool, credential verdicts judge in
+parallel under one total deadline with expired verdicts
+stale-served behind a background refresh, and each
+computation logs its phase durations with the
+cold/stale/fresh evidence state.
 
 ### Prometheus metrics
 
