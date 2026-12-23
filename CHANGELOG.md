@@ -6,6 +6,44 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 93 batch D numbers/deploy**: binary
+  15,686,040 bytes (15.69 MB / 14.96 MiB, sha256
+  `dcb2bd3b...f00079`), 2635 tests listed (full run
+  2633 pass, 2 fail: sandbox UDP-loopback and a
+  guardrails timing test under load that passed
+  isolated), 93 waves, sampler frozen 2026-12-23 at
+  6210 one-minute samples (6121 assignment 200, 89
+  non-200 rows; current log has since grown past the
+  frozen snapshot), RSS mean 15.59 MiB, local models
+  63 entries (24 stated tier, 52 latency p50), Rust
+  242,220 lines (crates .rs), zero-key demo 12 beats
+  exit 0 on the final binary. Local deploy and
+  external VM `vibe-router1` both run the wave-93
+  binary (sha256 verified, wave-92 kept
+  bak-pre-wave93, auth state unchanged, no public
+  address mapping); restart cold proof: first
+  assignment poll 253ms, real tier/ready/
+  `observed_success` by the next poll (~0.56s),
+  warm polls 6-15ms.
+- **Wave 93 batch C first-touch**: combos at 390px,
+  locked dashboard state, Anthropic `max_tokens`
+  required, validation gaps closed, `error.param`
+  populated, stream terminators exact.
+- **Wave 93 batch B assignment load**: parallel
+  evidence under a shared 2s cold bound, startup
+  warm, re-list tier, credential stale-while-
+  revalidate, health batching, herd single-flight
+  with spawn_blocking, CRUD spawn_blocking, daily
+  scan gate, phase timing. Fixes the 40.08s
+  tier-null `evidence_unavailable` incident (cold
+  sequential 10+10s evidence, sync segment, catalog
+  tear, load amplifier).
+- **Wave 93 batch A quota/key**: typed 400 verdicts
+  fail over, false-proven minting closed, bare 402
+  marks the key, retry wording exact, secret scrub
+  covers literal/base_url, fractional Retry-After,
+  count_tokens failure verdicts.
+
 - **Wave 92 batch D numbers/deploy**: binary
   15,466,808 bytes (15.47 MB / 14.75 MiB, sha256
   `79367810...5c642`), 2610 tests listed (full run
