@@ -12083,6 +12083,13 @@ async fn count_tokens_records_failure_verdicts_only_wave93() {
         // Generic client error: the request, not the
         // candidate; passes through, records nothing.
         (400, err_body("bad params"), true, false),
+        // Wave 94 batch A: a bare 402 and clear
+        // account/billing wording record the same
+        // failure verdict a generating attempt books;
+        // before, the count re-contacted the dead head.
+        (402, err_body("nope"), false, true),
+        (400, err_body("billing_error"), false, true),
+        (503, err_body("account suspended"), false, true),
     ] {
         let mut chains = HashMap::new();
         chains.insert("chain".to_string(), vec!["a/x".to_string()]);

@@ -71,15 +71,14 @@ impl ObservedLimit {
     }
 
     /// The cooldown the upstream is asking for, if it stated one:
-    /// a positive `Retry-After` wins over the window-reset hint.
-    /// `Retry-After: 0` ("retry now") must not suppress a valid
-    /// reset hint — with `remaining == 0` the reset is the
-    /// pacing information, and the zero was discarding it.
+    /// the longest stated wait wins (wave 94 batch A: a short
+    /// positive `Retry-After` suppressed the longer window
+    /// reset and reopened the key inside the window).
+    /// `Retry-After: 0` ("retry now") likewise must not
+    /// suppress a valid reset hint — with `remaining == 0`
+    /// the reset is the pacing information.
     pub fn cooldown_hint_ms(&self) -> Option<u64> {
-        match self.retry_after_ms {
-            Some(retry) if retry > 0 => Some(retry),
-            _ => self.reset_after_ms.or(self.retry_after_ms),
-        }
+        self.retry_after_ms.max(self.reset_after_ms)
     }
 
     /// True when this observation's stated window has passed:
@@ -845,13 +844,33 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.cooldown_hint_ms(), Some(30_000));
-        // A positive Retry-After still wins over the reset hint.
+        // A longer Retry-After still wins over the reset hint.
         let o = parse(vec![
             ("retry-after", "45"),
             ("x-ratelimit-reset-requests", "30"),
         ])
         .unwrap();
         assert_eq!(o.cooldown_hint_ms(), Some(45_000));
+    }
+
+    #[test]
+    fn short_retry_after_does_not_suppress_longer_reset_wave94() {
+        // Wave 94 batch A: a short positive Retry-After
+        // suppressed the longer stated window reset, so
+        // the key reopened inside the window. Longest
+        // stated wait wins, either way round.
+        let o = parse(vec![
+            ("retry-after", "5"),
+            ("x-ratelimit-reset-requests", "90"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
+        let o = parse(vec![
+            ("retry-after", "90"),
+            ("x-ratelimit-reset-requests", "5"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
     }
 
     #[test]

@@ -1781,10 +1781,20 @@ where
                     *status
                 };
                 effective_status = Some(effective);
+                // Wave 94 batch A: a bare 402 and clear
+                // account/billing wording record too —
+                // the same verdicts a generating attempt
+                // books (and marks its tried key for);
+                // the count still marks no key and
+                // rotates nothing.
                 let record = match effective {
                     401 | 403 => selected.provider_pool_empty,
-                    404 | 410 | 429 => true,
-                    _ => vibe_router_core::is_quota_wording(&detail),
+                    402 | 404 | 410 | 429 => true,
+                    _ => {
+                        vibe_router_core::is_quota_wording(&detail)
+                            || vibe_router_core::is_clear_account_wording(&detail)
+                            || vibe_router_core::is_account_billing_wording(&detail)
+                    }
                 };
                 if record {
                     let stated = (*retry_after)

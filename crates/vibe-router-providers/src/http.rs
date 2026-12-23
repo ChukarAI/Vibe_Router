@@ -393,27 +393,32 @@ impl HttpUpstream {
     /// terminal-error fidelity: a parseable `Retry-After`
     /// header as stated (unclamped by the health-cooldown
     /// ceiling — a 429 asking for an hour must not reach the
-    /// client as the router's shorter local cooldown), else
-    /// the observed rate-limit reset hint. `Retry-After: 0`
-    /// ("retry now") does not suppress a positive reset hint.
+    /// client as the router's shorter local cooldown) and
+    /// the observed rate-limit reset hint, longest wins
+    /// (wave 94 batch A: a short positive `Retry-After`
+    /// suppressed the longer stated reset).
+    /// `Retry-After: 0` ("retry now") does not suppress a
+    /// positive reset hint.
     fn upstream_stated_wait(
         headers: &reqwest::header::HeaderMap,
         observed: Option<&ObservedLimit>,
     ) -> Option<Duration> {
+        let mut header_wait = None;
         for value in headers.get_all(reqwest::header::RETRY_AFTER) {
             if let Ok(raw) = value.to_str() {
                 if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
-                    if ms > 0 {
-                        return Some(Duration::from_millis(ms));
-                    }
+                    header_wait = Some(Duration::from_millis(ms));
                     break;
                 }
             }
         }
-        observed
-            .and_then(|o| o.cooldown_hint_ms())
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
+        header_wait
+            .max(
+                observed
+                    .and_then(|o| o.cooldown_hint_ms())
+                    .map(Duration::from_millis),
+            )
+            .filter(|wait| !wait.is_zero())
     }
 
     /// Request-time SSRF check for a runtime-authored (non-file) provider:
@@ -5754,6 +5759,42 @@ impl StreamCompletion {
                         || is_account_billing_wording(&typed.detail) =>
                 {
                     KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
+                }
+                // Wave 94 batch A: an auth/rate verdict
+                // stated only in message wording on a
+                // numeric 400/409/422 envelope marks the
+                // serving key exactly as pre-stream
+                // (`is_rate_limited` / `is_key_fault`,
+                // wave 93 finding 1) — before, the pump
+                // had no arm for it and the dead/limited
+                // key kept winning selection. Clear
+                // account/billing wording above keeps
+                // precedence (the stated mark), a
+                // content-filter verdict is exempt, rate
+                // is judged before auth (the rotation
+                // loop's order), and quota wording floors
+                // either mark stated instead of hinted /
+                // retired.
+                400 | 409 | 422
+                    if !is_content_filter_wording(&typed.detail)
+                        && is_rate_limit_wording(&typed.detail) =>
+                {
+                    if is_quota_wording(&typed.detail) {
+                        KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
+                    } else {
+                        KeyAction::Hinted(typed.retry_after)
+                    }
+                }
+                400 | 409 | 422
+                    if !is_content_filter_wording(&typed.detail)
+                        && (is_auth_wording(&typed.detail)
+                            || is_permission_wording(&typed.detail)) =>
+                {
+                    if is_quota_account_wording(&typed.detail) {
+                        KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
+                    } else {
+                        KeyAction::Auth(typed.retry_after)
+                    }
                 }
                 _ => KeyAction::None,
             };

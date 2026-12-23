@@ -1047,6 +1047,36 @@ async fn error_response_carries_upstream_stated_wait_unclamped() {
     }
 }
 
+/// Wave 94 batch A: a short positive Retry-After must
+/// not suppress the longer stated rate-limit reset on
+/// the terminal-error wait; longest stated wait wins.
+#[tokio::test]
+async fn short_retry_after_does_not_suppress_longer_reset_wave94() {
+    let mock = MockUpstream::json_with_headers(
+        429,
+        r#"{"error":{"message":"rate limit exceeded"}}"#,
+        vec![
+            ("retry-after".into(), "5".into()),
+            ("x-ratelimit-reset-requests".into(), "90".into()),
+        ],
+    )
+    .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            retry_after,
+            ..
+        } => {
+            assert_eq!(status, 429);
+            assert_eq!(retry_after, Some(Duration::from_secs(90)));
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn anthropic_conversion_reports_dropped_fields() {
     // Wave 46: fields Anthropic shape cannot express are named
@@ -7064,6 +7094,137 @@ async fn typed_rate_auth_on_client_status_rotate_and_mark_wave93() {
             );
             assert_eq!(mock.request_count(), 1, "{status} {body}: one request");
             assert_eq!(pool.healthy_keys(), 2, "{status} {body}: no key marked");
+        }
+    }
+}
+
+/// Wave 94 batch A: a post-content in-stream verdict
+/// stated only in message wording on a numeric
+/// 400/409/422 envelope marks the serving key exactly
+/// as the same verdict pre-stream (wave 93 finding 1
+/// parity): auth/permission retires, generic rate
+/// pacing cools hinted, quota wording floors stated,
+/// and a content-filter verdict marks nothing.
+/// Clear-account wording keeps its stated precedence
+/// over the auth/rate reading.
+#[tokio::test]
+async fn post_content_numeric_client_status_auth_rate_marks_key_wave94() {
+    use vibe_router_health::HealthState;
+    // (error chunk, healthy keys after, min cooldown
+    // secs, max cooldown secs)
+    for (error_chunk, healthy, min_cd, max_cd) in [
+        (
+            r#"data: {"error":{"code":400,"message":"invalid api key provided"}}"#,
+            1usize,
+            1500u64,
+            1800u64,
+        ),
+        (
+            r#"data: {"error":{"code":422,"message":"permission denied for this key"}}"#,
+            1,
+            1500,
+            1800,
+        ),
+        (
+            r#"data: {"error":{"code":409,"message":"rate limit exceeded, slow down","retry_after":120}}"#,
+            1,
+            100,
+            140,
+        ),
+        // Rate pacing stated beside auth wording is the
+        // pre-stream first verdict: hinted, not retired.
+        (
+            r#"data: {"error":{"code":409,"message":"rate limit exceeded; invalid api key","retry_after":120}}"#,
+            1,
+            100,
+            140,
+        ),
+        // Quota wording floors the rate/auth mark at
+        // the quota cooldown, stated, not hinted/auth.
+        (
+            r#"data: {"error":{"code":409,"message":"rate limit exceeded; quota exceeded","retry_after":5}}"#,
+            1,
+            550,
+            600,
+        ),
+        (
+            r#"data: {"error":{"code":400,"message":"invalid api key; quota exceeded"}}"#,
+            1,
+            550,
+            600,
+        ),
+        // Clear-account precedence over the auth
+        // reading: stated quota floor, no retirement.
+        (
+            r#"data: {"error":{"code":400,"message":"invalid api key; insufficient_quota"}}"#,
+            1,
+            550,
+            600,
+        ),
+        // Content-filter exempt: the request was
+        // refused, no key is at fault.
+        (
+            r#"data: {"error":{"code":400,"message":"content filter blocked this request; invalid api key"}}"#,
+            2,
+            0,
+            0,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(7200),
+        ));
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            format!("{error_chunk}\n\n"),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(_)) => {}
+                Some(StreamEvent::Done) => break,
+                other => panic!("expected Done after error chunk, got {other:?}"),
+            }
+        }
+        // The pump books on its own task; poll for the
+        // health record, then settle briefly so a key
+        // mark (booked after the record) lands too.
+        for _ in 0..200 {
+            if health
+                .snapshot()
+                .iter()
+                .any(|m| m.model == "mock/m1" && m.last_error.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(
+            pool.healthy_keys(),
+            healthy,
+            "{error_chunk}: serving key mark"
+        );
+        if healthy == 1 {
+            let cooldown = pool.earliest_cooldown().expect("serving key cooling");
+            assert!(
+                cooldown > Duration::from_secs(min_cd) && cooldown <= Duration::from_secs(max_cd),
+                "{error_chunk}: cooldown {cooldown:?} outside ({min_cd}, {max_cd}]"
+            );
+        } else {
+            assert!(
+                pool.earliest_cooldown().is_none(),
+                "{error_chunk}: no key cooling"
+            );
         }
     }
 }

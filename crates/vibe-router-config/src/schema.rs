@@ -4150,11 +4150,21 @@ impl AuthConfig {
             .unwrap_or("round-robin");
         let strategy = vibe_router_core::KeySelectionStrategy::parse(strategy_str);
 
-        let secret_refs: Vec<vibe_router_core::SecretRef> = all_raw
-            .into_iter()
-            .map(|s| vibe_router_core::SecretRef::parse(&s))
-            .filter(|r| !matches!(r, vibe_router_core::SecretRef::Empty))
-            .collect();
+        // Dedupe after parse, first occurrence wins
+        // (wave 94 batch A): the raw-string dedupe above
+        // kept case-variant schemes (`env:K` / `ENV:K`,
+        // `file:/k` / `FILE:/k`) as duplicate pool slots
+        // for one credential, so a mark on one slot left
+        // its twin selectable.
+        let mut secret_refs: Vec<vibe_router_core::SecretRef> = Vec::new();
+        for raw in all_raw {
+            let secret_ref = vibe_router_core::SecretRef::parse(&raw);
+            if !matches!(secret_ref, vibe_router_core::SecretRef::Empty)
+                && !secret_refs.contains(&secret_ref)
+            {
+                secret_refs.push(secret_ref);
+            }
+        }
 
         if secret_refs.is_empty() {
             return vibe_router_core::Auth::None;
@@ -6157,6 +6167,37 @@ id = "gpt-x"
         assert_eq!(
             key_pool.strategy,
             vibe_router_core::KeySelectionStrategy::Weighted
+        );
+    }
+
+    #[test]
+    fn resolve_with_extras_dedupes_case_variant_secret_schemes_wave94() {
+        // Wave 94 batch A: raw-string dedupe kept
+        // `env:K` and `ENV:K` as two pool slots for one
+        // credential (the scheme parses
+        // case-insensitively), so a mark on one slot
+        // left its twin selectable. Dedupe after
+        // SecretRef parse, first occurrence wins.
+        let auth = AuthConfig {
+            scheme: AuthScheme::Bearer,
+            secret: "env:MAIN".into(),
+            secrets: vec!["sk-two".into(), "ENV:MAIN".into(), "file:/tmp/k".into()],
+            api_keys: vec!["FILE:/tmp/k".into(), "Env: OTHER".into()],
+            strategy: None,
+            auth_cooldown_ms: None,
+        };
+        let resolved = auth.resolve_with_extras(&["env:OTHER".into(), "sk-two".into()], None);
+        let vibe_router_core::Auth::Bearer { key_pool } = resolved else {
+            panic!("expected bearer auth");
+        };
+        assert_eq!(
+            key_pool.keys,
+            vec![
+                vibe_router_core::SecretRef::Env("MAIN".into()),
+                vibe_router_core::SecretRef::Literal("sk-two".into()),
+                vibe_router_core::SecretRef::File("/tmp/k".into()),
+                vibe_router_core::SecretRef::Env("OTHER".into()),
+            ]
         );
     }
 
