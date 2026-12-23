@@ -931,6 +931,16 @@ select:focus {
   main { padding: 16px 14px; }
   .section-head { flex-wrap: wrap; gap: 8px; }
   table { display: block; overflow-x: auto; }
+  /* Combo cards (wave 93 batch C): name + badges +
+     actions squeezed the chain's flex:1 remainder to
+     a few px at 390px, so overflow-wrap:anywhere
+     rendered it one character per line in a ~900px
+     card. The chain stacks full-width on its own row
+     (actions below it); a long model id still wraps
+     anywhere inside that full width. */
+  .combo { gap: 8px 10px; padding: 12px 14px; }
+  .combo .chain { flex: 1 1 100%; }
+  .combo .actions { flex: 1 1 100%; }
 }
 
 /* Language toggle + RTL (Persian). Layout mirrors via logical

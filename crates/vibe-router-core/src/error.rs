@@ -138,6 +138,11 @@ fn bounded_token(value: &str, max: usize, allowed: impl Fn(char) -> bool) -> Opt
 pub enum RouterError {
     /// 400 — the request as written cannot be served.
     BadRequest(String),
+    /// 400 — a stated field failed local validation
+    /// (wave 93 batch C): the OpenAI envelope's `param`
+    /// names that field instead of a blanket null, the
+    /// way the Responses surface already did.
+    BadRequestParam { message: String, param: String },
     /// 401 — missing or invalid API key.
     Unauthorized(String),
     /// 403 — valid key, not permitted.
@@ -269,7 +274,7 @@ impl RouterError {
     /// The HTTP status a handler should send.
     pub fn status(&self) -> u16 {
         match self {
-            RouterError::BadRequest(_) => 400,
+            RouterError::BadRequest(_) | RouterError::BadRequestParam { .. } => 400,
             RouterError::Unauthorized(_) => 401,
             RouterError::Forbidden(_) => 403,
             RouterError::ModelNotFound { .. } => 404,
@@ -312,7 +317,9 @@ impl RouterError {
             return err_type;
         }
         match self {
-            RouterError::BadRequest(_) => "invalid_request_error",
+            RouterError::BadRequest(_) | RouterError::BadRequestParam { .. } => {
+                "invalid_request_error"
+            }
             RouterError::Unauthorized(_) => "authentication_error",
             RouterError::Forbidden(_) => "permission_error",
             RouterError::ModelNotFound { .. } => "invalid_request_error",
@@ -340,7 +347,7 @@ impl RouterError {
     /// The OpenAI error `code` field for this error.
     pub fn code(&self) -> &'static str {
         match self {
-            RouterError::BadRequest(_) => "bad_request",
+            RouterError::BadRequest(_) | RouterError::BadRequestParam { .. } => "bad_request",
             RouterError::Unauthorized(_) => "invalid_api_key",
             RouterError::Forbidden(_) => "permission_denied",
             RouterError::ModelNotFound { .. } => "model_not_found",
@@ -389,6 +396,9 @@ impl RouterError {
     /// The upstream's stated rejected parameter, when it
     /// survived bounding.
     pub fn param(&self) -> Option<&str> {
+        if let RouterError::BadRequestParam { param, .. } = self {
+            return Some(param);
+        }
         self.upstream_fields()
             .and_then(|fields| fields.param.as_deref())
     }
@@ -397,6 +407,7 @@ impl RouterError {
     pub fn message(&self) -> String {
         match self {
             RouterError::BadRequest(m) => m.clone(),
+            RouterError::BadRequestParam { message, .. } => message.clone(),
             RouterError::Unauthorized(m) => m.clone(),
             RouterError::Forbidden(m) => m.clone(),
             RouterError::ModelNotFound { requested, detail } => {

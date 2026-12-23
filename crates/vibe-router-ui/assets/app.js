@@ -1531,7 +1531,13 @@ async function api(path, opts = {}) {
       keyState = "locked";
       renderKeyUI();
     }
-    throw new Error(t("auth_required_error"));
+    // The status rides the error (wave 93 batch C):
+    // the status poll must tell an expected locked
+    // 401 (no/wrong admin key yet) from a dead
+    // server — only the latter is "connection lost".
+    const authError = new Error(t("auth_required_error"));
+    authError.status = 401;
+    throw authError;
   }
   if (!resp.ok) {
     let detail = "";
@@ -1540,7 +1546,9 @@ async function api(path, opts = {}) {
     } catch {
       detail = resp.statusText;
     }
-    throw new Error(detail || resp.status);
+    const httpError = new Error(detail || resp.status);
+    httpError.status = resp.status;
+    throw httpError;
   }
   return resp.status === 204 ? null : resp.json();
 }
@@ -1679,16 +1687,30 @@ function markPageLoaded(name) {
 function renderPageUpdated() {
   const node = $("page-updated");
   if (!node) return;
+  // "Updated" is earned by a successful status poll
+  // (wave 93 batch C): before the first one — the
+  // locked first-touch state — and while locked, no
+  // freshness label stands over data that never
+  // loaded. Non-status pages keep their factual
+  // opened-at label.
+  if (currentPage === "status") {
+    if (lastStatusOkAt == null || keyState === "locked") {
+      node.hidden = true;
+      return;
+    }
+    node.hidden = false;
+    node.textContent = t("page_updated_status", {
+      when: ltr(fmtTime(lastStatusOkAt)),
+    });
+    return;
+  }
   const at = pageLoadedAt[currentPage];
   if (at == null) {
     node.hidden = true;
     return;
   }
   node.hidden = false;
-  node.textContent =
-    currentPage === "status"
-      ? t("page_updated_status", { when: ltr(fmtTime(at)) })
-      : t("page_opened_static", { when: ltr(fmtTime(at)) });
+  node.textContent = t("page_opened_static", { when: ltr(fmtTime(at)) });
 }
 function renderPageStaleBanner() {
   const banner = $("page-stale-banner");
@@ -2113,11 +2135,18 @@ async function loadStatus(force = false) {
   } catch (e) {
     if (!isCurrentPageLoad("status", gen)) return;
     console.error("Failed to load status:", e);
-    // Mark the current page (whichever it is) possibly
-    // stale (wave 86 batch C): non-status pages have no
-    // poll of their own.
-    statusPollFailed = true;
+    // An auth failure is not a connection failure
+    // (wave 93 batch C): a locked dashboard (no admin
+    // key entered yet, or a rejected one) answering
+    // 401/403 is the expected first-touch state — the
+    // key bar says so — not "connection lost" over a
+    // page that never loaded. A dead server (fetch
+    // rejects, no status) or a 5xx still marks the
+    // current page possibly stale (wave 86 batch C):
+    // non-status pages have no poll of their own.
+    statusPollFailed = !(e && (e.status === 401 || e.status === 403));
     renderPageStaleBanner();
+    renderPageUpdated();
     // Stale quota cards must not stand as current.
     renderQuotaUnavailable();
     // Same for data-policy counts and declaration cards.

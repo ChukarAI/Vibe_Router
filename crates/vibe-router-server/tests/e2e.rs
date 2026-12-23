@@ -4557,6 +4557,7 @@ async fn anthropic_messages_protocol_adapter_streaming_e2e() {
 
     let anthropic_req = serde_json::json!({
         "model": "good/m",
+        "max_tokens": 64,
         "messages": [
             {
                 "role": "user",
@@ -4607,7 +4608,7 @@ async fn anthropic_mid_stream_failure_records_502_usage_row() {
     let resp = c
         .post(format!("{base}/v1/messages"))
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "stream to me"}],
             "stream": true
         }))
@@ -4674,7 +4675,7 @@ async fn typed_mid_stream_error_books_typed_usage_status() {
         (
             "/v1/messages",
             serde_json::json!({
-                "model": "good/m",
+                "model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "stream to me"}],
                 "stream": true
             }),
@@ -4706,10 +4707,22 @@ async fn typed_mid_stream_error_books_typed_usage_status() {
             text.contains(frame_needle),
             "{path}: error frame keeps the typed classification: {text}"
         );
-        assert!(
-            !text.contains("[DONE]"),
-            "{path}: no clean terminator after a typed error: {text}"
-        );
+        // Wave 93 batch C: the chat error frame is the
+        // verdict and `[DONE]` its transport terminator;
+        // Anthropic/Responses keep their own terminals
+        // (`message_stop` / `response.failed`), no [DONE].
+        if path == "/v1/chat/completions" {
+            assert!(
+                text.rfind("[DONE]")
+                    .is_some_and(|done| { text.find(frame_needle).is_some_and(|err| err < done) }),
+                "{path}: error frame then [DONE]: {text}"
+            );
+        } else {
+            assert!(
+                !text.contains("[DONE]"),
+                "{path}: no [DONE] on this surface: {text}"
+            );
+        }
         let mut rows = Vec::new();
         for _ in 0..100 {
             rows = state.store.recent(10).unwrap();
@@ -4750,7 +4763,7 @@ async fn anthropic_upstream_stream_scenario(chunks: Vec<String>) -> (u16, String
     let resp = client()
         .post(format!("{base}/v1/messages"))
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "stream to me"}],
             "stream": true
         }))
@@ -6331,7 +6344,7 @@ async fn stream_total_timeout_cuts_trickling_stream_and_records_one_502_row() {
     // Opt-in total cap: chunks every 50ms never trip the stall
     // timeout, so without the cap this stream runs until the
     // client gives up. With a 250ms cap the client gets partial
-    // content and a truncated stream (no [DONE]), and exactly
+    // content, an error frame and its [DONE] terminator, and exactly
     // one incomplete (502) usage row is recorded.
     let chunks: Vec<String> = (0..100)
         .map(|i| {
@@ -6364,7 +6377,10 @@ async fn stream_total_timeout_cuts_trickling_stream_and_records_one_502_row() {
         text.contains("\"content\":\"x\""),
         "partial content: {text}"
     );
-    assert!(!text.contains("[DONE]"), "cut stream has no [DONE]: {text}");
+    assert!(
+        text.contains("\"error\"") && text.trim_end().ends_with("[DONE]"),
+        "cut stream ends error frame then [DONE] (wave 93): {text}"
+    );
 
     let mut rows = Vec::new();
     for _ in 0..100 {
@@ -7915,7 +7931,10 @@ async fn early_commit_slow_terminal_error_is_in_stream_frame() {
             body.contains(r#"data: {"error""#),
             "in-stream error frame: {body}"
         );
-        assert!(!body.contains("[DONE]"), "no [DONE] after error: {body}");
+        assert!(
+            body.trim_end().ends_with("[DONE]"),
+            "error frame then [DONE] terminator (wave 93): {body}"
+        );
         assert_eq!(
             bad.request_count(),
             attempt + 1,
@@ -8502,7 +8521,10 @@ async fn gate_failure_inside_early_commit_grace_keeps_real_status() {
         body.contains(r#"data: {"error""#),
         "in-stream error frame: {body}"
     );
-    assert!(!body.contains("[DONE]"), "{body}");
+    assert!(
+        body.trim_end().ends_with("[DONE]"),
+        "error frame then [DONE] terminator (wave 93): {body}"
+    );
     let rows = wait_rows(&state, 1).await;
     assert_eq!(rows[0].record.status, 503, "row keeps the real status");
 }
@@ -8639,7 +8661,15 @@ async fn truncation_openai_surface_error_frame_and_502_row() {
     let body = resp.text().await.unwrap();
     assert!(body.contains("Hel"), "{body}");
     assert!(body.contains("stream_truncated"), "error frame: {body}");
-    assert!(!body.contains("[DONE]"), "no synthesized [DONE]: {body}");
+    // Wave 93 batch C: error frame is the verdict,
+    // `[DONE]` after it the transport terminator; the
+    // row below still books the 502 failure.
+    assert!(
+        body.rfind("[DONE]")
+            .is_some_and(|done| { body.find("stream_truncated").is_some_and(|err| err < done) }),
+        "error frame then [DONE]: {body}"
+    );
+    assert!(body.contains(r#""type":"server_error""#), "{body}");
     let rows = wait_rows(&state, 1).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.status, 502);
@@ -8659,6 +8689,7 @@ async fn truncation_anthropic_surface_error_event_and_502_row() {
         .post(format!("{base}/v1/messages"))
         .json(&serde_json::json!({
             "model": "good/m",
+            "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}],
             "stream": true
         }))
@@ -8669,6 +8700,12 @@ async fn truncation_anthropic_surface_error_event_and_502_row() {
     let body = resp.text().await.unwrap();
     assert!(body.contains("Hel"), "{body}");
     assert!(body.contains("event: error"), "error event: {body}");
+    assert!(
+        body.rfind("event: message_stop")
+            .is_some_and(|stop| { body.find("event: error").is_some_and(|err| err < stop) }),
+        "error event then message_stop terminator: {body}"
+    );
+    assert!(!body.contains("[DONE]"), "no [DONE] on Anthropic: {body}");
     assert!(
         !body.contains("end_turn"),
         "no synthesized end_turn: {body}"
@@ -8707,6 +8744,7 @@ async fn truncation_responses_surface_failed_and_502_row() {
         !body.contains("response.completed"),
         "no synthesized response.completed: {body}"
     );
+    assert!(!body.contains("[DONE]"), "no [DONE] on Responses: {body}");
     let rows = wait_rows(&state, 1).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].record.status, 502);
@@ -8743,7 +8781,7 @@ async fn error_finish_anthropic_surface_is_not_truncation() {
         let resp = client()
             .post(format!("{base}/v1/messages"))
             .json(&serde_json::json!({
-                "model": "good/m",
+                "model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}],
                 "stream": true
             }))
@@ -8825,6 +8863,137 @@ async fn error_finish_responses_surface_is_not_truncation() {
             "done_token={done_token}: not stream_truncated"
         );
     }
+}
+
+#[tokio::test]
+async fn first_touch_validation_param_and_empty_stream_wave93() {
+    // Wave 93 batch C: first-touch validation is a
+    // local 400 naming the field in `error.param`
+    // (chat/models/assignment; Anthropic envelope on
+    // messages/count_tokens) with zero upstream
+    // contact, and an empty stream's terminal 503
+    // carries the service_unavailable/server_error
+    // envelope of its siblings, not api_error.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let (base, _state) = spawn_server(&combo_cfg(&mock.url(), &mock.url())).await;
+    for (path, body, param) in [
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "good/m",
+                "messages": [{"role": "user", "content": null}]}),
+            "messages[0].content",
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "good/m", "max_tokens": "10",
+                "messages": [{"role": "user", "content": "hi"}]}),
+            "max_tokens",
+        ),
+        (
+            "/v1/chat/completions",
+            serde_json::json!({"model": "good/m",
+                "messages": [{"role": "tool", "content": "ok"}]}),
+            "messages[0].tool_call_id",
+        ),
+    ] {
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["param"], param, "{body}: {v}");
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+    }
+    for (path, body, needle) in [
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}]}),
+            "max_tokens",
+        ),
+        (
+            "/v1/messages/count_tokens",
+            serde_json::json!({"model": "good/m",
+                "messages": [{"role": "user", "content": "hi"}]}),
+            "max_tokens",
+        ),
+        (
+            "/v1/messages",
+            serde_json::json!({"model": "good/m", "max_tokens": 4096,
+                "thinking": {"type": "enabled", "budget_tokens": 4096},
+                "messages": [{"role": "user", "content": "hi"}]}),
+            "thinking.budget_tokens",
+        ),
+    ] {
+        let resp = client()
+            .post(format!("{base}{path}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{path} {body}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["type"], "error", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(needle)),
+            "{path}: {v}"
+        );
+    }
+    for (path, param) in [
+        ("/v1/models?bogus=1", "bogus"),
+        ("/v1/models?limit=0", "limit"),
+        ("/v1/models?free=yes", "free"),
+        ("/v1/assignment?bogus=1", "bogus"),
+        ("/v1/chat/completions?bogus=1", "bogus"),
+    ] {
+        let resp = if path.contains("chat") {
+            client()
+                .post(format!("{base}{path}"))
+                .json(&serde_json::json!({"model": "good/m",
+                    "messages": [{"role": "user", "content": "hi"}]}))
+                .send()
+                .await
+                .unwrap()
+        } else {
+            client().get(format!("{base}{path}")).send().await.unwrap()
+        };
+        assert_eq!(resp.status(), 400, "{path}");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"]["param"], param, "{path}: {v}");
+    }
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "validation never contacts upstream"
+    );
+
+    // Empty stream (bare [DONE], one candidate): gate
+    // failure, terminal 503, consistent envelope.
+    let empty = MockUpstream::sse(vec!["data: [DONE]\n\n".into()]).await;
+    let (base, state) = spawn_server(&combo_cfg(&empty.url(), &empty.url())).await;
+    let resp = client()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({"model": "good/m", "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "service_unavailable", "{v}");
+    assert_eq!(v["error"]["type"], "server_error", "{v}");
+    assert!(v["error"]["param"].is_null(), "{v}");
+    let rows = wait_rows(&state, 1).await;
+    assert_eq!(rows[0].record.status, 503);
+    assert_eq!(
+        rows[0].record.error_code.as_deref(),
+        Some("service_unavailable")
+    );
 }
 
 #[tokio::test]
@@ -17983,7 +18152,7 @@ async fn model_sort_suffix_nitro_floor_e2e() {
     let resp = c
         .post(format!("{base}/v1/messages/count_tokens"))
         .json(&serde_json::json!({
-            "model": "resilient:floor",
+            "model": "resilient:floor", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -18389,7 +18558,7 @@ async fn count_tokens_native_forward_for_anthropic_candidate_e2e() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("anthropic-beta", "token-counting-2024-11-01")
         .json(&serde_json::json!({
-            "model": "claude",
+            "model": "claude", "max_tokens": 64,
             "system": "You are helpful.",
             "messages": [{"role": "user", "content": "hello there"}],
             "tools": [{"name": "lookup", "description": "look up",
@@ -18448,7 +18617,7 @@ async fn count_tokens_upstream_error_credentials_scrubbed_wave89() {
     let resp = client()
         .post(format!("{base}/v1/messages/count_tokens"))
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -18491,12 +18660,12 @@ async fn count_tokens_estimates_for_non_anthropic_candidate_e2e() {
         }
     };
     let small = count(serde_json::json!({
-        "model": "good/m",
+        "model": "good/m", "max_tokens": 64,
         "messages": [{"role": "user", "content": "hi"}]
     }))
     .await;
     let big = count(serde_json::json!({
-        "model": "good/m",
+        "model": "good/m", "max_tokens": 64,
         "system": "word ".repeat(200),
         "messages": [{"role": "user", "content": "hello ".repeat(200)}],
         "tools": [{"name": "lookup", "description": "look ".repeat(100),
@@ -18528,7 +18697,7 @@ async fn count_tokens_auth_and_unknown_model_envelope_e2e() {
     let c = client();
     let payload = |model: &str| {
         serde_json::json!({
-            "model": model,
+            "model": model, "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         })
     };
@@ -18581,7 +18750,7 @@ async fn count_tokens_honours_provider_preference_e2e() {
             let resp = c
                 .post(url)
                 .json(&serde_json::json!({
-                    "model": "resilient",
+                    "model": "resilient", "max_tokens": 64,
                     "messages": [{"role": "user", "content": "hello there"}],
                     "provider": provider
                 }))
@@ -18652,7 +18821,7 @@ async fn count_tokens_malformed_price_ceiling_is_loud_e2e() {
     let url = format!("{base}/v1/messages/count_tokens");
     let payload = |provider: serde_json::Value| {
         serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hello"}],
             "provider": provider
         })
@@ -18758,7 +18927,7 @@ async fn client_model_list_opt_in_and_surfaces_e2e() {
     for (path, body) in [
         (
             "/v1/chat/completions",
-            serde_json::json!({"models": ["bad/m", "good/m"],
+            serde_json::json!({"models": ["bad/m", "good/m"], "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}]}),
         ),
         (
@@ -18776,7 +18945,7 @@ async fn client_model_list_opt_in_and_surfaces_e2e() {
         ),
         (
             "/v1/messages/count_tokens",
-            serde_json::json!({"models": ["bad/m", "good/m"],
+            serde_json::json!({"models": ["bad/m", "good/m"], "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}]}),
         ),
     ] {
@@ -18823,7 +18992,7 @@ async fn client_model_list_opt_in_and_surfaces_e2e() {
     // echoes the primary as the requested model.
     let (status, v) = post(
         "/v1/chat/completions",
-        serde_json::json!({"models": ["bad/m", "good/m"],
+        serde_json::json!({"models": ["bad/m", "good/m"], "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await;
@@ -18890,7 +19059,7 @@ async fn client_model_list_opt_in_and_surfaces_e2e() {
     // chain (bad, OpenAI dialect -> local estimate).
     let (status, v) = post(
         "/v1/messages/count_tokens",
-        serde_json::json!({"models": ["bad/m", "good/m"],
+        serde_json::json!({"models": ["bad/m", "good/m"], "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await;
@@ -19018,7 +19187,7 @@ async fn anthropic_fallbacks_spelling_e2e() {
     let (status, v) = post(
         "/v1/messages/count_tokens",
         serde_json::json!({"model": "bad/m",
-            "fallbacks": [{"model": "good/m"}],
+            "fallbacks": [{"model": "good/m"}], "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await;
@@ -19799,7 +19968,7 @@ async fn count_tokens_on_round_robin_combo_carries_strategy_header() {
         let resp = c
             .post(format!("{base}/v1/messages/count_tokens"))
             .json(&serde_json::json!({
-                "model": model,
+                "model": model, "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}]
             }))
             .send()
@@ -20824,7 +20993,7 @@ async fn request_id_rejections_routed_error_and_count_tokens_e2e() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("x-api-key", "sk-secret")
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hello"}]
         }))
         .send()
@@ -21496,7 +21665,7 @@ async fn response_healing_plugins_enforced_on_every_surface_e2e() {
     let resp = c
         .post(format!("{base}/v1/messages/count_tokens"))
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}],
             "plugins": [{"id": "response-healing"}]
         }))
@@ -21508,7 +21677,7 @@ async fn response_healing_plugins_enforced_on_every_surface_e2e() {
     let resp = c
         .post(format!("{base}/v1/messages/count_tokens"))
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}],
             "plugins": [{"id": "web-search"}]
         }))
@@ -22072,7 +22241,7 @@ async fn trace_context_every_outcome_and_surface_e2e() {
         .header("x-api-key", "sk-secret")
         .header("traceparent", &tp)
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hello"}]
         }))
         .send()
@@ -22545,7 +22714,7 @@ async fn client_deadline_parse_matrix_clamp_echo_and_counters_e2e() {
         ),
         (
             "/v1/messages/count_tokens",
-            serde_json::json!({"model": "good/m",
+            serde_json::json!({"model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hello"}]}),
         ),
     ] {
@@ -23203,7 +23372,7 @@ async fn rate_limit_headers_anthropic_spelling_and_count_tokens_e2e() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("x-api-key", "sk-a")
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -24051,7 +24220,7 @@ async fn request_tags_stream_cache_early_error_and_surfaces_e2e() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("x-vibe-tags", "env=prod")
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -24064,7 +24233,7 @@ async fn request_tags_stream_cache_early_error_and_surfaces_e2e() {
         .post(format!("{base}/v1/messages/count_tokens"))
         .header("x-vibe-tags", "user@example.com")
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()
@@ -25564,7 +25733,7 @@ async fn count_tokens_guardrails_and_tool_parity_wave87() {
     let c = client();
     let count = |content: &str| {
         serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": content}]
         })
     };
@@ -25592,7 +25761,7 @@ async fn count_tokens_guardrails_and_tool_parity_wave87() {
     for (body, message) in [
         (
             serde_json::json!({
-                "model": "good/m",
+                "model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [{"description": "no name"}]
             }),
@@ -25600,7 +25769,7 @@ async fn count_tokens_guardrails_and_tool_parity_wave87() {
         ),
         (
             serde_json::json!({
-                "model": "good/m",
+                "model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [{"name": "a"}, {"name": "a"}]
             }),
@@ -25608,7 +25777,7 @@ async fn count_tokens_guardrails_and_tool_parity_wave87() {
         ),
         (
             serde_json::json!({
-                "model": "good/m",
+                "model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}],
                 "tool_choice": {"type": "any"}
             }),
@@ -25616,7 +25785,7 @@ async fn count_tokens_guardrails_and_tool_parity_wave87() {
         ),
         (
             serde_json::json!({
-                "model": "good/m",
+                "model": "good/m", "max_tokens": 64,
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [{"name": "lookup"}],
                 "tool_choice": {"type": "tool", "name": "ghost"}
@@ -25725,7 +25894,7 @@ async fn count_tokens_native_strips_nested_vibe_and_defaults_version_wave87() {
         .header("anthropic-beta", "token-counting-2024-11-01")
         .header("openai-beta", "assistants=v2")
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "_vibe_turn": 0,
                           "content": [{"type": "text", "text": "hi",
                                        "_vibe_block": true}]}],
@@ -25906,7 +26075,7 @@ async fn count_tokens_upstream_error_siblings_scrubbed_wave90c() {
     let resp = client()
         .post(format!("{base}/v1/messages/count_tokens"))
         .json(&serde_json::json!({
-            "model": "good/m",
+            "model": "good/m", "max_tokens": 64,
             "messages": [{"role": "user", "content": "hi"}]
         }))
         .send()

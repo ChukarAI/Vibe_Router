@@ -600,7 +600,7 @@ mod tests {
         );
         for needle in [
             "function renderPageStaleBanner()",
-            "statusPollFailed = true;",
+            "statusPollFailed = !(e && (e.status === 401 || e.status === 403));",
             "statusPollFailed = false;",
             "lastStatusOkAt = Date.now();",
             "page_stale_banner",
@@ -1413,5 +1413,44 @@ mod tests {
             "token-stat wraps"
         );
         assert!(!css.contains("min-width: 120px"), "combo name floor gone");
+    }
+
+    #[test]
+    fn combo_chain_stacks_and_locked_is_not_connection_lost_wave93() {
+        // Wave 93 batch C HIGH: at 390px the combo
+        // chain's flex:1 remainder beside name/badges/
+        // actions was a few px, so overflow-wrap:anywhere
+        // rendered one character per line (~900px card).
+        // Phone rule: the chain stacks full-width.
+        let css = String::from_utf8_lossy(&get("app.css").unwrap().data).into_owned();
+        let phone = css
+            .split("@media (max-width: 640px)")
+            .nth(1)
+            .expect("phone media block");
+        assert!(
+            phone.contains(".combo .chain { flex: 1 1 100%; }"),
+            "chain stacks full-width at phone width"
+        );
+        assert!(
+            phone.contains(".combo .actions { flex: 1 1 100%; }"),
+            "actions stack below the chain"
+        );
+        // MED-HIGH: a locked dashboard (expected 401, no
+        // admin key yet) read "Connection lost" with an
+        // "Updated" label over data that never loaded.
+        // Auth failure is not connection failure: the
+        // error carries its status, the poll banner
+        // ignores 401/403, and "Updated" waits for the
+        // first successful poll (hidden while locked).
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        for needle in [
+            "authError.status = 401",
+            "httpError.status = resp.status",
+            "statusPollFailed = !(e && (e.status === 401 || e.status === 403))",
+            "if (lastStatusOkAt == null || keyState === \"locked\")",
+            "when: ltr(fmtTime(lastStatusOkAt))",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
     }
 }

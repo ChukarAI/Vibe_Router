@@ -1673,9 +1673,15 @@ async fn gate_stream(
 }
 
 fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> UpstreamResponse {
+    // Router-synthesized, not upstream-stated (wave 93
+    // batch C): no fabricated `type`/`code` for the
+    // driver to echo as the upstream's own — an empty
+    // stream's terminal 503 then carries the same
+    // `service_unavailable` / `server_error` envelope
+    // as its all-unavailable siblings, not `api_error`.
     UpstreamResponse::Json {
         status,
-        body: serde_json::json!({"error": {"message": message, "type": "api_error", "code": "api_error"}}),
+        body: serde_json::json!({"error": {"message": message}}),
         usage: None,
         retry_after: None,
         dropped_fields: dropped_fields.to_vec(),

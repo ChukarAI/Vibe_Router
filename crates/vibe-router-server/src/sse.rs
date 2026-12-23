@@ -27,8 +27,12 @@
 //!
 //! A mid-stream upstream failure is terminal — the client already received
 //! bytes, so failover is no longer possible. The failure is logged, usage is
-//! still recorded with whatever was streamed, and the stream simply ends
-//! without `[DONE]` so well-behaved clients notice truncation.
+//! still recorded with whatever was streamed, and the stream ends with an
+//! error frame followed by `[DONE]` (wave 93 batch C): the error frame is
+//! the failure verdict clients notice, `[DONE]` is only the transport
+//! terminator every chat stream ends with — it never books or caches as
+//! a completion, exactly as `message_stop` follows an Anthropic error
+//! event.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -331,14 +335,14 @@ enum Terminal {
     /// Upstream sent the `[DONE]` token.
     DoneToken,
     /// Upstream closed without `[DONE]` (`StreamEvent::Done`).
-    /// `[DONE]` is synthesized only with terminal evidence
+    /// `[DONE]` is synthesized with terminal evidence
     /// (a finish_reason); content-then-EOF with none is
-    /// truncation and gets an error frame instead.
+    /// truncation and gets an error frame before it.
     Eof,
-    /// Upstream failed mid-stream: error frame, no `[DONE]`.
+    /// Upstream failed mid-stream: error frame, then `[DONE]`.
     Error(String),
     /// Upstream truncated (content, then EOF with zero
-    /// terminal evidence): error frame, no `[DONE]`.
+    /// terminal evidence): error frame, then `[DONE]`.
     Truncated(String),
     /// The event channel closed with no terminal event: no
     /// `[DONE]` is synthesized (the pump died; inventing a clean
@@ -967,24 +971,52 @@ pub(crate) async fn relay_with_heartbeat(
         };
         Some((message, "stream_truncated"))
     } else if let Terminal::Error(message) = &terminal {
-        Some((message.clone(), "api_error"))
+        Some((message.clone(), "server_error"))
     } else if saw_error_finish && !saw_usable {
         Some((
             "upstream stream ended with an error finish_reason".to_string(),
-            "api_error",
+            "server_error",
         ))
     } else {
         None
     };
     if let Some((message, code)) = error_frame {
+        // The OpenAI envelope, consistent with the
+        // non-streaming 502/503 siblings (`server_error`
+        // type, `param` present), then `[DONE]` as the
+        // transport terminator (wave 93 batch C: the
+        // error frame alone left parsers waiting on a
+        // stream that had already ended; booking and
+        // cache eligibility are untouched — `completed`
+        // stays false and the frame is never recorded).
         let frame = encode_frame(
             &serde_json::json!({
-                "error": {"message": message, "type": "api_error", "code": code}
+                "error": {"message": message, "type": "server_error",
+                          "code": code, "param": null}
             })
             .to_string(),
         );
         outcome.events_sent += 1;
         if send_frame(&out, frame, deadline).await.is_err() {
+            outcome.client_disconnected = true;
+            return outcome;
+        }
+        if send_frame(&out, encode_frame(DONE_TOKEN), deadline)
+            .await
+            .is_err()
+        {
+            outcome.client_disconnected = true;
+        }
+        return outcome;
+    }
+    if saw_error {
+        // An error payload chunk already reached the
+        // client; it still owes the `[DONE]` terminator
+        // after it (wave 93 batch C), never a completion.
+        if send_frame(&out, encode_frame(DONE_TOKEN), deadline)
+            .await
+            .is_err()
+        {
             outcome.client_disconnected = true;
         }
         return outcome;
@@ -1967,7 +1999,10 @@ mod tests {
         .await;
         assert!(!outcome.completed);
         assert!(outcome.truncated);
-        assert!(!frames.iter().any(|s| s.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames.last().is_some_and(|f| f.contains("[DONE]")),
+            "error frame then [DONE] terminator (wave 93): {frames:?}"
+        );
         assert!(
             frames.iter().any(|s| s.contains("stream_truncated")),
             "{frames:?}"
@@ -1991,7 +2026,10 @@ mod tests {
         .await;
         assert!(!outcome.completed);
         assert!(outcome.truncated);
-        assert!(!frames.iter().any(|s| s.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames.last().is_some_and(|f| f.contains("[DONE]")),
+            "error frame then [DONE] terminator (wave 93): {frames:?}"
+        );
         assert!(
             frames.iter().any(|s| s.contains("stream_truncated")),
             "{frames:?}"
@@ -2021,8 +2059,8 @@ mod tests {
             .await;
             assert!(!outcome.completed, "{fin}");
             assert!(
-                !frames.iter().any(|s| s.contains("[DONE]")),
-                "{fin}: {frames:?}"
+                frames.last().is_some_and(|f| f.contains("[DONE]")),
+                "{fin}: error frame then [DONE] (wave 93): {frames:?}"
             );
             assert!(
                 frames.iter().any(|s| s.contains("\"error\"")),
@@ -2135,7 +2173,10 @@ mod tests {
         assert!(!outcome.terminal_marker_seen, "{frames:?}");
         assert_eq!(outcome.error_status, Some(429));
         assert_eq!(outcome.stated_error_code.as_deref(), Some("rate_limited"));
-        assert!(!frames.iter().any(|f| f == "data: [DONE]"), "{frames:?}");
+        // Wave 93 batch C: [DONE] terminates after the
+        // error frame; completed/terminal evidence above
+        // still book the failure.
+        assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
 
         // Top-level error beside good content keeps the
         // failure policy (never the mixed verdict).
@@ -2316,7 +2357,10 @@ mod tests {
             "a/x",
         )
         .await;
-        assert!(!outcome.completed, "no [DONE] after a mid-stream failure");
+        assert!(
+            !outcome.completed,
+            "[DONE] after an error frame is no completion"
+        );
         assert!(
             !outcome.client_disconnected,
             "upstream failure must not masquerade as a client disconnect"
@@ -2327,11 +2371,16 @@ mod tests {
         assert_eq!(outcome.usage.completion_tokens, 0); // "par" = 3 chars / 4
         assert_eq!(
             frames.len(),
-            2,
-            "pre-failure chunk + error frame: {frames:?}"
+            3,
+            "pre-failure chunk + error frame + [DONE]: {frames:?}"
         );
         assert!(frames[1].contains("\"error\""), "{frames:?}");
-        assert!(!frames.iter().any(|f| f.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames[1].contains("\"type\":\"server_error\""),
+            "{frames:?}"
+        );
+        assert!(frames[1].contains("\"param\":null"), "{frames:?}");
+        assert!(frames[2].contains("[DONE]"), "{frames:?}");
     }
 
     #[tokio::test]
@@ -2803,7 +2852,7 @@ mod tests {
     #[tokio::test]
     async fn eof_without_terminal_marker_is_truncated_not_cacheable() {
         // Wave 69 batch B (was M2 tolerance): content-then-EOF
-        // (no [DONE], no finish_reason) is a truncated failure:
+        // (no finish_reason) is a truncated failure: error frame, then [DONE]:
         // not completed, error frame with stream_truncated, no
         // synthesized [DONE], never cacheable.
         let (frames, outcome) = run(
@@ -2817,7 +2866,10 @@ mod tests {
             !outcome.terminal_marker_seen,
             "EOF without [DONE]/finish_reason must not enter the cache"
         );
-        assert!(!frames.iter().any(|f| f.contains("[DONE]")), "{frames:?}");
+        assert!(
+            frames.last().is_some_and(|f| f.contains("[DONE]")),
+            "truncation error then [DONE] (wave 93): {frames:?}"
+        );
         assert!(
             frames.iter().any(|f| f.contains("stream_truncated")),
             "{frames:?}"

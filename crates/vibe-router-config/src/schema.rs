@@ -3608,7 +3608,7 @@ pub struct StrategyConfig {
     /// not resolved within this grace commits to `200` SSE with an
     /// immediate keep-alive and heartbeats while routing (incl.
     /// failover) continues; a terminal failure after commit can
-    /// then only be an in-stream error frame (no `[DONE]`), the
+    /// then only be an in-stream error frame (followed by `[DONE]`), the
     /// usage row keeps the real terminal status, and telemetry
     /// headers are omitted (unknown at commit). Trades exact
     /// status codes for bounded time-to-first-byte behind

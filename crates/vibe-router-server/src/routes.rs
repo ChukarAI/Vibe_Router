@@ -70,6 +70,15 @@ fn openai_error(status: StatusCode, message: &str) -> Response {
 }
 
 fn openai_error_code(status: StatusCode, message: &str, code: &str) -> Response {
+    openai_error_param(status, message, code, None)
+}
+
+fn openai_error_param(
+    status: StatusCode,
+    message: &str,
+    code: &str,
+    param: Option<&str>,
+) -> Response {
     // Same envelope as the RouterError path (`error.rs`), `param`
     // included: clients keying on the full OpenAI shape must not
     // see it appear and disappear by which layer failed. The
@@ -82,9 +91,54 @@ fn openai_error_code(status: StatusCode, message: &str, code: &str) -> Response 
     };
     (
         status,
-        Json(json!({"error": {"message": message, "type": err_type, "code": code, "param": null}})),
+        Json(
+            json!({"error": {"message": message, "type": err_type, "code": code, "param": param}}),
+        ),
     )
         .into_response()
+}
+
+/// The field a local validation message names (wave 93
+/// batch C): every ingress validator message leads with
+/// the field in backticks (`` `max_tokens` … ``,
+/// `` `messages[0].content` … ``, ``query parameter
+/// `limit` …``), but the OpenAI envelope's `param` was
+/// a blanket null while the Responses surface named
+/// it. Derive it from that one spelling — bounded to
+/// the field-name charset, so a message naming
+/// something else (a header, a value) yields `None`
+/// and the envelope keeps its honest null.
+fn validation_param(message: &str) -> Option<String> {
+    if message.starts_with("unknown capability") {
+        return Some("capability".to_string());
+    }
+    let start = message.find('`')? + 1;
+    let rest = &message[start..];
+    let token = &rest[..rest.find('`')?];
+    let token = token
+        .split([':', '=', ' '])
+        .next()
+        .unwrap_or_default()
+        .trim();
+    let valid = !token.is_empty()
+        && token.len() <= 128
+        && token
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-'));
+    valid.then(|| token.to_string())
+}
+
+/// A local validation 400 carrying its field as
+/// `param` (wave 93 batch C).
+fn validation_error(message: String) -> RouterError {
+    match validation_param(&message) {
+        Some(param) => RouterError::BadRequestParam { message, param },
+        None => RouterError::BadRequest(message),
+    }
 }
 
 /// Admin (`/api/*`) error envelope: same `error.message` / `type` /
@@ -135,7 +189,12 @@ pub(crate) fn reject_unknown_query(uri: &Uri, admin_surface: bool) -> Option<Res
             "invalid_request",
         )
     } else {
-        openai_error(StatusCode::BAD_REQUEST, &message)
+        openai_error_param(
+            StatusCode::BAD_REQUEST,
+            &message,
+            "invalid_request",
+            validation_param(&message).as_deref(),
+        )
     })
 }
 
@@ -3572,17 +3631,42 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
         // Anthropic. Allowlist exactly the roles every
         // converter (Anthropic/Gemini/Ollama) and the
         // OpenAI shape support.
-        match message.get("role").and_then(Value::as_str) {
-            Some("system" | "developer" | "user" | "assistant" | "tool" | "function") => {}
+        let role = match message.get("role").and_then(Value::as_str) {
+            Some(role @ ("system" | "developer" | "user" | "assistant" | "tool" | "function")) => {
+                role
+            }
             _ => {
                 return Some(format!(
                     "`messages[{i}].role` must be one of \
                      `system`/`developer`/`user`/`assistant`/`tool`/`function`"
                 ));
             }
-        }
+        };
+        // Wave 93 batch C: a content-less turn served
+        // 200 (an empty user/tool message forwarded or
+        // dropped by candidate). Content is required
+        // for every role; the one legit null is an
+        // assistant turn carrying tool calls (or the
+        // legacy function call / a refusal) instead.
+        let assistant_call_turn = role == "assistant"
+            && (message.get("tool_calls").is_some_and(|calls| {
+                !calls.is_null() && calls.as_array().is_none_or(|calls| !calls.is_empty())
+            }) || message
+                .get("function_call")
+                .is_some_and(|call| !call.is_null())
+                || message
+                    .get("refusal")
+                    .and_then(Value::as_str)
+                    .is_some_and(|refusal| !refusal.is_empty()));
         match message.get("content") {
-            None | Some(Value::Null) | Some(Value::String(_)) => {}
+            None | Some(Value::Null) if assistant_call_turn => {}
+            None | Some(Value::Null) => {
+                return Some(format!(
+                    "`messages[{i}].content` is required and must be a string \
+                     or an array of content parts"
+                ));
+            }
+            Some(Value::String(_)) => {}
             Some(Value::Array(parts)) => {
                 for (j, part) in parts.iter().enumerate() {
                     if !part.is_object() {
@@ -3790,6 +3874,20 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                 return Some(format!("`messages[{i}].{field}` must be a string"));
             }
         }
+        // Wave 93 batch C: a `tool` turn with no
+        // `tool_call_id` names no call it answers; it
+        // served 200 and converters guessed/dropped it.
+        if role == "tool"
+            && !message
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+        {
+            return Some(format!(
+                "`messages[{i}].tool_call_id` is required and must be a \
+                 non-empty string"
+            ));
+        }
         if let Some(message) = cache_control_error(message, &format!("messages[{i}].")) {
             return Some(message);
         }
@@ -3868,6 +3966,36 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                         "`messages[{i}].tool_calls[{j}].type` must be a string"
                     ));
                 }
+                // Wave 93 batch C: `tool_calls: [{"id":
+                // "c1"}]` — no type, no function — served
+                // 200 and converters fabricated/dropped
+                // the call. A call states its type, and
+                // the holder that type names, with a
+                // non-empty name. An unknown future type
+                // string stays verbatim (passthrough
+                // judges it), like unknown content parts.
+                let call_type = call.get("type").and_then(Value::as_str);
+                if !call_type.is_some_and(|kind| !kind.is_empty()) {
+                    return Some(format!(
+                        "`messages[{i}].tool_calls[{j}].type` is required and \
+                         must be a non-empty string"
+                    ));
+                }
+                if call_type == Some("function")
+                    && !call.get("function").is_some_and(Value::is_object)
+                {
+                    return Some(format!(
+                        "`messages[{i}].tool_calls[{j}].function` is required \
+                         and must be an object"
+                    ));
+                }
+                if call_type == Some("custom") && !call.get("custom").is_some_and(Value::is_object)
+                {
+                    return Some(format!(
+                        "`messages[{i}].tool_calls[{j}].custom` is required \
+                         and must be an object"
+                    ));
+                }
                 if let Some(message) =
                     cache_control_error(call, &format!("messages[{i}].tool_calls[{j}]."))
                 {
@@ -3895,6 +4023,16 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                             ));
                         }
                     }
+                    if !custom
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                    {
+                        return Some(format!(
+                            "`messages[{i}].tool_calls[{j}].custom.name` is \
+                             required and must be a non-empty string"
+                        ));
+                    }
                 }
                 if let Some(function) = call.get("function").filter(|v| !v.is_null()) {
                     if !function.is_object() {
@@ -3909,6 +4047,16 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                     {
                         return Some(format!(
                             "`messages[{i}].tool_calls[{j}].function.name` must be a string"
+                        ));
+                    }
+                    if !function
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                    {
+                        return Some(format!(
+                            "`messages[{i}].tool_calls[{j}].function.name` is \
+                             required and must be a non-empty string"
                         ));
                     }
                     // Wave 77 batch A: scalar/array/bool
@@ -4131,8 +4279,13 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
 /// dropping the constraint to auto, sampling knobs ignored.
 /// Unknown top-level fields stay allowed (forward compatibility:
 /// a newer Anthropic field must not 400 here). (`messages` itself
-/// is validated by the translator, and a missing `max_tokens`
-/// stays allowed: OpenAI-format upstreams do not need one.)
+/// is validated by the translator. `max_tokens` is required —
+/// wave 93 batch C: missing, the cap depended on the candidate,
+/// unbounded toward OpenAI shapes and a fabricated 4096 toward
+/// Anthropic; Anthropic's own API requires it and Claude Code
+/// sends it. A lone `max_completion_tokens` states the cap in
+/// the other spelling and passes; `count_tokens` shares this
+/// validator, so the count describes a sendable request.)
 /// `max_tokens: 0` is the one zero allowed — Anthropic's cache
 /// pre-warm spelling, on this surface only (an OpenAI chat or
 /// Responses zero keeps its existing handling) — and only in a
@@ -4430,7 +4583,52 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
     if let Some(message) = user_identity_conflict(body) {
         return Some(message);
     }
-    validate_anthropic_nested(body)
+    if let Some(message) = validate_anthropic_nested(body) {
+        return Some(message);
+    }
+    // Required cap (wave 93 batch C): neither spelling
+    // stated (null spells unset) is a loud 400 naming
+    // `max_tokens`, before any candidate is contacted —
+    // never a candidate-dependent cap.
+    if body.get("max_tokens").is_none_or(Value::is_null)
+        && body.get("max_completion_tokens").is_none_or(Value::is_null)
+    {
+        return Some(
+            "`max_tokens` is required and must be a non-negative integer \
+             (0 is the cache pre-warm spelling)"
+                .into(),
+        );
+    }
+    // Thinking budget below the cap (wave 93 batch C):
+    // Anthropic requires `budget_tokens < max_tokens`;
+    // at/above it served 200 and clamped or rejected by
+    // candidate. Judged on the effective cap, so the
+    // `max_completion_tokens` spelling binds too. The
+    // pre-warm zero keeps its own incompatibility
+    // verdict below.
+    {
+        let cap = body
+            .get("max_tokens")
+            .filter(|v| !v.is_null())
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                body.get("max_completion_tokens")
+                    .filter(|v| !v.is_null())
+                    .and_then(Value::as_u64)
+            });
+        let budget = body
+            .get("thinking")
+            .filter(|v| !v.is_null())
+            .and_then(|thinking| thinking.get("budget_tokens"))
+            .filter(|v| !v.is_null())
+            .and_then(Value::as_u64);
+        if let (Some(cap), Some(budget)) = (cap, budget) {
+            if cap > 0 && budget >= cap {
+                return Some("`thinking.budget_tokens` must be less than `max_tokens`".into());
+            }
+        }
+    }
+    None
 }
 
 /// Nested Anthropic shape (wave 75 batch A): the entries the
@@ -4997,17 +5195,17 @@ pub async fn chat_completions(
     // Auth already ran in the InferenceAuth extractor, before the
     // body was read. Supports Bearer and X-API-Key.
     if requested_model.trim().is_empty() {
-        return error_response(&RouterError::BadRequest(
+        return error_response(&validation_error(
             "`model` is required and must be a string".into(),
         ));
     }
     if requested_model.len() > MAX_MODEL_NAME_BYTES {
-        return error_response(&RouterError::BadRequest(format!(
+        return error_response(&validation_error(format!(
             "`model` exceeds {MAX_MODEL_NAME_BYTES} bytes"
         )));
     }
     if let Some(message) = validate_chat_shape(&body) {
-        return error_response(&RouterError::BadRequest(message));
+        return error_response(&validation_error(message));
     }
     // `_vibe_*` fields are router-internal canonical extensions,
     // set only by this server (from headers) or by the Anthropic
@@ -7981,7 +8179,7 @@ const MAX_IMAGE_PROMPT_CHARS: usize = 32_000;
 const MAX_MULTIPART_UPLOAD_BYTES: usize = 26 * 1024 * 1024;
 
 fn side_bad_request(message: String) -> Response {
-    error_response(&RouterError::BadRequest(message))
+    error_response(&validation_error(message))
 }
 
 /// Minimal shape validation per operation. Extra fields pass
@@ -11095,8 +11293,9 @@ async fn record_committed_error(
 /// Telemetry headers are omitted — provider/cost/latency are
 /// unknown at commit and a placeholder would be a fabricated
 /// fact. A terminal failure after commit is an in-stream
-/// `data: {"error": {...}}` frame with no `[DONE]`, is never
-/// cached, and books its real status.
+/// `data: {"error": {...}}` frame followed by `[DONE]` (the
+/// transport terminator, wave 93 batch C — never a
+/// completion), is never cached, and books its real status.
 #[allow(clippy::too_many_arguments)]
 fn openai_committed_stream(
     state: Arc<AppState>,
@@ -11143,6 +11342,9 @@ fn openai_committed_stream(
             Err(err) => {
                 let frame = format!("data: {}\n\n", err.to_json());
                 let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE).await;
+                let _ =
+                    sse::send_frame(&tx, b"data: [DONE]\n\n".to_vec(), sse::CLIENT_SEND_DEADLINE)
+                        .await;
                 record_committed_error(
                     &state,
                     &requested_model,
@@ -11333,6 +11535,12 @@ fn openai_committed_stream(
                         let frame = format!("data: {}\n\n", err.to_json());
                         let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                             .await;
+                        let _ = sse::send_frame(
+                            &tx,
+                            b"data: [DONE]\n\n".to_vec(),
+                            sse::CLIENT_SEND_DEADLINE,
+                        )
+                        .await;
                         record_committed_error(
                             &state,
                             &requested_model,
@@ -11354,6 +11562,12 @@ fn openai_committed_stream(
                         let frame = format!("data: {}\n\n", err.to_json());
                         let _ = sse::send_frame(&tx, frame.into_bytes(), sse::CLIENT_SEND_DEADLINE)
                             .await;
+                        let _ = sse::send_frame(
+                            &tx,
+                            b"data: [DONE]\n\n".to_vec(),
+                            sse::CLIENT_SEND_DEADLINE,
+                        )
+                        .await;
                         record_committed_error(
                             &state,
                             &requested_model,
@@ -15230,7 +15444,14 @@ pub async fn models(
     // storage work; no parameters is the unchanged listing.
     let filters = match ModelFilters::parse(uri.query()) {
         Ok(filters) => filters,
-        Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message),
+        Err(message) => {
+            return openai_error_param(
+                StatusCode::BAD_REQUEST,
+                &message,
+                "invalid_request",
+                validation_param(&message).as_deref(),
+            )
+        }
     };
     match models_data(&state, &filters).await {
         Ok(data) => {
@@ -15255,7 +15476,12 @@ pub async fn models(
                     }))
                     .into_response()
                 }
-                Err(message) => openai_error(StatusCode::BAD_REQUEST, &message),
+                Err(message) => openai_error_param(
+                    StatusCode::BAD_REQUEST,
+                    &message,
+                    "invalid_request",
+                    validation_param(&message).as_deref(),
+                ),
             }
         }
         Err(resp) => *resp,
@@ -21292,6 +21518,195 @@ mod panic_guard_tests {
     }
 
     #[test]
+    fn first_touch_validation_and_param_wave93() {
+        // Wave 93 batch C: Anthropic ingress accepted a
+        // missing `max_tokens` (the cap then depended on
+        // the candidate: unbounded toward OpenAI shapes,
+        // a fabricated 4096 toward Anthropic), chat
+        // accepted content-less user/tool turns and
+        // shapeless tool calls, and Anthropic accepted
+        // `thinking.budget_tokens >= max_tokens`. All are
+        // local 400s naming the field, before any
+        // upstream contact; legit shapes keep passing.
+        for body in [
+            json!({"model": "a/m",
+                "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "a/m", "max_tokens": null,
+                "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "a/m", "max_tokens": null,
+                "max_completion_tokens": null,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let message = validate_anthropic_shape(&body)
+                .unwrap_or_else(|| panic!("missing cap accepted: {body}"));
+            assert!(message.contains("max_tokens"), "{body}: {message}");
+        }
+        // A stated cap in either spelling, and the
+        // pre-warm zero, pass (count_tokens shares this
+        // validator, so the count describes a sendable
+        // request).
+        for body in [
+            json!({"model": "a/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "a/m", "max_completion_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "a/m", "max_tokens": 0,
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            assert_eq!(validate_anthropic_shape(&body), None, "{body}");
+        }
+        // Thinking budget must sit below the cap.
+        for (max_tokens, budget) in [(4096, 4096), (4096, 8192), (16, 1024)] {
+            let body = json!({"model": "a/m", "max_tokens": max_tokens,
+                "thinking": {"type": "enabled", "budget_tokens": budget},
+                "messages": [{"role": "user", "content": "hi"}]});
+            let message = validate_anthropic_shape(&body)
+                .unwrap_or_else(|| panic!("budget >= cap accepted: {body}"));
+            assert!(
+                message.contains("thinking.budget_tokens"),
+                "{body}: {message}"
+            );
+        }
+        for body in [
+            json!({"model": "a/m", "max_tokens": 8192,
+                "thinking": {"type": "enabled", "budget_tokens": 4096},
+                "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "a/m", "max_tokens": 16,
+                "thinking": {"type": "adaptive"},
+                "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "a/m", "max_tokens": 16,
+                "thinking": {"type": "disabled"},
+                "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            assert_eq!(validate_anthropic_shape(&body), None, "{body}");
+        }
+
+        // Chat message/tool shapes.
+        let chat =
+            |messages: Value| validate_chat_shape(&json!({"model": "a/m", "messages": messages}));
+        for (messages, needle) in [
+            (
+                json!([{"role": "user", "content": null}]),
+                "messages[0].content",
+            ),
+            (json!([{"role": "user"}]), "messages[0].content"),
+            (
+                json!([{"role": "system", "content": null},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].content",
+            ),
+            (
+                json!([{"role": "developer", "content": null},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].content",
+            ),
+            (
+                json!([{"role": "tool", "content": "ok"}]),
+                "messages[0].tool_call_id",
+            ),
+            (
+                json!([{"role": "tool", "tool_call_id": "", "content": "ok"}]),
+                "messages[0].tool_call_id",
+            ),
+            (
+                json!([{"role": "tool", "tool_call_id": null, "content": "ok"}]),
+                "messages[0].tool_call_id",
+            ),
+            (
+                json!([{"role": "tool", "tool_call_id": "c1", "content": null}]),
+                "messages[0].content",
+            ),
+            (
+                json!([{"role": "assistant", "content": null,
+                     "tool_calls": [{"id": "c1"}]},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].tool_calls[0].type",
+            ),
+            (
+                json!([{"role": "assistant", "content": null,
+                     "tool_calls": [{"id": "c1", "type": "function"}]},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].tool_calls[0].function",
+            ),
+            (
+                json!([{"role": "assistant", "content": null,
+                     "tool_calls": [{"id": "c1", "type": "function",
+                                     "function": {"arguments": "{}"}}]},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].tool_calls[0].function.name",
+            ),
+            (
+                json!([{"role": "assistant", "content": null,
+                     "tool_calls": [{"id": "c1", "type": "custom"}]},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].tool_calls[0].custom",
+            ),
+            (
+                json!([{"role": "assistant", "content": null},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].content",
+            ),
+            (
+                json!([{"role": "assistant"},
+                    {"role": "user", "content": "hi"}]),
+                "messages[0].content",
+            ),
+        ] {
+            let message = chat(messages.clone())
+                .unwrap_or_else(|| panic!("shapeless chat accepted: {messages}"));
+            assert!(message.contains(needle), "{messages}: {message}");
+        }
+        for messages in [
+            json!([{"role": "user", "content": "hi"}]),
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "hi"}]}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "function",
+                         "function": {"name": "f", "arguments": "{}"}}]},
+                   {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c1", "type": "custom",
+                         "custom": {"name": "apply_patch", "input": "*** Begin"}}]},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "assistant", "content": null,
+                    "function_call": {"name": "f", "arguments": "{}"}},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "assistant", "content": "done"},
+                   {"role": "user", "content": "hi"}]),
+        ] {
+            assert_eq!(chat(messages.clone()), None, "{messages}");
+        }
+
+        // `param` plumbing: the validation message's
+        // field rides the OpenAI envelope instead of a
+        // blanket null (Responses already named it).
+        for (message, param) in [
+            ("`max_tokens` must be a positive integer", "max_tokens"),
+            ("`messages[0].content` is required", "messages[0].content"),
+            ("`tool_choice: required` is not supported", "tool_choice"),
+            (
+                "query parameter `limit` must be a positive integer",
+                "limit",
+            ),
+            ("unknown query parameter `bogus`; supported: x", "bogus"),
+            ("duplicate query parameter `free`", "free"),
+            ("unknown capability `bogus`; valid: tools", "capability"),
+        ] {
+            assert_eq!(
+                validation_param(message).as_deref(),
+                Some(param),
+                "{message}"
+            );
+            let err = validation_error(message.to_string());
+            assert_eq!(err.param(), Some(param), "{message}");
+            assert_eq!(err.to_json()["error"]["param"], param, "{message}");
+            assert_eq!(err.status(), 400, "{message}");
+        }
+        assert_eq!(validation_param("too many query parameters (max 64)"), None);
+    }
+
+    #[test]
     fn anthropic_known_field_types_wave91() {
         // Wave 91 batch C M2: known Anthropic fields
         // bagged verbatim whatever their type, so a
@@ -21999,7 +22414,7 @@ mod wave76_batch_b_tests {
         // became empty). Each names its entry; legit
         // unknown/future shapes stay verbatim.
         let base = json!({
-            "model": "a/m", "max_tokens": 16,
+            "model": "a/m", "max_tokens": 4096,
             "messages": [{"role": "user", "content": "hi"}],
             "thinking": {"type": "enabled", "budget_tokens": 1024},
             "output_config": {"effort": "high",
@@ -22168,7 +22583,9 @@ mod wave76_batch_b_tests {
             nulls[field] = Value::Null;
         }
         nulls["messages"][0]["name"] = Value::Null;
-        nulls["messages"][2]["tool_call_id"] = Value::Null;
+        // Wave 93 batch C: a tool turn's `tool_call_id`
+        // is required, so null no longer spells unset
+        // there; it stays stated in the nulls body.
         nulls["tools"][0]["strict"] = Value::Null;
         assert_eq!(validate_chat_shape(&nulls), None, "{nulls}");
 
@@ -22349,7 +22766,7 @@ mod wave76_batch_b_tests {
         )
         .expect("fixture config");
         let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
-        let plain = json!({"model": "p/m",
+        let plain = json!({"model": "p/m", "max_tokens": 16,
                            "messages": [{"role": "user", "content": "hi"}]});
         // Invalid header values are the same loud 400 as
         // /v1/messages, before any model lookup.
@@ -22412,7 +22829,7 @@ mod wave76_batch_b_tests {
         let big: String = (0..220)
             .map(|i| format!("line {i:03} {}\n", "x".repeat(32)))
             .collect();
-        let with_tool = json!({"model": "p/m", "messages": [
+        let with_tool = json!({"model": "p/m", "max_tokens": 64, "messages": [
             {"role": "user", "content": [
                 {"type": "tool_result", "tool_use_id": "t1", "content": big}]},
             {"role": "assistant", "content": "ok"},
@@ -27271,8 +27688,11 @@ mod wave77_batch_a_tests {
             "tool",
             "function",
         ] {
-            let body = json!({"model": "a/m",
-                              "messages": [{"role": role, "content": "hi"}]});
+            let mut message = json!({"role": role, "content": "hi"});
+            if role == "tool" {
+                message["tool_call_id"] = json!("c1");
+            }
+            let body = json!({"model": "a/m", "messages": [message]});
             assert_eq!(validate_chat_shape(&body), None, "{role}");
         }
         for role in ["bogus", " user", "user ", "User", "SYSTEM", "model", ""] {
@@ -27602,7 +28022,7 @@ mod wave77_batch_b_tests {
             if anthropic_envelope {
                 assert_eq!(body["type"], "error", "{path}: {body}");
             } else {
-                assert!(body["error"]["param"].is_null(), "{path}: {body}");
+                assert_eq!(body["error"]["param"], "bogus", "{path}: {body}");
             }
         }
         // Multipart POSTs reject the same way, before the
@@ -28401,9 +28821,12 @@ mod wave77_batch_b_tests {
                 "messages": [{"role": "user", "content": "hi"}]})),
             None
         );
+        // Wave 93 batch C: the cap is required, so a
+        // null `max_tokens` (unset) is the loud 400
+        // naming it; the other nulls stay unset.
         assert_eq!(
             validate_anthropic_shape(&json!({"model": "a/m", "stream": null,
-                "max_tokens": null, "temperature": null, "top_p": null,
+                "max_tokens": 16, "temperature": null, "top_p": null,
                 "top_k": null, "stop_sequences": null, "tool_choice": null,
                 "messages": [{"role": "user", "content": "hi"}]})),
             None
@@ -28437,7 +28860,7 @@ mod wave77_batch_b_tests {
             "POST",
             "/v1/messages/count_tokens",
             &[],
-            json!({"model": "p/m", "stream": null, "max_tokens": null,
+            json!({"model": "p/m", "stream": null, "max_tokens": 16,
                    "temperature": null, "top_p": null, "top_k": null,
                    "stop_sequences": null, "tool_choice": null,
                    "messages": [{"role": "user", "content": "hi"}]}),
@@ -29253,7 +29676,7 @@ mod wave84_batch_a_tests {
                 "messages[0].citations",
             ),
             (
-                json!({"model": "m", "messages": [
+                json!({"model": "m", "max_tokens": 64, "messages": [
                 {"role": "assistant", "content": [
                     {"type": "text", "text": "hi",
                      "citations": 42}]}]}),
@@ -29266,7 +29689,7 @@ mod wave84_batch_a_tests {
         for body in [
             chat(json!({"cache_control": {"type": "ephemeral"}})),
             chat(json!({"cache_control": null})),
-            json!({"model": "m", "messages": [
+            json!({"model": "m", "max_tokens": 64, "messages": [
                 {"role": "user", "content": [
                     {"type": "text", "text": "hi",
                      "cache_control": {"type": "ephemeral"},
@@ -29298,7 +29721,7 @@ mod wave84_batch_a_tests {
                 "messages[0].content[0].cache_control",
             ),
             (
-                json!({"model": "m", "messages": [
+                json!({"model": "m", "max_tokens": 64, "messages": [
                 {"role": "assistant", "content": [
                     {"type": "text", "text": "hi",
                      "citations": "yes"}]}]}),
@@ -29332,16 +29755,16 @@ mod wave84_batch_a_tests {
             assert!(message.contains(needle), "{body}: {message}");
         }
         for body in [
-            json!({"model": "m", "messages": [
+            json!({"model": "m", "max_tokens": 64, "messages": [
                 {"role": "user", "content": [
                     {"type": "text", "text": "hi",
                      "cache_control": {"type": "ephemeral"},
                      "citations": null}]}]}),
-            json!({"model": "m", "messages": [
+            json!({"model": "m", "max_tokens": 64, "messages": [
                 {"role": "assistant", "content": [
                     {"type": "text", "text": "hi",
                      "citations": [{"type": "char_location"}]}]}]}),
-            json!({"model": "m", "messages": [
+            json!({"model": "m", "max_tokens": 64, "messages": [
                 {"role": "user", "content": [
                     {"type": "document",
                      "source": {"type": "text",

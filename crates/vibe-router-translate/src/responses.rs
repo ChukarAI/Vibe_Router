@@ -4520,6 +4520,21 @@ mod tests {
         assert_eq!(resp["store"], false);
         assert_eq!(resp["truncation"], "disabled");
         assert_eq!(resp["background"], false);
+        // Wave 93 batch C pin: the honest echo rides the
+        // streaming snapshots too (`response.created`
+        // first), not only the JSON response — a client
+        // reading the stream must not believe the
+        // response was stored or its input truncated.
+        let mut state = ResponsesStreamState::new(ctx);
+        let frames = openai_chunk_to_responses_events(
+            r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+            &mut state,
+        );
+        let joined = frames.join("");
+        assert!(joined.contains("response.created"), "{joined}");
+        assert!(joined.contains(r#""store":false"#), "{joined}");
+        assert!(joined.contains(r#""truncation":"disabled""#), "{joined}");
+        assert!(!joined.contains(r#""store":true"#), "{joined}");
     }
 
     #[test]
