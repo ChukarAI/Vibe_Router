@@ -2090,9 +2090,10 @@ fn model_usage_aggregates_conn(
             .prepare(&format!(
                 "SELECT requested_model, served_model, provider, status, streamed,
                         usage_estimated, completion_tokens, latency_ms, ttft_ms,
-                        error_code
+                        error_code, combo
                      FROM usage
                      WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
+                       AND operation = 'chat'
                        AND (error_code IS NULL
                             OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT}))
                        AND ((status BETWEEN 200 AND 299
@@ -2114,6 +2115,7 @@ fn model_usage_aggregates_conn(
                     r.get::<_, i64>(7)?,
                     r.get::<_, Option<i64>>(8)?,
                     r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
                 ))
             })
             .map_err(|e| BackendError::Query(e.to_string()))?;
@@ -2133,6 +2135,7 @@ fn model_usage_aggregates_conn(
                 latency_ms,
                 ttft_ms,
                 error_code,
+                combo,
             ) = row.map_err(|e| BackendError::Query(e.to_string()))?;
             let record = UsageRecord {
                 status: status.clamp(0, u16::MAX as i64) as u16,
@@ -2162,7 +2165,13 @@ fn model_usage_aggregates_conn(
                     entry.2.push(throughput);
                 }
             };
-            if !requested.is_empty() && requested != served_key {
+            // Requested credit mirrors REQUESTED_CREDIT_SQL
+            // (wave 93 batch A): a concrete requested id a
+            // fallback served earns no exact samples either.
+            if !requested.is_empty()
+                && requested != served_key
+                && (!requested.contains('/') || combo.as_deref() == Some(requested.as_str()))
+            {
                 push(requested);
             }
             push(served_key);
@@ -4704,6 +4713,23 @@ const NON_UPSTREAM_ERROR_CODES: &str = "'client_disconnected','daily_budget_exce
 const NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT: &str = "'daily_budget_exceeded','model_not_found',\
     'overloaded','invalid_request','data_policy','price_ceiling','bad_request'";
 
+/// When a usage row's requested id earns aggregate/proven
+/// credit beside the served key (wave 93 batch A finding
+/// 3): only a non-concrete requested id — the stored
+/// combo name itself (`auto/coding`, a named combo), or a
+/// slash-free alias/combo name — or the served key
+/// itself (handled by the served arm). A concrete
+/// `provider/model` requested id that a fallback served
+/// (`models[]` `[a/dead, b/z]`, a/dead 401, b/z serves)
+/// never served and must not mint proven/measured credit
+/// for a/dead. Stated residuals of the stored row's
+/// evidence: a slash-bearing alias onto a concrete model
+/// earns no requested credit (its served member still
+/// does), and a slash-free combo named first in a
+/// `models[]` list is indistinguishable from a
+/// combo-addressed row.
+const REQUESTED_CREDIT_SQL: &str = "(instr(requested_model, '/') = 0 OR requested_model = combo)";
+
 /// SQL condition for histogram bucket `i` over an expression
 /// against fixed bounds.
 fn bucket_condition(expr: &str, bounds: &[i64], bucket: usize) -> String {
@@ -4717,9 +4743,11 @@ fn bucket_condition(expr: &str, bounds: &[i64], bucket: usize) -> String {
 }
 
 /// Trailing-window per-model aggregates, grouped in SQL. Each
-/// qualifying row contributes to its served key and — when the
-/// client addressed something else (combo/alias) — to the
-/// requested id as a second key, via the `UNION ALL`. Column
+/// qualifying chat-operation row (wave 93 batch A: a side
+/// operation's success is not chat evidence) contributes to
+/// its served key and — when the requested id earns credit
+/// (see [`REQUESTED_CREDIT_SQL`]) — to the requested id as a
+/// second key, via the `UNION ALL`. Column
 /// order is the contract `model_usage_aggregates` reads: key,
 /// samples, successes, the 24 success-latency histogram
 /// buckets, TTFT samples, throughput samples, the 24 TTFT
@@ -4773,7 +4801,7 @@ fn model_aggregates_sql() -> String {
     // used by both UNION arms. Every column the sample
     // predicates read rides along.
     let keyed = format!(
-        "SELECT requested_model, status, streamed, usage_estimated,
+        "SELECT requested_model, combo, status, streamed, usage_estimated,
                         completion_tokens, latency_ms, ttft_ms, cached, error_code,
                         CASE WHEN provider = ''
                                   OR substr(served_model, 1, length(provider) + 1)
@@ -4783,6 +4811,7 @@ fn model_aggregates_sql() -> String {
                         END AS served_key
                  FROM usage
                  WHERE ts >= ?1 AND ts <= ?2 AND cached = 0
+                   AND operation = 'chat'
                    AND (error_code IS NULL
                         OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES_NO_DISCONNECT}))"
     );
@@ -4794,7 +4823,8 @@ fn model_aggregates_sql() -> String {
          SELECT requested_model AS k, status, streamed, usage_estimated,
                 completion_tokens, latency_ms, ttft_ms, cached, error_code
          FROM ({keyed})
-         WHERE requested_model != '' AND requested_model != served_key"
+         WHERE requested_model != '' AND requested_model != served_key
+           AND {REQUESTED_CREDIT_SQL}"
     );
     format!(
         "SELECT k,
@@ -4815,16 +4845,21 @@ fn model_aggregates_sql() -> String {
 /// with at least one recorded success, from raw rows unioned
 /// with the retention rollup, so folding old rows never
 /// un-proves a route. Raw success predicate mirrors the
-/// aggregates exactly (non-cached 2xx, no non-upstream error
-/// code, not future-dated); the rollup's `succeeded` counter
-/// is the fold's own 2xx count, so a folded cache-hit-only
+/// aggregates exactly (chat operation only — wave 93 batch
+/// A, an embeddings/rerank serve proves no chat role;
+/// non-cached 2xx, no non-upstream error code, not
+/// future-dated); the rollup carries no operation column,
+/// so its `succeeded` counter is the fold's own 2xx count
+/// across operations and a folded side-operation-only
 /// history could prove a key the raw predicate would not —
-/// stated, bounded by the fold having seen a 2xx at all.
+/// stated residual, bounded by the fold having seen a 2xx
+/// at all (a folded cache-hit-only history likewise).
 /// Keys mirror the aggregate keying: served
 /// `provider/model` (prefix added only when absent), plus
-/// the requested id / folded combo name when the client
-/// addressed something else. The rollup overflow bucket and
-/// empty names prove nothing addressable and are excluded.
+/// the requested id when it earns credit (see
+/// [`REQUESTED_CREDIT_SQL`]) / the folded combo name. The
+/// rollup overflow bucket and empty names prove nothing
+/// addressable and are excluded.
 /// Distinct-key output only; the scan is O(retained rows)
 /// and callers cache it (assignment polls must not rescan).
 fn proven_model_keys_conn(conn: &rusqlite::Connection) -> BackendResult<HashSet<String>> {
@@ -4839,6 +4874,7 @@ fn proven_model_keys_conn(conn: &rusqlite::Connection) -> BackendResult<HashSet<
                     END AS k
              FROM usage
              WHERE ts <= ?1 AND cached = 0
+               AND operation = 'chat'
                AND status BETWEEN 200 AND 299
                AND (error_code IS NULL
                     OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
@@ -4847,10 +4883,12 @@ fn proven_model_keys_conn(conn: &rusqlite::Connection) -> BackendResult<HashSet<
              SELECT requested_model AS k
              FROM usage
              WHERE ts <= ?1 AND cached = 0
+               AND operation = 'chat'
                AND status BETWEEN 200 AND 299
                AND (error_code IS NULL
                     OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
                AND requested_model != ''
+               AND {REQUESTED_CREDIT_SQL}
              UNION
              SELECT CASE WHEN provider = ''
                               OR substr(served_model, 1, length(provider) + 1)
@@ -8054,7 +8092,11 @@ mod tests {
         let store = SqliteStore::open_in_memory().await.unwrap();
         let base = |ttft: Option<u64>, latency: u64, completion: u32| {
             let mut r = record("fast/m");
-            r.served_model = "fast/m".into();
+            // Served key is fast/m itself (wave 93 batch A:
+            // a concrete requested id earns no credit when
+            // a different key served).
+            r.provider = "fast".into();
+            r.served_model = "m".into();
             r.combo = None;
             r.streamed = true;
             r.ttft_ms = ttft;
@@ -11761,5 +11803,77 @@ mod tests {
         assert_eq!(rows[0].record.operation, "embeddings");
         drop(store);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn requested_concrete_never_proven_by_fallback_serve_wave93() {
+        // Wave 93 batch A finding 3: aggregates and the
+        // proven-history keys credited a success to the
+        // requested id beside the served id, so a client
+        // `models[]` list `[a/dead, b/z]` where a/dead
+        // 401'd and b/z served minted a/dead proven
+        // forever. The requested id earns the credit only
+        // when it is non-concrete (combo/alias/auto: the
+        // stored combo name, or a slash-free alias/combo
+        // name) or equals the served key. Proven-for-
+        // assignment also requires a chat-operation
+        // success: an embeddings serve proves no chat role.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        {
+            let conn = store.conn.lock();
+            // (requested, served, provider, combo, operation)
+            for (requested, served, provider, combo, operation) in [
+                // models[] fallback serve: a/dead never served.
+                ("a/dead", "z", "b", None, "chat"),
+                // Combo-addressed serve: the combo earns it.
+                ("chain", "z", "b", Some("chain"), "chat"),
+                // Generated auto combo (slash name, combo set).
+                ("auto/coding", "z", "b", Some("auto/coding"), "chat"),
+                // Slash-free alias onto a concrete model.
+                ("fast", "z", "b", None, "chat"),
+                // Side-operation success: no chat proof.
+                ("e/emb", "emb", "e", None, "embeddings"),
+                ("e/rerank", "rerank", "e", None, "rerank"),
+            ] {
+                conn.execute(
+                    "INSERT INTO usage (ts, requested_model, served_model, provider,
+                        combo, status, streamed, prompt_tokens, completion_tokens,
+                        usage_estimated, latency_ms, failovers, cached, operation)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 200, 0, 10, 5, 0, 42, 0, 0, ?6)",
+                    rusqlite::params![now, requested, served, provider, combo, operation],
+                )
+                .unwrap();
+            }
+        }
+        let aggregates = store
+            .get_model_usage_aggregates(Duration::from_secs(86_400))
+            .await
+            .unwrap();
+        let proven = store.get_proven_model_keys().await.unwrap();
+        for credited in ["b/z", "chain", "auto/coding", "fast"] {
+            assert!(
+                aggregates
+                    .get(credited)
+                    .is_some_and(|a| a.success_samples >= 1),
+                "aggregate credit: {credited} in {:?}",
+                aggregates.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                proven.contains(credited),
+                "proven: {credited} in {proven:?}"
+            );
+        }
+        for denied in ["a/dead", "e/emb", "e/rerank"] {
+            assert!(
+                !aggregates.contains_key(denied),
+                "no aggregate credit: {denied} in {:?}",
+                aggregates.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                !proven.contains(denied),
+                "not proven: {denied} in {proven:?}"
+            );
+        }
     }
 }

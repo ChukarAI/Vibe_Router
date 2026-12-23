@@ -6998,3 +6998,206 @@ async fn require_unmetered_revalidates_generation_wave92() {
         }
     }
 }
+
+/// Wave 93 batch A finding 1: typed rate-limit / auth
+/// verdicts on a generic 400/409/422 envelope rotate and
+/// mark the tried pooled key exactly like the 429/401
+/// they state; an overload verdict does not rotate (the
+/// 529 parity: model cooldown is the driver's verdict,
+/// no key is at fault); a generic 400 neither rotates
+/// nor marks.
+#[tokio::test]
+async fn typed_rate_auth_on_client_status_rotate_and_mark_wave93() {
+    for (status, body, rotates) in [
+        (
+            400u16,
+            r#"{"error":{"message":"request failed","type":"rate_limit_error"}}"#,
+            true,
+        ),
+        (
+            409,
+            r#"{"error":{"message":"rate limit exceeded, slow down"}}"#,
+            true,
+        ),
+        (
+            422,
+            r#"{"error":{"message":"request failed","type":"authentication_error"}}"#,
+            true,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"invalid api key provided"}}"#,
+            true,
+        ),
+        (
+            409,
+            r#"{"error":{"message":"request failed","code":"overloaded_error"}}"#,
+            false,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"invalid parameter: temperature"}}"#,
+            false,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        if rotates {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+                "{status} {body} rotates to the healthy key: {resp:?}"
+            );
+            assert_eq!(mock.wait_for_requests(2).await, 2, "{status} {body}");
+            assert_eq!(pool.healthy_keys(), 1, "{status} {body}: tried key marked");
+        } else {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+                "{status} {body} surfaces without rotation: {resp:?}"
+            );
+            assert_eq!(mock.request_count(), 1, "{status} {body}: one request");
+            assert_eq!(pool.healthy_keys(), 2, "{status} {body}: no key marked");
+        }
+    }
+}
+
+/// Wave 93 batch A finding 4: a bare pooled 402 (no
+/// wording) marks the tried key at the account floor,
+/// honouring a longer stated wait, and still does not
+/// rotate (owner decision: exactly one request). The
+/// stream pump marks the same verdict mid-stream.
+#[tokio::test]
+async fn bare_pooled_402_marks_tried_key_no_rotation_wave93() {
+    use vibe_router_health::HealthState;
+    for (body, want_min_secs, want_max_secs) in [
+        (
+            r#"{"error":{"message":"payment required"}}"#,
+            1500u64,
+            1800u64,
+        ),
+        (r#"{"error":{"message":"nope"}}"#, 1500, 1800),
+        (
+            r#"{"error":{"message":"nope","retry_after":3600}}"#,
+            3000,
+            3600,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(7200),
+        ));
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(402, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .with_health(health)
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 402, .. }),
+            "bare 402 surfaces: {resp:?}"
+        );
+        assert_eq!(mock.request_count(), 1, "bare 402 never rotates: {body}");
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "tried key marked: {body}");
+        let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+        assert!(
+            cooldown > Duration::from_secs(want_min_secs)
+                && cooldown <= Duration::from_secs(want_max_secs),
+            "account floor / stated wait: {body} cooldown {cooldown:?}"
+        );
+    }
+    // Mid-stream twin: a bare typed 402 after content
+    // marks the serving key the same way.
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(7200),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        "data: {\"error\":{\"code\":402,\"message\":\"nope\"}}\n\n".into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let resp = HttpUpstream::new(registry.clone())
+        .with_health(health)
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Done) => break,
+            other => panic!("expected Done, got {other:?}"),
+        }
+    }
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    let mut cooldown = None;
+    for _ in 0..200 {
+        cooldown = pool.earliest_cooldown();
+        if cooldown.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cooldown = cooldown.expect("bare mid-stream 402 marks the key");
+    assert!(
+        cooldown > Duration::from_secs(1500) && cooldown <= Duration::from_secs(1800),
+        "account floor mid-stream: {cooldown:?}"
+    );
+    assert_eq!(pool.healthy_keys(), 1);
+}
+
+/// Wave 93 batch A finding 8: literal credential-header
+/// values and base_url userinfo/query tokens are
+/// presented secrets too; an upstream echoing any of
+/// them in its refusal must not relay them verbatim.
+/// Fake fixtures only.
+#[tokio::test]
+async fn literal_header_and_base_url_secrets_scrubbed_exactly_wave93() {
+    let header_secret = "hdr-secret-93x";
+    let bearer_secret = "bearer-secret-93y";
+    let userinfo_secret = "userinfo-pass-93z";
+    let query_secret = "query-token-93w";
+    let body = format!(
+        r#"{{"error":{{"message":"echo {header_secret} {bearer_secret} {userinfo_secret} {query_secret} quota"}}}}"#
+    );
+    let mock = MockUpstream::json(401, "Unauthorized", &body).await;
+    let origin = mock_origin(&mock);
+    let host = origin.strip_prefix("http://").unwrap();
+    let base_url = format!(
+        "http://operator:{userinfo_secret}@{host}/v1/chat/completions?api_key={query_secret}&api-version=2024-01-01"
+    );
+    let mut p = provider("mock", &base_url, "");
+    p.headers = vec![
+        ("x-api-key".into(), header_secret.into()),
+        ("Authorization".into(), format!("Bearer {bearer_secret}")),
+        ("x-test".into(), "visible".into()),
+    ];
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json { body, .. } => {
+            let text = body.to_string();
+            for secret in [header_secret, bearer_secret, userinfo_secret, query_secret] {
+                assert!(!text.contains(secret), "echoed secret leaked: {text}");
+            }
+            assert!(text.contains("[redacted]"), "{text}");
+            assert!(text.contains("quota"), "wording survives: {text}");
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+}

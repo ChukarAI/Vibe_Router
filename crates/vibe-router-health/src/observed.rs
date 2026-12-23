@@ -194,8 +194,11 @@ impl ObservedLimit {
 /// brick a key, but the wait an upstream stated for the
 /// *client* is preserved as stated (the error layer caps the
 /// advertised header at one day).
-/// either delay-seconds (`"45"`) or an HTTP-date in IMF-fixdate
-/// form (`"Fri, 27 Nov 2026 12:01:05 GMT"`, RFC 9110) — the
+/// either delay-seconds (`"45"`, or the fractional
+/// `"0.5"` some gateways state — wave 93 batch A, ceiled
+/// to whole milliseconds so the wait never under-runs)
+/// or an HTTP-date in IMF-fixdate form
+/// (`"Fri, 27 Nov 2026 12:01:05 GMT"`, RFC 9110) — the
 /// date form used to be ignored entirely, dropping the
 /// upstream's stated wait. A date in the past is `Some(0)`
 /// ("retry now"), not absent.
@@ -204,7 +207,51 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if let Ok(secs) = v.parse::<u64>() {
         return Some(secs.saturating_mul(1000));
     }
+    if let Some(ms) = parse_fractional_seconds_ms(v) {
+        return Some(ms);
+    }
     parse_imf_fixdate_ms(v).map(|epoch_ms| epoch_ms.saturating_sub(now_ms))
+}
+
+/// Fractional delay-seconds (`"0.5"`, `"1.25"`, `".5"`)
+/// to milliseconds, ceiled: exact integer arithmetic,
+/// no float rounding at the boundary. The whole string
+/// must be digits with one decimal point and at least
+/// one digit; a sign, exponent, or second point is not
+/// a stated wait.
+fn parse_fractional_seconds_ms(v: &str) -> Option<u64> {
+    let (whole, frac) = v.split_once('.')?;
+    if frac.contains('.')
+        || (whole.is_empty() && frac.is_empty())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole_ms = if whole.is_empty() {
+        0
+    } else {
+        whole.parse::<u64>().ok()?.saturating_mul(1000)
+    };
+    // First three fractional digits are whole
+    // milliseconds; any nonzero digit past them ceils
+    // one more.
+    let mut frac_ms: u64 = 0;
+    for (i, b) in frac.bytes().enumerate() {
+        let digit = u64::from(b - b'0');
+        match i {
+            0 => frac_ms += digit * 100,
+            1 => frac_ms += digit * 10,
+            2 => frac_ms += digit,
+            _ => {
+                if digit > 0 {
+                    frac_ms += 1;
+                    break;
+                }
+            }
+        }
+    }
+    Some(whole_ms.saturating_add(frac_ms))
 }
 
 /// Parse an IMF-fixdate (`Fri, 27 Nov 2026 12:01:05 GMT`) into
@@ -825,5 +872,25 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.reset_after_ms, Some(10_000));
+    }
+
+    #[test]
+    fn fractional_retry_after_seconds_parse_ceiled_wave93() {
+        // Wave 93 batch A finding 10: a fractional
+        // Retry-After (`0.5`) some gateways state was
+        // ignored entirely. Parse it, ceiling to whole
+        // milliseconds so the wait never under-runs.
+        assert_eq!(parse_retry_after_ms("0.5", 0), Some(500));
+        assert_eq!(parse_retry_after_ms("1.25", 0), Some(1_250));
+        assert_eq!(parse_retry_after_ms("0.0001", 0), Some(1));
+        assert_eq!(parse_retry_after_ms("2.0009", 0), Some(2_001));
+        assert_eq!(parse_retry_after_ms(".5", 0), Some(500));
+        assert_eq!(parse_retry_after_ms("45", 0), Some(45_000));
+        assert_eq!(parse_retry_after_ms("-0.5", 0), None);
+        assert_eq!(parse_retry_after_ms("1.5.2", 0), None);
+        assert_eq!(parse_retry_after_ms("soon", 0), None);
+        let o = parse(vec![("retry-after", "0.5")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(500));
+        assert_eq!(o.cooldown_hint_ms(), Some(500));
     }
 }

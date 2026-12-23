@@ -1687,6 +1687,7 @@ where
             std::time::Duration::from_millis(d.effective_ms())
         });
         let deadline = instant_plus(Instant::now(), budget);
+        let count_started = Instant::now();
         let response = self
             .upstream
             .execute(UpstreamRequest {
@@ -1730,8 +1731,9 @@ where
                 prewarm: false,
                 contact: ContactSignal::new(),
                 ttft: vibe_router_core::TtftSignal::new(),
-                // count_tokens records nothing and is not
-                // charged against the attempt caps.
+                // count_tokens is not charged against the
+                // attempt caps; only the asymmetric failure
+                // verdicts below record health (wave 93).
                 send_budget: None,
             })
             .await;
@@ -1746,6 +1748,79 @@ where
         if openai_beta.is_some() && !native_dropped.iter().any(|f| f == "openai-beta") {
             native_dropped.push("openai-beta".to_string());
             native_dropped.sort();
+        }
+        // Asymmetric failure recording (wave 93 batch A
+        // finding 5, clearly-correct slice): a native
+        // count that met a pool-less generic 401/403, a
+        // dead 404/410, or a 429/quota verdict records
+        // that failure verdict against the model, so the
+        // known-dead head is skipped next time instead of
+        // re-contacted by every count. Success records
+        // nothing (a count proves no chat serve), pooled
+        // generic auth records nothing (the transport owns
+        // key rotation and a count marks no key), and no
+        // usage/RPM/rotation state moves: the record
+        // carries no in-flight ownership and no claim, and
+        // the stated wait floors the cooldown exactly as
+        // on a generating attempt.
+        let mut effective_status = None;
+        if let UpstreamResponse::Json {
+            status,
+            body,
+            retry_after,
+            ..
+        } = &response
+        {
+            if !(200..300).contains(status) {
+                let detail = extract_error_message(body, *status);
+                let effective = if matches!(*status, 400 | 409 | 422) {
+                    typed_numeric_status(body).unwrap_or_else(|| {
+                        vibe_router_core::pre_stream_effective_status(*status, &detail)
+                    })
+                } else {
+                    *status
+                };
+                effective_status = Some(effective);
+                let record = match effective {
+                    401 | 403 => selected.provider_pool_empty,
+                    404 | 410 | 429 => true,
+                    _ => vibe_router_core::is_quota_wording(&detail),
+                };
+                if record {
+                    let stated = (*retry_after)
+                        .max(vibe_router_core::body_stated_wait(body))
+                        .max(vibe_router_core::parse_stated_wait(&detail));
+                    let prev_level = self.health.backoff_level(&selected.model);
+                    let outcome = match self
+                        .classifier
+                        .classify_with_retry_after(effective, &detail, prev_level, stated)
+                    {
+                        Outcome::Success => Outcome::fallback(effective),
+                        other => other,
+                    };
+                    let outcome = if selected.provider_pool_empty {
+                        vibe_router_core::pool_less_generic_auth_outcome(
+                            outcome, effective, &detail, stated,
+                        )
+                    } else {
+                        outcome
+                    };
+                    if matches!(outcome, Outcome::Fallback(_)) {
+                        let recorded = if selected.provider_pool_less {
+                            outcome
+                        } else {
+                            outcome.downgrade_to_model_scope()
+                        };
+                        self.health.record_since_claim_owned(
+                            &selected,
+                            recorded,
+                            count_started,
+                            None,
+                            false,
+                        );
+                    }
+                }
+            }
         }
         match response {
             UpstreamResponse::Json {
@@ -1765,13 +1840,17 @@ where
             }
             UpstreamResponse::Json {
                 status, body: resp, ..
-            } if status == 400 || status == 413 => {
+            } if (status == 400 || status == 413)
+                && effective_status.is_none_or(|effective| effective == status) =>
+            {
                 Ok(CountTokensOutcome::UpstreamError { status, body: resp })
             }
             // Unsupported endpoint, rate limit, upstream or
-            // transport failure: the advisory count falls
-            // back to the local estimate (documented), and
-            // nothing was recorded against the candidate.
+            // transport failure (and a typed rate/auth
+            // verdict riding a 400 envelope, wave 93): the
+            // advisory count falls back to the local
+            // estimate (documented); only the asymmetric
+            // failure verdicts above were recorded.
             _ => Ok(estimate(&selected, native_dropped)),
         }
     }
@@ -3521,6 +3600,22 @@ where
                                 }
                                 None => false,
                             }
+                            // A free-only tail that is metered
+                            // in its resolve snapshot is no
+                            // alternative (wave 93 batch A
+                            // finding 9): execution revalidates
+                            // require_unmetered and would refuse
+                            // it locally, so arming the member
+                            // cap for it cut the only serve.
+                            // Unmetered is known-free or
+                            // subscription with no nonzero
+                            // persisted rate, as at execution.
+                            && (!c.require_unmetered
+                                || ((c.free == Some(true) || c.subscription)
+                                    && !c
+                                        .persisted_rate
+                                        .as_deref()
+                                        .is_some_and(|rate| rate.is_nonzero())))
                             && (!over_budget || c.free == Some(true))
                     });
                 match self
@@ -4985,8 +5080,20 @@ where
             if member_capped && Instant::now() >= member_deadline {
                 member_budget_exhausted.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-            // Retry the *same* candidate only while the retry table says to.
-            if let Some(hint) = self.classifier.retry_for(status) {
+            // Retry the *same* candidate only while the retry
+            // table says to — and never into a stated
+            // quota/account/billing verdict (wave 93 batch A
+            // finding 6): the allowance/account state will
+            // not change inside one request, so the retry
+            // only re-burns a send before the failover the
+            // verdict already decided. Generic rate-limit /
+            // overload wording keeps the table's retry.
+            let retry_hint = if vibe_router_core::is_quota_account_billing_wording(&detail) {
+                None
+            } else {
+                self.classifier.retry_for(status)
+            };
+            if let Some(hint) = retry_hint {
                 // Opt-in per-member send cap (wave 50 batch
                 // B): total contacted sends to this member,
                 // first included. It only ever refuses a
@@ -6314,14 +6421,23 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // a generic 400/409/422 envelope is the real
                 // verdict status (wave 91 batch A, H1): a
                 // 400 carrying `error.code: 429` is a rate
-                // limit, not a terminal bad request. Another
-                // generic 400/409/422 states nothing new.
+                // limit, not a terminal bad request. Wave 93
+                // batch A finding 1: a typed/text rate-limit,
+                // overload, auth, or permission verdict on
+                // the same envelope stands for its
+                // 429/529/401/403 exactly as in-stream, so
+                // it fails over (and cools/marks) instead of
+                // stopping the chain. Another generic
+                // 400/409/422 states nothing new and stays
+                // terminal.
+                let message = extract_error_message(body, *status);
                 let effective_status = if matches!(*status, 400 | 409 | 422) {
-                    typed_numeric_status(body).unwrap_or(*status)
+                    typed_numeric_status(body).unwrap_or_else(|| {
+                        vibe_router_core::pre_stream_effective_status(*status, &message)
+                    })
                 } else {
                     *status
                 };
-                let message = extract_error_message(body, effective_status);
                 let fields = UpstreamErrorFields::from_body(body);
                 // The classifier keeps the appended tokens;
                 // the client message drops them once they

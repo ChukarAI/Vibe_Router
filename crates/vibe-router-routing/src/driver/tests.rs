@@ -11911,3 +11911,300 @@ async fn count_tokens_pooled_all_keys_cooled_forwards_second_wave90() {
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
     assert_eq!(upstream.seen_bodies.lock()[0]["model"], "y");
 }
+
+#[tokio::test]
+async fn typed_rate_overload_auth_on_client_status_fail_over_wave93() {
+    // Wave 93 batch A finding 1: a typed rate-limit /
+    // overload / auth verdict on HTTP 400/409/422 stopped
+    // the chain (terminal client error) while the same
+    // verdict in-stream maps to 429/529/401 and fails
+    // over. The driver remaps the effective status from
+    // the typed/text verdict, so the tail serves; a
+    // generic 400 stays terminal (pinned in wave 91).
+    for (status, body) in [
+        (
+            400u16,
+            serde_json::json!({"error": {"message": "request failed", "type": "rate_limit_error"}}),
+        ),
+        (409, err_body("rate limit exceeded, slow down")),
+        (
+            422,
+            serde_json::json!({"error": {"message": "request failed", "code": "overloaded_error"}}),
+        ),
+        (400, err_body("the model is overloaded")),
+        (
+            422,
+            serde_json::json!({"error": {"message": "request failed", "type": "authentication_error"}}),
+        ),
+        (409, err_body("invalid api key provided")),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body.clone())]);
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let r = router_with(chains, scripts, quick_policy());
+        let routed = r
+            .route(chain_body())
+            .await
+            .unwrap_or_else(|e| panic!("{status} {body} fails over: {}", e.message()));
+        assert_eq!(routed.candidate.model, "b/z", "{status} {body}");
+    }
+    // Terminal parity: a sole typed verdict surfaces its
+    // effective status, not the generic envelope's.
+    for (body, want) in [
+        (
+            serde_json::json!({"error": {"message": "request failed", "type": "rate_limit_error"}}),
+            429u16,
+        ),
+        (
+            // Effective 529, surfaced as the terminal 503
+            // an actual upstream 529 surfaces as.
+            serde_json::json!({"error": {"message": "request failed", "type": "overloaded_error"}}),
+            503,
+        ),
+        (
+            serde_json::json!({"error": {"message": "request failed", "code": "invalid_api_key"}}),
+            401,
+        ),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(400, body.clone())]);
+        let r = router_with(chains, scripts, quick_policy());
+        let err = r.route(chain_body()).await.unwrap_err();
+        assert_eq!(err.status(), want, "{body}: {}", err.message());
+        if want == 503 {
+            assert!(
+                err.message().contains("529"),
+                "overload verdict judged at its effective status: {}",
+                err.message()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn quota_account_billing_wording_suppresses_same_candidate_retry_wave93() {
+    // Wave 93 batch A finding 6: same-candidate retry
+    // judged only the status against the retry table, so
+    // a quota/account/billing verdict re-sent to the same
+    // dead allowance before failing over. That wording
+    // suppresses the retry whatever the table says; a
+    // generic 429 still retries the same candidate.
+    struct RetryClassifier;
+    impl ErrorClassifier for RetryClassifier {
+        fn classify(&self, status: u16, body: &str, prev: u32) -> Outcome {
+            TestClassifier.classify(status, body, prev)
+        }
+        fn retry_for(&self, status: u16) -> Option<RetryHint> {
+            matches!(status, 429 | 503).then_some(RetryHint {
+                attempts: 2,
+                delay: Duration::from_millis(1),
+            })
+        }
+    }
+    for (status, msg, same_candidate_serves) in [
+        (429u16, "insufficient_quota: no quota left", false),
+        (429, "free allowance exhausted", false),
+        (503, "billing_error: payment required", false),
+        (503, "account suspended", false),
+        (429, "rate limit exceeded, slow down", true),
+        (503, "upstream overloaded", true),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/z".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert(
+            "x".to_string(),
+            vec![
+                Script::Json(status, err_body(msg)),
+                Script::Json(200, ok_body("x")),
+            ],
+        );
+        scripts.insert("z".to_string(), vec![Script::Json(200, ok_body("z"))]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let r = Router::new(
+            Arc::new(MapRegistry::new(chains)),
+            Arc::new(NoopHealth),
+            Arc::new(RetryClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let routed = r.route(chain_body()).await.expect("someone serves");
+        let want = if same_candidate_serves { "a/x" } else { "b/z" };
+        assert_eq!(routed.candidate.model, want, "{status} {msg}");
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            2,
+            "{status} {msg}: exactly one re-send or one failover"
+        );
+    }
+}
+
+#[tokio::test]
+async fn count_tokens_records_failure_verdicts_only_wave93() {
+    // Wave 93 batch A finding 5 (clearly-correct slice):
+    // a native count that met a pool-less generic auth
+    // verdict, a dead model, or a 429/quota verdict
+    // recorded nothing, so every later count (and the
+    // generating walk's head choice) re-contacted the
+    // known-dead head. Record those failure verdicts
+    // asymmetrically: success still records nothing, and
+    // no usage/RPM/rotation state moves.
+    use super::CountTokensOutcome;
+    // (status, body, pool_empty, model_cooling_after)
+    for (status, body, pool_empty, cooling) in [
+        (401u16, err_body("invalid api key"), true, true),
+        (403, err_body("invalid api key"), true, true),
+        // Pooled generic auth: the transport owns key
+        // rotation and count records no key state, so the
+        // model must not cool for one key's verdict.
+        (401, err_body("invalid api key"), false, false),
+        (404, err_body("model_not_found: x"), false, true),
+        (410, err_body("gone"), false, true),
+        (
+            429,
+            serde_json::json!({"error": {"message": "insufficient_quota", "retry_after": 900}}),
+            false,
+            true,
+        ),
+        (429, err_body("rate limit exceeded"), false, true),
+        // Success records nothing: no cooldown, and the
+        // health entry must not read as proven by a count.
+        (200, serde_json::json!({"input_tokens": 7}), true, false),
+        // Generic client error: the request, not the
+        // candidate; passes through, records nothing.
+        (400, err_body("bad params"), true, false),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        let mut registry = MapRegistry::new(chains).with_formats(formats);
+        if pool_empty {
+            registry = registry
+                .with_pool_less_providers(vec!["a".to_string()])
+                .with_pool_empty_providers(vec!["a".to_string()]);
+        }
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body.clone())]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let outcome = r
+            .count_tokens(
+                serde_json::json!({
+                    "model": "chain",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        match (&outcome, status) {
+            (CountTokensOutcome::Counted { native, .. }, 200) => {
+                assert!(*native, "native count serves")
+            }
+            (CountTokensOutcome::Counted { native, .. }, _) => {
+                assert!(!*native, "{status} falls back to estimate")
+            }
+            (CountTokensOutcome::UpstreamError { status: s, .. }, 400) => {
+                assert_eq!(*s, 400, "generic 400 passes through")
+            }
+            (other, _) => panic!("{status} {body}: unexpected {other:?}"),
+        }
+        assert_eq!(
+            !health.peek("a/x").is_ready(),
+            cooling,
+            "{status} {body} pool_empty={pool_empty}: model cooling"
+        );
+        if status == 200 {
+            let evidence = health.evidence("a/x");
+            assert!(
+                evidence.last_success_age.is_none(),
+                "count success proves nothing"
+            );
+        }
+        if status == 429 && body.to_string().contains("insufficient_quota") {
+            let entry = health
+                .snapshot()
+                .into_iter()
+                .find(|m| m.model == "a/x")
+                .expect("health entry");
+            let remaining = entry
+                .cooling_until
+                .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_default();
+            assert!(
+                remaining > Duration::from_secs(60),
+                "429/quota count verdict cools past the transient window: {remaining:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_metered_free_only_tail_wave93() {
+    // Wave 93 batch A finding 9: has_alternative judged
+    // the tail's free state only for the daily-budget
+    // gate; a generated free-only (require_unmetered)
+    // chain whose tail is metered armed the member cap
+    // and cut the only serve to fail over to a candidate
+    // execution would refuse. An unmetered tail (known-
+    // free or subscription, no nonzero persisted rate)
+    // still arms it.
+    for (tail_free, tail_subscription, primary_serves) in [
+        (Some(false), false, true),
+        (None, false, true),
+        (Some(true), false, false),
+        (None, true, false),
+    ] {
+        let mut metadata = HashMap::new();
+        metadata.insert("a/x".to_string(), (None, None, Some(true)));
+        metadata.insert("b/y".to_string(), (None, None, tail_free));
+        let mut prices = HashMap::new();
+        prices.insert("b/y".to_string(), (None, tail_subscription));
+        let registry = Arc::new(
+            MapRegistry::new(slow_primary_chains())
+                .with_metadata(metadata)
+                .with_prices(prices)
+                .with_require_unmetered_models(vec!["a/x".to_string(), "b/y".to_string()]),
+        );
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+            member_cap_policy(),
+        );
+        let (routed, e) = explained(&r, chain_body()).await;
+        let routed = routed.expect("someone serves");
+        if primary_serves {
+            assert_eq!(routed.provider, "a", "metered tail arms no cap");
+            assert!(!e.attempts[0].member_budget_exhausted);
+        } else {
+            assert_eq!(routed.provider, "b", "unmetered tail arms the cap");
+        }
+    }
+}

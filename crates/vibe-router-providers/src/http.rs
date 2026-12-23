@@ -51,14 +51,15 @@ use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
-    is_clear_account_wording, is_content_filter_error, is_content_filter_wording,
-    is_quota_account_wording, is_quota_wording, key_cooldown_floor, ollama_body_usable,
-    openai_body_usable, openai_choice_error, openai_choice_error_finished, openai_choice_usable,
-    read_canonical_usage, scrub_exact_secrets, scrub_upstream_error_message,
-    token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
-    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
-    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    is_auth_wording, is_clear_account_wording, is_content_filter_error, is_content_filter_wording,
+    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
+    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
+    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
+    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable, Auth,
+    ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
+    Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
+    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -713,8 +714,17 @@ impl HttpUpstream {
         // 91 batch C H1): auth, secret-reference headers,
         // and the relay secret, so an upstream echoing
         // one in an error is scrubbed exactly at this
-        // layer, whatever its shape or length.
+        // layer, whatever its shape or length. Wave 93
+        // batch A finding 8: literal credential-named
+        // header values and the request/relay URL's
+        // userinfo + query values ride the same list —
+        // they were presented exactly as surely, and an
+        // echo of one leaked verbatim.
         let mut presented_secrets: Vec<String> = Vec::new();
+        push_url_secrets(&mut presented_secrets, url);
+        if let Some(target) = relay_target {
+            push_url_secrets(&mut presented_secrets, target);
+        }
         let mut builder = match &req.multipart {
             Some(parts) => {
                 let (content_type, bytes) = encode_multipart(parts, &req.model);
@@ -829,6 +839,9 @@ impl HttpUpstream {
                     builder = set_header(builder, name, &resolved)?;
                 }
                 None => {
+                    if credential_named_header(name) {
+                        push_presented_secret(&mut presented_secrets, value);
+                    }
                     builder = set_header(builder, name, value)?;
                 }
             }
@@ -1968,11 +1981,147 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
     }
 }
 
+/// A configured header whose name states a credential
+/// (wave 93 batch A finding 8): segment match on `-`/`_`
+/// so `x-api-key`/`proxy-authorization` count and a
+/// `monkey` header does not.
+fn credential_named_header(name: &str) -> bool {
+    name.split(['-', '_']).any(|segment| {
+        matches!(
+            segment.to_ascii_lowercase().as_str(),
+            "authorization"
+                | "auth"
+                | "token"
+                | "secret"
+                | "password"
+                | "credential"
+                | "credentials"
+                | "cookie"
+                | "key"
+                | "apikey"
+        )
+    })
+}
+
+/// Push a presented credential value for exact scrubbing:
+/// the whole value, plus the token after an auth scheme
+/// (`Bearer <token>` echoed as the token alone).
+fn push_presented_secret(secrets: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value.to_string());
+    if let Some((scheme, token)) = value.split_once(' ') {
+        let token = token.trim();
+        if !token.is_empty()
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "bearer" | "basic" | "token"
+            )
+        {
+            secrets.push(token.to_string());
+        }
+    }
+}
+
+/// Push a URL's userinfo and query values for exact
+/// scrubbing (wave 93 batch A finding 8), raw and
+/// percent-decoded: an upstream echo may carry either
+/// form. Query values ride whole, credential-named or
+/// not — the operator put them in the presented URL,
+/// and judging which query keys are secret is exactly
+/// the guess that leaked `?api_key=`.
+fn push_url_secrets(secrets: &mut Vec<String>, url: &str) {
+    let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        for part in userinfo.split(':') {
+            push_url_secret_value(secrets, part);
+        }
+    }
+    if let Some((_, query)) = url.split_once('?') {
+        let query = query.split('#').next().unwrap_or(query);
+        for pair in query.split('&') {
+            if let Some((_, value)) = pair.split_once('=') {
+                push_url_secret_value(secrets, value);
+            }
+        }
+    }
+}
+
+fn push_url_secret_value(secrets: &mut Vec<String>, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    secrets.push(value.to_string());
+    let decoded = percent_decode(value);
+    if decoded != value && !decoded.is_empty() {
+        secrets.push(decoded);
+    }
+}
+
+/// Minimal percent-decoding for scrub candidates (no
+/// new dependency): `%XX` hex and `+` as space; a
+/// malformed escape stays literal.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    (Some(hi), Some(lo)) => {
+                        out.push(hi * 16 + lo);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// HTTP 429 is the signal to cool a specific key (short backoff) and try the
 /// next one. Pre-SSE streaming errors arrive as `Json`, so this covers both the
-/// non-streaming and streaming paths.
+/// non-streaming and streaming paths. Wave 93 batch A finding 1: a
+/// typed/text rate-limit verdict riding a 400/409/422 envelope is the
+/// same pacing fault (in-stream parity) and rotates/marks the same
+/// way; a generic 400 and a content-filter refusal do not.
 fn is_rate_limited(resp: &UpstreamResponse) -> bool {
-    matches!(resp, UpstreamResponse::Json { status: 429, .. })
+    match resp {
+        UpstreamResponse::Json { status: 429, .. } => true,
+        UpstreamResponse::Json {
+            status: status @ (400 | 409 | 422),
+            body,
+            ..
+        } => !is_content_filter_error(body) && is_rate_limit_wording(&error_detail(body, *status)),
+        _ => false,
+    }
 }
 
 /// A response that counts as the upstream serving the request: a 2xx JSON
@@ -2038,22 +2187,35 @@ fn stated_wait_in_body(body: &serde_json::Value) -> Option<Duration> {
 /// the long auth cooldown and rotate to the next healthy
 /// key. Like 429, pre-SSE streaming errors arrive as
 /// `Json`, so both paths are covered. Request-scoped
-/// errors (400/404/422) are neither key faults nor rate
-/// limits — they fail fast without rotating keys. A
+/// errors (generic 400/404/422) are neither key faults
+/// nor rate limits — they fail fast without rotating
+/// keys. Wave 93 batch A finding 1: a typed/text auth or
+/// permission verdict riding a 400/409/422 envelope is
+/// the same key fault (in-stream parity). A
 /// content-filter 401/403 is a content fault, not a key
 /// fault (wave 90 batch A): it returns immediately for
 /// driver failover with every key untouched, instead of
 /// rotating through and retiring the whole pool on a
 /// refusal every key would state identically.
 fn is_key_fault(resp: &UpstreamResponse) -> bool {
-    matches!(
-        resp,
+    match resp {
         UpstreamResponse::Json {
             status: 401 | 403,
             body,
             ..
-        } if !is_content_filter_error(body)
-    )
+        } => !is_content_filter_error(body),
+        UpstreamResponse::Json {
+            status: status @ (400 | 409 | 422),
+            body,
+            ..
+        } => {
+            !is_content_filter_error(body) && {
+                let detail = error_detail(body, *status);
+                is_auth_wording(&detail) || is_permission_wording(&detail)
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Classifier detail of a JSON error response, for the
@@ -2086,19 +2248,27 @@ fn response_stated_wait(
 
 /// Clear account wording on a non-rotating status (wave
 /// 91 batch A, H2): the tried key is marked and the
-/// response returns without rotating. Bare 402/5xx with
-/// no such wording keeps its key. Wave 92 batch A widens
+/// response returns without rotating. Bare 5xx with no
+/// such wording keeps its key. Wave 92 batch A widens
 /// the mark to the classifier's provider-scope
 /// account/billing wording (account suspended,
 /// insufficient credits/balance, billing disabled): the
 /// classifier already scopes that evidence to the
-/// account, and the tried key is that account. Pooled
-/// rotation/sibling policy is unchanged.
+/// account, and the tried key is that account. Wave 93
+/// batch A finding 4: a bare 402 marks the tried key
+/// too — the classifier already treats bare 402 as
+/// provider-scope billing, so the unmarked key was
+/// re-selected while its siblings cooled. Rotation is
+/// unchanged (owner decision): exactly one request, no
+/// rotate on 402. Pooled sibling policy is unchanged.
 fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
+    if matches!(resp, UpstreamResponse::Json { status: 402, .. }) {
+        return true;
+    }
     if !matches!(
         resp,
         UpstreamResponse::Json {
-            status: 402 | 400 | 409 | 422 | 500..=599,
+            status: 400 | 409 | 422 | 500..=599,
             ..
         }
     ) {
@@ -3191,7 +3361,10 @@ impl UpstreamClient for HttpUpstream {
                     provider.key_pool.mark_cooldown_stated(
                         idx,
                         hint,
-                        key_cooldown_floor(&response_detail(&resp)),
+                        key_cooldown_floor_for_status(
+                            response_status(&resp).unwrap_or(0),
+                            &response_detail(&resp),
+                        ),
                         self.operator_cooldown_max(),
                     );
                     self.emit_after_mark(&provider, response_status(&resp), false);
@@ -5561,7 +5734,16 @@ impl StreamCompletion {
                     KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
                 }
                 429 => KeyAction::Hinted(typed.retry_after),
-                402 | 400 | 409 | 422 | 500..=599
+                // Bare typed 402 marks the serving key at
+                // the account floor (wave 93 batch A
+                // finding 4, pre-stream parity); clear
+                // account/billing wording on the other
+                // non-rotating statuses marks as before.
+                402 => KeyAction::Stated(
+                    typed.retry_after,
+                    key_cooldown_floor_for_status(402, &typed.detail),
+                ),
+                400 | 409 | 422 | 500..=599
                     if is_clear_account_wording(&typed.detail)
                         || is_account_billing_wording(&typed.detail) =>
                 {

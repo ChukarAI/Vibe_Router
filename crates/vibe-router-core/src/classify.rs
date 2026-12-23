@@ -815,15 +815,31 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // (wave 89 batch B): `{"code":400,"type":
                 // "insufficient_quota"}` is the account quota
                 // fault, and judging it as a plain 400 made
-                // it terminal. Typed context/invalid-model
-                // vocabulary under a 400 stays 400 below via
-                // the detail text, exactly as pre-stream.
+                // it terminal. Wave 93 batch A extends the
+                // same parity to typed rate-limit/overload/
+                // auth/permission vocabulary, exactly as
+                // pre-stream (`pre_stream_effective_status`).
+                // Typed context/invalid-model vocabulary
+                // under a 400 stays 400 below via the detail
+                // text, exactly as pre-stream.
                 if matches!(code, 400 | 409 | 422) {
                     if vocabulary.contains("quota")
                         || vocabulary.contains("rate_limit")
                         || vocabulary.contains("resource_exhausted")
                     {
                         return (429, retry_after);
+                    }
+                    if vocabulary.contains("overloaded") {
+                        return (529, retry_after);
+                    }
+                    if vocabulary.contains("authentication")
+                        || vocabulary.contains("invalid_api_key")
+                        || vocabulary.contains("unauthenticated")
+                    {
+                        return (401, retry_after);
+                    }
+                    if vocabulary.contains("permission") {
+                        return (403, retry_after);
                     }
                     if vocabulary.contains("billing") || vocabulary.contains("payment") {
                         return (402, retry_after);
@@ -1325,6 +1341,138 @@ pub fn is_quota_wording(text: &str) -> bool {
             || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle)))
 }
 
+/// Generic rate-limit wording (wave 93 batch A): the
+/// pacing verdict a 429 states, in typed
+/// (`rate_limit_error`, `too_many_requests`) or text
+/// spelling. Narrow phrases only: a 400 "rate limit
+/// field must be a positive integer" is the client's
+/// request, not a pacing verdict. Quota/free-allowance
+/// wording is the separate [`is_quota_wording`]
+/// verdict; a message can state both, and callers judge
+/// quota first where the distinction matters (key-mark
+/// floor, sibling skip).
+pub fn is_rate_limit_wording(text: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "rate_limit",
+        "rate limit exceeded",
+        "rate limit reached",
+        "rate limit hit",
+        "rate limit error",
+        "exceeded the rate limit",
+        "exceeded rate limit",
+        "hit the rate limit",
+        "rate limited",
+        "rate-limited",
+        "too_many_requests",
+        "too many requests",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Overload wording (wave 93 batch A): the typed/text
+/// verdict a 529 states (`overloaded_error`, "the model
+/// is overloaded"). Narrow phrases only: bare
+/// "capacity" and a 400 "request overloaded with
+/// parameters" are the client's request, not an
+/// overloaded provider.
+pub fn is_overloaded_wording(text: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "overloaded_error",
+        "is overloaded",
+        "are overloaded",
+        "server overloaded",
+        "model overloaded",
+        "service overloaded",
+        "upstream overloaded",
+        "provider overloaded",
+        "temporarily overloaded",
+        "overloaded, try",
+        "overloaded. try",
+        "overloaded, please",
+        "overloaded. please",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Auth verdict wording (wave 93 batch A): the typed/
+/// text verdict a 401 states (`authentication_error`,
+/// `invalid_api_key`, "invalid api key", "unauthorized").
+/// Account-blocked and quota wording are separate
+/// verdicts judged by their own helpers; content-filter
+/// wording is judged before this by callers.
+pub fn is_auth_wording(text: &str) -> bool {
+    const NEEDLES: &[&str] = &[
+        "authentication",
+        "invalid_api_key",
+        "unauthenticated",
+        "invalid api key",
+        "incorrect api key",
+        "api key invalid",
+        "api_key_invalid",
+        "invalid credential",
+        "unauthorized",
+    ];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Permission verdict wording (wave 93 batch A): the
+/// typed/text verdict a 403 states (`permission_error`,
+/// `permission_denied`). Narrow phrase shapes only.
+pub fn is_permission_wording(text: &str) -> bool {
+    const NEEDLES: &[&str] = &["permission_error", "permission_denied", "permission denied"];
+    let lower = text.to_ascii_lowercase();
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// The effective status of a pre-stream error stated on
+/// a generic client-error envelope (wave 93 batch A
+/// finding 1): a typed/text rate-limit, overload, auth,
+/// or permission verdict on HTTP 400/409/422 stands for
+/// the 429/529/401/403 the in-stream twin
+/// ([`in_stream_error_status`]) maps it to, so the
+/// classifier, retry table, terminal ranking, and
+/// pool-less auth conversion judge the verdict the
+/// upstream stated instead of stopping the chain as a
+/// terminal client error. Quota/billing/account and
+/// content-filter verdicts keep their envelope status:
+/// the classifier's 400/409/422 arms already judge them
+/// (and an explicit operator status rule still wins
+/// there). Any other status, and a generic 400/409/422
+/// stating none of these verdicts, is unchanged.
+pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
+    if !matches!(status, 400 | 409 | 422) || is_content_filter_wording(detail) {
+        return status;
+    }
+    if is_rate_limit_wording(detail) {
+        429
+    } else if is_overloaded_wording(detail) {
+        529
+    } else if is_auth_wording(detail) {
+        401
+    } else if is_permission_wording(detail) {
+        403
+    } else {
+        status
+    }
+}
+
+/// Quota/account/billing wording (wave 93 batch A
+/// finding 6): the allowance/account state itself, as
+/// opposed to a pacing rate limit or a transient
+/// overload. A same-candidate retry re-sends into the
+/// same dead allowance, so this wording suppresses it
+/// whatever the retry table says; generic rate-limit
+/// and overload wording deliberately do not match.
+pub fn is_quota_account_billing_wording(text: &str) -> bool {
+    is_quota_wording(text)
+        || is_clear_account_wording(text)
+        || is_account_billing_wording(text)
+        || text.to_ascii_lowercase().contains("billing")
+}
+
 /// Cooldown floor for a quota/account key mark (wave 92
 /// batch A), mirroring the classifier verdicts: account/
 /// billing-blocked evidence floors at the account
@@ -1344,6 +1492,22 @@ pub fn key_cooldown_floor(text: &str) -> Duration {
         Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS)
     } else {
         Duration::from_millis(QUOTA_COOLDOWN_FLOOR_MS)
+    }
+}
+
+/// [`key_cooldown_floor`] judged with the status (wave
+/// 93 batch A finding 4): a bare 402 is the billing
+/// fault without the wording, and the classifier cools
+/// it on the account-blocked scale, so the tried key's
+/// mark floors there too. A 402 stating quota wording
+/// keeps that wording's own floor (a stated quota wait
+/// is honoured as stated, wave 91); payment/billing
+/// wording is the account fault itself.
+pub fn key_cooldown_floor_for_status(status: u16, text: &str) -> Duration {
+    if status == 402 && !is_quota_wording(text) {
+        Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS).max(key_cooldown_floor(text))
+    } else {
+        key_cooldown_floor(text)
     }
 }
 
@@ -1669,6 +1833,13 @@ mod in_stream_error_status_tests {
             (json!({"code": "unknown_model"}), 400),
             (json!({"code": 400, "type": "insufficient_quota"}), 429),
             (json!({"code": 422, "type": "billing_error"}), 402),
+            // Wave 93 batch A: typed rate/overload/auth
+            // vocabulary under a generic numeric, parity
+            // with the pre-stream effective status.
+            (json!({"code": 400, "type": "rate_limit_error"}), 429),
+            (json!({"code": 409, "type": "overloaded_error"}), 529),
+            (json!({"code": 422, "type": "authentication_error"}), 401),
+            (json!({"code": 400, "type": "invalid_api_key"}), 401),
             (json!({"code": 400, "type": "context_length_exceeded"}), 400),
             (json!({"code": 400, "type": "invalid_model"}), 400),
             // A specific numeric still wins over generic type.

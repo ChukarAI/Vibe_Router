@@ -124,8 +124,11 @@ pub trait StorageBackend: Send + Sync {
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary>;
 
     /// Per-model measured aggregates over the trailing `window` of
-    /// recorded usage, keyed by addressable id. Only models with at
-    /// least one non-cached recorded outcome in the window appear.
+    /// recorded chat usage, keyed by addressable id (wave 93
+    /// batch A: side-operation rows are not chat evidence, and a
+    /// concrete requested id a fallback served earns no credit).
+    /// Only models with at least one non-cached recorded outcome
+    /// in the window appear.
     /// Reads raw rows only: retention never folds rows younger than
     /// 48 hours, so the trailing-24h window this serves is always
     /// complete; a window reaching past the retention cutoff would
@@ -135,11 +138,14 @@ pub trait StorageBackend: Send + Sync {
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>>;
 
-    /// Addressable ids with at least one recorded success in
-    /// all retained history (raw rows plus retention rollup),
-    /// keyed exactly like the aggregates: served
-    /// `provider/model`, plus the requested id when the client
-    /// addressed a combo/alias. This is the proven-history
+    /// Addressable ids with at least one recorded chat success
+    /// in all retained history (raw rows plus retention rollup;
+    /// the rollup has no operation column, stated in the SQLite
+    /// backend), keyed exactly like the aggregates: served
+    /// `provider/model`, plus the requested id only when it is
+    /// non-concrete (combo/alias/auto) — never a concrete model
+    /// a fallback served instead (wave 93 batch A). This is the
+    /// proven-history
     /// evidence assignment ranking reads: the trailing-24h
     /// aggregates answer "how is it doing lately", and a route
     /// that demonstrably served must not evaporate into

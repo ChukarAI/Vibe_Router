@@ -51,7 +51,8 @@
 use std::time::Duration;
 
 use vibe_router_core::{
-    floor_fallback_cooldown, is_content_filter_wording, parse_stated_wait, CooldownScope,
+    floor_fallback_cooldown, is_auth_wording, is_content_filter_wording, is_overloaded_wording,
+    is_permission_wording, is_rate_limit_wording, parse_stated_wait, CooldownScope,
     ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
@@ -161,6 +162,25 @@ impl ConfigClassifier {
             .saturating_mul(1u64 << level.saturating_sub(1).min(20))
             .min(self.backoff_max_ms)
             .max(QUOTA_COOLDOWN_FLOOR_MS)
+            .max(1);
+        Outcome::Fallback(
+            Fallback::new(status)
+                .with_scope(scope_for(status, lower))
+                .with_cooldown(self.capped(Duration::from_millis(delay)))
+                .with_backoff(level),
+        )
+    }
+
+    /// Rate-limit/overload verdict on a client-error
+    /// envelope (wave 93 batch A): exponential backoff
+    /// exactly as the default text rules give the same
+    /// wording on 429/529, scope from the wording.
+    fn pacing_verdict(&self, status: u16, lower: &str, prev_level: u32) -> Outcome {
+        let level = (prev_level + 1).min(self.backoff_max_levels);
+        let delay = self
+            .backoff_base_ms
+            .saturating_mul(1u64 << level.saturating_sub(1).min(20))
+            .min(self.backoff_max_ms)
             .max(1);
         Outcome::Fallback(
             Fallback::new(status)
@@ -355,6 +375,33 @@ impl ConfigClassifier {
         // and an explicit operator rule was checked
         // earlier.
         if matches!(status, 400 | 409 | 422) && is_content_filter_wording(lower) {
+            return Outcome::FailoverNoCooldown { status };
+        }
+        // Typed/text rate-limit, overload, and auth
+        // verdicts on 400/409/422 (wave 93 batch A
+        // finding 1) are the same candidate faults the
+        // in-stream twin maps to 429/529/401: the text
+        // rules are gated away from these statuses (a 400
+        // mentioning "capacity" is the client's request),
+        // so without these arms the verdict stopped the
+        // chain as a terminal client error and never
+        // rotated or marked a key. Narrow wording only
+        // (shared core verdicts); account/quota/content
+        // wording above still wins when both are stated,
+        // a generic 400/409/422 stays a client error
+        // below, and an explicit operator status rule was
+        // checked earlier. Auth/permission fails over
+        // without cooling the model (the key is the
+        // fault, exactly as a 401/403); rate/overload
+        // cools with backoff, as on 429/529.
+        if matches!(status, 400 | 409 | 422)
+            && (is_rate_limit_wording(lower) || is_overloaded_wording(lower))
+        {
+            return self.pacing_verdict(status, lower, prev_level);
+        }
+        if matches!(status, 400 | 409 | 422)
+            && (is_auth_wording(lower) || is_permission_wording(lower))
+        {
             return Outcome::FailoverNoCooldown { status };
         }
         // Candidate-scoped upstream statuses (wave 92
@@ -2026,5 +2073,68 @@ mod tests {
         let c = classifier(vec![]);
         let outcome = c.classify(400, "request failed (code: RESOURCE_EXHAUSTED)", 0);
         assert!(fb(&outcome).is_provider_scope(), "{outcome:?}");
+    }
+
+    #[test]
+    fn typed_rate_overload_auth_on_client_status_fail_over_wave93() {
+        // Wave 93 batch A finding 1: typed/text rate-limit,
+        // overload, and auth verdicts stated on a generic
+        // 400/409/422 envelope stopped the chain as terminal
+        // client errors, while the in-stream twin maps them
+        // to 429/529/401. Parity pre-stream: rate/overload
+        // cool with backoff, auth fails over without cooling
+        // the model (the key is the fault), and a generic
+        // 400/409/422 stays terminal.
+        let cfg = crate::schema::RouterConfig::default();
+        for c in [
+            ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone()),
+            classifier(vec![]),
+        ] {
+            for status in [400, 409, 422] {
+                for body in [
+                    "request failed (code: rate_limit_error)",
+                    "Rate limit exceeded, slow down",
+                    "too many requests",
+                ] {
+                    let o = c.classify(status, body, 0);
+                    assert!(
+                        fb(&o).cooldown.is_some() && fb(&o).backoff_level.is_some(),
+                        "{status} {body}: rate verdict cools with backoff: {o:?}"
+                    );
+                }
+                for body in [
+                    "request failed (code: overloaded_error)",
+                    "the model is overloaded, try again later",
+                ] {
+                    let o = c.classify(status, body, 0);
+                    assert!(
+                        fb(&o).cooldown.is_some(),
+                        "{status} {body}: overload verdict cools: {o:?}"
+                    );
+                }
+                for body in [
+                    "request failed (code: authentication_error)",
+                    "request failed (code: invalid_api_key)",
+                    "invalid api key provided",
+                    "unauthorized",
+                ] {
+                    assert_eq!(
+                        c.classify(status, body, 0),
+                        Outcome::FailoverNoCooldown { status },
+                        "{status} {body}: auth verdict fails over, model uncooled"
+                    );
+                }
+                assert_eq!(
+                    c.classify(status, "invalid parameter: temperature", 0),
+                    Outcome::ClientError { status },
+                    "{status} generic stays terminal"
+                );
+                assert_eq!(
+                    c.classify(status, "context capacity exceeded for parameter", 0),
+                    Outcome::ClientError { status },
+                    "{status} capacity parameter wording stays terminal"
+                );
+            }
+        }
     }
 }
