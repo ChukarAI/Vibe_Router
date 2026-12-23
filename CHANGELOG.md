@@ -6,6 +6,58 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 94 batch D numbers/deploy**: binary
+  15,799,096 bytes (15.80 MB / 15.07 MiB, sha256
+  `de4d6419...95f0b`), 2656 tests listed (full run
+  2655 pass, 1 fail: sandbox UDP-loopback,
+  environmental, fails isolated too; an earlier full
+  run under load also flaked 3 timing tests, all
+  passing isolated, and exposed a stale wave-93 e2e
+  expectation that `count_tokens` requires
+  `max_tokens`, fixed here to the batch C standard
+  shape), 94 waves, sampler frozen 2026-12-23 at
+  6210 one-minute samples (6121 assignment 200, 89
+  non-200 rows; current log has since grown past the
+  frozen snapshot), RSS mean 15.59 MiB, local models
+  63 entries (25 stated tier, 52 latency p50), Rust
+  245,166 lines (crates .rs), zero-key demo 12 beats
+  exit 0 on the final binary. Local deploy runs the
+  wave-94 binary (sha256 verified, wave-93 kept
+  bak-pre-wave94, auth state unchanged): assignment
+  200 in 209ms on the first poll after restart with
+  tier/ready/`observed_success` on all roles,
+  `/api/free-tiers` `catalog_offers` shows APMix as
+  one-time credit, grant 5,000,000 tokens, no
+  recurring free tier, unregistered and absent from
+  `daily-free`.
+- **Wave 94 batch E one-time credit surfacing**:
+  catalog `free_credits` / `credits_only` / stated
+  `grant_tokens_total` derives a stated offer (grant
+  wins over `free: true` / zero price); a finite
+  grant is never known-free or unmetered (excluded
+  from `daily-free`, `auto_free_only`, budget
+  exemption, known-free advertising) while normal
+  routing with the operator credential is unchanged;
+  free-tiers labels the grant outside quota, monthly
+  estimates and totals, unregistered credits-only
+  catalog providers list in `catalog_offers`, and
+  `/v1/models` + assignment roles carry additive
+  `offer`. Grant size only where stated; notes and
+  claim URLs verbatim.
+- **Wave 94 batch C first-touch**: `count_tokens`
+  standard shape (no `max_tokens` required,
+  generating-only fields type-checked, inert,
+  stripped before a native count forward), shapeless
+  stream error frame, empty content, proof.sh base
+  URL.
+- **Wave 94 batch B load/assignment**: parallel
+  catalog prevalidation, rate writes off worker, one
+  credential deadline, assignment payload TTL,
+  readiness age cap.
+- **Wave 94 batch A quota/key**: post-content
+  auth/rate key marks, longest stated wait,
+  `count_tokens` 402/account record, secret-scheme
+  dedupe.
 - **Wave 93 batch D numbers/deploy**: binary
   15,686,040 bytes (15.69 MB / 14.96 MiB, sha256
   `dcb2bd3b...f00079`), 2635 tests listed (full run

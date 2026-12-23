@@ -8915,12 +8915,6 @@ async fn first_touch_validation_param_and_empty_stream_wave93() {
             "max_tokens",
         ),
         (
-            "/v1/messages/count_tokens",
-            serde_json::json!({"model": "good/m",
-                "messages": [{"role": "user", "content": "hi"}]}),
-            "max_tokens",
-        ),
-        (
             "/v1/messages",
             serde_json::json!({"model": "good/m", "max_tokens": 4096,
                 "thinking": {"type": "enabled", "budget_tokens": 4096},
@@ -8944,6 +8938,19 @@ async fn first_touch_validation_param_and_empty_stream_wave93() {
             "{path}: {v}"
         );
     }
+    // Wave 94 batch C: the standard count_tokens shape
+    // states no `max_tokens`; it counts (200), it does
+    // not 400 like `/v1/messages` above.
+    let resp = client()
+        .post(format!("{base}/v1/messages/count_tokens"))
+        .json(&serde_json::json!({"model": "good/m",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(v["input_tokens"].is_number(), "{v}");
     for (path, param) in [
         ("/v1/models?bogus=1", "bogus"),
         ("/v1/models?limit=0", "limit"),
