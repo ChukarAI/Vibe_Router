@@ -717,7 +717,6 @@ impl ProviderKeyPool {
     /// shrinks a longer auth retirement recorded concurrently,
     /// and vice versa.
     pub fn mark_cooldown(&self, idx: usize, duration: Option<Duration>) {
-        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = duration.unwrap_or(self.default_cooldown);
@@ -728,6 +727,12 @@ impl ProviderKeyPool {
             extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
         }
+        drop(slots);
+        // After the mutation (wave 95 batch B): a bump
+        // first let an assignment payload claimed in
+        // between cache the old key state under the new
+        // generation.
+        bump_key_pool_generation();
     }
 
     /// Mark a key in cooldown after a 429, honoring the server's own hint
@@ -784,7 +789,6 @@ impl ProviderKeyPool {
         floor: Duration,
         cap: Duration,
     ) {
-        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = match hint {
@@ -798,6 +802,8 @@ impl ProviderKeyPool {
             extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
         }
+        drop(slots);
+        bump_key_pool_generation();
     }
 
     /// Proactively cool a key after a *successful* response whose headers
@@ -819,12 +825,16 @@ impl ProviderKeyPool {
         }
         let until = Instant::now() + duration;
         let mut slots = self.slots.lock();
-        bump_key_pool_generation();
-
+        let mut extended = false;
         if let Some(slot) = slots.get_mut(idx) {
             if slot.pacing_until.is_none_or(|t| t < until) {
                 slot.pacing_until = Some(until);
+                extended = true;
             }
+        }
+        drop(slots);
+        if extended {
+            bump_key_pool_generation();
         }
     }
 
@@ -843,18 +853,27 @@ impl ProviderKeyPool {
     /// only a cooldown that predates the attempt is this
     /// attempt's to clear.
     pub fn mark_success_since(&self, idx: usize, started: Option<Instant>) {
-        bump_key_pool_generation();
         let mut slots = self.slots.lock();
+        let mut cleared = false;
         if let Some(slot) = slots.get_mut(idx) {
             let predates = match (started, slot.cooldown_recorded_at) {
                 (Some(s), Some(at)) => at <= s,
                 _ => true,
             };
             if predates {
+                // Transition only (wave 95 batch B): a
+                // routine success on a healthy key changes
+                // no readiness, and bumping for it churned
+                // the assignment generation under traffic.
+                cleared = slot.cooldown_until.is_some();
                 slot.cooldown_until = None;
                 slot.cooldown_recorded_at = None;
                 slot.consecutive_429s = 0;
             }
+        }
+        drop(slots);
+        if cleared {
+            bump_key_pool_generation();
         }
     }
 
@@ -897,11 +916,12 @@ impl ProviderKeyPool {
         let auth_cooldown = (*self.auth_cooldown.lock())
             .max(stated_wait.unwrap_or(Duration::ZERO))
             .min(operator_max.unwrap_or(Duration::MAX));
-        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             extend_cooldown(slot, Instant::now() + auth_cooldown);
         }
+        drop(slots);
+        bump_key_pool_generation();
     }
 
     /// Add a new key to the pool if not already present.
@@ -912,7 +932,9 @@ impl ProviderKeyPool {
     /// Add a new key with explicit weight.
     pub fn add_key_with_weight(&self, secret_ref: SecretRef, weight: u32) {
         let mut slots = self.slots.lock();
+        let mut added = false;
         if !slots.iter().any(|s| s.secret_ref == secret_ref) {
+            added = true;
             // Join at parity, not at zero: LeastLoaded breaks
             // in-flight ties on lifetime `total_calls`, so a key
             // added at 0 to an established pool won every tie
@@ -932,6 +954,12 @@ impl ProviderKeyPool {
                 weight: weight.max(1),
                 consecutive_429s: 0,
             });
+        }
+        drop(slots);
+        if added {
+            // A fresh healthy key can reopen a cooled
+            // pool (wave 95 batch B).
+            bump_key_pool_generation();
         }
     }
 

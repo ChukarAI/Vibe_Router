@@ -812,7 +812,7 @@ pub struct SqliteStore {
     /// database) and when the read-only open failed at
     /// startup; ping then uses the main connection with a
     /// bounded async retry.
-    ping_conn: Option<Mutex<rusqlite::Connection>>,
+    ping_conn: Option<Arc<Mutex<rusqlite::Connection>>>,
 }
 
 /// Whether a `PRAGMA journal_mode` result reports WAL. SQLite
@@ -1396,7 +1396,7 @@ impl SqliteStore {
                     ping.pragma_update(None, "query_only", "ON")?;
                     Ok(ping)
                 })
-                .map(Mutex::new)
+                .map(|conn| Arc::new(Mutex::new(conn)))
                 .map_err(|e| {
                     tracing::warn!(
                         path = %path.display(),
@@ -3795,79 +3795,106 @@ impl StorageBackend for SqliteStore {
     /// the main mutex no longer flips readiness red
     /// (false-red). Where the main connection is the only
     /// path (memory/portable, or the ping connection
-    /// failed to open), the lock attempt retries
-    /// asynchronously for a bounded 500 ms: the wait
-    /// sleeps the task, never blocks a tokio worker (the
+    /// failed to open), the lock attempt retries for a
+    /// bounded 500 ms. The body runs on the blocking
+    /// pool (wave 95 batch B), so neither the retry nor
+    /// the stat/query IO ever blocks a tokio worker (the
     /// wave 63 worker-exhaustion concern), and the route's
     /// 2 s timeout still bounds the probe.
     async fn ping(&self) -> BackendResult<()> {
-        self.check_writer_alive()?;
-        if let Some(path) = &self.ping_path {
-            let metadata = std::fs::metadata(path).map_err(|e| {
-                BackendError::Unavailable(format!(
-                    "database file {} is missing or unreadable: {e}",
-                    path.display()
-                ))
-            })?;
-            if !metadata.is_file() {
-                return Err(BackendError::Unavailable(format!(
-                    "database path {} is no longer a regular file",
-                    path.display()
-                )));
+        // The whole body is synchronous IO (path stat +
+        // `sqlite_master` query + bounded lock retry), so
+        // it runs on the blocking pool (wave 95 batch B):
+        // inline, a query waiting out its busy timeout or
+        // a stat on a slow filesystem parked the async
+        // worker running the readiness claimer. Only the
+        // claimer pings (the readiness cache
+        // single-flights it), so at most one blocking
+        // thread queues here in service.
+        let writer_health = self.writer_health.clone();
+        let ping_path = self.ping_path.clone();
+        #[cfg(unix)]
+        let ping_identity = self.ping_identity;
+        let ping_conn = self.ping_conn.clone();
+        let conn = self.conn.clone();
+        run_blocking_backend("readiness ping", move || {
+            if !writer_health.alive.load(Ordering::Relaxed) {
+                return Err(BackendError::Unavailable(
+                    "usage writer stopped; queued usage rows may not be committed".into(),
+                ));
             }
-            #[cfg(unix)]
-            {
-                match self.ping_identity {
-                    Some((dev, ino)) if metadata.dev() == dev && metadata.ino() == ino => {}
-                    Some(_) => {
-                        return Err(BackendError::Unavailable(format!(
-                            "database file {} was replaced since it was opened",
-                            path.display()
-                        )));
-                    }
-                    None => {
-                        return Err(BackendError::Unavailable(format!(
-                            "database file {} identity could not be captured at open",
-                            path.display()
-                        )));
+            if let Some(path) = &ping_path {
+                let metadata = std::fs::metadata(path).map_err(|e| {
+                    BackendError::Unavailable(format!(
+                        "database file {} is missing or unreadable: {e}",
+                        path.display()
+                    ))
+                })?;
+                if !metadata.is_file() {
+                    return Err(BackendError::Unavailable(format!(
+                        "database path {} is no longer a regular file",
+                        path.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    match ping_identity {
+                        Some((dev, ino)) if metadata.dev() == dev && metadata.ino() == ino => {}
+                        Some(_) => {
+                            return Err(BackendError::Unavailable(format!(
+                                "database file {} was replaced since it was opened",
+                                path.display()
+                            )));
+                        }
+                        None => {
+                            return Err(BackendError::Unavailable(format!(
+                                "database file {} identity could not be captured at open",
+                                path.display()
+                            )));
+                        }
                     }
                 }
             }
-        }
-        let query = |conn: &rusqlite::Connection| -> BackendResult<()> {
-            let tables: i64 = conn
-                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-            if tables == 0 {
-                return Err(BackendError::Unavailable(
-                    "database schema is missing (sqlite_master is empty)".into(),
-                ));
-            }
-            Ok(())
-        };
-        // One lock attempt per call; `None` = busy, retry.
-        let mut attempt: Box<dyn FnMut() -> Option<BackendResult<()>> + Send + '_> =
-            if let Some(ping_conn) = &self.ping_conn {
-                Box::new(move || {
-                    let conn = ping_conn.try_lock()?;
-                    Some(query(&conn))
-                })
-            } else {
-                Box::new(move || {
-                    let conn = self.conn.try_lock()?;
-                    Some(query(&conn))
-                })
+            let query = |conn: &rusqlite::Connection| -> BackendResult<()> {
+                let tables: i64 = conn
+                    .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+                    .map_err(|e| BackendError::Query(e.to_string()))?;
+                if tables == 0 {
+                    return Err(BackendError::Unavailable(
+                        "database schema is missing (sqlite_master is empty)".into(),
+                    ));
+                }
+                Ok(())
             };
-        let deadline = Instant::now() + Duration::from_millis(500);
-        loop {
-            if let Some(verdict) = attempt() {
-                return verdict;
+            // One lock attempt per call; `None` = busy,
+            // retry for a bounded 500 ms on this blocking
+            // thread (the route's 2 s timeout still bounds
+            // the probe).
+            let mut attempt: Box<dyn FnMut() -> Option<BackendResult<()>> + Send> =
+                if let Some(ping_conn) = &ping_conn {
+                    let ping_conn = ping_conn.clone();
+                    Box::new(move || {
+                        let conn = ping_conn.try_lock()?;
+                        Some(query(&conn))
+                    })
+                } else {
+                    Box::new(move || {
+                        let conn = conn.try_lock()?;
+                        Some(query(&conn))
+                    })
+                };
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                if let Some(verdict) = attempt() {
+                    return verdict;
+                }
+                if Instant::now() >= deadline {
+                    return Err(BackendError::Unavailable("storage connection busy".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
             }
-            if Instant::now() >= deadline {
-                return Err(BackendError::Unavailable("storage connection busy".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await
     }
 
     // CRUD reads/writes run on the blocking pool (wave
@@ -6615,6 +6642,61 @@ mod tests {
             verdict.is_ok(),
             "disk ping must not false-red behind the main lock: {verdict:?}"
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Wave 95 batch B: the ping body (path stat +
+    /// `sqlite_master` query) ran inline on the async
+    /// worker; a query waiting out its busy timeout (or
+    /// a stat on a slow filesystem) parked that worker.
+    /// The body now runs on the blocking pool, claimer
+    /// only. Current-thread runtime with an exclusive
+    /// lock held by a second connection and a long ping
+    /// busy timeout: inline, the query stalls the timer
+    /// itself; on the blocking pool the timer ticks and
+    /// the verdict lands once the lock frees.
+    #[tokio::test(flavor = "current_thread")]
+    async fn ping_sync_io_does_not_park_async_worker_wave95() {
+        let (path, dir) = temp_db("ping-blocking-pool");
+        let store = Arc::new(SqliteStore::open_sync(&path).unwrap());
+        store.ping().await.expect("live disk store pings");
+        // Hold the ping connection mutex from a side
+        // thread: the ping body must queue for it on the
+        // blocking pool, never park the async worker.
+        // (A WAL reader cannot be made to block in the
+        // query itself from a second connection, so the
+        // mutex is the blocking fixture; the stat+query
+        // body moves with it.)
+        let ping_conn = store
+            .ping_conn
+            .clone()
+            .expect("disk store has a ping connection");
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = ping_conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let ping_store = store.clone();
+        let ping = tokio::spawn(async move { ping_store.ping().await });
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "timer ticked while the ping body blocked: {:?}",
+            started.elapsed()
+        );
+        assert!(!ping.is_finished(), "ping still queued behind the lock");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        let verdict = tokio::time::timeout(Duration::from_secs(10), ping)
+            .await
+            .expect("ping answers once the lock frees")
+            .expect("ping task completes");
+        assert!(verdict.is_ok(), "ping green after release: {verdict:?}");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }

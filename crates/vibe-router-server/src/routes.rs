@@ -16705,6 +16705,101 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Synchronous store calls for admin CRUD + the health
+/// rollup, run on the blocking pool (wave 95 batch B,
+/// HIGH): each takes the SQLite connection mutex, and
+/// calling them inline parked a tokio worker behind any
+/// scan holding it. Owned inputs cross to the blocking
+/// task; semantics (merge-on-upsert, NotFound booleans,
+/// error text) are the sync store's own, unchanged.
+/// Callers hold `admin_mutations` across
+/// validate+persist+publish exactly as before, so the
+/// hop cannot reorder a mutation chain. (The async
+/// backend's provider/combo rows are the core types
+/// with plain-insert semantics; routing these through
+/// it would drop the sync store's preserve-on-omit
+/// merge, so the sync calls move threads instead.)
+async fn store_list_providers(
+    state: &AppState,
+) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || store.list_providers())
+        .await
+        .map_err(|e| format!("provider list task failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// [`store_list_providers`] for the upsert; the provider
+/// rides back out so publish/echo keep using it without
+/// a clone of its secrets.
+async fn store_upsert_provider(
+    state: &AppState,
+    rp: vibe_router_storage::RuntimeProvider,
+) -> (vibe_router_storage::RuntimeProvider, Result<(), String>) {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        // A store panic must not take the provider (and
+        // its secrets) down with the task: catch it and
+        // hand both back, the panic as the error.
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| store.upsert_provider(&rp)))
+            .map_err(|_| "provider save panicked".to_string())
+            .and_then(|result| result.map_err(|e| e.to_string()));
+        (rp, result)
+    })
+    .await
+    .expect("blocking task catches its own panics")
+}
+
+async fn store_delete_provider(state: &AppState, id: &str) -> Result<bool, String> {
+    let store = state.store.clone();
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || store.delete_provider(&id))
+        .await
+        .map_err(|e| format!("provider delete task failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+async fn store_list_combos(
+    state: &AppState,
+) -> Result<Vec<vibe_router_storage::RuntimeCombo>, String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || store.list_combos())
+        .await
+        .map_err(|e| format!("combo list task failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+async fn store_upsert_combo(
+    state: &AppState,
+    combo: vibe_router_storage::RuntimeCombo,
+) -> Result<(), String> {
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || store.upsert_combo(&combo))
+        .await
+        .map_err(|e| format!("combo save task failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+async fn store_delete_combo(state: &AppState, name: &str) -> Result<bool, String> {
+    let store = state.store.clone();
+    let name = name.to_string();
+    tokio::task::spawn_blocking(move || store.delete_combo(&name))
+        .await
+        .map_err(|e| format!("combo delete task failed: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+/// Publish an admin mutation: prompt-cache purges
+/// bracket the publish (wave 40 audit A2), then the
+/// assignment generation bumps (wave 95 batch B) so a
+/// TTL-cached assignment payload never answers from
+/// before the publish. Bump after, like every
+/// generation bump.
+fn publish_admin_change(state: &AppState, publish: impl FnOnce()) {
+    purge_around_publish(|| state.cache.purge(), publish);
+    state.bump_assignment_generation();
+}
+
 /// `GET /api/providers` — providers with per-model health.
 pub async fn api_providers(
     State(state): State<Arc<AppState>>,
@@ -16718,9 +16813,9 @@ pub async fn api_providers(
     // disabled ones are not in the registry at all (they must not
     // route or be advertised), so the list merges both sources or
     // a disabled provider would be invisible and un-re-enableable.
-    let stored = match state.store.list_providers() {
+    let stored = match store_list_providers(&state).await {
         Ok(stored) => stored,
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
     let stored_enabled: HashMap<&str, Option<bool>> = stored
         .iter()
@@ -17294,9 +17389,9 @@ pub async fn api_provider_create(
             "provider `{id}` is declared in the config file and cannot be overridden at runtime"
         ));
     }
-    let stored = match state.store.list_providers() {
+    let stored = match store_list_providers(&state).await {
         Ok(stored) => stored,
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
     let existing = stored.iter().find(|p| p.id == id);
     if existing.is_none() && input.base_url.is_none() {
@@ -17498,8 +17593,9 @@ pub async fn api_provider_create(
 
     // Persist first; only publish to the live registry once durable, so a
     // storage failure surfaces as a real error instead of a phantom 201.
-    if let Err(e) = state.store.upsert_provider(&rp) {
-        return persistence_error(&e.to_string());
+    let (rp, saved) = store_upsert_provider(&state, rp).await;
+    if let Err(e) = saved {
+        return persistence_error(&e);
     }
     // A disabled provider is stored but never registered: it must
     // not route or be advertised until re-enabled. Disabling a
@@ -17507,27 +17603,24 @@ pub async fn api_provider_create(
     // Publish bracketed by cache purges (wave 40 audit A2):
     // no request may hit a pre-change answer under the new
     // routing, and no mid-publish put may survive it.
-    purge_around_publish(
-        || state.cache.purge(),
-        || {
-            if enabled {
-                // Clear any remembered disable first, or the registry
-                // guard would hide the registration being restored.
-                state.registry.set_provider_disabled(&id, false);
-                let p_cfg = crate::state::provider_from_runtime(&rp);
-                let config_provider = vibe_router_providers::build_provider(&p_cfg);
-                state.registry.set_runtime_provider(config_provider);
-            } else {
-                // Remember the disable, not just the deregistration: a
-                // later catalog sync / discovery pass must not re-register
-                // this id anonymously.
-                state.registry.set_provider_disabled(&id, true);
-                state.registry.remove_runtime_provider(&id);
-            }
-            // Runtime declarations may state prices; pricing must see them.
-            state.refresh_declared_rates();
-        },
-    );
+    publish_admin_change(&state, || {
+        if enabled {
+            // Clear any remembered disable first, or the registry
+            // guard would hide the registration being restored.
+            state.registry.set_provider_disabled(&id, false);
+            let p_cfg = crate::state::provider_from_runtime(&rp);
+            let config_provider = vibe_router_providers::build_provider(&p_cfg);
+            state.registry.set_runtime_provider(config_provider);
+        } else {
+            // Remember the disable, not just the deregistration: a
+            // later catalog sync / discovery pass must not re-register
+            // this id anonymously.
+            state.registry.set_provider_disabled(&id, true);
+            state.registry.remove_runtime_provider(&id);
+        }
+        // Runtime declarations may state prices; pricing must see them.
+        state.refresh_declared_rates();
+    });
     tracing::info!(provider = %id, enabled, "runtime provider saved");
     (
         StatusCode::CREATED,
@@ -17580,9 +17673,9 @@ pub async fn api_provider_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    let stored = match state.store.list_providers() {
+    let stored = match store_list_providers(&state).await {
         Ok(stored) => stored,
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
     if !stored.iter().any(|p| p.id == id) {
         if state.registry.runtime_provider_ids().contains(&id) {
@@ -17602,25 +17695,22 @@ pub async fn api_provider_delete(
     }
     // Delete durably first: a storage failure must surface, not be
     // swallowed behind a 204 while the row resurrects on restart.
-    match state.store.delete_provider(&id) {
+    match store_delete_provider(&state, &id).await {
         Ok(true) => {}
         Ok(false) => return not_found_error(format!("no provider `{id}`")),
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     }
     // Routing changed: a cached answer for a now-removed model must not
     // survive — publish bracketed by purges (wave 40 audit A2).
-    purge_around_publish(
-        || state.cache.purge(),
-        || {
-            state.registry.remove_runtime_provider(&id);
-            // The stored provider is gone, so its disable is forgotten too:
-            // the id is free for catalog/discovery registration again.
-            // (Only on this stored-delete path — never for a 409 above.)
-            state.registry.set_provider_disabled(&id, false);
-            // A removed provider's declared prices stop pricing with it.
-            state.refresh_declared_rates();
-        },
-    );
+    publish_admin_change(&state, || {
+        state.registry.remove_runtime_provider(&id);
+        // The stored provider is gone, so its disable is forgotten too:
+        // the id is free for catalog/discovery registration again.
+        // (Only on this stored-delete path — never for a 409 above.)
+        state.registry.set_provider_disabled(&id, false);
+        // A removed provider's declared prices stop pricing with it.
+        state.refresh_declared_rates();
+    });
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -17761,9 +17851,9 @@ pub async fn api_combo_create(
     // must not silently reset it to fallback. (Auto/catalog
     // combos carry no strategy to preserve; their
     // description is generated text, never preserved.)
-    let stored = match state.store.list_combos() {
+    let stored = match store_list_combos(&state).await {
         Ok(stored) => stored.into_iter().find(|c| c.name == name),
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
     let effective = if stored.is_none() && registry.is_file_combo(&name) {
         registry.combo(&name)
@@ -17819,9 +17909,9 @@ pub async fn api_combo_create(
             Err(detail) => return bad_request(&format!("combo `{name}`: {detail}")),
         };
     // Persist the trimmed name first; only publish once durable.
-    if let Err(e) = state
-        .store
-        .upsert_combo(&vibe_router_storage::RuntimeCombo {
+    if let Err(e) = store_upsert_combo(
+        &state,
+        vibe_router_storage::RuntimeCombo {
             name: name.clone(),
             description: description.clone(),
             models: input.models.clone(),
@@ -17830,21 +17920,20 @@ pub async fn api_combo_create(
             // Server-managed: None preserves the stored created_at.
             created_at: None,
             updated_at: None,
-        })
-    {
-        return persistence_error(&e.to_string());
-    }
-    purge_around_publish(
-        || state.cache.purge(),
-        || {
-            registry.set_runtime_combo(vibe_router_core::Combo {
-                name: name.clone(),
-                description: description.clone(),
-                models: input.models.clone(),
-                strategy: parsed_strategy,
-            });
         },
-    );
+    )
+    .await
+    {
+        return persistence_error(&e);
+    }
+    publish_admin_change(&state, || {
+        registry.set_runtime_combo(vibe_router_core::Combo {
+            name: name.clone(),
+            description: description.clone(),
+            models: input.models.clone(),
+            strategy: parsed_strategy,
+        });
+    });
     tracing::info!(combo = %name, "runtime combo saved");
     // Echo the effective state, including whether this runtime
     // combo shadows a file combo of the same name. Strategy
@@ -17877,9 +17966,9 @@ pub async fn api_combo_delete(
     // Serialize admin mutations across validate+persist+publish
     // (see AppState::admin_mutations).
     let _mutation = state.admin_mutations.lock().await;
-    let stored = match state.store.list_combos() {
+    let stored = match store_list_combos(&state).await {
         Ok(stored) => stored,
-        Err(e) => return persistence_error(&e.to_string()),
+        Err(e) => return persistence_error(&e),
     };
     if !stored.iter().any(|c| c.name == name) {
         if state.registry.auto_combo_names().contains(&name) {
@@ -17904,14 +17993,11 @@ pub async fn api_combo_delete(
     }
     // Durable delete first, like providers: on storage failure the
     // combo stays live and the error surfaces.
-    match state.store.delete_combo(&name) {
+    match store_delete_combo(&state, &name).await {
         Ok(true) => {
             // Routing changed: drop cached answers so a deleted combo
             // stops serving — bracketed purges (wave 40 audit A2).
-            purge_around_publish(
-                || state.cache.purge(),
-                || state.registry.remove_runtime_combo(&name),
-            );
+            publish_admin_change(&state, || state.registry.remove_runtime_combo(&name));
             // The combo is gone (or back to its file form):
             // drop its rotation cursor so a later combo of
             // the same name starts at its first member
@@ -17921,7 +18007,7 @@ pub async fn api_combo_delete(
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found_error(format!("no combo `{name}`")),
-        Err(e) => persistence_error(&e.to_string()),
+        Err(e) => persistence_error(&e),
     }
 }
 
@@ -19012,7 +19098,7 @@ pub async fn api_rate_create(
     // `max_price` eligibility), so — like every other
     // identity change — no pre-rate answer may replay under
     // the new rate and no mid-refresh put may survive it.
-    purge_around_publish(|| state.cache.purge(), || state.refresh_persisted_rates());
+    publish_admin_change(&state, || state.refresh_persisted_rates());
     tracing::info!(model = %model, "persisted rate set");
     let mut body = json!({
         "model": model,
@@ -19057,7 +19143,7 @@ pub async fn api_rate_delete(
             // audit M1): removing a rate changes the
             // sort:price / max_price identity cached answers
             // were produced under.
-            purge_around_publish(|| state.cache.purge(), || state.refresh_persisted_rates());
+            publish_admin_change(&state, || state.refresh_persisted_rates());
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => not_found_error(format!("no persisted rate for `{model}`")),
@@ -19378,7 +19464,7 @@ pub async fn api_health(
     // must still see them — same merge as /api/providers). A
     // storage failure degrades to serving-only rather than
     // darkening health, matching the measured degradation.
-    let stored = match state.store.list_providers() {
+    let stored = match store_list_providers(&state).await {
         Ok(stored) => stored,
         Err(e) => {
             tracing::warn!(
@@ -20323,10 +20409,9 @@ pub async fn api_alias_create(
     if let Err(e) = state.backend.save_alias(&alias, &target).await {
         return persistence_error(&e.to_string());
     }
-    purge_around_publish(
-        || state.cache.purge(),
-        || state.registry.set_alias(alias.clone(), target.clone()),
-    );
+    publish_admin_change(&state, || {
+        state.registry.set_alias(alias.clone(), target.clone())
+    });
     tracing::info!(alias = %alias, target = %target, "alias registered");
     (
         StatusCode::CREATED,
@@ -20345,12 +20430,9 @@ pub async fn api_alias_delete(
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_alias(&alias).await {
         Ok(true) => {
-            purge_around_publish(
-                || state.cache.purge(),
-                || {
-                    state.registry.remove_alias(&alias);
-                },
-            );
+            publish_admin_change(&state, || {
+                state.registry.remove_alias(&alias);
+            });
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => {
@@ -20486,10 +20568,7 @@ pub async fn api_proxy_create(
     // Routing changed (egress for future answers): purge
     // bracketed like provider/combo/alias/rate mutations
     // (wave 78 batch C — proxy mutations were the gap).
-    purge_around_publish(
-        || state.cache.purge(),
-        || state.registry.proxies().add(proxy.clone()),
-    );
+    publish_admin_change(&state, || state.registry.proxies().add(proxy.clone()));
     let mut shown = proxy;
     shown.url = vibe_router_providers::redact_url_for_log(&shown.url);
     (
@@ -20509,12 +20588,9 @@ pub async fn api_proxy_delete(
     let _mutation = state.admin_mutations.lock().await;
     match state.backend.delete_proxy(&id).await {
         Ok(true) => {
-            purge_around_publish(
-                || state.cache.purge(),
-                || {
-                    state.registry.proxies().remove(&id);
-                },
-            );
+            publish_admin_change(&state, || {
+                state.registry.proxies().remove(&id);
+            });
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(false) => {
@@ -31324,5 +31400,139 @@ mod wave90_batch_c_tests {
             None,
             "real text with surrounding spaces passes verbatim"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave95_admin_store_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Wave 95 batch B (HIGH): admin provider/combo CRUD
+    /// and the health rollup called the synchronous store
+    /// inline on async handlers, so a scan holding the
+    /// SQLite connection mutex parked a tokio worker
+    /// behind it. Current-thread runtime: an inline
+    /// blocking list stalls the timer itself; on the
+    /// blocking pool the timer ticks while the list
+    /// queues. The fixture list blocks a bounded 600ms
+    /// so the pre-fix failure is a slow timer, not a hang.
+    #[tokio::test(flavor = "current_thread")]
+    async fn api_providers_does_not_park_async_worker_wave95() {
+        struct SlowStore;
+        impl vibe_router_storage::UsageStore for SlowStore {
+            fn append(&self, _r: vibe_router_storage::UsageRecord) {}
+            fn recent(
+                &self,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn recent_by_request_id(
+                &self,
+                _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn recent_by_trace_id(
+                &self,
+                _id: &str,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn recent_by_tags(
+                &self,
+                _t: &[String],
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn export_range(
+                &self,
+                _f: Option<i64>,
+                _t: Option<i64>,
+                _l: u32,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::StoredUsage>>
+            {
+                Ok(Vec::new())
+            }
+            fn totals(&self) -> vibe_router_storage::StorageResult<vibe_router_storage::Totals> {
+                Ok(vibe_router_storage::Totals::default())
+            }
+            fn daily_usage(
+                &self,
+                _f: i64,
+                _t: i64,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::DailyUsage>>
+            {
+                Ok(Vec::new())
+            }
+        }
+        impl vibe_router_storage::ProviderStore for SlowStore {
+            fn list_providers(
+                &self,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::RuntimeProvider>>
+            {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(Vec::new())
+            }
+            fn upsert_provider(
+                &self,
+                _p: &vibe_router_storage::RuntimeProvider,
+            ) -> vibe_router_storage::StorageResult<()> {
+                Ok(())
+            }
+            fn delete_provider(&self, _id: &str) -> vibe_router_storage::StorageResult<bool> {
+                Ok(false)
+            }
+        }
+        impl vibe_router_storage::ComboStore for SlowStore {
+            fn list_combos(
+                &self,
+            ) -> vibe_router_storage::StorageResult<Vec<vibe_router_storage::RuntimeCombo>>
+            {
+                Ok(Vec::new())
+            }
+            fn upsert_combo(
+                &self,
+                _c: &vibe_router_storage::RuntimeCombo,
+            ) -> vibe_router_storage::StorageResult<()> {
+                Ok(())
+            }
+            fn delete_combo(&self, _n: &str) -> vibe_router_storage::StorageResult<bool> {
+                Ok(false)
+            }
+        }
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n[server]\nauto_discover_proxies = false\n",
+        )
+        .expect("fixture config");
+        let mut state = AppState::build(&cfg, None).await.expect("state builds");
+        state.store = Arc::new(SlowStore);
+        let state = Arc::new(state);
+        let listing = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                api_providers(State(state), OriginalUri(Uri::from_static("/"))).await
+            })
+        };
+        let started = Instant::now();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "timer ticked while the store list blocked: {:?}",
+            started.elapsed()
+        );
+        let resp = tokio::time::timeout(Duration::from_secs(5), listing)
+            .await
+            .expect("listing completes")
+            .expect("listing task");
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

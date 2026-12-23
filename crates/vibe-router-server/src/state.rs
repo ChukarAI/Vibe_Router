@@ -396,12 +396,15 @@ pub struct AppState {
     /// re-running the synchronous snapshot/ranking scan.
     assignment_flight: AssignmentFlight,
     /// Assignment-cache invalidation generation (wave 94
-    /// batch B): bumped when aggregates are invalidated
-    /// or config swaps, joining the health and key-pool
+    /// batch B): bumped after aggregates are invalidated,
+    /// a config swap publishes, an admin publish lands,
+    /// or a catalog/discovery identity change lands
+    /// (wave 95 batch B), joining the health and key-pool
     /// generations in the payload TTL token so a landed
     /// payload never answers past a change its inputs
-    /// already know about.
-    assignment_generation: AtomicU64,
+    /// already know about. `Arc` so the flight's
+    /// generation reader can own it.
+    assignment_generation: Arc<AtomicU64>,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -1598,9 +1601,12 @@ impl<T, K> Drop for FlightGuard<T, K> {
 /// key-pool cooldown, aggregates invalidation, config
 /// swap) invalidates inside the TTL so a cooldown
 /// recorded after the payload landed never reads
-/// `ready` from cache. Registry changes with no
-/// generation signal (a catalog landing) inside the
-/// window are bounded by the same stated staleness.
+/// `ready` from cache. A catalog/discovery landing
+/// that changes routing identity and every admin
+/// publish bump the state generation too (wave 95
+/// batch B), so they invalidate inside the TTL as
+/// well; only changes with no generation signal at
+/// all are bounded by the stated staleness.
 pub(crate) const ASSIGNMENT_PAYLOAD_TTL: Duration = Duration::from_millis(400);
 
 /// Single-flight assignment payload computation (wave
@@ -1621,22 +1627,29 @@ pub(crate) const ASSIGNMENT_PAYLOAD_TTL: Duration = Duration::from_millis(400);
 /// panics or disconnects clears the flight and one
 /// waiter re-claims; the last payload is untouched.
 /// Readiness generations an assignment payload was
-/// claimed under: (health, key-pool, state) — wave 94
-/// batch B TTL invalidation token.
-type AssignmentGeneration = (u64, u64, u64);
+/// claimed under: (health, key-pool, state,
+/// over-budget) — wave 94 batch B TTL invalidation
+/// token, budget leg wave 95 batch B (crossing the
+/// daily cap re-ranks to free-only picks, so a payload
+/// claimed under the cap must not answer past it).
+type AssignmentGeneration = (u64, u64, u64, bool);
+
+/// Landing channel for one assignment flight.
+type AssignmentPayloadReceiver = tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>;
 
 struct AssignmentFlight {
     inner: Mutex<AssignmentFlightInner>,
 }
 
 struct AssignmentFlightInner {
-    flight: Option<(
-        u64,
-        tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>,
-    )>,
+    /// In-flight computation: id, the generation it was
+    /// claimed under (wave 95 batch B — a waiter under a
+    /// newer generation must not accept its payload),
+    /// and the landing channel.
+    flight: Option<(u64, AssignmentGeneration, AssignmentPayloadReceiver)>,
     next_id: u64,
     /// Last landed payload, when it landed, and the
-    /// health generation it was claimed under (wave 94
+    /// generation it was claimed under (wave 94
     /// batch B TTL serving).
     last: Option<(Instant, AssignmentGeneration, Arc<serde_json::Value>)>,
 }
@@ -1657,39 +1670,63 @@ impl AssignmentFlight {
     where
         Fut: std::future::Future<Output = Arc<serde_json::Value>>,
     {
-        self.get_or_compute_with_generation((0, 0, 0), compute)
+        self.get_or_compute_with_generation(|| (0, 0, 0, false), compute)
             .await
     }
 
     /// [`Self::get_or_compute`] keyed on the readiness
-    /// generations (health, key-pool, state; wave 94
-    /// batch B): the last payload serves inside
+    /// generations (health, key-pool, state, over-budget;
+    /// wave 94 batch B, hardened wave 95 batch B): the
+    /// last payload serves inside
     /// [`ASSIGNMENT_PAYLOAD_TTL`] only while every
     /// generation stands where it was when that payload
-    /// was claimed.
+    /// was claimed. `generation` is a reader, re-read on
+    /// every loop pass and again at landing:
+    ///
+    /// * a waiter whose generation at arrival is newer
+    ///   than the flight's claimed generation waits for
+    ///   the landing, then loops and recomputes instead
+    ///   of accepting a payload computed from before the
+    ///   change it already knows about;
+    /// * a claimer whose generation moved mid-compute
+    ///   still answers its own poll (and same-generation
+    ///   waiters) but does not TTL-cache the payload, so
+    ///   the next poll recomputes from the new state.
+    ///
+    /// A waiter loops at most once: after one re-claim
+    /// the flight it waits on was claimed at or after
+    /// its arrival, so accepting that payload is at
+    /// least as fresh as arrival, and continuous
+    /// generation churn (success records, key marks
+    /// under traffic) cannot multiply herd computations
+    /// without bound. Each pass parks on the flight's
+    /// landing channel, never a busy spin.
     async fn get_or_compute_with_generation<Fut>(
         &self,
-        generation: AssignmentGeneration,
+        generation: impl Fn() -> AssignmentGeneration,
         compute: impl FnOnce() -> Fut,
     ) -> Arc<serde_json::Value>
     where
         Fut: std::future::Future<Output = Arc<serde_json::Value>>,
     {
         let mut compute = Some(compute);
+        let mut waiter_loops = 0u32;
         loop {
+            let generation_now = generation();
             enum Role {
                 Cached(Arc<serde_json::Value>),
                 Claimer(
                     u64,
+                    AssignmentGeneration,
                     tokio::sync::watch::Sender<Option<Arc<serde_json::Value>>>,
                 ),
-                Waiter(tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>),
+                Waiter(AssignmentGeneration, AssignmentPayloadReceiver),
             }
             let role = {
                 let mut inner = self.inner.lock();
                 let cached = match &inner.last {
                     Some((landed, claimed_generation, payload))
-                        if *claimed_generation == generation
+                        if *claimed_generation == generation_now
                             && landed.elapsed() < ASSIGNMENT_PAYLOAD_TTL =>
                     {
                         Some(payload.clone())
@@ -1699,23 +1736,47 @@ impl AssignmentFlight {
                 match cached {
                     Some(payload) => Role::Cached(payload),
                     None => match &inner.flight {
-                        Some((_, receiver)) => Role::Waiter(receiver.clone()),
+                        Some((_, claimed_generation, receiver)) => {
+                            Role::Waiter(*claimed_generation, receiver.clone())
+                        }
                         None => {
                             inner.next_id = inner.next_id.wrapping_add(1);
                             let id = inner.next_id;
                             let (sender, receiver) = tokio::sync::watch::channel(None);
-                            inner.flight = Some((id, receiver));
-                            Role::Claimer(id, sender)
+                            inner.flight = Some((id, generation_now, receiver));
+                            Role::Claimer(id, generation_now, sender)
                         }
                     },
                 }
             };
             match role {
                 Role::Cached(payload) => return payload,
-                Role::Waiter(mut receiver) => {
+                Role::Waiter(claimed_generation, mut receiver) => {
                     match receiver.wait_for(|value| value.is_some()).await {
                         Ok(value) => {
-                            return value.as_ref().expect("wait_for matched Some").clone();
+                            // Compare against the generation
+                            // at this waiter's arrival, not a
+                            // landing re-read: a change that
+                            // lands while waiting postdates
+                            // arrival (the claimer answers
+                            // under the same staleness, and
+                            // the payload is not TTL-cached),
+                            // while churn during a long cold
+                            // compute must not send the whole
+                            // herd through a second cold wait.
+                            // After one loop the flight was
+                            // claimed at or after arrival, so
+                            // its payload stands regardless.
+                            if claimed_generation == generation_now || waiter_loops >= 1 {
+                                return value.as_ref().expect("wait_for matched Some").clone();
+                            }
+                            // The flight was claimed before a
+                            // change this waiter already knows
+                            // about: loop, re-read the
+                            // generation, and claim/wait under
+                            // the new one.
+                            waiter_loops += 1;
+                            continue;
                         }
                         // Claimer died without a payload
                         // (panic/disconnect): loop and one
@@ -1723,7 +1784,7 @@ impl AssignmentFlight {
                         Err(_) => continue,
                     }
                 }
-                Role::Claimer(id, sender) => {
+                Role::Claimer(id, claimed_generation, sender) => {
                     struct FlightGuard<'a> {
                         flight: &'a AssignmentFlight,
                         id: u64,
@@ -1733,7 +1794,7 @@ impl AssignmentFlight {
                         fn drop(&mut self) {
                             if self.armed {
                                 let mut inner = self.flight.inner.lock();
-                                if matches!(&inner.flight, Some((id, _)) if *id == self.id) {
+                                if matches!(&inner.flight, Some((id, _, _)) if *id == self.id) {
                                     inner.flight = None;
                                 }
                             }
@@ -1752,10 +1813,18 @@ impl AssignmentFlight {
                     let _ = sender.send(Some(payload.clone()));
                     {
                         let mut inner = self.inner.lock();
-                        if matches!(&inner.flight, Some((flight_id, _)) if *flight_id == id) {
+                        if matches!(&inner.flight, Some((flight_id, _, _)) if *flight_id == id) {
                             inner.flight = None;
                         }
-                        inner.last = Some((Instant::now(), generation, payload.clone()));
+                        // TTL-cache only if the generation
+                        // stands where it was claimed: a
+                        // change mid-compute means this
+                        // payload may predate it, and the
+                        // next poll must recompute.
+                        if generation() == claimed_generation {
+                            inner.last =
+                                Some((Instant::now(), claimed_generation, payload.clone()));
+                        }
                     }
                     guard.armed = false;
                     return payload;
@@ -3164,7 +3233,7 @@ impl AppState {
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             daily_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             assignment_flight: AssignmentFlight::new(),
-            assignment_generation: AtomicU64::new(0),
+            assignment_generation: Arc::new(AtomicU64::new(0)),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -3638,6 +3707,12 @@ impl AppState {
     pub fn purge_cache_on_identity_change(&self, before: &str) {
         if self.registry.identity_fingerprint() != before {
             self.cache.purge();
+            // A catalog/discovery landing changed what
+            // assignment ranks: its TTL payload must not
+            // answer from before the landing (wave 95
+            // batch B). After the mutation, like every
+            // generation bump.
+            self.bump_assignment_generation();
             tracing::info!("routing identity changed; prompt cache purged");
         }
     }
@@ -4019,7 +4094,7 @@ impl AppState {
         // The assignment payload judged readiness against
         // those aggregates; its TTL cache must not answer
         // past the invalidation (wave 94 batch B).
-        self.assignment_generation.fetch_add(1, Ordering::Relaxed);
+        self.bump_assignment_generation();
     }
 
     /// All-history proven-model keys, TTL-cached and
@@ -4142,12 +4217,27 @@ impl AppState {
         });
     }
 
+    /// Bump the assignment TTL generation after a change
+    /// the payload inputs already know about (admin
+    /// publish, catalog/discovery identity change,
+    /// config swap, aggregates invalidation). Callers
+    /// bump AFTER the mutation lands (wave 95 batch B):
+    /// a bump first let a payload claimed in between
+    /// compute the old state and cache it under the new
+    /// generation.
+    pub(crate) fn bump_assignment_generation(&self) {
+        self.assignment_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Assignment payload through the single-flight
     /// (wave 93 batch B; see [`AssignmentFlight`]):
     /// concurrent polls share one computation, the
     /// landed payload serves sequential polls for
-    /// [`ASSIGNMENT_PAYLOAD_TTL`] unless health moved
-    /// since it was claimed (wave 94 batch B).
+    /// [`ASSIGNMENT_PAYLOAD_TTL`] unless a readiness
+    /// generation moved since it was claimed (wave 94
+    /// batch B). The token reader re-reads health,
+    /// key-pool, state, and the daily-budget verdict
+    /// (wave 95 batch B) on every flight pass.
     pub(crate) async fn assignment_payload<Fut>(
         &self,
         compute: impl FnOnce() -> Fut,
@@ -4155,13 +4245,19 @@ impl AppState {
     where
         Fut: std::future::Future<Output = Arc<serde_json::Value>>,
     {
+        let health = self.health.clone();
+        let budget = self.budget.clone();
+        let assignment_generation = self.assignment_generation.clone();
         self.assignment_flight
             .get_or_compute_with_generation(
-                (
-                    self.health.generation(),
-                    vibe_router_providers::key_pool_generation(),
-                    self.assignment_generation.load(Ordering::Relaxed),
-                ),
+                move || {
+                    (
+                        health.generation(),
+                        vibe_router_providers::key_pool_generation(),
+                        assignment_generation.load(Ordering::Relaxed),
+                        budget.over_budget(),
+                    )
+                },
                 compute,
             )
             .await
@@ -4396,11 +4492,6 @@ impl AppState {
     /// rejected while the new inference keys were already live.
     /// The cache purge likewise happens only on a successful swap.
     pub fn swap_config(&self, cfg: &AppConfig) -> Result<(), String> {
-        // Roles/registry/policy may all move under a swap;
-        // the assignment TTL cache must not answer past it
-        // (wave 94 batch B). Bumped even for a refused
-        // swap: one recompute is the whole cost.
-        self.assignment_generation.fetch_add(1, Ordering::Relaxed);
         let auth = Auth::from_config(cfg)?;
         let admin_auth = Auth::from_admin_config(cfg)?;
         // Auth-downgrade guard (wave 78 batch E): the guard
@@ -4633,6 +4724,13 @@ impl AppState {
                 *self.router.write() = router;
             },
         );
+        // Roles/registry/policy moved under the swap; the
+        // assignment TTL cache must not answer past it
+        // (wave 94 batch B). Bumped after the publish
+        // lands (wave 95 batch B), and only on success: a
+        // refused swap changed nothing and needs no
+        // recompute.
+        self.bump_assignment_generation();
         *self.refused_downgrade_logged.lock() = None;
         // Key hygiene on the applied config (wave 78 batch
         // C): a reload introducing a short / duplicate /
@@ -7578,6 +7676,9 @@ mod tests {
         // single-flight; past it the next poll recomputes.
         let flight = Arc::new(AssignmentFlight::new());
         let computes = Arc::new(AtomicUsize::new(0));
+        let health_gen = Arc::new(AtomicU64::new(7));
+        let generation =
+            |health_gen: Arc<AtomicU64>| move || (health_gen.load(Ordering::Relaxed), 0, 0, false);
         let compute = |computes: Arc<AtomicUsize>| {
             move || {
                 let computes = computes.clone();
@@ -7588,27 +7689,249 @@ mod tests {
             }
         };
         let first = flight
-            .get_or_compute_with_generation((7, 0, 0), compute(computes.clone()))
+            .get_or_compute_with_generation(
+                generation(health_gen.clone()),
+                compute(computes.clone()),
+            )
             .await;
         assert_eq!(first["n"], 1);
         let second = flight
-            .get_or_compute_with_generation((7, 0, 0), compute(computes.clone()))
+            .get_or_compute_with_generation(
+                generation(health_gen.clone()),
+                compute(computes.clone()),
+            )
             .await;
         assert_eq!(second["n"], 1, "inside the TTL the last payload serves");
         assert_eq!(computes.load(Ordering::Relaxed), 1);
         // Health moved (a cooldown/outcome landed): the
         // cached payload must not answer even inside TTL.
+        health_gen.store(8, Ordering::Relaxed);
         let third = flight
-            .get_or_compute_with_generation((8, 0, 0), compute(computes.clone()))
+            .get_or_compute_with_generation(
+                generation(health_gen.clone()),
+                compute(computes.clone()),
+            )
             .await;
         assert_eq!(third["n"], 2, "health change invalidates the TTL cache");
         // Past the TTL the next poll recomputes.
         tokio::time::sleep(ASSIGNMENT_PAYLOAD_TTL + Duration::from_millis(50)).await;
         let fourth = flight
-            .get_or_compute_with_generation((8, 0, 0), compute(computes.clone()))
+            .get_or_compute_with_generation(
+                generation(health_gen.clone()),
+                compute(computes.clone()),
+            )
             .await;
         assert_eq!(fourth["n"], 3, "past the TTL the payload recomputes");
         assert_eq!(computes.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn assignment_flight_waiter_newer_generation_recomputes_wave95() {
+        // Wave 95 batch B: the flight did not record the
+        // generation it was claimed under, so a waiter
+        // arriving after a readiness change accepted the
+        // in-flight payload computed from before it. The
+        // waiter must loop and recompute under its own
+        // generation; the claimer keeps its payload.
+        let flight = Arc::new(AssignmentFlight::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let claimer = {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            let released = released.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute_with_generation(
+                        || (7, 0, 0, false),
+                        move || {
+                            let computes = computes.clone();
+                            let released = released.clone();
+                            async move {
+                                let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                                while !released.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(Duration::from_millis(5)).await;
+                                }
+                                Arc::new(serde_json::json!({ "n": n }))
+                            }
+                        },
+                    )
+                    .await
+            })
+        };
+        // Let the claimer claim, then a waiter arrives
+        // under a newer generation (health moved).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waiter = {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute_with_generation(
+                        || (8, 0, 0, false),
+                        move || {
+                            let computes = computes.clone();
+                            async move {
+                                let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                                Arc::new(serde_json::json!({ "n": n }))
+                            }
+                        },
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        released.store(true, Ordering::Relaxed);
+        let claimed = tokio::time::timeout(Duration::from_secs(5), claimer)
+            .await
+            .expect("claimer completes")
+            .expect("claimer task");
+        assert_eq!(claimed["n"], 1);
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter completes")
+            .expect("waiter task");
+        assert_eq!(
+            waited["n"], 2,
+            "waiter under a newer generation recomputes, never accepts stale"
+        );
+        assert_eq!(computes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn assignment_bump_mid_compute_not_ttl_cached_wave95() {
+        // Wave 95 batch B: a generation bump landing
+        // mid-compute means the payload may predate the
+        // change; it answers its own poll but must not
+        // TTL-cache, even if the token later returns to
+        // the claimed value (the over-budget leg can
+        // flip back). The next poll recomputes; that
+        // landing, generation steady, caches normally.
+        let flight = Arc::new(AssignmentFlight::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let over_budget = Arc::new(AtomicBool::new(false));
+        let generation =
+            |over_budget: Arc<AtomicBool>| move || (0, 0, 0, over_budget.load(Ordering::Relaxed));
+        let compute = |computes: Arc<AtomicUsize>, flip: Option<Arc<AtomicBool>>| {
+            move || {
+                let computes = computes.clone();
+                async move {
+                    let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(flip) = flip {
+                        // Budget crossed (and the compute
+                        // may already have read the old
+                        // verdict) before landing.
+                        flip.store(true, Ordering::Relaxed);
+                    }
+                    Arc::new(serde_json::json!({ "n": n }))
+                }
+            }
+        };
+        let first = flight
+            .get_or_compute_with_generation(
+                generation(over_budget.clone()),
+                compute(computes.clone(), Some(over_budget.clone())),
+            )
+            .await;
+        assert_eq!(first["n"], 1);
+        // Token returns to the claimed value inside the
+        // TTL: the mid-compute payload still must not
+        // serve from cache.
+        over_budget.store(false, Ordering::Relaxed);
+        let second = flight
+            .get_or_compute_with_generation(
+                generation(over_budget.clone()),
+                compute(computes.clone(), None),
+            )
+            .await;
+        assert_eq!(
+            second["n"], 2,
+            "bump mid-compute: payload was not TTL-cached"
+        );
+        let third = flight
+            .get_or_compute_with_generation(
+                generation(over_budget.clone()),
+                compute(computes.clone(), None),
+            )
+            .await;
+        assert_eq!(third["n"], 2, "steady generation caches inside TTL");
+        assert_eq!(computes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn catalog_identity_change_invalidates_assignment_ttl_wave95() {
+        // Wave 95 batch B: a catalog/discovery landing
+        // that changed routing identity purged the prompt
+        // cache but left the assignment TTL payload
+        // answering from before the landing. The identity
+        // hook now bumps the assignment generation, so
+        // the next poll recomputes inside the TTL; an
+        // identity-preserving pass keeps the TTL serving.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let computes = Arc::new(AtomicUsize::new(0));
+        let compute = |computes: Arc<AtomicUsize>| {
+            move || {
+                let computes = computes.clone();
+                async move {
+                    let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                    Arc::new(serde_json::json!({ "n": n }))
+                }
+            }
+        };
+        let first = state.assignment_payload(compute(computes.clone())).await;
+        assert_eq!(first["n"], 1);
+        // Identity-preserving pass: TTL still serves.
+        let before = state.registry.identity_fingerprint();
+        state.purge_cache_on_identity_change(&before);
+        let second = state.assignment_payload(compute(computes.clone())).await;
+        assert_eq!(second["n"], 1, "no identity change, TTL serves");
+        // Catalog landing registers a provider: identity
+        // moves, the landed payload must not answer.
+        let before = state.registry.identity_fingerprint();
+        let rp = vibe_router_storage::RuntimeProvider {
+            id: "cat95".into(),
+            display_name: None,
+            base_url: "https://93.184.216.50/v1".into(),
+            format: None,
+            auth_scheme: None,
+            auth_secret: None,
+            api_keys: Vec::new(),
+            key_strategy: None,
+            headers: Vec::new(),
+            models: vec![vibe_router_storage::RuntimeModel {
+                id: "m1".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: None,
+                price_micros: None,
+                tier: None,
+                quality_score: None,
+                quality_source: None,
+                capabilities: Vec::new(),
+            }],
+            passthrough: false,
+            billing: None,
+            data_policy: None,
+            enabled: Some(true),
+            last_health_check: None,
+        };
+        state
+            .registry
+            .set_runtime_provider(vibe_router_providers::build_provider(
+                &provider_from_runtime(&rp),
+            ));
+        state.purge_cache_on_identity_change(&before);
+        let third = state.assignment_payload(compute(computes.clone())).await;
+        assert_eq!(
+            third["n"], 2,
+            "catalog identity change invalidates the assignment TTL cache"
+        );
+        assert_eq!(computes.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

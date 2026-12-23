@@ -802,7 +802,10 @@ impl HealthState {
     /// every health verdict that could change a member's
     /// ready/cooling state. Consumers caching a readiness
     /// verdict compare generations instead of trusting a
-    /// TTL alone.
+    /// TTL alone. Bumps land AFTER the mutation they
+    /// announce (wave 95 batch B): a bump first let a
+    /// payload claimed in between compute the old state
+    /// and cache it under the new generation.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
     }
@@ -1127,6 +1130,12 @@ impl HealthState {
                 cb.claim_probe(token);
                 token
             });
+            if claim.is_some() {
+                // Canary claimed: siblings just closed
+                // (wave 95 batch B transition bump, after
+                // the claim landed).
+                self.bump_generation();
+            }
             return (
                 Usability::Ready,
                 Reservation {
@@ -1161,8 +1170,20 @@ impl HealthState {
             claim = Some(token);
         }
         let (usability, rpm_generation) = e.rpm.reserve();
+        // Transition bump (wave 95 batch B): this booking
+        // filled the RPM window (the peek above proved it
+        // open) and/or claimed the canary — readiness for
+        // the next poll just changed, so a TTL-cached
+        // assignment payload must not keep answering
+        // ready. Ordinary bookings inside an open window
+        // do not bump.
+        let filled = matches!(usability, Usability::Ready)
+            && matches!(e.rpm.peek(), Usability::RateLimited(_));
         if matches!(usability, Usability::Ready) {
             e.in_flight = e.in_flight.saturating_add(1);
+            if filled || claim.is_some() {
+                self.bump_generation();
+            }
         } else if half_open {
             // Defensive: the window filled between peek and
             // reserve cannot happen under the lock, but a
@@ -1324,11 +1345,19 @@ impl HealthState {
     /// decrementing an entry it never incremented.
     pub fn refund_reservation_owned(&self, model: &str, generation: u64, in_flight_owned: bool) {
         let mut g = self.inner.write();
+        let mut reopened = false;
         if let Some(e) = g.get_mut(model) {
+            let was_full = matches!(e.rpm.peek(), Usability::RateLimited(_));
             e.rpm.refund(generation);
+            reopened = was_full && matches!(e.rpm.peek(), Usability::Ready);
             if in_flight_owned {
                 e.in_flight = e.in_flight.saturating_sub(1);
             }
+        }
+        drop(g);
+        if reopened {
+            // Window reopened (wave 95 batch B).
+            self.bump_generation();
         }
     }
 
@@ -1342,8 +1371,15 @@ impl HealthState {
     /// no-op, as with `refund_reservation`.
     pub fn refund_additional(&self, model: &str, generation: u64) {
         let mut g = self.inner.write();
+        let mut reopened = false;
         if let Some(e) = g.get_mut(model) {
+            let was_full = matches!(e.rpm.peek(), Usability::RateLimited(_));
             e.rpm.refund(generation);
+            reopened = was_full && matches!(e.rpm.peek(), Usability::Ready);
+        }
+        drop(g);
+        if reopened {
+            self.bump_generation();
         }
     }
 
@@ -1371,7 +1407,14 @@ impl HealthState {
         };
         e.last_touched = Instant::now();
         match e.rpm.reserve() {
-            (Usability::Ready, Some(generation)) => Ok(generation),
+            (Usability::Ready, Some(generation)) => {
+                if matches!(e.rpm.peek(), Usability::RateLimited(_)) {
+                    // This charge filled the window
+                    // (wave 95 batch B transition bump).
+                    self.bump_generation();
+                }
+                Ok(generation)
+            }
             (Usability::RateLimited(t), _) | (Usability::Cooldown(t), _) => Err(t),
             // Ready without a generation cannot happen (reserve
             // always tokens a booking); refuse rather than book
@@ -1491,8 +1534,14 @@ impl HealthState {
                 return Err(t);
             }
         }
+        let mut filled = false;
         let generation = if charge_rpm {
-            match e.map(|e| e.rpm.reserve()) {
+            match e.map(|e| {
+                let booked = e.rpm.reserve();
+                filled = matches!(booked.0, Usability::Ready)
+                    && matches!(e.rpm.peek(), Usability::RateLimited(_));
+                booked
+            }) {
                 None => Some(0),
                 Some((Usability::Ready, Some(generation))) => Some(generation),
                 Some((Usability::RateLimited(t), _)) | Some((Usability::Cooldown(t), _)) => {
@@ -1512,6 +1561,7 @@ impl HealthState {
         };
         // Booked: only now claim the canary, so a refused send
         // never strands the probe.
+        let claimed_canary = half_open;
         let claim = if half_open {
             let cb = cb.as_mut().expect("half_open implies a circuit");
             let seq = self.next_probe_claim.fetch_add(1, Ordering::SeqCst);
@@ -1523,6 +1573,12 @@ impl HealthState {
         } else {
             None
         };
+        if filled || claimed_canary {
+            // Window filled and/or canary claimed
+            // (wave 95 batch B transition bump, after
+            // both mutations landed).
+            self.bump_generation();
+        }
         Ok((claim, generation))
     }
 
@@ -1631,7 +1687,6 @@ impl HealthState {
         claim: Option<u64>,
         in_flight_owned: bool,
     ) {
-        self.bump_generation();
         self.maybe_prune();
         let provider = provider_of(model);
         {
@@ -1766,6 +1821,7 @@ impl HealthState {
             // is dropped, but the circuit verdict above
             // already landed — a flooded model name cannot
             // shield its provider from the breaker.
+            self.bump_generation();
             return;
         };
         let now = Instant::now();
@@ -1861,6 +1917,8 @@ impl HealthState {
                 }
             }
         }
+        drop(g);
+        self.bump_generation();
     }
 
     /// Neutral verdict for a half-open canary that will never record
@@ -1877,10 +1935,18 @@ impl HealthState {
     pub fn release_probe_claim(&self, model: &str, claim: Option<u64>) {
         let provider = provider_of(model);
         let mut cg = self.circuits.write();
+        let mut released = false;
         if let Some(cb) = cg.get_mut(provider) {
             if cb.current_state() == CircuitState::HalfOpen && cb.owns_probe(claim) {
                 cb.release_probe_claim();
+                released = true;
             }
+        }
+        drop(cg);
+        if released {
+            // The canary slot reopened for every sibling
+            // (wave 95 batch B transition bump).
+            self.bump_generation();
         }
     }
 
@@ -1935,7 +2001,6 @@ impl HealthState {
         if duration.is_zero() {
             return;
         }
-        self.bump_generation();
         self.maybe_prune();
         let until = instant_plus(Instant::now(), duration);
         let mut g = self.inner.write();
@@ -1948,6 +2013,8 @@ impl HealthState {
                 e.observed_cooldown_until = Some(until);
             }
         }
+        drop(g);
+        self.bump_generation();
     }
 
     /// Record provider latency in milliseconds.
@@ -1976,7 +2043,6 @@ impl HealthState {
 
     /// Trip a provider's circuit breaker manually.
     pub fn trip_circuit(&self, provider: &str, duration: Option<Duration>) {
-        self.bump_generation();
         self.maybe_prune();
         let mut cg = self.circuits.write();
         let dur = duration.unwrap_or(self.circuit_cooldown);
@@ -1997,6 +2063,8 @@ impl HealthState {
         cb.tripped_at = Some(Instant::now());
         cb.tripped_until = Some(instant_plus(Instant::now(), dur));
         cb.last_touched = Instant::now();
+        drop(cg);
+        self.bump_generation();
     }
 
     /// Reset a provider's circuit breaker to CLOSED. A
@@ -2006,12 +2074,13 @@ impl HealthState {
     /// never does this — only expiry or this reset reopens
     /// a dead allowance.
     pub fn reset_circuit(&self, provider: &str) {
-        self.bump_generation();
         let mut cg = self.circuits.write();
         if let Some(cb) = cg.get_mut(provider) {
             cb.record_success(None);
         }
+        drop(cg);
         self.provider_cooldowns.write().remove(provider);
+        self.bump_generation();
     }
 
     /// Advance every breaker's lazy state machine
@@ -2054,7 +2123,6 @@ impl HealthState {
     /// An explicit manual reset clears both the failure cooldown and the
     /// observed pacing window.
     pub fn clear(&self, model: &str) {
-        self.bump_generation();
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.cooldown_until = None;
@@ -2062,6 +2130,8 @@ impl HealthState {
             e.observed_cooldown_until = None;
             e.backoff_level = 0;
         }
+        drop(g);
+        self.bump_generation();
     }
 
     /// Snapshot for the UI and `status`.
@@ -3459,6 +3529,51 @@ mod tests {
         // Refunding an unknown model mints no entry.
         h.refund_reservation("p/never-seen", 1);
         assert!(h.snapshot().iter().all(|s| s.model != "p/never-seen"));
+    }
+
+    #[test]
+    fn rpm_full_reopen_and_canary_transitions_bump_generation_wave95() {
+        // Wave 95 batch B: the readiness generation moved
+        // on outcome records but not when an RPM window
+        // filled/reopened or a half-open canary was
+        // claimed/released, so a TTL-cached assignment
+        // payload kept answering `ready` for a model the
+        // window/breaker had just closed (or `cooling`
+        // after a refund reopened it). Only the
+        // transitions bump: ordinary bookings inside an
+        // open window and blocked reserves do not.
+        let h = HealthState::default();
+        h.set_rpm("p/m", 2, 100);
+        let gen = h.generation();
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
+        assert_eq!(h.generation(), gen, "booking inside an open window");
+        let (usability, _) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
+        assert!(h.generation() > gen, "window filled: generation moves");
+        let gen = h.generation();
+        assert!(matches!(h.reserve("p/m"), Usability::RateLimited(_)));
+        assert_eq!(h.generation(), gen, "blocked reserve books nothing");
+        h.refund_reservation("p/m", reservation.rpm_generation.expect("slot token"));
+        assert!(h.generation() > gen, "refund reopened the window");
+        let gen = h.generation();
+        let extra = h.charge_additional("p/m").expect("extra slot fills window");
+        assert!(h.generation() > gen, "charge_additional filled the window");
+        let gen = h.generation();
+        h.refund_additional("p/m", extra);
+        assert!(h.generation() > gen, "refund_additional reopened it");
+
+        // Canary claim/release are readiness transitions
+        // for every sibling on the provider.
+        let h = half_open_health();
+        let gen = h.generation();
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
+        assert!(reservation.claim.is_some(), "canary claimed");
+        assert!(h.generation() > gen, "canary claim moves generation");
+        let gen = h.generation();
+        h.release_probe_claim("p/m", reservation.claim);
+        assert!(h.generation() > gen, "canary release moves generation");
     }
 
     #[test]
