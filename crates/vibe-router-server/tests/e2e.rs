@@ -9858,10 +9858,13 @@ fn ok_body_content(content: &str) -> String {
 }
 
 #[tokio::test]
-async fn dead_key_401_fails_over_without_cooling_the_candidate() {
+async fn dead_key_401_fails_over_and_cools_pool_less_candidate_wave92() {
     // Default classifier: 401 is a key fault — fail over to the
-    // healthy member, but do not cool the whole candidate (its
-    // other keys may be fine) and do not stop the chain.
+    // healthy member and do not stop the chain. These test
+    // providers are pool-less (no rotatable credential), so
+    // wave 92 cools the model scope instead of re-burning the
+    // dead candidate on every request; pooled providers keep
+    // the no-candidate-cooling rule (other keys may be fine).
     let bad = MockUpstream::json(
         401,
         "Unauthorized",
@@ -9881,8 +9884,8 @@ async fn dead_key_401_fails_over_without_cooling_the_candidate() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["choices"][0]["message"]["content"], "from good");
     assert!(
-        state.health.peek("bad/m").is_ready(),
-        "401 must not cool the candidate"
+        !state.health.peek("bad/m").is_ready(),
+        "pool-less 401 cools the candidate (wave 92)"
     );
 
     // A genuine request error still stops the chain.
