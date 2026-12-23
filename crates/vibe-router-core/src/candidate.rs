@@ -103,6 +103,31 @@ pub struct Candidate {
     /// without resolve knowledge (unknown = pooled =
     /// model scope only).
     pub provider_pool_less: bool,
+    /// The serving provider's live key pool is empty
+    /// (keyless or static-auth single attempt), copied at
+    /// resolve time (wave 92 batch A). Distinct from
+    /// [`Self::provider_pool_less`] (which also covers a
+    /// one-key pool): a generic 401/403 from an empty pool
+    /// has no key to retire, so the driver cools the model
+    /// instead of re-burning an attempt every request. A
+    /// one-key pool retires its key in the transport and
+    /// needs no model cooldown. `false` is the safe
+    /// default for candidates built without resolve
+    /// knowledge (unknown = pooled).
+    pub provider_pool_empty: bool,
+    /// This candidate came from a generated free-only
+    /// chain (`server.auto_free_only` auto chains, or the
+    /// catalog `daily-free` chain under free-only), copied
+    /// at resolve time (wave 92 batch A). Execution
+    /// re-validates the current provider generation is
+    /// still unmetered (known-free or subscription, no
+    /// nonzero persisted rate) before contact, exactly as
+    /// the daily-budget gate's `require_free` does for
+    /// over-budget requests: a provider generation swap
+    /// between resolution and execution must not bill a
+    /// chain the operator restricted to free members.
+    /// Operator combos and direct models never carry it.
+    pub require_unmetered: bool,
 }
 
 impl Candidate {
@@ -124,6 +149,8 @@ impl Candidate {
             stated_latency_p50_ms: None,
             effort_levels: None,
             provider_pool_less: false,
+            provider_pool_empty: false,
+            require_unmetered: false,
         }
     }
 
@@ -145,6 +172,8 @@ impl Candidate {
             stated_latency_p50_ms: None,
             effort_levels: None,
             provider_pool_less: false,
+            provider_pool_empty: false,
+            require_unmetered: false,
         }
     }
 
@@ -238,6 +267,20 @@ impl Candidate {
     /// single-account (see [`Candidate::provider_pool_less`]).
     pub fn with_provider_pool_less(mut self, pool_less: bool) -> Self {
         self.provider_pool_less = pool_less;
+        self
+    }
+
+    /// Attach whether the serving provider's live key
+    /// pool is empty (see [`Candidate::provider_pool_empty`]).
+    pub fn with_provider_pool_empty(mut self, pool_empty: bool) -> Self {
+        self.provider_pool_empty = pool_empty;
+        self
+    }
+
+    /// Attach the generated free-only chain requirement
+    /// (see [`Candidate::require_unmetered`]).
+    pub fn with_require_unmetered(mut self, require_unmetered: bool) -> Self {
+        self.require_unmetered = require_unmetered;
         self
     }
 

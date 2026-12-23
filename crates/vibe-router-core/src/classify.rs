@@ -11,7 +11,7 @@
 
 use std::time::Duration;
 
-use crate::Outcome;
+use crate::{Fallback, Outcome};
 
 /// Attempts and delay for retrying the *same* candidate before giving up on
 /// it and falling over. Kept separate from [`Outcome`] because retry is a
@@ -1188,20 +1188,91 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
     out
 }
 
-/// Clear account wording (wave 91 batch A, H2): the
-/// evidence names the account's quota/billing state
-/// itself — `insufficient_quota`, a free allowance,
-/// billing/payment — so every sibling model on the
-/// provider shares it and the tried key is the account
-/// that stated it. Deliberately narrower than the
-/// classifier's provider-scope list: bare 402/5xx,
-/// `insufficient credits`, and generic quota/rate-limit
-/// wording stay ambiguous (a per-key balance or a
-/// per-model window states those too), and a stated
-/// per-model scope wins over the account reading.
-/// Shared by the transport key mark and the driver's
-/// sibling skip so both judge the same evidence.
-pub fn is_clear_account_wording(text: &str) -> bool {
+/// Narrow account/billing-blocked wording (wave 88
+/// quota-failover; moved to core wave 92 batch A so the
+/// classifier, the transport key mark, and the cooldown
+/// floor judge one list): the account itself cannot
+/// serve — inference blocked, account suspended, credits
+/// gone — as opposed to one dead key or a content-filter
+/// refusal. The wording actually probed upstream was
+/// "Inference is blocked on this account. Please contact
+/// support@..." with no machine code: neither "inference
+/// blocked" nor "account is blocked" appears in it, so
+/// the needles that sentence carries are listed
+/// explicitly.
+pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
+    "inference_blocked",
+    "inference blocked",
+    "inference is blocked",
+    "blocked on this account",
+    "account_blocked",
+    "account blocked",
+    "account is blocked",
+    "account_suspended",
+    "account suspended",
+    "account is suspended",
+    "account_disabled",
+    "account disabled",
+    "account deactivated",
+    "account banned",
+    "organization suspended",
+    "organisation suspended",
+    "workspace suspended",
+    "insufficient credits",
+    "insufficient credit",
+    "credits exhausted",
+    "credit exhausted",
+    "out of credits",
+    "no credits remaining",
+    "insufficient balance",
+    "balance exhausted",
+    "insufficient funds",
+    "billing disabled",
+];
+
+/// Cooldown for an account-blocked candidate / key: long
+/// (the auth-cooldown scale), capped at the operator
+/// cooldown ceiling wherever it is applied.
+pub const ACCOUNT_BLOCKED_COOLDOWN_MS: u64 = 30 * 60_000;
+
+/// Narrow quota/free-allowance wording beyond the
+/// original "quota exceeded" (wave 88 quota-failover;
+/// moved to core wave 92 batch A): the machine code
+/// `quota_exceeded` never matched the spaced needle, and
+/// `insufficient_quota` / free-allowance exhaustion fell
+/// to the bare status rule. The reached/token variants
+/// cover "Your free token allowance has been reached.
+/// Please retry in 32768 seconds." — only the
+/// unsubsumed needles are listed.
+pub const QUOTA_NEEDLES: &[&str] = &[
+    "quota_exceeded",
+    "quota exhausted",
+    "insufficient_quota",
+    "insufficient quota",
+    "resource_exhausted",
+    "resource exhausted",
+    "free allowance",
+    "free token allowance",
+    "allowance exhausted",
+    "allowance has been reached",
+    "allowance reached",
+    "daily limit reached",
+    "daily quota",
+    "usage limit reached",
+];
+
+/// Cooldown floor for a quota/free-allowance verdict or
+/// key mark (wave 88 batch B2): an exhausted free
+/// allowance is not a 60s fault, so it cools at least 10
+/// minutes even when the wording states no wait. Capped
+/// at the operator cooldown ceiling wherever applied; a
+/// longer stated wait still floors above it.
+pub const QUOTA_COOLDOWN_FLOOR_MS: u64 = 10 * 60_000;
+
+/// Wording that scopes a quota/allowance fault to one
+/// model: it wins over the account reading, because the
+/// upstream stated the narrower fault.
+fn is_model_scoped_wording(lower: &str) -> bool {
     const MODEL_SCOPED: &[&str] = &[
         "per-model",
         "per model",
@@ -1218,6 +1289,115 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "tokens per minute",
         "requests per minute",
     ];
+    MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
+}
+
+/// Account/billing-blocked wording (wave 92 batch A):
+/// the classifier scopes this evidence to the provider
+/// account, so the transport marks the tried pooled key
+/// with it even on a non-rotating status — the key is
+/// the account that stated it. This decides only the
+/// key mark: sibling contact / rotation policy for a
+/// pooled 402 stays exactly as it was (the driver's
+/// sibling skip still judges [`is_clear_account_wording`]
+/// alone). A stated per-model scope wins over the
+/// account reading.
+pub fn is_account_billing_wording(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !is_model_scoped_wording(&lower)
+        && ACCOUNT_BLOCKED_NEEDLES
+            .iter()
+            .any(|needle| lower.contains(needle))
+}
+
+/// Quota/free-allowance wording (wave 92 batch A): the
+/// narrow quota evidence a 429 states when its wait is
+/// an allowance window, not a pacing window — the key
+/// mark honours a long stated wait past the observed
+/// hint cap and floors at the quota cooldown. Generic
+/// rate-limit wording is deliberately absent (that is
+/// the pacing fault the observed cap exists for), and a
+/// stated per-model scope keeps the pacing path.
+pub fn is_quota_wording(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    !is_model_scoped_wording(&lower)
+        && (lower.contains("quota exceeded")
+            || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle)))
+}
+
+/// Cooldown floor for a quota/account key mark (wave 92
+/// batch A), mirroring the classifier verdicts: account/
+/// billing-blocked evidence floors at the account
+/// cooldown, quota/free-allowance evidence at the quota
+/// floor. The operator cooldown ceiling still caps the
+/// mark wherever it is applied.
+pub fn key_cooldown_floor(text: &str) -> Duration {
+    let lower = text.to_ascii_lowercase();
+    // Only the account-blocked needles carry the account
+    // cooldown in the classifier; billing/payment shapes
+    // outside that list take the quota floor there, and
+    // the key mark mirrors it rather than overcooling.
+    let account = ACCOUNT_BLOCKED_NEEDLES
+        .iter()
+        .any(|needle| lower.contains(needle));
+    if account {
+        Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS)
+    } else {
+        Duration::from_millis(QUOTA_COOLDOWN_FLOOR_MS)
+    }
+}
+
+/// Pool-less generic auth conversion (wave 92 batch A):
+/// a generic 401/403 classified failover-without-cooldown
+/// assumes the transport rotated past a dead key. With
+/// an empty key pool (keyless or static-auth single
+/// attempt) there is no key to retire, so the same
+/// verdict burned an attempt on every request. Convert
+/// it to a model-scope fallback cooling for the account
+/// cooldown, floored by any stated wait (the operator
+/// ceiling caps it at record time). Provider scope
+/// stays reserved for clear account wording, which
+/// already classifies as a provider fallback and passes
+/// through unchanged; content-filter wording is exempt
+/// (the request, not the credential, was refused). An
+/// explicit operator rule classifying generic auth
+/// otherwise also stands: only the failover-without-
+/// cooldown verdict converts.
+pub fn pool_less_generic_auth_outcome(
+    outcome: Outcome,
+    status: u16,
+    detail: &str,
+    retry_after: Option<Duration>,
+) -> Outcome {
+    if matches!(status, 401 | 403)
+        && !is_content_filter_wording(detail)
+        && matches!(outcome, Outcome::FailoverNoCooldown { .. })
+    {
+        Outcome::Fallback(
+            Fallback::new(status).with_cooldown(
+                Duration::from_millis(ACCOUNT_BLOCKED_COOLDOWN_MS)
+                    .max(retry_after.unwrap_or(Duration::ZERO)),
+            ),
+        )
+    } else {
+        outcome
+    }
+}
+
+/// Clear account wording (wave 91 batch A, H2): the
+/// evidence names the account's quota/billing state
+/// itself — `insufficient_quota`, a free allowance,
+/// billing/payment — so every sibling model on the
+/// provider shares it and the tried key is the account
+/// that stated it. Deliberately narrower than the
+/// classifier's provider-scope list: bare 402/5xx and
+/// generic quota/rate-limit wording stay ambiguous for
+/// the sibling skip, and a stated per-model scope wins
+/// over the account reading. Shared by the transport
+/// key mark and the driver's sibling skip; the wider
+/// account/billing list ([`is_account_billing_wording`])
+/// marks the tried key only (wave 92 batch A).
+pub fn is_clear_account_wording(text: &str) -> bool {
     const NEEDLES: &[&str] = &[
         "insufficient_quota",
         "insufficient quota",
@@ -1241,8 +1421,7 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "resource exhausted",
     ];
     let lower = text.to_ascii_lowercase();
-    !MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
-        && NEEDLES.iter().any(|needle| lower.contains(needle))
+    !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
 }
 
 /// Quota/account wording on an auth status (wave 91

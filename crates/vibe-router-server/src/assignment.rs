@@ -51,6 +51,20 @@
 //! on record: persisted success is unknown, not absent,
 //! so it must not flip to `never_observed`; a genuine
 //! zero-success read still reads `never_observed`.
+//! Daily-budget exhaustion binds here exactly as in the
+//! driver (wave 92 batch A): while over budget only
+//! known-free members with no nonzero persisted rate
+//! count toward status/readiness and unconfigured
+//! picks, and a role with no such member is
+//! `unavailable` with basis `daily_budget_exceeded` —
+//! never plain `ready` on a paid route the driver would
+//! refuse. Subscription alone does not pass the budget
+//! gate, here or in the driver. An unconfigured pick
+//! under `server.auto_free_only` that no free-eligible
+//! route could fill likewise never reads plain `ready`:
+//! status `unavailable`, basis `free_only_ineligible`
+//! (configured roles are untouched; free-only is a
+//! generation filter, not a driver gate).
 //!
 //! Each role also carries additive `tier` / `quality_score`
 //! fields: the picked model's *stated* metadata (a combo's
@@ -82,6 +96,7 @@ use vibe_router_core::{
 };
 use vibe_router_health::{ReadinessEvidence, Usability};
 use vibe_router_providers::CredentialServability;
+use vibe_router_routing::BudgetGate;
 use vibe_router_storage::ModelUsageAggregate;
 
 use crate::routes::{check_auth_readonly_surface, reject_unknown_query, surface_of, Surface};
@@ -277,6 +292,33 @@ fn free_eligible_model(model_str: &str, state: &AppState) -> bool {
         })
 }
 
+/// Known-free judgement for the daily-budget gate (wave
+/// 92 batch A), mirroring the driver: only a known-free
+/// member with no nonzero persisted operator rate may
+/// serve while over budget. Subscription billing does
+/// not pass the budget gate.
+fn budget_eligible_member(state: &AppState, member: &str) -> bool {
+    matches!(state.registry.resolve(member), Ok(Resolution::Single(cand))
+        if cand.free == Some(true)
+            && !cand.persisted_rate().is_some_and(|rate| rate.is_nonzero())
+            && !state
+                .registry
+                .persisted_rate(member.split_once('/').map_or("", |(p, _)| p), member)
+                .is_some_and(|rate| rate.is_nonzero()))
+}
+
+/// True when some resolvable member may serve while over
+/// the daily budget. A combo serves through its
+/// budget-eligible members exactly as the driver
+/// partitions it, so one such member qualifies the
+/// entry; its snapshot judges status from those members
+/// alone.
+fn budget_eligible_model(model_str: &str, state: &AppState) -> bool {
+    resolvable_members(model_str, state)
+        .iter()
+        .any(|m| budget_eligible_member(state, m))
+}
+
 /// One consistent assignment snapshot for a model/combo
 /// (wave 88 batch C): status, readiness, and the ranked-pick
 /// proven verdict all derive from the same per-member health
@@ -372,15 +414,29 @@ fn member_state(evidence: &ReadinessEvidence, credential: CredentialServability)
     }
 }
 
+/// Operator gates one snapshot judges members against,
+/// read once per assignment call: data-policy floor,
+/// price ceiling, and daily-budget exhaustion (wave 92
+/// batch A).
+struct SnapshotGates<'a> {
+    floor: &'a DataPolicyRequirement,
+    ceiling: &'a PriceCeiling,
+    over_budget: bool,
+}
+
 fn model_snapshot(
     model_str: &str,
     state: &AppState,
-    floor: &DataPolicyRequirement,
-    ceiling: &PriceCeiling,
+    gates: &SnapshotGates<'_>,
     aggregates: &HashMap<String, ModelUsageAggregate>,
     aggregates_available: bool,
     credential_cache: &CredentialCache,
 ) -> ModelSnapshot {
+    let SnapshotGates {
+        floor,
+        ceiling,
+        over_budget,
+    } = *gates;
     let unavailable = |basis: &str| ModelSnapshot {
         status: "unavailable",
         readiness: readiness_json(basis, None, None, None),
@@ -406,7 +462,25 @@ fn model_snapshot(
         });
     }
     let resolvable_len = members.len();
-    let members = eligible;
+    let members = if over_budget {
+        // Daily-budget exhaustion (wave 92 batch A): only
+        // known-free, non-nonzero-rate members may serve,
+        // exactly the driver's partition. No such member
+        // is unavailable with the budget basis, never
+        // plain ready on a route the driver would refuse;
+        // evidence from budget-ineligible members is not
+        // reported, like the floors above.
+        let budget_members: Vec<String> = eligible
+            .into_iter()
+            .filter(|m| budget_eligible_member(state, m))
+            .collect();
+        if budget_members.is_empty() {
+            return unavailable("daily_budget_exceeded");
+        }
+        budget_members
+    } else {
+        eligible
+    };
     let evidence: Vec<ReadinessEvidence> =
         members.iter().map(|m| state.health.evidence(m)).collect();
     // Member ready = health AND credential-servable (wave
@@ -586,8 +660,11 @@ pub fn get_model_status(
     model_snapshot(
         model_str,
         state,
-        floor,
-        ceiling,
+        &SnapshotGates {
+            floor,
+            ceiling,
+            over_budget: state.budget.over_budget(),
+        },
         &HashMap::new(),
         true,
         &CredentialCache::default(),
@@ -625,8 +702,11 @@ pub fn get_model_readiness(
     model_snapshot(
         model_str,
         state,
-        floor,
-        ceiling,
+        &SnapshotGates {
+            floor,
+            ceiling,
+            over_budget: state.budget.over_budget(),
+        },
         aggregates,
         true,
         &CredentialCache::default(),
@@ -924,13 +1004,18 @@ pub async fn get_assignment(
     // roles are untouched (auto_free_only is a generation
     // filter, not a driver gate).
     let free_only = state.registry.auto_free_only();
-    let eligible_infos: Vec<ModelInfo> = if floor.is_empty() && ceiling.is_empty() && !free_only {
-        Vec::new()
-    } else {
-        models_list
-            .iter()
-            .filter(|m| {
-                floor.check(m.data_policy.as_deref()).is_ok()
+    // Daily-budget exhaustion (wave 92 batch A) binds
+    // unconfigured picks and every snapshot below, judged
+    // once for the whole call like the floors.
+    let over_budget = state.budget.over_budget();
+    let eligible_infos: Vec<ModelInfo> =
+        if floor.is_empty() && ceiling.is_empty() && !free_only && !over_budget {
+            Vec::new()
+        } else {
+            models_list
+                .iter()
+                .filter(|m| {
+                    floor.check(m.data_policy.as_deref()).is_ok()
                     && ceiling
                         .check_judged(
                             m.price_micros,
@@ -952,15 +1037,17 @@ pub async fn get_assignment(
                     // rate key, so a rate-paid member leaked
                     // a ranked combo under free-only.
                     && (!free_only || free_eligible_model(&m.id, &state))
-            })
-            .cloned()
-            .collect()
-    };
-    let ranked_infos: &[ModelInfo] = if floor.is_empty() && ceiling.is_empty() && !free_only {
-        &models_list
-    } else {
-        &eligible_infos
-    };
+                    && (!over_budget || budget_eligible_model(&m.id, &state))
+                })
+                .cloned()
+                .collect()
+        };
+    let ranked_infos: &[ModelInfo] =
+        if floor.is_empty() && ceiling.is_empty() && !free_only && !over_budget {
+            &models_list
+        } else {
+            &eligible_infos
+        };
     // Lowercased once per assignment call (wave 91 batch
     // B): the name heuristics used to lowercase every id
     // again for every pattern of every role.
@@ -991,8 +1078,11 @@ pub async fn get_assignment(
         let snapshot = std::rc::Rc::new(model_snapshot(
             id,
             &state,
-            &floor,
-            &ceiling,
+            &SnapshotGates {
+                floor: &floor,
+                ceiling: &ceiling,
+                over_budget,
+            },
             &aggregates,
             aggregates_available,
             &credential_cache,
@@ -1014,6 +1104,34 @@ pub async fn get_assignment(
         }
         snapshot_of(model).readiness.clone()
     };
+    // Free-only fallback honesty (wave 92 batch A): an
+    // unconfigured pick no free-eligible route could fill
+    // stands by name, but must not read plain `ready`
+    // under `server.auto_free_only`. Configured roles are
+    // untouched (generation filter, not a driver gate),
+    // and a snapshot already honest (cooling, budget
+    // unavailable) keeps its own basis.
+    let free_only_fallback = |configured: bool, model: &str| -> bool {
+        free_only
+            && !configured
+            && status_of(model) == "ready"
+            && !free_eligible_model(model, &state)
+    };
+    let role_status = |configured: bool, model: &str| -> &'static str {
+        if free_only_fallback(configured, model) {
+            "unavailable"
+        } else {
+            status_of(model)
+        }
+    };
+    let role_readiness =
+        |configured: bool, present: &Option<String>, model: &str| -> serde_json::Value {
+            if present.is_some() && free_only_fallback(configured, model) {
+                readiness_json("free_only_ineligible", None, None, None)
+            } else {
+                readiness_of(present, model)
+            }
+        };
     // Unconfigured pick: ranked over floor-eligible entries;
     // the name heuristic only when it is itself floor-eligible
     // (a heuristic combo with an eligible member qualifies);
@@ -1045,7 +1163,8 @@ pub async fn get_assignment(
         ranked_pick(role, ranked_infos, &aggregates, &ready, &proven, &heuristic)
             .or_else(|| {
                 (floor_eligible_model(&heuristic, &state, &floor, &ceiling)
-                    && (!free_only || free_eligible_model(&heuristic, &state)))
+                    && (!free_only || free_eligible_model(&heuristic, &state))
+                    && (!over_budget || budget_eligible_model(&heuristic, &state)))
                 .then(|| heuristic.clone())
             })
             .or_else(|| {
@@ -1077,7 +1196,7 @@ pub async fn get_assignment(
         .and_then(|c| c.context_window)
         .or_else(|| resolve_context_window_eligible(&boss_model, &state, &floor, &ceiling));
     let boss_context = boss_context_known.unwrap_or(131072);
-    let boss_status = status_of(&boss_model);
+    let boss_status = role_status(boss_cfg.is_some(), &boss_model);
 
     // 2. Code role (coder)
     let code_cfg = roles_cfg.as_ref().and_then(|r| r.code.clone());
@@ -1100,7 +1219,7 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.recommended_ticket_size.clone())
         .unwrap_or_else(|| if code_context >= 128000 { "M" } else { "S" }.to_string());
-    let code_status = status_of(&code_model);
+    let code_status = role_status(code_cfg.is_some(), &code_model);
 
     // 3. Debug role (reasoner)
     let debug_cfg = roles_cfg.as_ref().and_then(|r| r.debug.clone());
@@ -1114,7 +1233,7 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.class.clone())
         .unwrap_or_else(|| "reasoner".to_string());
-    let debug_status = status_of(&debug_model);
+    let debug_status = role_status(debug_cfg.is_some(), &debug_model);
 
     // 4. Chat role (fast)
     let chat_cfg = roles_cfg.as_ref().and_then(|r| r.chat.clone());
@@ -1128,7 +1247,7 @@ pub async fn get_assignment(
         .as_ref()
         .and_then(|c| c.class.clone())
         .unwrap_or_else(|| "fast".to_string());
-    let chat_status = status_of(&chat_model);
+    let chat_status = role_status(chat_cfg.is_some(), &chat_model);
 
     // Offline fallback recommended if both core roles (boss and code) are down,
     // or if every single role is non-ready.
@@ -1210,7 +1329,7 @@ pub async fn get_assignment(
         "context_window": boss_present.as_ref().map(|_| boss_context),
         "context_window_defaulted": boss_present.is_some() && boss_context_known.is_none(),
         "status": if boss_present.is_some() { boss_status } else { "unavailable" },
-        "readiness": readiness_of(&boss_present, &boss_model)
+        "readiness": role_readiness(boss_cfg.is_some(), &boss_present, &boss_model)
     });
     let code_obj = json!({
         "model": code_present,
@@ -1222,8 +1341,9 @@ pub async fn get_assignment(
         "context_window_defaulted": code_present.is_some() && code_context_known.is_none(),
         "recommended_ticket_size": code_present.as_ref().map(|_| code_ticket.as_str()),
         "status": if code_present.is_some() { code_status } else { "unavailable" },
-        "readiness": readiness_of(&code_present, &code_model)
+        "readiness": role_readiness(code_cfg.is_some(), &code_present, &code_model)
     });
+    let debug_configured = debug_cfg.is_some();
     let debug_context = debug_cfg
         .and_then(|c| c.context_window)
         .or_else(|| resolve_context_window_eligible(&debug_model, &state, &floor, &ceiling));
@@ -1236,8 +1356,9 @@ pub async fn get_assignment(
         "context_window": debug_present.as_ref().and(debug_context),
         "context_window_defaulted": false,
         "status": if debug_present.is_some() { debug_status } else { "unavailable" },
-        "readiness": readiness_of(&debug_present, &debug_model)
+        "readiness": role_readiness(debug_configured, &debug_present, &debug_model)
     });
+    let chat_configured = chat_cfg.is_some();
     let chat_context = chat_cfg
         .and_then(|c| c.context_window)
         .or_else(|| resolve_context_window_eligible(&chat_model, &state, &floor, &ceiling));
@@ -1250,7 +1371,7 @@ pub async fn get_assignment(
         "context_window": chat_present.as_ref().and(chat_context),
         "context_window_defaulted": false,
         "status": if chat_present.is_some() { chat_status } else { "unavailable" },
-        "readiness": readiness_of(&chat_present, &chat_model)
+        "readiness": role_readiness(chat_configured, &chat_present, &chat_model)
     });
 
     let payload = json!({
@@ -2994,6 +3115,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_over_budget_picks_known_free_configured_paid_not_ready_wave92() {
+        // Wave 92 batch A: assignment ignored daily-budget
+        // exhaustion. Over budget the driver serves only
+        // known-free candidates, so unconfigured picks must
+        // land on the known-free ready route (never the
+        // stated-strong paid/unknown ones), and a configured
+        // paid role must not read plain ready.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_combos = false\n\
+             [limits]\ndaily_budget_micros = 1\n\
+             [[providers]]\nid = \"paid\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.95\nfree = false\n\
+             [[providers]]\nid = \"unknown\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.9\n\
+             [[providers]]\nid = \"free\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"weak\"\nquality_score = 0.3\nfree = true\n\
+             [roles.boss]\nmodel = \"paid/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // No same-day spend total cached: the gate fails
+        // closed, exactly as the driver sees it.
+        let v = assignment_json(&state).await;
+        assert_eq!(
+            v["roles"]["boss"]["model"], "paid/m",
+            "configured name kept: {v}"
+        );
+        assert_eq!(v["roles"]["boss"]["status"], "unavailable", "{v}");
+        assert_eq!(
+            v["roles"]["boss"]["readiness"]["basis"], "daily_budget_exceeded",
+            "{v}"
+        );
+        for role in ["code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["model"], "free/m",
+                "{role} over-budget pick: {v}"
+            );
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+        }
+        // The known-free route cooling: no unconfigured
+        // role may read ready through a paid/unknown route.
+        state.health.record(
+            "free/m",
+            vibe_router_core::Outcome::Fallback(
+                vibe_router_core::Fallback::new(503)
+                    .with_cooldown(std::time::Duration::from_secs(600)),
+            ),
+        );
+        let v = assignment_json(&state).await;
+        for role in ["code", "debug", "chat"] {
+            assert_ne!(
+                v["roles"][role]["status"], "ready",
+                "{role} must not read ready over budget: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn assignment_free_only_no_free_fallback_status_honest_wave92() {
+        // Wave 92 batch A: under auto_free_only with no
+        // free route at all, the heuristic fallback name
+        // stood with a plain ready status on a paid model.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_free_only = true\nauto_combos = false\n\
+             [[providers]]\nid = \"paid\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"strong\"\nquality_score = 0.95\nfree = false\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(
+                v["roles"][role]["status"], "unavailable",
+                "{role} free-only fallback must not read ready: {v}"
+            );
+            assert_eq!(
+                v["roles"][role]["readiness"]["basis"], "free_only_ineligible",
+                "{role}: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn assignment_proven_credential_unavailable_not_ranked_first_wave91() {
         // Wave 91 batch A (M4): a proven single whose
         // credential is unavailable (unresolvable secret,
@@ -3212,8 +3418,11 @@ mod tests {
             model_snapshot(
                 id,
                 &state,
-                &floor,
-                &ceiling,
+                &SnapshotGates {
+                    floor: &floor,
+                    ceiling: &ceiling,
+                    over_budget: false,
+                },
                 aggregates,
                 true,
                 &CredentialCache::default(),

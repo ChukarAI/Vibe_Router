@@ -681,6 +681,7 @@ fn execute_req(provider_id: &str, model: &str) -> vibe_router_core::UpstreamRequ
         probe_claim: None,
         in_flight_owned: true,
         require_free: false,
+        require_unmetered: false,
         require_tools: false,
         require_vision: false,
         data_policy_requirement: Default::default(),

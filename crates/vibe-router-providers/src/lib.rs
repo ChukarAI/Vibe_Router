@@ -329,6 +329,17 @@ struct RegistryData {
     /// runtime combo of the same name replaces (in fact, prevents)
     /// the generated one.
     auto_combos: HashMap<String, Combo>,
+    /// Generated free-only chains in this generation
+    /// (wave 92 batch A): the generated auto combos while
+    /// `server.auto_free_only` is on, plus the
+    /// catalog-owned `daily-free` chain while free-only
+    /// filtered it. Candidates resolved from these carry
+    /// `require_unmetered` so execution re-validates the
+    /// then-current provider generation; operator combos
+    /// (file or runtime, including an operator overwrite
+    /// of `daily-free`) are never in this set. Computed
+    /// at rebuild, where the ownership layers are known.
+    generated_free_only_combos: HashSet<String>,
     /// Set of `provider/model` strings declared by providers with model lists.
     known: HashSet<String>,
 }
@@ -342,6 +353,7 @@ impl Registry {
                 combos: HashMap::new(),
                 file_combos: HashMap::new(),
                 auto_combos: HashMap::new(),
+                generated_free_only_combos: HashSet::new(),
                 known: HashSet::new(),
             })),
             runtime: Arc::new(RwLock::new(HashMap::new())),
@@ -639,6 +651,18 @@ impl Registry {
         let catalog_daily_free = self.catalog_daily_free.read().clone();
         let persisted = self.persisted_rates.read().clone();
         let free_only = self.auto_free_only.load(Ordering::Relaxed);
+        // Generated free-only chains (wave 92 batch A):
+        // generated auto names cannot collide with
+        // operator layers (reserved above), so under
+        // free-only every generated auto chain qualifies;
+        // the catalog daily-free chain joins only when
+        // the catalog-owned combo actually serves under
+        // free-only filtering below.
+        let mut generated_free_only_combos: HashSet<String> = if free_only {
+            auto_combos.keys().cloned().collect()
+        } else {
+            HashSet::new()
+        };
         for (name, combo) in &runtime_combos {
             if name == crate::catalog::DAILY_FREE_COMBO
                 && catalog_daily_free.as_ref() == Some(combo)
@@ -648,6 +672,9 @@ impl Registry {
                     daily_free_member_eligible_in(&providers, &persisted, entry, free_only)
                 });
                 if !filtered.models.is_empty() {
+                    if free_only {
+                        generated_free_only_combos.insert(name.clone());
+                    }
                     combos.insert(name.clone(), filtered);
                 }
             } else {
@@ -660,6 +687,7 @@ impl Registry {
             combos,
             file_combos,
             auto_combos,
+            generated_free_only_combos,
             known,
         };
         // Log each persistent collision once, not on every rebuild.
@@ -2054,6 +2082,7 @@ impl ModelRegistry for Registry {
                     "stored combo members are not concrete provider/model ids; skipping them"
                 );
             }
+            let require_unmetered = data.generated_free_only_combos.contains(target);
             let cands: Vec<Candidate> = members
                 .iter()
                 .enumerate()
@@ -2077,6 +2106,7 @@ impl ModelRegistry for Registry {
                     // provider is not single-account
                     // (unknown = pooled = model scope).
                     let pool_less = provider.is_some_and(|p| p.key_pool.total_keys() <= 1);
+                    let pool_empty = provider.is_some_and(|p| p.key_pool.total_keys() == 0);
                     // The persisted operator rate rides every
                     // candidate too (declared or passthrough):
                     // the ceiling judges declared + persisted.
@@ -2089,6 +2119,8 @@ impl ModelRegistry for Registry {
                         .with_strategy(combo.strategy)
                         .with_data_policy(provider_policy)
                         .with_provider_pool_less(pool_less)
+                        .with_provider_pool_empty(pool_empty)
+                        .with_require_unmetered(require_unmetered)
                         .with_persisted_rate(persisted);
                     match declared_spec(&data, m) {
                         Some(spec) => cand
@@ -2133,6 +2165,7 @@ impl ModelRegistry for Registry {
             let cand = Candidate::direct(target)
                 .with_data_policy(p.data_policy.clone())
                 .with_provider_pool_less(p.key_pool.total_keys() <= 1)
+                .with_provider_pool_empty(p.key_pool.total_keys() == 0)
                 .with_persisted_rate(self.persisted_rate(provider_id, target));
             let cand = match p.models.iter().find(|m| m.id == model_id) {
                 Some(spec) => cand
@@ -3372,6 +3405,95 @@ mod tests {
             r.resolve("paidco/deepseek-chat").is_ok(),
             "the paid model stays directly addressable"
         );
+    }
+
+    #[test]
+    fn generated_free_only_chains_carry_require_unmetered_wave92() {
+        // Wave 92 batch A: candidates from generated
+        // free-only chains carry the execution-time
+        // unmetered revalidation flag; operator combos and
+        // direct models never do.
+        let mut free_side = provider("freeco", vec!["deepseek-chat"], false);
+        free_side.models[0].free = Some(true);
+        let mut paid_side = provider("paidco", vec!["deepseek-chat"], false);
+        paid_side.models[0].free = Some(false);
+        let operator = ComboConfig {
+            name: "mine".into(),
+            description: None,
+            models: vec!["freeco/deepseek-chat".into()],
+            ..Default::default()
+        };
+        let mut c = cfg(vec![free_side.clone(), paid_side.clone()], vec![operator]);
+        c.server.auto_free_only = true;
+        let r = Registry::from_config(&c);
+        match r.resolve("auto").unwrap() {
+            Resolution::Chain(cands) => {
+                assert!(!cands.is_empty());
+                assert!(
+                    cands.iter().all(|cand| cand.require_unmetered),
+                    "generated free-only chain carries the flag: {cands:?}"
+                );
+            }
+            other => panic!("auto resolves chain, got {other:?}"),
+        }
+        match r.resolve("mine").unwrap() {
+            Resolution::Chain(cands) => assert!(
+                cands.iter().all(|cand| !cand.require_unmetered),
+                "operator combo untouched: {cands:?}"
+            ),
+            other => panic!("operator combo resolves chain, got {other:?}"),
+        }
+        match r.resolve("freeco/deepseek-chat").unwrap() {
+            Resolution::Single(cand) => assert!(!cand.require_unmetered, "direct untouched"),
+            other => panic!("direct resolves single, got {other:?}"),
+        }
+        // Catalog-owned daily-free under free-only carries
+        // it; an operator overwrite of the same name does
+        // not.
+        let daily = Combo::new("daily-free", vec!["freeco/deepseek-chat".into()]);
+        r.set_runtime_combo(daily.clone());
+        r.note_catalog_daily_free(Some(daily));
+        match r.resolve("daily-free").unwrap() {
+            Resolution::Chain(cands) => assert!(
+                cands.iter().all(|cand| cand.require_unmetered),
+                "catalog daily-free under free-only carries the flag: {cands:?}"
+            ),
+            other => panic!("daily-free resolves chain, got {other:?}"),
+        }
+        r.set_runtime_combo(Combo::new(
+            "daily-free",
+            vec!["freeco/deepseek-chat".into(), "paidco/deepseek-chat".into()],
+        ));
+        match r.resolve("daily-free").unwrap() {
+            Resolution::Chain(cands) => assert!(
+                cands.iter().all(|cand| !cand.require_unmetered),
+                "operator daily-free overwrite untouched: {cands:?}"
+            ),
+            other => panic!("daily-free resolves chain, got {other:?}"),
+        }
+        // Without free-only, generated chains carry no
+        // flag: daily-free deliberately admits
+        // unknown-price members on the collection claim,
+        // and auto chains are not free-restricted.
+        let c = cfg(vec![free_side, paid_side], vec![]);
+        let r = Registry::from_config(&c);
+        match r.resolve("auto").unwrap() {
+            Resolution::Chain(cands) => assert!(
+                cands.iter().all(|cand| !cand.require_unmetered),
+                "no free-only, no flag: {cands:?}"
+            ),
+            other => panic!("auto resolves chain, got {other:?}"),
+        }
+        let daily = Combo::new("daily-free", vec!["freeco/deepseek-chat".into()]);
+        r.set_runtime_combo(daily.clone());
+        r.note_catalog_daily_free(Some(daily));
+        match r.resolve("daily-free").unwrap() {
+            Resolution::Chain(cands) => assert!(
+                cands.iter().all(|cand| !cand.require_unmetered),
+                "daily-free without free-only carries no flag: {cands:?}"
+            ),
+            other => panic!("daily-free resolves chain, got {other:?}"),
+        }
     }
 
     #[test]

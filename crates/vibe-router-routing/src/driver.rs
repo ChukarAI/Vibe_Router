@@ -1704,6 +1704,11 @@ where
                 probe_claim: None,
                 in_flight_owned: false,
                 require_free: false,
+                // Generated free-only chain (wave 92 batch
+                // A): the count prompt obeys the same
+                // execution-time unmetered revalidation as
+                // a generating request.
+                require_unmetered: selected.require_unmetered,
                 require_tools: false,
                 require_vision: false,
                 // Re-validated at execution like a generating
@@ -3472,6 +3477,13 @@ where
                         .unwrap_or(false);
                 let current_tier = tier_rank(&cand);
                 let tail = &candidates[pos + 1..];
+                // Credential verdicts cache per provider
+                // for this check (wave 92 batch A): secret
+                // resolution may read files, and a tail
+                // naming one provider repeatedly must not
+                // re-read per member.
+                let mut credential_cache: std::collections::HashMap<String, bool> =
+                    std::collections::HashMap::new();
                 let over_budget = !tail.is_empty()
                     && attempts_used + 1 < self.policy.max_attempts
                     && self.budget.over_budget();
@@ -3489,6 +3501,19 @@ where
                             && c.context_length
                                 .is_none_or(|window| window > overflow_floor)
                             && self.health.peek(c).is_ready()
+                            // A credential-dead tail is no
+                            // alternative (wave 92 batch A):
+                            // arming the member cap for it
+                            // cut a serving primary to fail
+                            // over to a candidate that cannot
+                            // authenticate.
+                            && {
+                                let provider_id =
+                                    c.model.split('/').next().unwrap_or(&c.model);
+                                *credential_cache
+                                    .entry(provider_id.to_string())
+                                    .or_insert_with(|| self.registry.credential_servable(c))
+                            }
                             && match self.registry.candidate_format(c) {
                                 Some(format) => {
                                     !require_anthropic_format
@@ -4468,6 +4493,7 @@ where
             // `require_free` is refreshed per execute below, as
             // the gate can trip mid-chain.
             require_free: false,
+            require_unmetered: cand.require_unmetered,
             require_tools: gate.needs_tools && cand.supports_tools != Some(false),
             require_vision: gate.has_image && cand.supports_vision != Some(false),
             data_policy_requirement: gate.data_policy_requirement.clone(),
@@ -5062,6 +5088,24 @@ where
                 Outcome::Success => Outcome::fallback(status),
                 other => other,
             }
+        };
+        // Pool-less generic auth (wave 92 batch A): an
+        // empty key pool has no key for the transport to
+        // retire, so a generic 401/403
+        // failover-without-cooldown verdict cools the
+        // model instead of burning an attempt on every
+        // request. Clear account wording already
+        // classifies provider-scope and stands;
+        // content-filter is exempt.
+        let outcome = if cand.provider_pool_empty && !timed_out {
+            vibe_router_core::pool_less_generic_auth_outcome(
+                outcome,
+                status,
+                &detail,
+                upstream_retry_after,
+            )
+        } else {
+            outcome
         };
         // Provider-scope quota verdict (wave 89 batch B):
         // remember it before the pooled gate downgrades the

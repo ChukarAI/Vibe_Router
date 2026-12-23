@@ -372,6 +372,28 @@ impl ProviderKeyPool {
 
     /// Select the next healthy key according to strategy, excluding already-attempted keys.
     pub fn select_healthy_except(&self, exclude: &[usize]) -> Option<(usize, SecretRef)> {
+        self.select_healthy_except_inner(exclude, false)
+    }
+
+    /// Advisory selection (wave 92 batch A): the same
+    /// pick `select_healthy_except` would make, without
+    /// moving the selection counters (round-robin /
+    /// weighted cursor, lifetime `total_calls`). An
+    /// advisory `count_tokens` records nothing, so it
+    /// must not advance the rotation a generating
+    /// request then follows. The in-flight slot is still
+    /// taken (and released by the caller's guard):
+    /// LeastLoaded must see the live send, and the guard
+    /// balance depends on it.
+    pub fn select_healthy_except_advisory(&self, exclude: &[usize]) -> Option<(usize, SecretRef)> {
+        self.select_healthy_except_inner(exclude, true)
+    }
+
+    fn select_healthy_except_inner(
+        &self,
+        exclude: &[usize],
+        advisory: bool,
+    ) -> Option<(usize, SecretRef)> {
         let mut slots = self.slots.lock();
         let now = Instant::now();
 
@@ -396,8 +418,12 @@ impl ProviderKeyPool {
 
         let chosen_idx = match self.strategy {
             KeySelectionStrategy::RoundRobin => {
-                let pick = self.rr_counter.fetch_add(1, Ordering::Relaxed) % healthy_indices.len();
-                healthy_indices[pick]
+                let counter = if advisory {
+                    self.rr_counter.load(Ordering::Relaxed)
+                } else {
+                    self.rr_counter.fetch_add(1, Ordering::Relaxed)
+                };
+                healthy_indices[counter % healthy_indices.len()]
             }
             KeySelectionStrategy::LeastLoaded => *healthy_indices
                 .iter()
@@ -411,8 +437,12 @@ impl ProviderKeyPool {
                 if total_weight == 0 {
                     healthy_indices[0]
                 } else {
-                    let pick =
-                        (self.rr_counter.fetch_add(1, Ordering::Relaxed) as u32) % total_weight;
+                    let counter = if advisory {
+                        self.rr_counter.load(Ordering::Relaxed)
+                    } else {
+                        self.rr_counter.fetch_add(1, Ordering::Relaxed)
+                    };
+                    let pick = (counter as u32) % total_weight;
                     let mut acc = 0;
                     let mut chosen = healthy_indices[0];
                     for &idx in &healthy_indices {
@@ -428,7 +458,9 @@ impl ProviderKeyPool {
         };
 
         slots[chosen_idx].in_flight += 1;
-        slots[chosen_idx].total_calls += 1;
+        if !advisory {
+            slots[chosen_idx].total_calls += 1;
+        }
         Some((chosen_idx, slots[chosen_idx].secret_ref.clone()))
     }
 
@@ -491,7 +523,7 @@ impl ProviderKeyPool {
     ) {
         let cap = Duration::from_millis(vibe_router_health::MAX_OBSERVED_COOLDOWN_MS)
             .min(operator_max.unwrap_or(Duration::MAX));
-        self.mark_cooldown_capped(idx, hint, cap);
+        self.mark_cooldown_capped(idx, hint, Duration::ZERO, cap);
     }
 
     /// Quota/clear-account stated-wait cooldown (wave 91
@@ -501,18 +533,31 @@ impl ProviderKeyPool {
     /// (reopening inside a stated 900s quota window was
     /// the bug). Without an operator ceiling the stated
     /// wait itself is already sanity-clamped upstream;
-    /// one day bounds it here regardless.
+    /// one day bounds it here regardless. `floor` is the
+    /// quota/account cooldown floor for the wording
+    /// (wave 92 batch A): the mark never drops below it
+    /// — a quota verdict stating no wait used to cool
+    /// the key for only the 60s default while the model
+    /// cooled for the 10-minute quota floor — and the
+    /// operator ceiling still caps the floored mark.
     pub fn mark_cooldown_stated(
         &self,
         idx: usize,
         hint: Option<Duration>,
+        floor: Duration,
         operator_max: Option<Duration>,
     ) {
         let cap = operator_max.unwrap_or(Duration::from_secs(86_400));
-        self.mark_cooldown_capped(idx, hint, cap);
+        self.mark_cooldown_capped(idx, hint, floor, cap);
     }
 
-    fn mark_cooldown_capped(&self, idx: usize, hint: Option<Duration>, cap: Duration) {
+    fn mark_cooldown_capped(
+        &self,
+        idx: usize,
+        hint: Option<Duration>,
+        floor: Duration,
+        cap: Duration,
+    ) {
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = match hint {
@@ -522,7 +567,7 @@ impl ProviderKeyPool {
             slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
             let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
-            let exp_dur = base.saturating_mul(factor).min(cap);
+            let exp_dur = base.saturating_mul(factor).max(floor).min(cap);
             extend_cooldown(slot, Instant::now() + exp_dur);
             slot.total_429s += 1;
         }

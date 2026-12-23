@@ -58,6 +58,10 @@ pub struct MapRegistry {
     absent_formats: Vec<String>,
     /// Providers with no key pool (wave 89 batch B).
     pool_less_providers: Vec<String>,
+    /// Providers with an empty key pool (wave 92 batch A).
+    pool_empty_providers: Vec<String>,
+    /// Models carrying require_unmetered (wave 92 batch A).
+    require_unmetered_models: Vec<String>,
     /// Providers whose credential cannot serve (wave 90
     /// batch B: whole pool cooling / unresolvable).
     credential_blocked_providers: Vec<String>,
@@ -80,12 +84,24 @@ impl MapRegistry {
             formats: HashMap::new(),
             absent_formats: Vec::new(),
             pool_less_providers: Vec::new(),
+            pool_empty_providers: Vec::new(),
+            require_unmetered_models: Vec::new(),
             credential_blocked_providers: Vec::new(),
         }
     }
 
     pub fn with_pool_less_providers(mut self, providers: Vec<String>) -> Self {
         self.pool_less_providers = providers;
+        self
+    }
+
+    pub fn with_pool_empty_providers(mut self, providers: Vec<String>) -> Self {
+        self.pool_empty_providers = providers;
+        self
+    }
+
+    pub fn with_require_unmetered_models(mut self, models: Vec<String>) -> Self {
+        self.require_unmetered_models = models;
         self
     }
 
@@ -196,7 +212,14 @@ impl MapRegistry {
             .model
             .split_once('/')
             .is_some_and(|(provider, _)| self.pool_less_providers.iter().any(|p| p == provider));
+        let pool_empty = cand
+            .model
+            .split_once('/')
+            .is_some_and(|(provider, _)| self.pool_empty_providers.iter().any(|p| p == provider));
+        let require_unmetered = self.require_unmetered_models.contains(&cand.model);
         cand.with_provider_pool_less(pool_less)
+            .with_provider_pool_empty(pool_empty)
+            .with_require_unmetered(require_unmetered)
     }
 }
 
@@ -269,6 +292,8 @@ pub struct ScriptedUpstream {
     pub seen_connect_timeouts: Mutex<Vec<Duration>>,
     /// The require_free flag each execute() was handed, in order.
     pub seen_require_free: Mutex<Vec<bool>>,
+    /// The require_unmetered flag each execute() was handed.
+    pub seen_require_unmetered: Mutex<Vec<bool>>,
     /// The upstream body each execute() was handed, in order.
     pub seen_bodies: Mutex<Vec<serde_json::Value>>,
     /// The send_budget each execute() was handed, in order.
@@ -318,6 +343,7 @@ impl ScriptedUpstream {
             calls: AtomicUsize::new(0),
             seen_connect_timeouts: Mutex::new(Vec::new()),
             seen_require_free: Mutex::new(Vec::new()),
+            seen_require_unmetered: Mutex::new(Vec::new()),
             seen_bodies: Mutex::new(Vec::new()),
             seen_send_budgets: Mutex::new(Vec::new()),
         }
@@ -340,6 +366,9 @@ impl UpstreamClient for ScriptedUpstream {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen_connect_timeouts.lock().push(req.connect_timeout);
         self.seen_require_free.lock().push(req.require_free);
+        self.seen_require_unmetered
+            .lock()
+            .push(req.require_unmetered);
         self.seen_bodies.lock().push(req.body.clone());
         self.seen_send_budgets.lock().push(req.send_budget);
         let script = self.next(&req.model);
@@ -1904,6 +1933,159 @@ async fn member_cap_not_armed_by_budget_ineligible_alternative() {
     let (routed, e) = explained(&r, chain_body()).await;
     assert_eq!(routed.expect("known-free primary serves").provider, "a");
     assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_not_armed_by_credential_dead_alternative_wave92() {
+    // Wave 92 batch A: has_alternative counted a tail
+    // whose whole credential is dead (pool cooling /
+    // unresolvable secret) as a real alternative, arming
+    // the member cap and cutting the only serve.
+    let registry = Arc::new(
+        MapRegistry::new(slow_primary_chains())
+            .with_credential_blocked_providers(vec!["b".to_string()]),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("slow primary serves uncapped").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+/// Config-classifier mirror for generic auth (wave 92
+/// batch A): generic 401/403 and content-filter wording
+/// fail over without cooldown; clear account/billing
+/// wording is a provider-scope fallback.
+struct GenericAuthClassifier;
+
+impl ErrorClassifier for GenericAuthClassifier {
+    fn classify(&self, status: u16, body: &str, prev: u32) -> Outcome {
+        if matches!(status, 401 | 403) {
+            if vibe_router_core::is_content_filter_wording(body) {
+                return Outcome::FailoverNoCooldown { status };
+            }
+            if vibe_router_core::is_account_billing_wording(body)
+                || vibe_router_core::is_clear_account_wording(body)
+            {
+                return Outcome::Fallback(
+                    vibe_router_core::Fallback::new(status)
+                        .with_scope(vibe_router_core::CooldownScope::Provider)
+                        .with_cooldown(Duration::from_secs(1800)),
+                );
+            }
+            return Outcome::FailoverNoCooldown { status };
+        }
+        TestClassifier.classify(status, body, prev)
+    }
+    fn retry_for(&self, status: u16) -> Option<RetryHint> {
+        TestClassifier.retry_for(status)
+    }
+}
+
+#[tokio::test]
+async fn pool_less_generic_auth_cools_model_scope_wave92() {
+    // Wave 92 batch A: keyless/static-auth (empty pool)
+    // generic 401/403 has no key to retire, so the model
+    // cools instead of burning an attempt every request.
+    // Content-filter is exempt, pooled generic auth keeps
+    // failover-without-cooldown, and clear account
+    // wording keeps provider scope.
+    for (status, msg, pool_empty, model_cooling, sibling_cooling) in [
+        (401u16, "invalid api key", true, true, false),
+        (
+            403,
+            "content filter blocked this request",
+            true,
+            false,
+            false,
+        ),
+        (401, "invalid api key", false, false, false),
+        (403, "account suspended", true, true, true),
+    ] {
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(30 * 60),
+        ));
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, err_body(msg))]);
+        scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+        let mut registry = MapRegistry::new(chains);
+        if pool_empty {
+            registry = registry
+                .with_pool_less_providers(vec!["a".to_string()])
+                .with_pool_empty_providers(vec!["a".to_string()]);
+        }
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            Arc::new(ScriptedUpstream::new(scripts)),
+            quick_policy(),
+        );
+        let routed = r.route(chain_body()).await.expect("tail serves");
+        assert_eq!(routed.provider, "b", "{status} {msg}");
+        let model_ready = health.peek("a/x").is_ready();
+        let sibling_ready = health.peek("a/z").is_ready();
+        assert_eq!(!model_ready, model_cooling, "{status} {msg}: model cooling");
+        assert_eq!(
+            !sibling_ready, sibling_cooling,
+            "{status} {msg}: sibling cooling"
+        );
+        if model_cooling && !sibling_cooling {
+            let entry = health
+                .snapshot()
+                .into_iter()
+                .find(|m| m.model == "a/x")
+                .expect("health entry");
+            let remaining = entry
+                .cooling_until
+                .map(|until| until.saturating_duration_since(std::time::Instant::now()))
+                .unwrap_or_default();
+            assert!(
+                remaining > Duration::from_secs(1500),
+                "account-scale cooldown, got {remaining:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn require_unmetered_flag_carried_to_execute_wave92() {
+    // Wave 92 batch A: the generated free-only chain flag
+    // rides the candidate into the execute request;
+    // unflagged candidates execute without it.
+    let mut chains = HashMap::new();
+    chains.insert(
+        "chain".to_string(),
+        vec!["a/x".to_string(), "b/y".to_string()],
+    );
+    let mut scripts = HashMap::new();
+    scripts.insert("x".to_string(), vec![Script::Json(200, ok_body("x"))]);
+    scripts.insert("y".to_string(), vec![Script::Json(200, ok_body("y"))]);
+    let registry =
+        Arc::new(MapRegistry::new(chains).with_require_unmetered_models(vec!["a/x".to_string()]));
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    r.route(chain_body()).await.expect("flagged head serves");
+    let body = serde_json::json!({"model": "b/y", "messages": []});
+    r.route(body).await.expect("direct serves");
+    assert_eq!(*upstream.seen_require_unmetered.lock(), vec![true, false]);
 }
 
 #[tokio::test]

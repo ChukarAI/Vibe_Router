@@ -110,6 +110,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         probe_claim: None,
         in_flight_owned: true,
         require_free: false,
+        require_unmetered: false,
         require_tools: false,
         require_vision: false,
         data_policy_requirement: Default::default(),
@@ -6436,8 +6437,12 @@ async fn clear_account_wording_marks_tried_key_no_rotation_wave91() {
             "{status} stated wait honoured: {cooldown:?}"
         );
     }
-    // Ambiguous pooled 402 (insufficient credits): no
-    // key mark, sibling contact stays the driver's call.
+    // Pooled 402 insufficient credits (wave 92 batch A
+    // supersedes the wave 91 no-mark expectation): the
+    // classifier scopes this account/billing wording to
+    // the provider, so the tried key is marked, floored
+    // at the account cooldown. Rotation and sibling
+    // contact stay undecided: still one request.
     let mock = MockUpstream::sequence(vec![
         crate::mock::Reply::Json(
             402,
@@ -6452,10 +6457,12 @@ async fn clear_account_wording_marks_tried_key_no_rotation_wave91() {
         .await;
     assert!(matches!(resp, UpstreamResponse::Json { status: 402, .. }));
     assert_eq!(mock.request_count(), 1);
-    assert_eq!(
-        registry.provider("mock").unwrap().key_pool.healthy_keys(),
-        2,
-        "ambiguous 402 marks no key"
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    assert_eq!(pool.healthy_keys(), 1, "account wording marks tried key");
+    let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+    assert!(
+        cooldown > Duration::from_secs(1500) && cooldown <= Duration::from_secs(1800),
+        "account floor applied: {cooldown:?}"
     );
 }
 
@@ -6776,5 +6783,218 @@ async fn bare_v1_base_url_derives_chat_endpoint_wave90c() {
         );
         let text = mock.request_text(0).await;
         assert!(text.starts_with(&format!("POST {path} ")), "{path}: {text}");
+    }
+}
+
+/// Wave 92 batch A: an advisory count_tokens contacts at
+/// most one pooled key. It records nothing, so rotating
+/// through the pool burned every key's quota uncharged;
+/// the first contacted verdict returns and the driver
+/// estimates locally. Selection counters do not move
+/// either: the next generating request still picks the
+/// key the count peeked.
+#[tokio::test]
+async fn count_tokens_contacts_one_pooled_key_wave92() {
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(429, r#"{"error":{"message":"slow down"}}"#.into()),
+        crate::mock::Reply::Json(
+            200,
+            r#"{"id":"msg_1","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#
+                .into(),
+        ),
+    ])
+    .await;
+    let mut p = pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]);
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    let registry = registry_for(p);
+    let upstream = HttpUpstream::new(registry.clone());
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 429, .. }),
+        "first contacted verdict stands, no rotation: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(1).await, 1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(mock.request_count(), 1, "count contacted one key only");
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    assert_eq!(pool.healthy_keys(), 3, "count records no key cooldown");
+    // The count peeked k1 without moving selection: the
+    // generating request picks k1 again (and serves).
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "generating request serves: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+    let first = mock.request_text(0).await.to_ascii_lowercase();
+    let second = mock.request_text(1).await.to_ascii_lowercase();
+    assert!(first.contains("bearer k1"), "count peeked first key");
+    assert!(
+        second.contains("bearer k1"),
+        "selection counter unmoved by the count"
+    );
+}
+
+/// Wave 92 batch A: clear account/billing wording the
+/// classifier scopes to the provider (account suspended,
+/// insufficient credits/balance, billing disabled) marks
+/// the tried pooled key even on non-rotating statuses,
+/// floored at the account cooldown (operator max caps);
+/// quota wording floors at the quota cooldown; and a
+/// quota 429 stating a long wait does not reopen at the
+/// 600s observed-hint cap. No rotation is decided here:
+/// the non-rotating statuses still return at once.
+#[tokio::test]
+async fn account_wording_key_mark_floors_wave92() {
+    use vibe_router_health::HealthState;
+    // (status, body, operator max secs, min cooldown secs,
+    // max cooldown secs, requests)
+    for (status, body, max_secs, min_cd, max_cd, requests) in [
+        (
+            402u16,
+            r#"{"error":{"message":"insufficient credits"}}"#,
+            3600u64,
+            1500u64,
+            1800u64,
+            1usize,
+        ),
+        (
+            503,
+            r#"{"error":{"message":"account suspended"}}"#,
+            3600,
+            1500,
+            1800,
+            1,
+        ),
+        (
+            400,
+            r#"{"error":{"message":"billing disabled for this account"}}"#,
+            3600,
+            1500,
+            1800,
+            1,
+        ),
+        // Operator max caps the account floor.
+        (
+            402,
+            r#"{"error":{"message":"insufficient balance"}}"#,
+            300,
+            250,
+            300,
+            1,
+        ),
+        // Quota wording on an auth status floors at the
+        // quota cooldown even with no stated wait, and
+        // rotation continues to the healthy key.
+        (
+            403,
+            r#"{"error":{"message":"quota exceeded"}}"#,
+            3600,
+            550,
+            600,
+            2,
+        ),
+        // Quota 429 with a long stated wait: honoured
+        // past the observed cap, capped by operator max.
+        (
+            429,
+            r#"{"error":{"message":"daily free allowance exhausted","retry_after":3600}}"#,
+            7200,
+            3000,
+            3600,
+            2,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(max_secs),
+        ));
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health);
+        let resp = upstream
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert_eq!(
+            mock.wait_for_requests(requests).await,
+            requests,
+            "{status} {body}: {resp:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(mock.request_count(), requests, "{status} {body}");
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "{status} {body}: tried key marked");
+        let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+        assert!(
+            cooldown > Duration::from_secs(min_cd) && cooldown <= Duration::from_secs(max_cd),
+            "{status} {body}: cooldown {cooldown:?} outside ({min_cd}, {max_cd}]"
+        );
+    }
+}
+
+/// Wave 92 batch A: a generated free-only chain candidate
+/// revalidates unmetered state against the provider
+/// generation that executes. Paid, unknown, and
+/// nonzero-persisted-rate generations refuse locally with
+/// zero upstream contact; known-free and subscription
+/// generations serve.
+#[tokio::test]
+async fn require_unmetered_revalidates_generation_wave92() {
+    for (free, subscription, persisted_nonzero, serves) in [
+        (Some(false), false, false, false),
+        (None, false, false, false),
+        (Some(true), false, true, false),
+        (None, true, true, false),
+        (Some(true), false, false, true),
+        (None, true, false, true),
+    ] {
+        let mock = MockUpstream::json(200, "OK", OK_JSON).await;
+        let mut p = provider("mock", &mock.url(), "");
+        p.models[0].free = free;
+        if subscription {
+            p.billing = Some(crate::ProviderBilling::Subscription);
+        }
+        let registry = registry_for(p);
+        if persisted_nonzero {
+            registry.set_persisted_rates(std::collections::HashMap::from([(
+                "mock/m1".to_string(),
+                vibe_router_core::PersistedRate {
+                    prompt_micros: 1_000_000,
+                    ..Default::default()
+                },
+            )]));
+        }
+        let mut request = req("mock", false, Duration::from_secs(5));
+        request.require_unmetered = true;
+        let resp = HttpUpstream::new(registry).execute(request).await;
+        if serves {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+                "free={free:?} subscription={subscription}: {resp:?}"
+            );
+            assert_eq!(mock.request_count(), 1);
+        } else {
+            assert!(
+                matches!(
+                    resp,
+                    UpstreamResponse::Transport(ref e)
+                        if e.kind == TransportErrorKind::NotContacted
+                ),
+                "free={free:?} subscription={subscription} persisted={persisted_nonzero}: {resp:?}"
+            );
+            assert_eq!(
+                mock.request_count(),
+                0,
+                "local refusal contacts no upstream"
+            );
+        }
     }
 }

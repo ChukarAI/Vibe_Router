@@ -389,6 +389,17 @@ pub struct UpstreamRequest {
     /// between resolution and execution must not serve an
     /// over-budget request.
     pub require_free: bool,
+    /// The candidate came from a generated free-only
+    /// chain (wave 92 batch A). The transport
+    /// re-validates the *current* provider generation is
+    /// still unmetered — known-free or operator-declared
+    /// subscription, with no nonzero persisted operator
+    /// rate — before contacting it: a provider that
+    /// became paid (or unknown, or rate-metered) between
+    /// resolution and execution must not serve a chain
+    /// restricted to free members. Local refusal, no
+    /// contact, the driver fails over.
+    pub require_unmetered: bool,
     /// The request carries tools and the candidate was not stated
     /// incapable at resolve time. Re-validated at execution like
     /// `require_free`: a candidate that became stated-incapable

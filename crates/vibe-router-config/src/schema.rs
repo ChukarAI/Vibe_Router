@@ -2046,110 +2046,14 @@ pub fn valid_header_value(value: &str) -> bool {
         .all(|b| b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80)
 }
 
-/// Narrow account/billing-blocked wording (wave 88
-/// quota-failover): the account itself cannot serve —
-/// inference blocked, account suspended, credits gone —
-/// as opposed to one dead key or a content-filter refusal.
-/// Such a candidate cools long instead of failing over
-/// without cooldown and re-burning an attempt on every
-/// request. Shared by the default text rules below and
-/// the classifier builtin (defaults-replaced configs), so
-/// the two lists cannot drift. An operator text rule for
-/// the same needle overrides the default (custom rules
-/// merge first); transport key rotation for pooled keys
-/// still runs before this verdict ever surfaces. Batch B2
-/// live follow-up: the wording actually probed upstream
-/// was "Inference is blocked on this account. Please
-/// contact support@..." with no machine code: neither
-/// "inference blocked" nor "account is blocked" appears
-/// in it, so the two needles below that sentence carries
-/// are listed explicitly.
-pub(crate) const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
-    "inference_blocked",
-    "inference blocked",
-    "inference is blocked",
-    "blocked on this account",
-    "account_blocked",
-    "account blocked",
-    "account is blocked",
-    "account_suspended",
-    "account suspended",
-    "account is suspended",
-    "account_disabled",
-    "account disabled",
-    "account deactivated",
-    "account banned",
-    "organization suspended",
-    "organisation suspended",
-    "workspace suspended",
-    "insufficient credits",
-    "insufficient credit",
-    "credits exhausted",
-    "credit exhausted",
-    "out of credits",
-    "no credits remaining",
-    "insufficient balance",
-    "balance exhausted",
-    "insufficient funds",
-    "billing disabled",
-];
-
-/// Cooldown for an account-blocked candidate: long (the
-/// auth-cooldown scale), capped at `limits.cooldown.max_ms`
-/// by the classifier verdict like every rule cooldown.
-pub(crate) const ACCOUNT_BLOCKED_COOLDOWN_MS: u64 = 30 * 60_000;
-
-/// Narrow quota/free-allowance wording beyond the original
-/// "quota exceeded" (wave 88 quota-failover): the machine
-/// code `quota_exceeded` never matched the spaced needle,
-/// and `insufficient_quota` / free-allowance exhaustion
-/// fell to the bare status rule. Backoff verdicts, floored
-/// by any stated wait in the message text and by
-/// [`QUOTA_COOLDOWN_FLOOR_MS`] even without one. Wave 89
-/// batch B2 live follow-up: llm7 states "Your free token
-/// allowance has been reached. Please retry in 32768
-/// seconds." — neither "free allowance" nor "allowance
-/// exhausted" appears in it, so the verdict was the bare
-/// status rule at model scope and every sibling burned an
-/// attempt. The reached/token variants below close that;
-/// "token allowance reached" / "free allowance reached"
-/// are already covered by "allowance reached" / "free
-/// allowance" and "token allowance exhausted" by
-/// "allowance exhausted", so only the unsubsumed needles
-/// are listed here (the provider-scope list in the
-/// classifier spells every variant out).
-pub(crate) const QUOTA_NEEDLES: &[&str] = &[
-    "quota_exceeded",
-    "quota exhausted",
-    "insufficient_quota",
-    "insufficient quota",
-    // Gemini's typed quota status (wave 91 batch A).
-    "resource_exhausted",
-    "resource exhausted",
-    "free allowance",
-    "free token allowance",
-    "allowance exhausted",
-    "allowance has been reached",
-    "allowance reached",
-    "daily limit reached",
-    "daily quota",
-    "usage limit reached",
-];
-
-/// Cooldown floor for a quota/free-allowance verdict
-/// (wave 88 batch B2 live follow-up): an exhausted free
-/// allowance is not a 60s fault, so the verdict cools at
-/// least 10 minutes even when the wording states no wait
-/// (the llm7 twin of the radar quota row cooled 60s
-/// against radar's stated-wait-capped 1800s and reopened
-/// inside the window). Capped at
-/// `limits.cooldown.max_ms` by the classifier verdict
-/// like every rule cooldown; a longer stated wait still
-/// floors above it. Carried as the default quota rules'
-/// `cooldown_ms`, which a backoff verdict treats as its
-/// floor, so an operator rule for the same needle still
-/// wins outright.
-pub(crate) const QUOTA_COOLDOWN_FLOOR_MS: u64 = 10 * 60_000;
+/// Account/billing and quota wording plus their cooldown
+/// floors live in core (wave 92 batch A) so the
+/// classifier, the transport key mark, and the key
+/// cooldown floor judge one list; re-exported here for
+/// the default rule table below.
+pub(crate) use vibe_router_core::{
+    ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS, QUOTA_NEEDLES,
+};
 
 pub(crate) fn default_error_rules() -> Vec<ErrorRule> {
     fn text_backoff(needle: &str) -> ErrorRule {

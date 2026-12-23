@@ -50,10 +50,11 @@ use tokio::sync::mpsc;
 use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
-    gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_clear_account_wording,
-    is_content_filter_error, is_content_filter_wording, is_quota_account_wording,
-    ollama_body_usable, openai_body_usable, openai_choice_error, openai_choice_error_finished,
-    openai_choice_usable, read_canonical_usage, scrub_exact_secrets, scrub_upstream_error_message,
+    gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
+    is_clear_account_wording, is_content_filter_error, is_content_filter_wording,
+    is_quota_account_wording, is_quota_wording, key_cooldown_floor, ollama_body_usable,
+    openai_body_usable, openai_choice_error, openai_choice_error_finished, openai_choice_usable,
+    read_canonical_usage, scrub_exact_secrets, scrub_upstream_error_message,
     token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
     HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
     ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
@@ -2085,16 +2086,26 @@ fn response_stated_wait(
 
 /// Clear account wording on a non-rotating status (wave
 /// 91 batch A, H2): the tried key is marked and the
-/// response returns without rotating. Bare/ambiguous
-/// 402/5xx states no such wording and keeps its key.
+/// response returns without rotating. Bare 402/5xx with
+/// no such wording keeps its key. Wave 92 batch A widens
+/// the mark to the classifier's provider-scope
+/// account/billing wording (account suspended,
+/// insufficient credits/balance, billing disabled): the
+/// classifier already scopes that evidence to the
+/// account, and the tried key is that account. Pooled
+/// rotation/sibling policy is unchanged.
 fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
-    matches!(
+    if !matches!(
         resp,
         UpstreamResponse::Json {
             status: 402 | 400 | 409 | 422 | 500..=599,
             ..
         }
-    ) && is_clear_account_wording(&response_detail(resp))
+    ) {
+        return false;
+    }
+    let detail = response_detail(resp);
+    is_clear_account_wording(&detail) || is_account_billing_wording(&detail)
 }
 
 /// The upstream HTTP status of a response, when it has one
@@ -2420,7 +2431,7 @@ impl UpstreamClient for HttpUpstream {
         // tool/image request must not land on a now-incapable
         // one. Refusal is local: no upstream contacted, no
         // health verdict, the driver fails over.
-        if req.require_free || req.require_tools || req.require_vision {
+        if req.require_free || req.require_unmetered || req.require_tools || req.require_vision {
             let spec = provider.models.iter().find(|m| m.id == req.model);
             let refused = if req.require_free
                 && (spec.and_then(|m| m.effective_free()) != Some(true)
@@ -2430,6 +2441,21 @@ impl UpstreamClient for HttpUpstream {
                         .is_some_and(|rate| rate.is_nonzero()))
             {
                 Some("provider is no longer known-free")
+            } else if req.require_unmetered
+                && ((spec.and_then(|m| m.effective_free()) != Some(true)
+                    && provider.billing != Some(ProviderBilling::Subscription))
+                    || self
+                        .registry
+                        .persisted_rate(&req.provider_id, &req.model)
+                        .is_some_and(|rate| rate.is_nonzero()))
+            {
+                // Generated free-only chain (wave 92 batch
+                // A): subscription billing is unmetered
+                // exactly as at resolve time; anything
+                // else that stopped being known-free, or a
+                // nonzero persisted operator rate, refuses
+                // locally with no upstream contact.
+                Some("provider is no longer unmetered")
             } else if req.require_tools
                 && spec.and_then(|m| m.effective_supports_tools()) == Some(false)
             {
@@ -2878,8 +2904,16 @@ impl UpstreamClient for HttpUpstream {
                         ))
                     });
             }
-            let Some((idx, secret_ref)) = provider.key_pool.select_healthy_except(&attempted)
-            else {
+            // Advisory count_tokens (wave 92 batch A)
+            // selects without moving the rotation counters
+            // it records nothing against; generation
+            // selection is unchanged.
+            let selection = if req.operation == UpstreamOperation::CountTokens {
+                provider.key_pool.select_healthy_except_advisory(&attempted)
+            } else {
+                provider.key_pool.select_healthy_except(&attempted)
+            };
+            let Some((idx, secret_ref)) = selection else {
                 // Every healthy key was tried (the rest are
                 // cooling): rotation-exhaustion evidence for
                 // the driver's sibling skip (wave 91 batch
@@ -3042,10 +3076,18 @@ impl UpstreamClient for HttpUpstream {
             contacted_sends = contacted_sends.saturating_add(contact.contacted_sends());
 
             // count_tokens records no key cooldown/success
-            // either; rotation within the request still happens
-            // via `attempted`, nothing persists past it.
+            // and contacts at most one key (wave 92 batch
+            // A): the first contacted verdict stands and
+            // the driver falls back to its local estimate
+            // instead of the count rotating through every
+            // pooled key uncharged and unrecorded. Rotation
+            // past an unusable secret (no contact) below
+            // still applies.
             let record_key_state = req.operation != UpstreamOperation::CountTokens;
             if is_rate_limited(&resp) {
+                if !record_key_state {
+                    return resp;
+                }
                 // Server-guided cooldown: when the 429 carries a valid
                 // Retry-After / reset hint, wait at least that long
                 // (capped) instead of under-waiting and hammering.
@@ -3058,12 +3100,30 @@ impl UpstreamClient for HttpUpstream {
                 // 19618 seconds") counts the same, so the key
                 // does not reopen inside the quota window.
                 let hint = response_stated_wait(&resp, observed.as_ref());
-                if record_key_state {
+                // Quota/free-allowance wording (wave 92
+                // batch A) is an allowance window, not a
+                // pacing window: the key honours a long
+                // stated wait past the observed-hint cap
+                // and floors at the quota/account cooldown,
+                // exactly as the model verdict does.
+                // Generic 429 pacing keeps the hinted cap.
+                let detail = response_detail(&resp);
+                if is_quota_wording(&detail)
+                    || is_clear_account_wording(&detail)
+                    || is_account_billing_wording(&detail)
+                {
+                    provider.key_pool.mark_cooldown_stated(
+                        idx,
+                        hint,
+                        key_cooldown_floor(&detail),
+                        self.operator_cooldown_max(),
+                    );
+                } else {
                     provider
                         .key_pool
                         .mark_cooldown_hinted(idx, hint, self.operator_cooldown_max());
-                    self.emit_after_mark(&provider, Some(429), false);
                 }
+                self.emit_after_mark(&provider, Some(429), false);
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,
@@ -3075,6 +3135,9 @@ impl UpstreamClient for HttpUpstream {
             }
 
             if is_key_fault(&resp) {
+                if !record_key_state {
+                    return resp;
+                }
                 // Quota/account wording on 401/403 (wave 91
                 // batch A, M3) is the account's quota state,
                 // not a dead credential: hinted cooldown by
@@ -3084,23 +3147,23 @@ impl UpstreamClient for HttpUpstream {
                 // way rotation continues. Log only the key
                 // index, never the key material.
                 let hint = response_stated_wait(&resp, observed.as_ref());
-                let quota = is_quota_account_wording(&response_detail(&resp));
-                if record_key_state {
-                    if quota {
-                        provider.key_pool.mark_cooldown_stated(
-                            idx,
-                            hint,
-                            self.operator_cooldown_max(),
-                        );
-                    } else {
-                        provider.key_pool.mark_auth_fault_floored(
-                            idx,
-                            hint,
-                            self.operator_cooldown_max(),
-                        );
-                    }
-                    self.emit_after_mark(&provider, response_status(&resp), !quota);
+                let detail = response_detail(&resp);
+                let quota = is_quota_account_wording(&detail);
+                if quota {
+                    provider.key_pool.mark_cooldown_stated(
+                        idx,
+                        hint,
+                        key_cooldown_floor(&detail),
+                        self.operator_cooldown_max(),
+                    );
+                } else {
+                    provider.key_pool.mark_auth_fault_floored(
+                        idx,
+                        hint,
+                        self.operator_cooldown_max(),
+                    );
                 }
+                self.emit_after_mark(&provider, response_status(&resp), !quota);
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,
@@ -3113,17 +3176,24 @@ impl UpstreamClient for HttpUpstream {
 
             if is_clear_account_error(&resp) {
                 // Clear account wording on a non-rotating
-                // status (wave 91 batch A, H2): mark the
-                // tried key by the stated wait and return
+                // status (wave 91 batch A, H2), widened
+                // wave 92 batch A to the classifier's
+                // provider-scope account/billing wording:
+                // mark the tried key, floored at the
+                // quota/account cooldown, and return
                 // without rotating (rotate-on-402 generally
-                // is undecided; this is the clearly-correct
-                // mark only). The driver skips siblings on
-                // the same wording.
+                // and pooled sibling policy stay undecided;
+                // this is the key mark only). The driver
+                // skips siblings on the narrower clear
+                // wording alone.
                 if record_key_state {
                     let hint = response_stated_wait(&resp, observed.as_ref());
-                    provider
-                        .key_pool
-                        .mark_cooldown_stated(idx, hint, self.operator_cooldown_max());
+                    provider.key_pool.mark_cooldown_stated(
+                        idx,
+                        hint,
+                        key_cooldown_floor(&response_detail(&resp)),
+                        self.operator_cooldown_max(),
+                    );
                     self.emit_after_mark(&provider, response_status(&resp), false);
                 }
                 return resp;
@@ -5355,7 +5425,7 @@ enum KeyAction {
     /// Quota/account 401/403 and clear-account
     /// non-rotating statuses: stated-wait cooldown up to
     /// the operator ceiling, no auth event (H2/M3).
-    Stated(Option<Duration>),
+    Stated(Option<Duration>, Duration),
     /// Everything else: the key is not at fault.
     None,
 }
@@ -5452,17 +5522,50 @@ impl StreamCompletion {
                 Outcome::Success => Outcome::fallback(typed.status),
                 other => other,
             };
+            // Pool-less generic auth (wave 92 batch A):
+            // no guard means no key to retire, so a
+            // generic 401/403 failover-without-cooldown
+            // verdict cools the model instead of burning
+            // an attempt on every request. Clear account
+            // wording already classifies as a provider
+            // fallback and stands; content-filter is
+            // exempt. Mirrors the driver's pre-stream
+            // conversion.
+            let outcome = if self.guard.is_none() {
+                vibe_router_core::pool_less_generic_auth_outcome(
+                    outcome,
+                    typed.status,
+                    &typed.detail,
+                    typed.retry_after,
+                )
+            } else {
+                outcome
+            };
             let key_action = match typed.status {
                 // A content-filter verdict retires no key
                 // (wave 90 batch A, pre-stream parity).
                 401 | 403 if is_content_filter_wording(&typed.detail) => KeyAction::None,
                 401 | 403 if is_quota_account_wording(&typed.detail) => {
-                    KeyAction::Stated(typed.retry_after)
+                    KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
                 }
                 401 | 403 => KeyAction::Auth(typed.retry_after),
+                // Quota/free-allowance wording honours the
+                // long stated wait and the quota/account
+                // floor (wave 92 batch A), mirroring the
+                // pre-stream 429 mark; generic pacing
+                // keeps the observed-hint cap.
+                429 if is_quota_wording(&typed.detail)
+                    || is_clear_account_wording(&typed.detail)
+                    || is_account_billing_wording(&typed.detail) =>
+                {
+                    KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
+                }
                 429 => KeyAction::Hinted(typed.retry_after),
-                402 | 400 | 409 | 422 | 500..=599 if is_clear_account_wording(&typed.detail) => {
-                    KeyAction::Stated(typed.retry_after)
+                402 | 400 | 409 | 422 | 500..=599
+                    if is_clear_account_wording(&typed.detail)
+                        || is_account_billing_wording(&typed.detail) =>
+                {
+                    KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
                 }
                 _ => KeyAction::None,
             };
@@ -5527,10 +5630,11 @@ impl StreamCompletion {
                         self.health.as_ref().map(|h| h.cooldown_bounds().1),
                     );
                 }
-                KeyAction::Stated(hint) => {
+                KeyAction::Stated(hint, floor) => {
                     guard.pool().mark_cooldown_stated(
                         guard.idx(),
                         hint,
+                        floor,
                         self.health.as_ref().map(|h| h.cooldown_bounds().1),
                     );
                 }
