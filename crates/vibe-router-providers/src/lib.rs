@@ -53,9 +53,10 @@ pub use contain::contain_panic;
 
 pub mod catalog;
 pub use catalog::{
-    apply_catalog_snapshot, sync_remote_catalog, CatalogModel, CatalogProvider,
-    CatalogSnapshotPayload, CatalogTracked, KeylessModel, RadarCatalogModel, RadarCatalogProvider,
-    RadarKeylessEndpoint, RadarProviderModel, RemoteCatalog, MAX_SNAPSHOT_PAYLOAD_BYTES,
+    apply_catalog_snapshot, sync_remote_catalog, CatalogModel, CatalogOffer, CatalogOfferModel,
+    CatalogProvider, CatalogSnapshotPayload, CatalogTracked, KeylessModel, RadarCatalogModel,
+    RadarCatalogProvider, RadarKeylessEndpoint, RadarProviderModel, RemoteCatalog,
+    MAX_SNAPSHOT_PAYLOAD_BYTES,
 };
 
 #[cfg(any(test, feature = "test-mock"))]
@@ -283,6 +284,12 @@ pub struct Registry {
     /// re-judge, so a member returns when the state that
     /// dropped it clears.
     catalog_daily_free: Arc<RwLock<Option<Combo>>>,
+    /// Retained one-time credit catalog offers from the
+    /// tracked catalog feed (wave 94 batch E), published by
+    /// catalog sync for the free-tiers surface. Not a
+    /// routing input: unregistered offers never register
+    /// or route anything by themselves.
+    catalog_offers: Arc<RwLock<Vec<CatalogOffer>>>,
 }
 
 /// RAII guard returned by [`Registry::batch`]. While any guard is
@@ -379,6 +386,7 @@ impl Registry {
             batch_dirty: Arc::new(AtomicBool::new(false)),
             rebuild_count: Arc::new(AtomicU64::new(0)),
             catalog_daily_free: Arc::new(RwLock::new(None)),
+            catalog_offers: Arc::new(RwLock::new(Vec::new())),
         };
         this.load(cfg);
         this
@@ -482,14 +490,15 @@ impl Registry {
                     let provider_id = p.id.clone();
                     p.models.iter().map(move |m| {
                         (
-                            m.price_micros,
+                            m.effective_price_micros(),
                             vibe_router_core::persisted_rate_for(
                                 &persisted,
                                 &provider_id,
                                 &format!("{provider_id}/{}", m.id),
-                            ),
+                            )
+                            .filter(|rate| !(m.is_one_time_credit() && !rate.is_nonzero())),
                             m.effective_free(),
-                            subscription,
+                            subscription && !m.is_one_time_credit(),
                         )
                     })
                 })
@@ -1004,6 +1013,23 @@ impl Registry {
                         field(&mut out, &price.completion.to_string());
                     }
                 }
+                match &model.stated_offer {
+                    None => field(&mut out, "offer:unknown"),
+                    Some(offer) => {
+                        field(&mut out, offer.kind.as_str());
+                        opt_u64(&mut out, offer.grant_tokens_total);
+                        match &offer.note {
+                            None => field(&mut out, "offer-note:unknown"),
+                            Some(note) => field(&mut out, note),
+                        }
+                        opt_bool(&mut out, offer.requires_card);
+                        opt_bool(&mut out, offer.requires_deposit);
+                        match &offer.claim_url {
+                            None => field(&mut out, "offer-claim:unknown"),
+                            Some(url) => field(&mut out, url),
+                        }
+                    }
+                }
                 match model.stated_latency {
                     None => field(&mut out, "stated-latency:unknown"),
                     Some(latency) => {
@@ -1148,6 +1174,31 @@ impl Registry {
     pub(crate) fn note_catalog_daily_free(&self, written: Option<Combo>) {
         *self.catalog_daily_free.write() = written;
         self.remerge();
+    }
+
+    /// Publish the retained one-time credit catalog offers
+    /// after a catalog sync (wave 94 batch E). No remerge:
+    /// offers are a surface input, never a routing input.
+    pub(crate) fn set_catalog_offers(&self, offers: Vec<CatalogOffer>) {
+        *self.catalog_offers.write() = offers;
+    }
+
+    /// Retained one-time credit catalog offers, minus any
+    /// provider the operator disabled (a disabled id must
+    /// not reappear as a claimable offer; a file provider
+    /// of the same id still serves and is the caller's
+    /// registered-provider filter to apply).
+    pub fn catalog_offers(&self) -> Vec<CatalogOffer> {
+        let disabled = self.disabled_providers.read();
+        let file_ids: HashSet<String> = self.inner.read().file_providers.keys().cloned().collect();
+        self.catalog_offers
+            .read()
+            .iter()
+            .filter(|offer| {
+                !disabled.contains(&offer.provider_id) || file_ids.contains(&offer.provider_id)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Rebuild the merged view from the current file half + layers,
@@ -1775,6 +1826,40 @@ fn fill_unknown_metadata(declared: &mut ModelSpec, catalog: &ModelSpec) {
     if declared.stated_limits.is_none() {
         declared.stated_limits = catalog.stated_limits.clone();
     }
+    // Stated offer fills unknown like stated limits, with
+    // one precedence exception (wave 94 batch E): a
+    // one-time credit statement wins over a free-tier /
+    // card label an earlier overlay source filled, so a
+    // grant can never be masked by merge order. Between
+    // two one-time statements, missing fields fill.
+    match (&mut declared.stated_offer, &catalog.stated_offer) {
+        (slot @ None, Some(offer)) => *slot = Some(offer.clone()),
+        (Some(existing), Some(offer))
+            if offer.is_one_time_credit() && !existing.is_one_time_credit() =>
+        {
+            *existing = offer.clone();
+        }
+        (Some(existing), Some(offer))
+            if existing.is_one_time_credit() && offer.is_one_time_credit() =>
+        {
+            if existing.grant_tokens_total.is_none() {
+                existing.grant_tokens_total = offer.grant_tokens_total;
+            }
+            if existing.note.is_none() {
+                existing.note = offer.note.clone();
+            }
+            if existing.requires_card.is_none() {
+                existing.requires_card = offer.requires_card;
+            }
+            if existing.requires_deposit.is_none() {
+                existing.requires_deposit = offer.requires_deposit;
+            }
+            if existing.claim_url.is_none() {
+                existing.claim_url = offer.claim_url.clone();
+            }
+        }
+        _ => {}
+    }
     for capability in &catalog.capabilities {
         if !declared.capabilities.contains(capability) {
             declared.capabilities.push(*capability);
@@ -1941,6 +2026,11 @@ pub(crate) fn daily_free_member_eligible_in(
     if vibe_router_core::persisted_rate_for(persisted, provider_id, entry)
         .is_some_and(|rate| rate.is_nonzero())
     {
+        return false;
+    }
+    // Wave 94 batch E: one-time credit never re-judges
+    // into daily-free on a rebuild, subscription or not.
+    if spec.is_some_and(|m| m.is_one_time_credit()) {
         return false;
     }
     let subscription = provider.billing == Some(ProviderBilling::Subscription);
@@ -2158,10 +2248,11 @@ impl ModelRegistry for Registry {
                                 spec.effective_free(),
                             )
                             .with_capabilities(spec.capabilities.clone())
-                            .with_price(spec.price_micros, subscription)
+                            .with_price(spec.effective_price_micros(), subscription)
                             .with_context_length(spec.context)
                             .with_stated_latency_p50_ms(spec.stated_latency.and_then(|s| s.p50_ms))
-                            .with_effort_levels(spec.effort_levels.clone()),
+                            .with_effort_levels(spec.effort_levels.clone())
+                            .with_stated_offer(spec.stated_offer.clone()),
                         // Passthrough/undeclared member: metadata stays
                         // unknown, never guessed from the id. The
                         // subscription declaration still rides:
@@ -2203,10 +2294,11 @@ impl ModelRegistry for Registry {
                         spec.effective_free(),
                     )
                     .with_capabilities(spec.capabilities.clone())
-                    .with_price(spec.price_micros, subscription)
+                    .with_price(spec.effective_price_micros(), subscription)
                     .with_context_length(spec.context)
                     .with_stated_latency_p50_ms(spec.stated_latency.and_then(|s| s.p50_ms))
-                    .with_effort_levels(spec.effort_levels.clone()),
+                    .with_effort_levels(spec.effort_levels.clone())
+                    .with_stated_offer(spec.stated_offer.clone()),
                 None => cand.with_price(None, subscription),
             };
             return Ok(Resolution::Single(cand));
@@ -2235,7 +2327,7 @@ impl ModelRegistry for Registry {
                     supports_tools: m.effective_supports_tools(),
                     supports_vision: m.effective_supports_vision(),
                     free: m.effective_free(),
-                    price_micros: m.price_micros,
+                    price_micros: m.effective_price_micros(),
                     // Declared prices never state unit
                     // sides; a persisted unit rate folds in
                     // at the HTTP layer (wave 86 batch B).
@@ -2249,6 +2341,7 @@ impl ModelRegistry for Registry {
                     capabilities: m.capabilities.clone(),
                     data_policy: p.data_policy.clone(),
                     subscription: p.billing == Some(ProviderBilling::Subscription),
+                    stated_offer: m.stated_offer.clone(),
                 };
                 concrete.insert(info.id.clone(), info.clone());
                 out.push(info);
@@ -2338,6 +2431,17 @@ impl ModelRegistry for Registry {
                     _ => None,
                 }
             };
+            // Stated offer aggregates like price (wave 94
+            // batch E): identical on every member, or none.
+            let stated_offer = {
+                let mut offers = members
+                    .iter()
+                    .map(|m| m.and_then(|i| i.stated_offer.as_ref()));
+                match offers.next() {
+                    Some(Some(first)) if offers.all(|o| o == Some(first)) => Some(first.clone()),
+                    _ => None,
+                }
+            };
             out.push(ModelInfo {
                 id: c.name.clone(),
                 owned_by: "combo".to_string(),
@@ -2397,6 +2501,7 @@ impl ModelRegistry for Registry {
                 // undeclared member is not).
                 subscription: !members.is_empty()
                     && members.iter().all(|m| m.is_some_and(|i| i.subscription)),
+                stated_offer,
                 capabilities: {
                     let mut iter = members.iter();
                     match iter.next() {
@@ -4608,6 +4713,7 @@ mod tests {
             quality: None,
             stated_latency: None,
             stated_limits: None,
+            stated_offer: None,
         }
     }
 

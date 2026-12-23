@@ -585,6 +585,20 @@ const I18N_EN = {
   providers_stated_line: "Providers with stated quota: {stated} · quota unknown / not stated: {unknown}",
   duplicates_counted_once: " · duplicate registrations counted once: {names}",
   could_not_free_tiers: "Could not load free tiers (unavailable): {msg}",
+  one_time_credit_line: "One-time credit — {n} tokens, not recurring",
+  one_time_credit_unknown: "One-time credit — grant size not stated, not recurring",
+  one_time_credit_badge: "one-time credit",
+  one_time_credit_excluded: "Finite grant only: not counted in monthly estimates or headline totals, and never treated as daily-free.",
+  offer_note_line: "Note: {note}",
+  offer_claim_link: "Claim / provider page",
+  offer_requires_card: "card required",
+  offer_requires_deposit: "deposit required",
+  free_tier_offer_line: "Free tier (recurring stated limits)",
+  card_or_deposit_offer_line: "Card or deposit required",
+  catalog_offers_title: "One-time credit in the catalog (not registered)",
+  catalog_offers_desc: "These catalog providers state a finite one-time credit grant, not daily or recurring free. They have no route here until the operator registers the provider and its credential. A grant size no source stated is shown as not stated, never invented.",
+  catalog_offer_unregistered: "Not registered: no route until the operator configures this provider.",
+  catalog_offer_models: "models: {names}",
   copy: "Copy",
   copy_request_id: "Copy request ID",
   copy_trace_id: "Copy trace ID",
@@ -1106,6 +1120,20 @@ const I18N_FA = {
   providers_stated_line: "ارائه‌دهنده‌های دارای سهمیه اعلام‌شده: {stated} · سهمیه نامعلوم / اعلام‌نشده: {unknown}",
   duplicates_counted_once: " · ثبت‌های تکراری یک بار حساب شده‌اند: {names}",
   could_not_free_tiers: "سهمیه‌های رایگان بارگذاری نشدند (در دسترس نیست): {msg}",
+  one_time_credit_line: "اعتبار یک‌باره — {n} توکن، تکرارشونده نیست",
+  one_time_credit_unknown: "اعتبار یک‌باره — اندازه اعتبار اعلام نشده است، تکرارشونده نیست",
+  one_time_credit_badge: "اعتبار یک‌باره",
+  one_time_credit_excluded: "فقط یک اعتبار محدود است: در برآورد ماهانه یا مجموع‌های اصلی حساب نمی‌شود و هرگز سهمیه روزانه رایگان به حساب نمی‌آید.",
+  offer_note_line: "یادداشت: {note}",
+  offer_claim_link: "صفحه دریافت / ارائه‌دهنده",
+  offer_requires_card: "کارت لازم است",
+  offer_requires_deposit: "سپرده لازم است",
+  free_tier_offer_line: "سطح رایگان (محدودیت‌های تکرارشونده اعلام‌شده)",
+  card_or_deposit_offer_line: "کارت یا سپرده لازم است",
+  catalog_offers_title: "اعتبار یک‌باره در کاتالوگ (ثبت‌نشده)",
+  catalog_offers_desc: "این ارائه‌دهنده‌های کاتالوگ یک اعتبار محدود یک‌باره اعلام کرده‌اند، نه سهمیه روزانه یا رایگانِ تکرارشونده. تا وقتی اپراتور ارائه‌دهنده و اعتبارنامه‌اش را ثبت نکند، اینجا مسیری ندارند. اندازه اعتباری که هیچ منبعی اعلام نکرده باشد «اعلام‌نشده» نشان داده می‌شود و هرگز ساخته نمی‌شود.",
+  catalog_offer_unregistered: "ثبت‌نشده: تا وقتی اپراتور این ارائه‌دهنده را پیکربندی نکند، مسیری ندارد.",
+  catalog_offer_models: "مدل‌ها: {names}",
   copy: "کپی",
   copy_request_id: "کپی شناسه درخواست",
   copy_trace_id: "کپی شناسه ردیابی",
@@ -3804,6 +3832,110 @@ function estimateText(estimate, unit) {
   return t("estimate_line", { value: fmtCount(estimate.value), unit: t(unit), basis });
 }
 
+function offerLine(offer) {
+  if (!offer) return null;
+  if (offer.type === "one_time_credit") {
+    return offer.grant_tokens_total != null
+      ? t("one_time_credit_line", { n: fmtCount(offer.grant_tokens_total) })
+      : t("one_time_credit_unknown");
+  }
+  if (offer.type === "free_tier") return t("free_tier_offer_line");
+  if (offer.type === "card_or_deposit") return t("card_or_deposit_offer_line");
+  return null;
+}
+
+function appendOfferLines(card, offer, claimUrl, requiresCard, requiresDeposit) {
+  const line = offerLine(offer);
+  if (line) {
+    const row = el("div", "quota-line quota-offer-line");
+    if (offer.type === "one_time_credit") {
+      row.appendChild(badge(t("one_time_credit_badge"), "warn"));
+      row.appendChild(document.createTextNode(" "));
+    }
+    row.appendChild(document.createTextNode(line));
+    card.appendChild(row);
+  }
+  if (offer && offer.type === "one_time_credit") {
+    card.appendChild(el("div", "quota-unknown", t("one_time_credit_excluded")));
+  }
+  const gates = [];
+  if (requiresCard) gates.push(t("offer_requires_card"));
+  if (requiresDeposit) gates.push(t("offer_requires_deposit"));
+  if (gates.length) card.appendChild(el("div", "quota-line", gates.join(" · ")));
+  if (offer && offer.note) {
+    card.appendChild(el("div", "quota-line quota-offer-note", t("offer_note_line", { note: ltr(offer.note) })));
+  }
+  if (typeof claimUrl === "string" && /^https?:\/\//i.test(claimUrl)) {
+    const row = el("div", "quota-line");
+    const link = el("a", "quota-claim-link", t("offer_claim_link"));
+    link.href = claimUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    row.appendChild(link);
+    card.appendChild(row);
+  }
+}
+
+function renderCatalogOfferCard(offer) {
+  const card = el("div", "quota-card");
+  const head = el("div", "quota-head");
+  const title = el("div");
+  title.appendChild(el("span", "quota-provider", offer.name || offer.provider_id));
+  if (offer.name && offer.name !== offer.provider_id) {
+    title.appendChild(el("div", "quota-display", offer.provider_id));
+  }
+  head.appendChild(title);
+  head.appendChild(badge(t("one_time_credit_badge"), "warn"));
+  card.appendChild(head);
+  appendOfferLines(
+    card,
+    {
+      type: "one_time_credit",
+      grant_tokens_total: offer.grant_tokens_total,
+      note: offer.note,
+    },
+    offer.claim_url,
+    Array.isArray(offer.models) && offer.models.some((m) => m.requires_card),
+    Array.isArray(offer.models) && offer.models.some((m) => m.requires_deposit)
+  );
+  const models = Array.isArray(offer.models) ? offer.models : [];
+  if (models.length) {
+    const shown = models.slice(0, 4).map((m) => m.id).join(", ");
+    card.appendChild(
+      el(
+        "div",
+        "quota-line",
+        t("catalog_offer_models", {
+          names:
+            ltr(shown) +
+            (models.length > 4 ? ` ${t("more_n", { n: models.length - 4 })}` : ""),
+        })
+      )
+    );
+    // Per-model grants when they differ from the single
+    // provider figure (or no single figure was stated):
+    // each stated size is shown, none invented.
+    for (const model of models) {
+      if (model.grant_tokens_total != null && model.grant_tokens_total !== offer.grant_tokens_total) {
+        card.appendChild(
+          el(
+            "div",
+            "quota-line",
+            `${ltr(model.id)}: ${t("one_time_credit_line", { n: fmtCount(model.grant_tokens_total) })}`
+          )
+        );
+      }
+      if (model.note && model.note !== offer.note) {
+        card.appendChild(
+          el("div", "quota-line quota-offer-note", `${ltr(model.id)}: ${t("offer_note_line", { note: ltr(model.note) })}`)
+        );
+      }
+    }
+  }
+  card.appendChild(el("div", "quota-unknown", t("catalog_offer_unregistered")));
+  return card;
+}
+
 function renderFreeTierCard(p) {
   const card = el("div", "quota-card");
   const head = el("div", "quota-head");
@@ -3866,6 +3998,7 @@ function renderFreeTierCard(p) {
           : t("stated_no_numeric")
       )
     );
+    appendOfferLines(card, set.offer, set.claim_url, set.requires_card, set.requires_deposit);
     const meta = [];
     if (limits.basis) meta.push(t("meta_basis", { value: ltr(limits.basis) }));
     if (limits.reset_window) meta.push(t("meta_resets", { value: ltr(limits.reset_window) }));
@@ -3889,15 +4022,17 @@ function renderFreeTierCard(p) {
       estimateText(set.monthly_requests_estimate, "unit_requests"),
       estimateText(set.monthly_tokens_estimate, "unit_tokens"),
     ].filter(Boolean);
-    card.appendChild(
-      el(
-        "div",
-        estimates.length ? "quota-line" : "quota-unknown",
-        estimates.length
-          ? t("monthly_estimate", { parts: estimates.join(" · ") })
-          : t("monthly_estimate_unknown")
-      )
-    );
+    if (!(set.offer && set.offer.type === "one_time_credit")) {
+      card.appendChild(
+        el(
+          "div",
+          estimates.length ? "quota-line" : "quota-unknown",
+          estimates.length
+            ? t("monthly_estimate", { parts: estimates.join(" · ") })
+            : t("monthly_estimate_unknown")
+        )
+      );
+    }
   }
   if (sets.length > 1) {
     card.appendChild(
@@ -3916,12 +4051,19 @@ async function loadFreeTiers() {
   const grid = $("free-tiers-grid");
   const note = $("free-tiers-note");
   const totalsBox = $("free-tiers-totals");
+  const catalogBox = $("free-tiers-catalog-offers");
+  const catalogGrid = $("free-tiers-catalog-grid");
   try {
     const data = await api("/api/free-tiers");
     if (!isCurrentPageLoad("free-tiers", gen)) return;
     const providers = Array.isArray(data.providers) ? data.providers : [];
+    const catalogOffers = Array.isArray(data.catalog_offers) ? data.catalog_offers : [];
     const totals = data.totals || {};
     grid.replaceChildren(...providers.map(renderFreeTierCard));
+    if (catalogBox && catalogGrid) {
+      catalogGrid.replaceChildren(...catalogOffers.map(renderCatalogOfferCard));
+      catalogBox.hidden = catalogOffers.length === 0;
+    }
     note.hidden = providers.length > 0;
     if (providers.length === 0) {
       note.textContent = t("no_registered_providers");
@@ -3962,6 +4104,10 @@ async function loadFreeTiers() {
   } catch (e) {
     if (!isCurrentPageLoad("free-tiers", gen)) return;
     grid.replaceChildren();
+    if (catalogBox && catalogGrid) {
+      catalogGrid.replaceChildren();
+      catalogBox.hidden = true;
+    }
     totalsBox.hidden = true;
     totalsBox.replaceChildren();
     note.hidden = false;

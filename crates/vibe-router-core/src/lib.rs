@@ -64,7 +64,8 @@ pub use identity::canonical_model_identity;
 pub use model::{
     effort_rank, sanitize_capabilities, sanitize_effort_levels, Capability, Model, ModelSpec,
     MonthlyEstimate, MonthlyEstimateBasis, PriceMicros, QualitySignal, QualityTier, StatedLatency,
-    StatedLimits, UnitPriceMicros, EFFORT_LADDER, MAX_PRICE_MICROS, MONTHLY_ESTIMATE_DAYS,
+    StatedLimits, StatedOffer, StatedOfferKind, UnitPriceMicros, EFFORT_LADDER, MAX_PRICE_MICROS,
+    MONTHLY_ESTIMATE_DAYS,
 };
 pub use model_list::{
     ModelList, MAX_FALLBACK_ENTRIES, MAX_MODEL_LIST_ENTRIES, MAX_MODEL_LIST_ENTRY_BYTES,

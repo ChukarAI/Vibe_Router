@@ -607,9 +607,17 @@ impl ProviderPreference {
 /// meter-bills). `None` = price unknown — never zero, never
 /// free — and sorts last.
 fn stated_price_key(cand: &Candidate) -> Option<(u64, u64)> {
-    match judged_price(cand.price_micros, cand.persisted_rate()) {
+    // Wave 94 batch E: a one-time credit candidate's zero
+    // judged price / subscription flag states the grant
+    // window, not zero marginal price; only a nonzero
+    // judged price orders it, otherwise unknown (last).
+    let judged = judged_price(cand.price_micros, cand.persisted_rate_for_ceiling())
+        .filter(|price| !(cand.is_one_time_credit() && price.is_zero()));
+    match judged {
         Some(price) => Some((price.prompt.saturating_add(price.completion), price.prompt)),
-        None if cand.free == Some(true) || cand.subscription => Some((0, 0)),
+        None if !cand.is_one_time_credit() && (cand.free == Some(true) || cand.subscription) => {
+            Some((0, 0))
+        }
         None => None,
     }
 }

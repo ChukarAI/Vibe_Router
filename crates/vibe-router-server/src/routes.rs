@@ -42,6 +42,24 @@ use crate::state::{
 };
 
 /// Extract the bearer token from an Authorization header value (case-insensitive).
+/// Additive stated-offer object (wave 94 batch E) shared
+/// by `/v1/models`, assignment roles, and free-tiers limit
+/// sets: `{type, grant_tokens_total, note}` or `null` when
+/// no source stated an offer. A one-time credit grant is
+/// labelled `one_time_credit`, never daily/recurring free;
+/// `grant_tokens_total: null` is size not stated, never
+/// invented, and `note` is the source's note verbatim.
+pub(crate) fn offer_json(offer: Option<&vibe_router_core::StatedOffer>) -> Value {
+    match offer {
+        Some(offer) => json!({
+            "type": offer.kind.as_str(),
+            "grant_tokens_total": offer.grant_tokens_total,
+            "note": offer.note,
+        }),
+        None => Value::Null,
+    }
+}
+
 fn bearer(auth: &str) -> Option<&str> {
     bearer_token(auth)
 }
@@ -15667,12 +15685,20 @@ async fn models_data(
                 prompt: rate.effective_input_micros(),
                 completion: rate.completion_micros,
             };
-            info.price_micros = if token_price.is_zero() && rate.has_nonzero_unit() {
+            // Wave 94 batch E: an all-zero persisted rate
+            // beside a one-time credit grant states the
+            // grant window, not recurring free — advertise
+            // no zero price and never `free: true`.
+            let one_time = info
+                .stated_offer
+                .as_ref()
+                .is_some_and(|offer| offer.is_one_time_credit());
+            info.price_micros = if token_price.is_zero() && (rate.has_nonzero_unit() || one_time) {
                 None
             } else {
                 Some(token_price)
             };
-            info.free = Some(!rate.is_nonzero());
+            info.free = Some(!rate.is_nonzero() && !one_time);
         }
     }
 
@@ -15715,6 +15741,15 @@ async fn models_data(
         {
             info.price_micros = None;
         }
+        // Stated offer re-aggregates like price (wave 94
+        // batch E): identical on every member, or null.
+        let mut offers = members
+            .iter()
+            .map(|m| m.and_then(|i| i.stated_offer.as_ref()));
+        info.stated_offer = match offers.next() {
+            Some(Some(first)) if offers.all(|o| o == Some(first)) => Some(first.clone()),
+            _ => None,
+        };
     }
 
     // Aliases advertise their resolved target's metadata: an alias is the
@@ -15744,6 +15779,8 @@ async fn models_data(
                 info.stated_samples = t.stated_samples;
                 info.capabilities = t.capabilities.clone();
                 info.data_policy = t.data_policy.clone();
+                info.subscription = t.subscription;
+                info.stated_offer = t.stated_offer.clone();
             }
             alias_targets.insert(info.id.clone(), target);
         }
@@ -15867,6 +15904,10 @@ async fn models_data(
                 // every member's provider declares one.
                 "data_policy": m.data_policy.as_ref().map(|policy| policy.to_json()),
                 "free": m.free,
+                // Additive stated offer (wave 94 batch E):
+                // one-time credit is labelled as such, with
+                // the grant size only where stated.
+                "offer": offer_json(m.stated_offer.as_ref()),
                 "price_micros": m.price_micros.map(|p| json!({
                     "prompt": p.prompt,
                     "completion": p.completion,
@@ -19499,6 +19540,11 @@ fn stated_limits_json(limits: &vibe_router_core::StatedLimits) -> Value {
         "basis": limits.basis,
         "reset_window": limits.reset_window,
         "source": limits.source,
+        // Wave 94 batch E: the one-time grant and the
+        // source's note, verbatim. The grant is not quota
+        // and never enters an estimate or total.
+        "grant_tokens_total": limits.grant_tokens_total,
+        "note": limits.note,
     })
 }
 
@@ -19540,7 +19586,10 @@ fn monthly_estimate_json(estimate: Option<vibe_router_core::MonthlyEstimate>) ->
 ///   same account reached through different endpoints can
 ///   still double-count, and distinct accounts sharing one
 ///   endpoint undercount — both stated in `notes`.
-fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
+fn free_tiers_json(
+    seeds: &[FreeTierSeed],
+    catalog_offers: &[vibe_router_providers::CatalogOffer],
+) -> Value {
     // Per-provider aggregation first; totals need every
     // provider's estimate and duplicate verdict.
     struct ProviderView {
@@ -19555,34 +19604,57 @@ fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
     let mut views: Vec<ProviderView> = Vec::new();
     // (redacted base_url, stated limits) -> first provider id,
     // for duplicate-registration detection.
-    let mut seen_sets: Vec<(&str, &vibe_router_core::StatedLimits, &str)> = Vec::new();
+    let mut seen_sets: Vec<(
+        &str,
+        Option<&vibe_router_core::StatedLimits>,
+        Option<&vibe_router_core::StatedOffer>,
+        &str,
+    )> = Vec::new();
 
     for seed in seeds {
         // Group models by identical stated limit set. Models
         // with no stated quota (no limits, or a note-only set)
         // count as unknown-quota; a note-only set still shows
         // as a set so its basis/source statement is visible.
+        // Group by identical (limits, offer): the offer
+        // rides per limit set (wave 94 batch E), so models
+        // sharing limits but stating different offers are
+        // different sets, and an offer with no stated
+        // limits still shows as a set.
         let mut sets: Vec<(
-            &vibe_router_core::StatedLimits,
+            Option<&vibe_router_core::StatedLimits>,
+            Option<&vibe_router_core::StatedOffer>,
             Vec<&vibe_router_core::ModelSpec>,
         )> = Vec::new();
         let mut models_with_stated_quota = 0usize;
         for model in &seed.models {
-            if let Some(limits) = &model.stated_limits {
-                if limits.has_quota() {
-                    models_with_stated_quota += 1;
-                }
-                match sets.iter_mut().find(|(known, _)| *known == limits) {
-                    Some((_, members)) => members.push(model),
-                    None => sets.push((limits, vec![model])),
-                }
+            if model.stated_limits.is_none() && model.stated_offer.is_none() {
+                continue;
+            }
+            if model
+                .stated_limits
+                .as_ref()
+                .is_some_and(|limits| limits.has_quota())
+            {
+                models_with_stated_quota += 1;
+            }
+            match sets.iter_mut().find(|(known_limits, known_offer, _)| {
+                *known_limits == model.stated_limits.as_ref()
+                    && *known_offer == model.stated_offer.as_ref()
+            }) {
+                Some((_, _, members)) => members.push(model),
+                None => sets.push((
+                    model.stated_limits.as_ref(),
+                    model.stated_offer.as_ref(),
+                    vec![model],
+                )),
             }
         }
         // Deterministic order: by first member model id.
-        for (_, members) in &mut sets {
+        for (_, _, members) in &mut sets {
             members.sort_by(|a, b| a.id.cmp(&b.id));
         }
-        sets.sort_by(|a, b| a.1[0].id.cmp(&b.1[0].id));
+        sets.sort_by(|a, b| a.2[0].id.cmp(&b.2[0].id));
 
         let free_count = |models: &[&vibe_router_core::ModelSpec]| {
             let mut free = 0usize;
@@ -19601,44 +19673,67 @@ fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
 
         let sets_json: Vec<Value> = sets
             .iter()
-            .map(|(limits, members)| {
+            .map(|(limits, offer, members)| {
                 let (free, paid, unknown) = free_count(members);
+                // A one-time credit set states no recurring
+                // monthly estimate, whatever rate limits
+                // sit beside the grant (wave 94 batch E).
+                let one_time = offer.is_some_and(|offer| offer.is_one_time_credit());
                 json!({
-                    "limits": stated_limits_json(limits),
+                    "limits": limits.map(stated_limits_json),
+                    "offer": offer_json(*offer),
+                    "claim_url": offer.and_then(|offer| offer.claim_url.as_deref()),
+                    "requires_card": offer.and_then(|offer| offer.requires_card),
+                    "requires_deposit": offer.and_then(|offer| offer.requires_deposit),
                     "models": members.iter().map(|m| &m.id).collect::<Vec<_>>(),
                     "model_count": members.len(),
                     "free_models": free,
                     "paid_models": paid,
                     "unknown_free_models": unknown,
-                    "monthly_requests_estimate":
-                        monthly_estimate_json(limits.monthly_requests_estimate()),
-                    "monthly_tokens_estimate":
-                        monthly_estimate_json(limits.monthly_tokens_estimate()),
+                    "monthly_requests_estimate": monthly_estimate_json(
+                        (!one_time)
+                            .then(|| limits.and_then(|l| l.monthly_requests_estimate()))
+                            .flatten(),
+                    ),
+                    "monthly_tokens_estimate": monthly_estimate_json(
+                        (!one_time)
+                            .then(|| limits.and_then(|l| l.monthly_tokens_estimate()))
+                            .flatten(),
+                    ),
                 })
             })
             .collect();
 
-        // Provider-level estimate: single stated set only.
-        let single = (sets.len() == 1).then(|| sets[0].0);
-        let requests = single.and_then(|l| l.monthly_requests_estimate());
-        let tokens = single.and_then(|l| l.monthly_tokens_estimate());
+        // Provider-level estimate: single stated set only,
+        // and never for a one-time credit set.
+        let single = (sets.len() == 1).then(|| (sets[0].0, sets[0].1));
+        let single_limits = single.and_then(|(limits, offer)| {
+            (!offer.is_some_and(|offer| offer.is_one_time_credit()))
+                .then_some(limits)
+                .flatten()
+        });
+        let requests = single_limits.and_then(|l| l.monthly_requests_estimate());
+        let tokens = single_limits.and_then(|l| l.monthly_tokens_estimate());
         // Counted in totals only when the set is stated for
         // known-free models exclusively.
         let set_all_free = single.is_some_and(|_| {
-            let (_, members) = &sets[0];
+            let (_, _, members) = &sets[0];
             free_count(members).0 == members.len()
         });
-        // Duplicate registration: identical endpoint + limits
-        // as an earlier provider (seeds arrive id-sorted).
-        let duplicate_of = single.and_then(|limits| {
+        // Duplicate registration: identical endpoint +
+        // limits + offer as an earlier provider (seeds
+        // arrive id-sorted).
+        let duplicate_of = single.and_then(|(limits, offer)| {
             seen_sets
                 .iter()
-                .find(|(url, known, _)| *url == seed.base_url && *known == limits)
-                .map(|(_, _, id)| (*id).to_string())
+                .find(|(url, known_limits, known_offer, _)| {
+                    *url == seed.base_url && *known_limits == limits && *known_offer == offer
+                })
+                .map(|(_, _, _, id)| (*id).to_string())
         });
-        if let Some(limits) = single {
+        if let Some((limits, offer)) = single {
             if duplicate_of.is_none() {
-                seen_sets.push((&seed.base_url, limits, &seed.id));
+                seen_sets.push((&seed.base_url, limits, offer, &seed.id));
             }
         }
         let counted_requests = requests.is_some() && set_all_free && duplicate_of.is_none();
@@ -19711,7 +19806,8 @@ fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
             "Monthly estimates derive only from stated daily (x30) and/or stated monthly limits; minute and weekly limits never scale to a month.",
             "Totals sum stated-only monthly estimates from providers whose single stated limit set covers known-free models only; providers without a stated estimate are counted beside the total, not assumed.",
             "Registrations with identical endpoint and identical stated limits count once in totals; the same upstream account reached through different endpoints can still double-count, and multiple accounts on one endpoint undercount.",
-            "Only registered providers appear; catalog providers the router has no route to are not listed.",
+            "Registered providers appear above; unregistered one-time-credit catalog providers appear separately in catalog_offers and have no route until the operator configures them.",
+            "One-time credit is a finite grant, not daily or recurring free: its grant never enters quota counts, monthly estimates, or headline totals, and a grant size no source stated stays null (size not stated), never invented.",
         ],
         "totals": {
             "providers_total": views.len(),
@@ -19734,6 +19830,28 @@ fn free_tiers_json(seeds: &[FreeTierSeed]) -> Value {
                 .collect::<Vec<_>>(),
         },
         "providers": views.into_iter().map(|v| v.json).collect::<Vec<_>>(),
+        // Unregistered credits-only catalog providers
+        // (wave 94 batch E): told, labelled one-time
+        // credit, with the grant size only where the
+        // catalog stated one. No route exists for these
+        // until the operator registers the provider.
+        "catalog_offers": catalog_offers.iter().map(|offer| json!({
+            "provider_id": offer.provider_id,
+            "name": offer.name,
+            "access_section": offer.access_section,
+            "type": "one_time_credit",
+            "grant_tokens_total": offer.grant_tokens_total(),
+            "grant_size_stated": offer.grant_tokens_total().is_some(),
+            "note": offer.note(),
+            "claim_url": offer.claim_url,
+            "models": offer.models.iter().map(|model| json!({
+                "id": model.id,
+                "grant_tokens_total": model.offer.grant_tokens_total,
+                "note": model.offer.note,
+                "requires_card": model.offer.requires_card,
+                "requires_deposit": model.offer.requires_deposit,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
     })
 }
 
@@ -19762,7 +19880,14 @@ pub async fn api_free_tiers(
             });
         }
     }
-    Json(free_tiers_json(&seeds)).into_response()
+    let registered: std::collections::HashSet<&str> =
+        seeds.iter().map(|seed| seed.id.as_str()).collect();
+    let catalog_offers: Vec<vibe_router_providers::CatalogOffer> = registry
+        .catalog_offers()
+        .into_iter()
+        .filter(|offer| !registered.contains(offer.provider_id.as_str()))
+        .collect();
+    Json(free_tiers_json(&seeds, &catalog_offers)).into_response()
 }
 
 #[cfg(test)]
@@ -19785,6 +19910,7 @@ mod free_tiers_tests {
             quality: None,
             stated_latency: None,
             stated_limits: limits,
+            stated_offer: None,
         }
     }
 
@@ -19809,6 +19935,8 @@ mod free_tiers_tests {
             Some("requests".into()),
             Some("daily 00:00 UTC".into()),
             Some("docs".into()),
+            None,
+            None,
         )
     }
 
@@ -19824,11 +19952,14 @@ mod free_tiers_tests {
 
     #[test]
     fn unknown_quota_is_unknown_not_zero() {
-        let v = free_tiers_json(&[seed(
-            "kilo",
-            "https://api.kilo.ai/gateway",
-            vec![spec("m1", Some(true), None), spec("m2", None, None)],
-        )]);
+        let v = free_tiers_json(
+            &[seed(
+                "kilo",
+                "https://api.kilo.ai/gateway",
+                vec![spec("m1", Some(true), None), spec("m2", None, None)],
+            )],
+            &[],
+        );
         let p = &v["providers"][0];
         assert_eq!(p["models_with_stated_quota"], 0);
         assert_eq!(p["models_unknown_quota"], 2);
@@ -19858,7 +19989,10 @@ mod free_tiers_tests {
                 )
             })
             .collect();
-        let v = free_tiers_json(&[seed("openrouter", "https://openrouter.ai/api/v1", models)]);
+        let v = free_tiers_json(
+            &[seed("openrouter", "https://openrouter.ai/api/v1", models)],
+            &[],
+        );
         let p = &v["providers"][0];
         assert_eq!(p["models_with_stated_quota"], 7);
         assert_eq!(p["limit_sets"].as_array().unwrap().len(), 1);
@@ -19876,14 +20010,17 @@ mod free_tiers_tests {
 
     #[test]
     fn distinct_sets_are_not_summed_at_provider_level() {
-        let v = free_tiers_json(&[seed(
-            "mixed",
-            "https://mixed.example/v1",
-            vec![
-                spec("a", Some(true), limits(None, Some(50), None, None, None)),
-                spec("b", Some(true), limits(None, Some(100), None, None, None)),
-            ],
-        )]);
+        let v = free_tiers_json(
+            &[seed(
+                "mixed",
+                "https://mixed.example/v1",
+                vec![
+                    spec("a", Some(true), limits(None, Some(50), None, None, None)),
+                    spec("b", Some(true), limits(None, Some(100), None, None, None)),
+                ],
+            )],
+            &[],
+        );
         let p = &v["providers"][0];
         assert_eq!(p["limit_sets"].as_array().unwrap().len(), 2);
         // Per-set estimates exist; the provider estimate does
@@ -19903,22 +20040,25 @@ mod free_tiers_tests {
 
     #[test]
     fn paid_or_unknown_free_models_keep_estimates_out_of_totals() {
-        let v = free_tiers_json(&[
-            seed(
-                "paid",
-                "https://paid.example/v1",
-                vec![spec(
-                    "m",
-                    Some(false),
-                    limits(None, None, None, Some(1_000_000), None),
-                )],
-            ),
-            seed(
-                "unknownfree",
-                "https://unknown.example/v1",
-                vec![spec("m", None, limits(None, Some(10), None, None, None))],
-            ),
-        ]);
+        let v = free_tiers_json(
+            &[
+                seed(
+                    "paid",
+                    "https://paid.example/v1",
+                    vec![spec(
+                        "m",
+                        Some(false),
+                        limits(None, None, None, Some(1_000_000), None),
+                    )],
+                ),
+                seed(
+                    "unknownfree",
+                    "https://unknown.example/v1",
+                    vec![spec("m", None, limits(None, Some(10), None, None, None))],
+                ),
+            ],
+            &[],
+        );
         // Estimates are shown per provider…
         assert_eq!(
             v["providers"][0]["monthly_tokens_estimate"]["value"],
@@ -19948,20 +20088,23 @@ mod free_tiers_tests {
                 )],
             )
         };
-        let v = free_tiers_json(&[
-            make("pollinations"),
-            make("pollinations-live"),
-            make("radar-pollinations-text"),
-            seed(
-                "other",
-                "https://other.example/v1",
-                vec![spec(
-                    "m",
-                    Some(true),
-                    limits(None, None, Some(900), None, None),
-                )],
-            ),
-        ]);
+        let v = free_tiers_json(
+            &[
+                make("pollinations"),
+                make("pollinations-live"),
+                make("radar-pollinations-text"),
+                seed(
+                    "other",
+                    "https://other.example/v1",
+                    vec![spec(
+                        "m",
+                        Some(true),
+                        limits(None, None, Some(900), None, None),
+                    )],
+                ),
+            ],
+            &[],
+        );
         assert!(v["providers"][0]["duplicate_of"].is_null());
         assert_eq!(v["providers"][1]["duplicate_of"], "pollinations");
         assert_eq!(v["providers"][2]["duplicate_of"], "pollinations");
@@ -19989,12 +20132,17 @@ mod free_tiers_tests {
             Some("credits".into()),
             None,
             Some("docs".into()),
+            None,
+            None,
         );
-        let v = free_tiers_json(&[seed(
-            "credits",
-            "https://credits.example/v1",
-            vec![spec("m", Some(true), note)],
-        )]);
+        let v = free_tiers_json(
+            &[seed(
+                "credits",
+                "https://credits.example/v1",
+                vec![spec("m", Some(true), note)],
+            )],
+            &[],
+        );
         let p = &v["providers"][0];
         assert_eq!(p["models_with_stated_quota"], 0);
         assert_eq!(p["models_unknown_quota"], 1);
@@ -20002,6 +20150,115 @@ mod free_tiers_tests {
         assert_eq!(p["limit_sets"][0]["limits"]["basis"], "credits");
         assert!(p["monthly_requests_estimate"].is_null());
         assert_eq!(v["totals"]["providers_unknown_quota"], 1);
+    }
+
+    #[test]
+    fn one_time_credit_grant_labelled_and_totals_unchanged() {
+        // Wave 94 batch E: registered APMix grant + daily
+        // limit beside it; offer per set, grant in limits,
+        // no monthly estimate, totals identical to genuine
+        // free provider alone. Unregistered catalog offer
+        // listed separately, grant null not invented.
+        let mut credit = spec(
+            "hy4-flash-free",
+            Some(true),
+            StatedLimits::stated(
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(1_000_000),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("docs".into()),
+                Some(5_000_000),
+                Some("weighted tokens".into()),
+            ),
+        );
+        credit.stated_offer = vibe_router_core::StatedOffer::derive(
+            Some("credits_only"),
+            Some("free_credits"),
+            Some(true),
+            Some(5_000_000),
+            Some("weighted tokens".into()),
+            Some(true),
+            None,
+            Some("https://apmix.example/claim".into()),
+        );
+        let genuine = || {
+            seed(
+                "genuine",
+                "https://genuine.example/v1",
+                vec![spec(
+                    "m",
+                    Some(true),
+                    limits(None, Some(50), None, None, None),
+                )],
+            )
+        };
+        let baseline = free_tiers_json(&[genuine()], &[]);
+        let catalog = vec![vibe_router_providers::CatalogOffer {
+            provider_id: "cline".into(),
+            name: "Cline".into(),
+            access_section: Some("credits_only".into()),
+            claim_url: Some("https://cline.example/claim".into()),
+            models: vec![vibe_router_providers::CatalogOfferModel {
+                id: "m".into(),
+                offer: vibe_router_core::StatedOffer::derive(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    None,
+                    None,
+                    Some("credits".into()),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap(),
+            }],
+        }];
+        let v = free_tiers_json(
+            &[
+                genuine(),
+                seed("apmix", "https://apmix.example/v1", vec![credit]),
+            ],
+            &catalog,
+        );
+        let p = &v["providers"][1];
+        assert_eq!(p["paid_models"], 1, "one-time counts paid, never free");
+        assert_eq!(p["free_models"], 0);
+        assert_eq!(
+            p["models_with_stated_quota"], 1,
+            "daily dimension is quota; grant adds none"
+        );
+        let set = &p["limit_sets"][0];
+        assert_eq!(set["offer"]["type"], "one_time_credit");
+        assert_eq!(set["offer"]["grant_tokens_total"], 5_000_000);
+        assert_eq!(set["offer"]["note"], "weighted tokens");
+        assert_eq!(set["limits"]["grant_tokens_total"], 5_000_000);
+        assert_eq!(set["limits"]["note"], "weighted tokens");
+        assert_eq!(set["claim_url"], "https://apmix.example/claim");
+        assert_eq!(set["requires_card"], true);
+        assert!(set["monthly_tokens_estimate"].is_null());
+        assert!(p["monthly_tokens_estimate"].is_null());
+        assert_eq!(p["counted_in_totals"]["tokens"], false);
+        assert_eq!(
+            v["totals"]["monthly_requests_estimate_stated_only"],
+            baseline["totals"]["monthly_requests_estimate_stated_only"],
+        );
+        assert!(v["totals"]["monthly_tokens_estimate_stated_only"].is_null());
+        let offers = v["catalog_offers"].as_array().unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0]["provider_id"], "cline");
+        assert_eq!(offers[0]["type"], "one_time_credit");
+        assert!(offers[0]["grant_tokens_total"].is_null());
+        assert_eq!(offers[0]["grant_size_stated"], false);
+        assert_eq!(offers[0]["note"], "credits");
+        assert_eq!(offers[0]["claim_url"], "https://cline.example/claim");
     }
 }
 

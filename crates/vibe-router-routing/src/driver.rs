@@ -2386,9 +2386,11 @@ where
             for cand in candidates {
                 match price_ceiling.check_judged_for_operation(
                     cand.price_micros,
-                    cand.persisted_rate(),
+                    cand.persisted_rate_for_ceiling(),
                     cand.free,
-                    cand.subscription,
+                    // One-time credit is never unmetered
+                    // (wave 94 batch E), subscription or not.
+                    cand.subscription && !cand.is_one_time_credit(),
                     operation,
                 ) {
                     Ok(()) => eligible.push(cand),
@@ -3621,7 +3623,8 @@ where
                             // subscription with no nonzero
                             // persisted rate, as at execution.
                             && (!c.require_unmetered
-                                || ((c.free == Some(true) || c.subscription)
+                                || (!c.is_one_time_credit()
+                                    && (c.free == Some(true) || c.subscription)
                                     && !c
                                         .persisted_rate
                                         .as_deref()

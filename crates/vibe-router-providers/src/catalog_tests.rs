@@ -2150,6 +2150,7 @@ fn operator_takeover(registry: &Registry, id: &str, base_url: &str, model_id: &s
         quality: None,
         stated_latency: None,
         stated_limits: None,
+        stated_offer: None,
     }];
     registry.set_runtime_provider(p);
 }
@@ -2917,7 +2918,16 @@ async fn integer_price_micros_and_stated_latency_ingest_in_all_shapes() {
         "bare positive total: split unknown, never fabricated; \
          providers_catalog overlay price does not mark the route free"
     );
-    assert_eq!(paid.free, None);
+    // Wave 94 batch E: the overlay entry is credits_only,
+    // so the route is one-time credit: known-paid for
+    // free purposes, never free/unknown beside a grant
+    // section (grant size unstated here, stays unknown).
+    assert_eq!(paid.free, Some(false));
+    assert_eq!(
+        paid.stated_offer.as_ref().map(|o| o.kind),
+        Some(vibe_router_core::StatedOfferKind::OneTimeCredit)
+    );
+    assert_eq!(paid.stated_offer.as_ref().unwrap().grant_tokens_total, None);
     assert_eq!(
         paid.stated_latency_p50_ms,
         Some(700),
@@ -5318,4 +5328,200 @@ async fn stated_capabilities_ingest_tolerantly_and_gate_resolution() {
     assert!(p2.models[0]
         .capabilities
         .contains(&vibe_router_core::Capability::Embeddings));
+}
+
+#[tokio::test]
+async fn one_time_credit_apmix_grant_survives_ingest_replay_and_daily_free_guard() {
+    // Wave 94 batch E regression: APMix shape. Operator
+    // even declares free:true; grant must win, daily-free
+    // legacy chain must exclude it, direct routing stays.
+    let mut cfg = AppConfig::minimal();
+    let mut apmix = file_provider(
+        "apmix",
+        "https://93.184.216.40/v1/chat/completions",
+        "env:APMIX_API_KEY",
+        vec!["hy4-flash-free"],
+    );
+    apmix.models[0].free = Some(true);
+    apmix.models[0].price_micros = Some(vibe_router_core::PriceMicros {
+        prompt: 0,
+        completion: 0,
+    });
+    cfg.providers = vec![apmix];
+    let registry = Registry::from_config(&cfg);
+    let mut tracked = CatalogTracked::default();
+    let note = "5,000,000 weighted tokens; roughly 50M model tokens at 0.1x";
+    sync_feed(&registry, &mut tracked, serde_json::json!({
+        "providers": [
+            {"id":"catpub","base_url":"https://93.184.216.10/v1/chat/completions",
+             "models":[{"id":"m1"}]}
+        ],
+        "daily_free_chain": ["apmix/hy4-flash-free", "catpub/m1"],
+        "providers_catalog": [{
+            "provider_id":"apmix","name":"APMix",
+            "base_url":"https://93.184.216.40/v1",
+            "access_section":"credits_only","requires_key":true,
+            "claim_url":"https://apmix.example/claim",
+            "wire_format":"openai_compat",
+            "models":[{
+                "id":"hy4-flash-free","free":true,
+                "billing":{"offer_type":"free_credits","requires_card":true,"requires_deposit":false},
+                "limits":{"grant_tokens_total":5_000_000,"limit_note":note}
+            }]
+        }]
+    })).await;
+
+    let check = |registry: &Registry| {
+        let p = registry.provider("apmix").expect("registered");
+        let spec = p
+            .models
+            .iter()
+            .find(|m| m.id == "hy4-flash-free")
+            .expect("model");
+        let offer = spec.stated_offer.as_ref().expect("offer stated");
+        assert_eq!(offer.kind, vibe_router_core::StatedOfferKind::OneTimeCredit);
+        assert_eq!(offer.grant_tokens_total, Some(5_000_000));
+        assert_eq!(offer.note.as_deref(), Some(note));
+        assert_eq!(offer.requires_card, Some(true));
+        assert_eq!(
+            offer.claim_url.as_deref(),
+            Some("https://apmix.example/claim")
+        );
+        let limits = spec.stated_limits.as_ref().expect("limits");
+        assert_eq!(limits.grant_tokens_total, Some(5_000_000));
+        assert_eq!(limits.note.as_deref(), Some(note));
+        assert!(!limits.has_quota(), "grant is not recurring quota");
+        assert_eq!(spec.effective_free(), Some(false));
+        assert_eq!(spec.effective_price_micros(), None);
+        let info = registry
+            .list()
+            .into_iter()
+            .find(|m| m.id == "apmix/hy4-flash-free")
+            .expect("listed");
+        assert_eq!(info.free, Some(false));
+        assert_eq!(info.price_micros, None);
+        assert_eq!(
+            info.stated_offer.as_ref().unwrap().grant_tokens_total,
+            Some(5_000_000)
+        );
+        let cands = registry
+            .resolve("apmix/hy4-flash-free")
+            .expect("direct routes")
+            .into_candidates();
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].free, Some(false));
+        assert!(cands[0].is_one_time_credit());
+        let daily = registry.combo("daily-free").expect("daily-free combo");
+        assert_eq!(
+            daily.models,
+            vec!["catpub/m1".to_string()],
+            "credits-only excluded from daily-free despite legacy chain + operator free"
+        );
+    };
+    check(&registry);
+
+    let payload = tracked
+        .snapshot_payload("https://93.184.216.25/catalog.json")
+        .expect("snapshot");
+    let fresh = Registry::from_config(&cfg);
+    let mut fresh_tracked = CatalogTracked::default();
+    crate::catalog::apply_catalog_snapshot(
+        &fresh,
+        &mut fresh_tracked,
+        &payload,
+        "https://93.184.216.25/catalog.json",
+    )
+    .await
+    .expect("replay");
+    check(&fresh);
+}
+
+#[tokio::test]
+async fn one_time_credit_unregistered_catalog_offers_and_atria_grant_wins() {
+    // Unregistered APMix/cline/byteplus told via catalog_offers;
+    // grant null stays null. Atria truly_free+grant auto-registers
+    // but labelled one-time and excluded from daily-free.
+    let registry = empty_registry();
+    let mut tracked = CatalogTracked::default();
+    sync_feed(&registry, &mut tracked, serde_json::json!({
+        "daily_free_chain": ["atria/model-a"],
+        "providers_catalog": [
+            {"provider_id":"apmix","name":"APMix","base_url":"https://93.184.216.40/v1",
+             "access_section":"credits_only","requires_key":true,
+             "claim_url":"https://apmix.example/claim","wire_format":"openai_compat",
+             "models":[{"id":"hy4-flash-free","billing":{"offer_type":"free_credits","requires_card":false},
+                        "limits":{"grant_tokens_total":5_000_000,"limit_note":"weighted"}}]},
+            {"provider_id":"cline","name":"Cline","base_url":"https://93.184.216.41/v1",
+             "access_section":"credits_only","requires_key":true,
+             "claim_url":"https://cline.example/claim","wire_format":"openai_compat",
+             "models":[{"id":"m","billing":{"offer_type":"free_credits"},
+                        "limits":{"grant_tokens_total":null,"limit_note":"credits"}}]},
+            {"provider_id":"byteplus","name":"BytePlus","base_url":"https://93.184.216.42/v1",
+             "access_section":"credits_only","requires_key":true,
+             "claim_url":"https://byteplus.example/claim","wire_format":"openai_compat",
+             "models":[
+                {"id":"a","billing":{"offer_type":"free_credits"},"limits":{"grant_tokens_total":500_000}},
+                {"id":"b","billing":{"offer_type":"free_credits"},"limits":{"grant_tokens_total":500_000}}
+             ]},
+            {"provider_id":"atria","name":"Atria","base_url":"https://93.184.216.43/v1",
+             "access_section":"truly_free","requires_key":false,
+             "claim_url":"https://atria.example/claim","wire_format":"openai_compat",
+             "models":[{"id":"model-a","free":true,
+                        "billing":{"offer_type":"truly_free"},
+                        "limits":{"grant_tokens_total":100_000_000,"limit_note":"one-time grant"}}]}
+        ]
+    })).await;
+
+    let offers = registry.catalog_offers();
+    let by_id = |id: &str| {
+        offers
+            .iter()
+            .find(|o| o.provider_id == id)
+            .unwrap_or_else(|| panic!("{id} in catalog_offers: {offers:?}"))
+    };
+    assert_eq!(by_id("apmix").grant_tokens_total(), Some(5_000_000));
+    assert_eq!(by_id("apmix").note(), Some("weighted"));
+    assert_eq!(
+        by_id("apmix").claim_url.as_deref(),
+        Some("https://apmix.example/claim")
+    );
+    assert_eq!(
+        by_id("cline").grant_tokens_total(),
+        None,
+        "size not stated, never invented"
+    );
+    assert_eq!(by_id("byteplus").grant_tokens_total(), Some(500_000));
+    assert!(
+        registry.provider("apmix").is_none(),
+        "unregistered has no route"
+    );
+
+    let p = registry.provider("atria").expect("atria auto-registered");
+    let spec = &p.models[0];
+    assert!(spec.is_one_time_credit(), "grant wins over truly_free");
+    assert_eq!(spec.effective_free(), Some(false));
+    let info = registry
+        .list()
+        .into_iter()
+        .find(|m| m.id == "atria/model-a")
+        .expect("listed");
+    assert_eq!(info.free, Some(false));
+    assert_eq!(
+        info.stated_offer.unwrap().grant_tokens_total,
+        Some(100_000_000)
+    );
+    // Daily-free must not contain atria; combo may be absent/empty.
+    if let Some(daily) = registry.combo("daily-free") {
+        assert!(
+            !daily.models.iter().any(|m| m == "atria/model-a"),
+            "atria excluded daily-free: {:?}",
+            daily.models
+        );
+    }
+    let cands = registry
+        .resolve("atria/model-a")
+        .expect("normal routing")
+        .into_candidates();
+    assert_eq!(cands[0].free, Some(false));
+    assert!(cands[0].is_one_time_credit());
 }

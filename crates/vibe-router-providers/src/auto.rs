@@ -120,7 +120,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use vibe_router_core::{
     Capability, Combo, MeasuredStats, ModelSpec, PriceMicros, QualityTier, StatedLatency,
-    AUTO_MODEL, AUTO_MODELS,
+    StatedOffer, AUTO_MODEL, AUTO_MODELS,
 };
 
 /// Member cap for each generated auto model. The chain is a
@@ -178,6 +178,11 @@ pub struct AutoMember {
     /// (`None` = unknown). Only generation under an operator
     /// `[strategy.data_policy]` requirement reads this.
     pub data_policy: Option<std::sync::Arc<vibe_router_core::DataPolicy>>,
+    /// Stated offer (wave 94 batch E). A one-time credit
+    /// member is never unmetered for `auto_free_only`,
+    /// whatever free/subscription claim sits beside the
+    /// grant; normal auto routing still includes it.
+    pub stated_offer: Option<StatedOffer>,
 }
 
 impl AutoMember {
@@ -194,12 +199,13 @@ impl AutoMember {
             tier: spec.quality.as_ref().and_then(|q| q.tier),
             score_milli: spec.quality.as_ref().and_then(|q| q.score_milli),
             supports_tools: spec.effective_supports_tools(),
-            price_micros: spec.price_micros,
+            price_micros: spec.effective_price_micros(),
             persisted_rate: None,
             stated_latency: spec.stated_latency,
             subscription,
             capabilities: spec.capabilities.clone(),
             data_policy: None,
+            stated_offer: spec.stated_offer.clone(),
         }
     }
 
@@ -212,6 +218,12 @@ impl AutoMember {
     /// vision, audio/video input, pdf) mark a side-only
     /// model: routing chat to it can only fail or bill a
     /// wrong-shaped call.
+    fn is_one_time_credit(&self) -> bool {
+        self.stated_offer
+            .as_ref()
+            .is_some_and(StatedOffer::is_one_time_credit)
+    }
+
     fn chat_capable(&self) -> bool {
         self.capabilities.is_empty()
             || self.capabilities.iter().any(|cap| {
@@ -235,7 +247,11 @@ impl AutoMember {
 fn unmetered(member: &AutoMember) -> bool {
     // A nonzero persisted operator rate meter-bills even a
     // stated-free / subscription member (wave 42 audit).
-    (effective_free(member) == Some(true) || member.subscription)
+    // A one-time credit grant is finite (wave 94 batch E):
+    // never unmetered, regardless of operator free or
+    // subscription claims beside it.
+    !member.is_one_time_credit()
+        && (effective_free(member) == Some(true) || member.subscription)
         && !member.persisted_rate.is_some_and(|rate| rate.is_nonzero())
 }
 
@@ -248,7 +264,13 @@ fn unmetered(member: &AutoMember) -> bool {
 /// rate as cheap, while charging priced both at the
 /// persisted rate.
 fn judged_price(member: &AutoMember) -> Option<PriceMicros> {
-    vibe_router_core::judged_price(member.price_micros, member.persisted_rate)
+    // An all-zero persisted rate beside a one-time grant
+    // states the grant window, not recurring free.
+    let persisted = member
+        .persisted_rate
+        .filter(|rate| !(member.is_one_time_credit() && !rate.is_nonzero()));
+    vibe_router_core::judged_price(member.price_micros, persisted)
+        .filter(|price| !(member.is_one_time_credit() && price.is_zero()))
 }
 
 /// Effective free state under the judged price (wave 83
@@ -259,6 +281,9 @@ fn judged_price(member: &AutoMember) -> Option<PriceMicros> {
 /// known-free); with no judged price the declared
 /// effective-free state stands.
 fn effective_free(member: &AutoMember) -> Option<bool> {
+    if member.is_one_time_credit() {
+        return Some(false);
+    }
     if member.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
         return Some(false);
     }
@@ -318,10 +343,14 @@ fn price_ceiling_note(
 fn ceiling_eligible(ceiling: &vibe_router_core::PriceCeiling, member: &AutoMember) -> bool {
     ceiling
         .check_judged(
-            member.price_micros,
-            member.persisted_rate,
-            member.free,
-            member.subscription,
+            member
+                .price_micros
+                .filter(|price| !(member.is_one_time_credit() && price.is_zero())),
+            member
+                .persisted_rate
+                .filter(|rate| !(member.is_one_time_credit() && !rate.is_nonzero())),
+            effective_free(member),
+            member.subscription && !member.is_one_time_credit(),
         )
         .is_ok()
 }
@@ -904,7 +933,7 @@ fn tiered_class(member: &AutoMember) -> u8 {
     // subscription is already paid.
     if member.persisted_rate.is_some_and(|rate| rate.is_nonzero()) {
         1
-    } else if member.subscription {
+    } else if member.subscription && !member.is_one_time_credit() {
         0
     } else if judged_price(member).is_some_and(|p| p.prompt.saturating_add(p.completion) > 0) {
         1
@@ -1000,6 +1029,7 @@ mod tests {
             quality: None,
             stated_latency: None,
             stated_limits: None,
+            stated_offer: None,
         };
         AutoMember::from_spec(provider, false, &spec)
     }
@@ -1083,6 +1113,7 @@ mod tests {
                 quality: None,
                 stated_latency: None,
                 stated_limits: None,
+                stated_offer: None,
             };
             AutoMember::from_spec(provider, false, &spec)
         }
@@ -2295,5 +2326,52 @@ mod tests {
                 "{name} ceiling count is its own filter only: {description}"
             );
         }
+    }
+    #[test]
+    fn one_time_credit_never_unmetered_in_auto() {
+        // Wave 94 batch E: free:true + subscription + grant
+        // still excluded free-only and zero ceiling; normal
+        // auto keeps it.
+        let mut credit = free_member("apmix", "hy4-flash-free");
+        credit.subscription = true;
+        credit.price_micros = Some(PriceMicros {
+            prompt: 0,
+            completion: 0,
+        });
+        credit.stated_offer = vibe_router_core::StatedOffer::derive(
+            Some("credits_only"),
+            Some("free_credits"),
+            Some(true),
+            Some(5_000_000),
+            None,
+            None,
+            None,
+            None,
+        );
+        let members = vec![free_member("freeco", "m"), credit];
+        let (combos, _) = gen_free_only(&members);
+        for name in AUTO_MODELS {
+            let models = &combo(&combos, name).models;
+            assert_eq!(models, &vec!["freeco/m".to_string()], "{name}: {models:?}");
+        }
+        let (combos, _) = gen(&members, &HashSet::new(), &HashMap::new());
+        assert!(combo(&combos, "auto")
+            .models
+            .iter()
+            .any(|m| m == "apmix/hy4-flash-free"));
+        let ceiling = vibe_router_core::PriceCeiling {
+            prompt_micros: Some(0),
+            completion_micros: Some(0),
+        };
+        let (combos, _) = generate_auto_combos(
+            &members,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            false,
+            &vibe_router_core::DataPolicyRequirement::default(),
+            &ceiling,
+        );
+        assert_eq!(combo(&combos, "auto").models, vec!["freeco/m".to_string()]);
     }
 }

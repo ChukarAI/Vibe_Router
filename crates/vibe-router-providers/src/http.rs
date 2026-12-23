@@ -2625,8 +2625,9 @@ impl UpstreamClient for HttpUpstream {
             {
                 Some("provider is no longer known-free")
             } else if req.require_unmetered
-                && ((spec.and_then(|m| m.effective_free()) != Some(true)
-                    && provider.billing != Some(ProviderBilling::Subscription))
+                && (spec.is_some_and(|m| m.is_one_time_credit())
+                    || (spec.and_then(|m| m.effective_free()) != Some(true)
+                        && provider.billing != Some(ProviderBilling::Subscription))
                     || self
                         .registry
                         .persisted_rate(&req.provider_id, &req.model)
@@ -2698,13 +2699,19 @@ impl UpstreamClient for HttpUpstream {
             if req
                 .price_ceiling
                 .check_judged_for_operation(
-                    spec.and_then(|m| m.price_micros),
+                    spec.and_then(|m| m.effective_price_micros()),
                     // The persisted rate is re-read live too:
                     // a rate set (or raised) after resolve
-                    // must not serve a capped request.
-                    self.registry.persisted_rate(&req.provider_id, &req.model),
+                    // must not serve a capped request. An
+                    // all-zero rate beside a one-time grant
+                    // states the grant window, not free.
+                    self.registry
+                        .persisted_rate(&req.provider_id, &req.model)
+                        .filter(|rate| {
+                            !(spec.is_some_and(|m| m.is_one_time_credit()) && !rate.is_nonzero())
+                        }),
                     spec.and_then(|m| m.effective_free()),
-                    subscription,
+                    subscription && !spec.is_some_and(|m| m.is_one_time_credit()),
                     req.operation,
                 )
                 .is_err()

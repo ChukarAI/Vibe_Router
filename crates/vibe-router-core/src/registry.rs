@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::{
     Candidate, Capability, DataPolicy, PriceMicros, QualityTier, Resolution, RouterError,
-    UnitPriceMicros, WireFormat,
+    StatedOffer, UnitPriceMicros, WireFormat,
 };
 
 /// Measured serving quality for one `provider/model`, aggregated from
@@ -144,6 +144,14 @@ pub struct ModelInfo {
     /// price-ceiling check needs (a combo passes a ceiling
     /// as unmetered only when every landing is unmetered).
     pub subscription: bool,
+    /// Stated offer (wave 94 batch E): one-time credit /
+    /// free tier / card-or-deposit, when a catalog source
+    /// stated one. For a combo: present only when every
+    /// member states the identical offer, like
+    /// `price_micros`; differing grants have no honest
+    /// single value. A one-time credit entry never
+    /// advertises `free: true`.
+    pub stated_offer: Option<StatedOffer>,
 }
 
 impl ModelInfo {
@@ -173,6 +181,7 @@ impl ModelInfo {
             capabilities: Vec::new(),
             data_policy: None,
             subscription: false,
+            stated_offer: None,
         }
     }
 }

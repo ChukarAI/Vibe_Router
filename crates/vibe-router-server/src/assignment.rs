@@ -121,7 +121,9 @@ use vibe_router_providers::CredentialServability;
 use vibe_router_routing::BudgetGate;
 use vibe_router_storage::ModelUsageAggregate;
 
-use crate::routes::{check_auth_readonly_surface, reject_unknown_query, surface_of, Surface};
+use crate::routes::{
+    check_auth_readonly_surface, offer_json, reject_unknown_query, surface_of, Surface,
+};
 use crate::state::AppState;
 
 /// Format a [`SystemTime`] as an ISO-8601 UTC string (e.g. `2026-10-05T12:00:00Z`)
@@ -257,9 +259,9 @@ fn floor_members(
                 ceiling
                     .check_judged(
                         cand.price_micros,
-                        cand.persisted_rate(),
+                        cand.persisted_rate_for_ceiling(),
                         cand.free,
-                        cand.subscription,
+                        cand.subscription && !cand.is_one_time_credit(),
                     )
                     .is_ok()
             }
@@ -292,8 +294,17 @@ fn floor_eligible_model(
 /// or operator-declared subscription, and no nonzero
 /// persisted operator rate meter-billing it. Unknown price
 /// is not free.
-fn unmetered_info(state: &AppState, id: &str, free: Option<bool>, subscription: bool) -> bool {
-    (free == Some(true) || subscription)
+fn unmetered_info(
+    state: &AppState,
+    id: &str,
+    free: Option<bool>,
+    subscription: bool,
+    one_time_credit: bool,
+) -> bool {
+    // Wave 94 batch E: one-time credit is never unmetered
+    // for free-only picks, regardless of free/subscription.
+    !one_time_credit
+        && (free == Some(true) || subscription)
         && !state
             .registry
             .persisted_rate(id.split_once('/').map_or("", |(p, _)| p), id)
@@ -309,7 +320,13 @@ fn free_eligible_model(model_str: &str, state: &AppState) -> bool {
     !members.is_empty()
         && members.iter().all(|m| {
             matches!(state.registry.resolve(m), Ok(Resolution::Single(cand))
-            if unmetered_info(state, m, cand.free, cand.subscription)
+            if unmetered_info(
+                state,
+                m,
+                cand.free,
+                cand.subscription,
+                cand.is_one_time_credit(),
+            )
                 && !cand.persisted_rate().is_some_and(|rate| rate.is_nonzero()))
         })
 }
@@ -1494,12 +1511,23 @@ fn assignment_payload_sync(
                             // rate too (combo entries match no
                             // persisted key and judge declared
                             // aggregation, as before; their
-                            // members rank as themselves).
+                            // members rank as themselves). An
+                            // all-zero rate beside a one-time
+                            // grant states the grant window.
                             state
                                 .registry
-                                .persisted_rate(m.id.split_once('/').map_or("", |(p, _)| p), &m.id),
+                                .persisted_rate(m.id.split_once('/').map_or("", |(p, _)| p), &m.id)
+                                .filter(|rate| {
+                                    !(m.stated_offer.as_ref().is_some_and(|offer| {
+                                        offer.is_one_time_credit()
+                                    }) && !rate.is_nonzero())
+                                }),
                             m.free,
-                            m.subscription,
+                            m.subscription
+                                && !m
+                                    .stated_offer
+                                    .as_ref()
+                                    .is_some_and(|offer| offer.is_one_time_credit()),
                         )
                         .is_ok()
                     // Wave 91 batch A (M5): judge every
@@ -1840,6 +1868,21 @@ fn assignment_payload_sync(
     let (code_tier, code_quality) = tier_quality(&code_present);
     let (debug_tier, debug_quality) = tier_quality(&debug_present);
     let (chat_tier, chat_quality) = tier_quality(&chat_present);
+    // Additive stated offer per role (wave 94 batch E),
+    // same alias/combo entry resolution as tier/quality:
+    // a one-time credit role is labelled as such, never
+    // recurring free. Null when nothing stated one.
+    let offer_of = |model: &Option<String>| -> serde_json::Value {
+        let Some(model) = model.as_ref() else {
+            return serde_json::Value::Null;
+        };
+        let target = state.registry.resolve_alias(model);
+        let entry = models_list
+            .iter()
+            .find(|m| m.id == target)
+            .or_else(|| models_list.iter().find(|m| &m.id == model));
+        offer_json(entry.and_then(|m| m.stated_offer.as_ref()))
+    };
 
     let refreshed_at = format_iso8601(SystemTime::now());
 
@@ -1853,6 +1896,7 @@ fn assignment_payload_sync(
         "class": boss_class,
         "tier": boss_tier,
         "quality_score": boss_quality,
+        "offer": offer_of(&boss_present),
         "context_window": boss_present.as_ref().map(|_| boss_context),
         "context_window_defaulted": boss_present.is_some() && boss_context_known.is_none(),
         "status": if boss_present.is_some() { boss_status } else { "unavailable" },
@@ -1864,6 +1908,7 @@ fn assignment_payload_sync(
         "class": code_class,
         "tier": code_tier,
         "quality_score": code_quality,
+        "offer": offer_of(&code_present),
         "context_window": code_present.as_ref().map(|_| code_context),
         "context_window_defaulted": code_present.is_some() && code_context_known.is_none(),
         "recommended_ticket_size": code_present.as_ref().map(|_| code_ticket.as_str()),
@@ -1880,6 +1925,7 @@ fn assignment_payload_sync(
         "class": debug_class,
         "tier": debug_tier,
         "quality_score": debug_quality,
+        "offer": offer_of(&debug_present),
         "context_window": debug_present.as_ref().and(debug_context),
         "context_window_defaulted": false,
         "status": if debug_present.is_some() { debug_status } else { "unavailable" },
@@ -1895,6 +1941,7 @@ fn assignment_payload_sync(
         "class": chat_class,
         "tier": chat_tier,
         "quality_score": chat_quality,
+        "offer": offer_of(&chat_present),
         "context_window": chat_present.as_ref().and(chat_context),
         "context_window_defaulted": false,
         "status": if chat_present.is_some() { chat_status } else { "unavailable" },
@@ -4854,6 +4901,7 @@ mod tests {
                 }),
                 stated_latency: None,
                 stated_limits: None,
+                stated_offer: None,
             }],
         );
         backend
@@ -4869,5 +4917,67 @@ mod tests {
             v["roles"]["boss"]["readiness"]["basis"], "observed_success",
             "{v}"
         );
+    }
+    #[tokio::test]
+    async fn assignment_one_time_credit_role_labelled_and_free_only_pick_excludes_it() {
+        // Wave 94 batch E: configured one-time role carries
+        // offer; unconfigured free-only picks choose genuine
+        // free, never the grant route.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_free_only = true\nauto_combos = false\n\
+             [[providers]]\nid = \"apmix\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"hy4-flash-free\"\ntier = \"strong\"\nquality_score = 0.95\nfree = true\n\
+             [[providers]]\nid = \"free\"\nbase_url = \"https://93.184.216.36/v1\"\n\
+             [[providers.models]]\nid = \"m\"\ntier = \"weak\"\nquality_score = 0.3\nfree = true\n\
+             [roles.boss]\nmodel = \"apmix/hy4-flash-free\"\n",
+        ).expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        state.registry.set_catalog_models(
+            "apmix",
+            vec![vibe_router_core::ModelSpec {
+                id: "hy4-flash-free".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                capabilities: Vec::new(),
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: Some(true),
+                price_micros: None,
+                quality: None,
+                stated_latency: None,
+                stated_limits: None,
+                stated_offer: vibe_router_core::StatedOffer::derive(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    Some(true),
+                    Some(5_000_000),
+                    Some("weighted tokens".into()),
+                    None,
+                    None,
+                    None,
+                ),
+            }],
+        );
+        let v = assignment_json(&state).await;
+        assert_eq!(v["roles"]["boss"]["model"], "apmix/hy4-flash-free", "{v}");
+        assert_eq!(
+            v["roles"]["boss"]["offer"]["type"], "one_time_credit",
+            "{v}"
+        );
+        assert_eq!(
+            v["roles"]["boss"]["offer"]["grant_tokens_total"], 5_000_000,
+            "{v}"
+        );
+        assert_eq!(
+            v["roles"]["boss"]["offer"]["note"], "weighted tokens",
+            "{v}"
+        );
+        for role in ["code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["model"], "free/m", "{role}: {v}");
+            assert!(v["roles"][role]["offer"].is_null(), "{role}: {v}");
+        }
     }
 }

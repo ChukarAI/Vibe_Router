@@ -980,6 +980,32 @@ mod tests {
         assert!(html.contains("id=\"page-free-tiers\""));
         assert!(html.contains("id=\"free-tiers-grid\""));
         assert!(html.contains("id=\"free-tiers-totals\""));
+        // Wave 94 batch E: one-time credit is labelled as
+        // such (never daily/recurring free), grant size
+        // only where stated, note verbatim, unregistered
+        // catalog offers listed separately with no route.
+        for needle in [
+            "One-time credit — {n} tokens, not recurring",
+            "One-time credit — grant size not stated, not recurring",
+            "catalog_offers",
+            "renderCatalogOfferCard",
+            "one_time_credit",
+            "grant_tokens_total",
+            "Not registered: no route until the operator configures this provider.",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        for key in [
+            "one_time_credit_line:",
+            "one_time_credit_unknown:",
+            "catalog_offers_title:",
+            "catalog_offers_desc:",
+        ] {
+            assert_eq!(js.matches(key).count(), 2, "{key} in both languages");
+        }
+        assert!(html.contains("id=\"free-tiers-catalog-offers\""));
+        assert!(html.contains("id=\"free-tiers-catalog-grid\""));
+        assert!(html.contains("One-time credit in the catalog (not registered)"));
         assert!(html.contains("data-i18n=\"free_tiers_title\">Free Tiers — Stated Quota"));
         assert!(html.contains("unknown / not stated"));
         assert!(html.contains("never multiplied by model count"));

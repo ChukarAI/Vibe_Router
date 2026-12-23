@@ -444,6 +444,15 @@ h3 {
 
 .quota-line b { color: var(--text); }
 
+.quota-offer-line, .quota-offer-note {
+  overflow-wrap: anywhere;
+}
+
+.quota-claim-link {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 .quota-bar {
   height: 8px;
   border-radius: 4px;

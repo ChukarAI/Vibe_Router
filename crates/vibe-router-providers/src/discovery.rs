@@ -624,6 +624,13 @@ fn model_spec_from_entry(entry: &serde_json::Value) -> Option<ModelSpec> {
         stated_limits: entry
             .get("limits")
             .and_then(crate::catalog::parse_stated_limits),
+        stated_offer: crate::catalog::parse_stated_offer(
+            entry.get("access_section").and_then(|v| v.as_str()),
+            entry.get("billing"),
+            bool_field("free"),
+            entry.get("limits"),
+            entry.get("claim_url").and_then(|v| v.as_str()),
+        ),
     })
 }
 

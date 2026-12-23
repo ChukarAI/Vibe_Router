@@ -1351,6 +1351,23 @@ provider, and `auto` is a reserved name at every write boundary.
 the registry and upserts a runtime `Combo` named `daily-free`,
 registering a `free` alias when unset; an empty chain removes the
 combo. On the request path generated combos behave like authored ones,
+One-time credit (wave 94 batch E): catalog billing
+(`free_credits`), `credits_only` access, or a stated
+`grant_tokens_total` derives a core `StatedOffer` on the
+model spec (grant presence wins over `free: true` /
+`truly_free` / zero price); snapshot replay re-derives it
+from the retained raw feed slice. Guards treat it as never
+known-free or unmetered (daily-free assembly and rebuild,
+auto generation, driver budget/ceiling, HTTP execution
+revalidation, assignment free-only/budget picks), while
+normal routing with the operator credential is unchanged.
+Surfaces label it honestly: free-tiers offer per limit set
+plus grant in stated limits (never in quota, monthly
+estimates, or totals), `catalog_offers` for unregistered
+credits-only catalog providers, and additive `offer` on
+`/v1/models` and assignment roles. Grant size is carried
+only where stated; notes and claim URLs are verbatim.
+
 but the admin surface distinguishes them: `/api/combos` and
 `/api/status` carry additive `auto` / `origin`
 (`"auto" | "file" | "runtime"`) fields, and the dashboard does not

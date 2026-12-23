@@ -70,7 +70,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use vibe_router_core::{
     Auth, Capability, Combo, ModelRegistry, ModelSpec, PriceMicros, StatedLatency, StatedLimits,
-    Transport, WireFormat,
+    StatedOffer, Transport, WireFormat,
 };
 
 use crate::pool::ProviderKeyPool;
@@ -237,6 +237,16 @@ pub struct RadarCatalogModel {
     /// Stated free-tier quota limits. Absent = not stated.
     #[serde(default, deserialize_with = "de_limits")]
     pub limits: Option<FeedLimits>,
+    /// Stated free claim on the model itself (wave 94 batch
+    /// E). Beside a grant / credits offer it does not make
+    /// the route recurring-free; see
+    /// [`StatedOffer::derive`].
+    #[serde(default)]
+    pub free: Option<bool>,
+    /// Stated billing offer (`offer_type`, card/deposit
+    /// gates). Absent/malformed = not stated.
+    #[serde(default, deserialize_with = "de_billing")]
+    pub billing: Option<FeedBilling>,
     /// Stated capability names (`embeddings`, `rerank`,
     /// `moderations`, `audio_speech`, `audio_transcriptions`,
     /// `images_generations`, …). Positive evidence only: this
@@ -261,7 +271,12 @@ impl RadarCatalogModel {
     /// condition; overlay specs always pass `None` (the qualifying
     /// terms describe Radar's anonymous route, not an operator's
     /// configured one).
-    fn to_spec(&self, free: Option<bool>) -> Option<ModelSpec> {
+    fn to_spec(
+        &self,
+        free: Option<bool>,
+        access_section: Option<&str>,
+        claim_url: Option<&str>,
+    ) -> Option<ModelSpec> {
         if !usable_model_id(&self.id) {
             return None;
         }
@@ -300,6 +315,13 @@ impl RadarCatalogModel {
                 self.success_rate,
             ),
             stated_limits: self.limits.as_ref().and_then(FeedLimits::to_stated),
+            stated_offer: stated_offer(
+                access_section,
+                self.billing.as_ref(),
+                self.free.or(free),
+                self.limits.as_ref(),
+                claim_url,
+            ),
         })
     }
 }
@@ -339,6 +361,9 @@ pub struct CatalogModel {
     /// suffix is never promoted to a pricing claim.
     #[serde(default)]
     pub free: Option<bool>,
+    /// Stated billing offer (wave 94 batch E).
+    #[serde(default, deserialize_with = "de_billing")]
+    pub billing: Option<FeedBilling>,
     /// Stated price, canonical `{prompt, completion}` or a bare
     /// number (see [`parse_price_micros`]).
     #[serde(default, deserialize_with = "de_price_micros")]
@@ -412,6 +437,13 @@ impl CatalogModel {
                 self.success_rate,
             ),
             stated_limits: self.limits.as_ref().and_then(FeedLimits::to_stated),
+            stated_offer: stated_offer(
+                None,
+                self.billing.as_ref(),
+                self.free,
+                self.limits.as_ref(),
+                None,
+            ),
         })
     }
 }
@@ -554,6 +586,99 @@ pub struct FeedLimits {
     pub reset_window: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub limit_source: Option<String>,
+    /// One-time credit grant in tokens (wave 94 batch E),
+    /// retained as stated so snapshot replay re-derives the
+    /// same offer. Absent/null = grant size not stated.
+    #[serde(default, deserialize_with = "de_opt_u64")]
+    pub grant_tokens_total: Option<u64>,
+    /// The source's limit note, verbatim.
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub limit_note: Option<String>,
+}
+
+/// The feed's stated billing offer on a model (wave 94
+/// batch E), retained as stated for snapshot replay.
+/// Every field independently optional; absent/malformed
+/// is "not stated".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct FeedBilling {
+    /// `free_credits` / `free_tier` / `card_or_deposit` / …
+    /// (stated, verbatim; unknown vocabulary states
+    /// nothing in [`StatedOffer::derive`]).
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub offer_type: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub requires_card: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub requires_deposit: Option<bool>,
+}
+
+/// Tolerant bool: booleans pass, anything else is unknown.
+fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(|v| v.as_bool()))
+}
+
+/// Tolerant `billing` parsing, like [`de_limits`]: an
+/// object parses field-by-field, anything else is unknown.
+fn de_billing<'de, D>(deserializer: D) -> Result<Option<FeedBilling>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(parse_feed_billing))
+}
+
+pub(crate) fn parse_feed_billing(value: &serde_json::Value) -> Option<FeedBilling> {
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value.clone()).ok()
+}
+
+/// Derive the stated offer for one feed model from its
+/// access section, billing object, stated free claim,
+/// limits (grant + note), and claim URL (wave 94 batch E).
+fn stated_offer(
+    access_section: Option<&str>,
+    billing: Option<&FeedBilling>,
+    stated_free: Option<bool>,
+    limits: Option<&FeedLimits>,
+    claim_url: Option<&str>,
+) -> Option<StatedOffer> {
+    StatedOffer::derive(
+        access_section,
+        billing.and_then(|b| b.offer_type.as_deref()),
+        stated_free,
+        limits.and_then(|l| l.grant_tokens_total),
+        limits.and_then(|l| l.limit_note.clone()),
+        billing.and_then(|b| b.requires_card),
+        billing.and_then(|b| b.requires_deposit),
+        claim_url.map(str::to_string),
+    )
+}
+
+/// Stated offer from raw feed values (discovery entries
+/// carry the same shapes as catalog models).
+pub(crate) fn parse_stated_offer(
+    access_section: Option<&str>,
+    billing: Option<&serde_json::Value>,
+    stated_free: Option<bool>,
+    limits: Option<&serde_json::Value>,
+    claim_url: Option<&str>,
+) -> Option<StatedOffer> {
+    let billing = billing.and_then(parse_feed_billing);
+    let limits = limits.and_then(parse_feed_limits);
+    stated_offer(
+        access_section,
+        billing.as_ref(),
+        stated_free,
+        limits.as_ref(),
+        claim_url,
+    )
 }
 
 /// Tolerant string: strings pass, anything else is unknown.
@@ -582,6 +707,8 @@ impl FeedLimits {
             self.limit_basis.clone(),
             self.reset_window.clone(),
             self.limit_source.clone(),
+            self.grant_tokens_total,
+            self.limit_note.clone(),
         )
     }
 }
@@ -693,6 +820,9 @@ pub struct RadarProviderModel {
     /// free claim; a `:free` id suffix by itself is not.
     #[serde(default)]
     pub free: Option<bool>,
+    /// Stated billing offer (wave 94 batch E).
+    #[serde(default, deserialize_with = "de_billing")]
+    pub billing: Option<FeedBilling>,
     /// Stated price, canonical `{prompt, completion}` or a bare
     /// number (see [`parse_price_micros`]).
     #[serde(default, deserialize_with = "de_price_micros")]
@@ -744,6 +874,16 @@ impl RadarProviderModel {
         usable_model_id(&self.id)
             && self.free != Some(false)
             && !self.price_micros.is_some_and(|p| !p.is_zero())
+            // Wave 94 batch E: a one-time credit entry never
+            // joins daily-free, whatever free claim it states.
+            && !stated_offer(
+                None,
+                self.billing.as_ref(),
+                self.free,
+                self.limits.as_ref(),
+                self.claim_url.as_deref(),
+            )
+            .is_some_and(|offer| offer.is_one_time_credit())
     }
 
     fn to_spec(&self) -> Option<ModelSpec> {
@@ -781,6 +921,18 @@ impl RadarProviderModel {
                 self.success_rate,
             ),
             stated_limits: self.limits.as_ref().and_then(FeedLimits::to_stated),
+            stated_offer: stated_offer(
+                None,
+                self.billing.as_ref(),
+                self.free.or_else(|| {
+                    self.deal_type
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case("free"))
+                        .then_some(true)
+                }),
+                self.limits.as_ref(),
+                self.claim_url.as_deref(),
+            ),
         })
     }
 }
@@ -845,6 +997,10 @@ pub struct KeylessModelDetailed {
     /// Stated free-tier quota limits. Absent = not stated.
     #[serde(default, deserialize_with = "de_limits")]
     pub limits: Option<FeedLimits>,
+    /// Stated billing offer (wave 94 batch E): a grant
+    /// beside the keyless free claim still reads one-time.
+    #[serde(default, deserialize_with = "de_billing")]
+    pub billing: Option<FeedBilling>,
     /// Stated capability names (`embeddings`, `rerank`,
     /// `moderations`, `audio_speech`, `audio_transcriptions`,
     /// `images_generations`, …). Positive evidence only: this
@@ -884,6 +1040,7 @@ impl KeylessModel {
                 quality: None,
                 stated_latency: None,
                 stated_limits: None,
+                stated_offer: None,
             },
             Self::Detailed(detailed) => ModelSpec {
                 id: detailed.id.clone(),
@@ -912,9 +1069,107 @@ impl KeylessModel {
                     detailed.success_rate,
                 ),
                 stated_limits: detailed.limits.as_ref().and_then(FeedLimits::to_stated),
+                stated_offer: stated_offer(
+                    None,
+                    detailed.billing.as_ref(),
+                    Some(true),
+                    detailed.limits.as_ref(),
+                    None,
+                ),
             },
         })
     }
+}
+
+/// One catalog provider carrying a stated one-time credit
+/// offer (wave 94 batch E), retained from the tracked
+/// `providers_catalog` collection whether or not the
+/// provider is registered: the free-tiers surface lists
+/// the unregistered ones under `catalog_offers` so a
+/// credits-only provider the router has no route to is
+/// still told, clearly labelled one-time credit, with the
+/// grant size only where the feed states one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogOffer {
+    pub provider_id: String,
+    pub name: String,
+    /// Stated access section, verbatim when stated.
+    pub access_section: Option<String>,
+    pub claim_url: Option<String>,
+    /// Per-model stated offers (one-time credit models
+    /// only), feed order, deduped by model id.
+    pub models: Vec<CatalogOfferModel>,
+}
+
+/// One model's stated one-time credit offer inside a
+/// [`CatalogOffer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogOfferModel {
+    pub id: String,
+    pub offer: StatedOffer,
+}
+
+impl CatalogOffer {
+    /// The grant size when every model states the identical
+    /// one; differing or unstated sizes have no honest
+    /// provider-level value (`None` = size not stated as a
+    /// single figure; per-model figures ride `models`).
+    pub fn grant_tokens_total(&self) -> Option<u64> {
+        let mut grants = self.models.iter().map(|m| m.offer.grant_tokens_total);
+        match grants.next() {
+            Some(Some(first)) if grants.all(|g| g == Some(first)) => Some(first),
+            _ => None,
+        }
+    }
+
+    /// The note when every model states the identical one.
+    pub fn note(&self) -> Option<&str> {
+        let mut notes = self.models.iter().map(|m| m.offer.note.as_deref());
+        match notes.next() {
+            Some(Some(first)) if notes.all(|n| n == Some(first)) => Some(first),
+            _ => None,
+        }
+    }
+}
+
+/// Derive the retained catalog offer for one
+/// `providers_catalog` entry: present only when at least
+/// one model derives a one-time credit offer (a
+/// `credits_only` section, a `free_credits` billing offer,
+/// or a stated grant — grant presence wins over a
+/// truly-free label). Nothing is invented: an unstated
+/// grant size stays `None`.
+fn catalog_offer(entry: &RadarCatalogProvider) -> Option<CatalogOffer> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let models: Vec<CatalogOfferModel> = entry
+        .models
+        .iter()
+        .filter(|m| usable_model_id(&m.id) && seen.insert(m.id.as_str()))
+        .filter_map(|m| {
+            let offer = stated_offer(
+                entry.access_section.as_deref(),
+                m.billing.as_ref(),
+                m.free,
+                m.limits.as_ref(),
+                entry.claim_url.as_deref(),
+            )?;
+            offer.is_one_time_credit().then(|| CatalogOfferModel {
+                id: m.id.clone(),
+                offer,
+            })
+        })
+        .collect();
+    (!models.is_empty()).then(|| CatalogOffer {
+        provider_id: entry.provider_id.clone(),
+        name: entry
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| entry.provider_id.clone()),
+        access_section: entry.access_section.clone(),
+        claim_url: entry.claim_url.clone().filter(|u| !u.trim().is_empty()),
+        models,
+    })
 }
 
 /// Catalog-sync ownership state carried between passes.
@@ -969,6 +1224,11 @@ pub struct CatalogTracked {
     /// at twice the feed cap.
     keyless_id_assignments: HashMap<(String, String), String>,
     daily_catalog: Vec<String>,
+    /// Retained one-time credit catalog offers (wave 94
+    /// batch E), per the same provenance rule as the
+    /// overlays: present collection replaces (truncated
+    /// retains the tail), absent retains verbatim.
+    catalog_offers: Vec<CatalogOffer>,
     /// True while the runtime `daily-free` combo is this sync's
     /// own writing. The combo is not persisted, so a restart
     /// starts unowned and any runtime combo found then is the
@@ -1058,6 +1318,7 @@ impl CatalogTracked {
             || !self.daily_provider_models.is_empty()
             || !self.daily_keyless.is_empty()
             || !self.daily_catalog.is_empty()
+            || !self.catalog_offers.is_empty()
             || !self.keyless_id_assignments.is_empty()
             || self.daily_free_owned
     }
@@ -1236,6 +1497,25 @@ impl CatalogTracked {
             }
         }
 
+        // Retained catalog offers (wave 94 batch E) bound
+        // the same way when the catalog collection is
+        // present: a rotating truncated feed cannot grow
+        // the retained offers without bound.
+        if present.catalog {
+            let evicted: HashSet<String> = lru_evictions(
+                self.catalog_offers.iter().map(|o| &o.provider_id),
+                &self.catalog_seen,
+                provider_cap,
+                "providers_catalog offers",
+            )
+            .into_iter()
+            .collect();
+            if !evicted.is_empty() {
+                self.catalog_offers
+                    .retain(|offer| !evicted.contains(&offer.provider_id));
+            }
+        }
+
         // Prune the last-seen stamps to ids still tracked, so
         // the stamp maps stay bounded by the sets they describe
         // (ids seen in a head but never retained drop out here).
@@ -1252,6 +1532,11 @@ impl CatalogTracked {
             .iter()
             .map(String::as_str)
             .chain(self.catalog_overlays.keys().map(String::as_str))
+            .chain(
+                self.catalog_offers
+                    .iter()
+                    .map(|offer| offer.provider_id.as_str()),
+            )
             .collect();
         self.catalog_seen
             .retain(|id, _| keep_catalog.contains(id.as_str()));
@@ -1501,6 +1786,14 @@ fn daily_free_member_eligible(registry: &Registry, entry: &str, free_only: bool)
     let Ok(vibe_router_core::Resolution::Single(cand)) = registry.resolve(entry) else {
         return false;
     };
+    // Wave 94 batch E: a one-time credit member never joins
+    // daily-free, whatever source listed it (a legacy chain
+    // naming a credits-only provider included) and whatever
+    // free/subscription claim sits beside the grant. Normal
+    // direct/combo/auto routing is untouched.
+    if cand.is_one_time_credit() {
+        return false;
+    }
     if cand.persisted_rate().is_some_and(|rate| rate.is_nonzero()) {
         return false;
     }
@@ -2788,7 +3081,13 @@ async fn apply_catalog_doc(
                 entry
                     .models
                     .iter()
-                    .filter_map(|m| m.to_spec(Some(true)))
+                    .filter_map(|m| {
+                        m.to_spec(
+                            Some(true),
+                            entry.access_section.as_deref(),
+                            entry.claim_url.as_deref(),
+                        )
+                    })
                     .collect(),
             )
         };
@@ -2797,7 +3096,13 @@ async fn apply_catalog_doc(
                 entry
                     .models
                     .iter()
-                    .filter_map(|m| m.to_spec(None))
+                    .filter_map(|m| {
+                        m.to_spec(
+                            None,
+                            entry.access_section.as_deref(),
+                            entry.claim_url.as_deref(),
+                        )
+                    })
                     .collect(),
             )
         };
@@ -3103,6 +3408,65 @@ async fn apply_catalog_doc(
             .collect();
         daily_catalog.extend(retained);
     }
+
+    // Retained one-time credit catalog offers (wave 94
+    // batch E), same provenance as the overlays: a present
+    // collection replaces them, a truncated one retains
+    // the unseen tail, malformed/cut entries keep their
+    // previous offer whole, an absent collection retains
+    // verbatim. Published to the registry after retention
+    // capping below.
+    let catalog_offers: Vec<CatalogOffer> = if providers_catalog_present {
+        let mut offers: Vec<CatalogOffer> = Vec::new();
+        let mut offer_seen: HashSet<String> = HashSet::new();
+        for (entry_index, entry) in catalog.providers_catalog.iter().enumerate() {
+            let id = &entry.provider_id;
+            if id.trim().is_empty()
+                || id != id.trim()
+                || id.contains('/')
+                || reserved_provider_id(id)
+                || !offer_seen.insert(id.clone())
+            {
+                continue;
+            }
+            if catalog_models_cut[entry_index] {
+                if let Some(previous) = tracked
+                    .catalog_offers
+                    .iter()
+                    .find(|offer| &offer.provider_id == id)
+                {
+                    offers.push(previous.clone());
+                    continue;
+                }
+            }
+            if let Some(offer) = catalog_offer(entry) {
+                offers.push(offer);
+            }
+        }
+        for id in &malformed_catalog {
+            if offer_seen.insert(id.clone()) {
+                if let Some(previous) = tracked
+                    .catalog_offers
+                    .iter()
+                    .find(|offer| &offer.provider_id == id)
+                {
+                    offers.push(previous.clone());
+                }
+            }
+        }
+        if providers_catalog_truncated {
+            for previous in &tracked.catalog_offers {
+                if !seen_catalog_ids.contains(&previous.provider_id)
+                    && offer_seen.insert(previous.provider_id.clone())
+                {
+                    offers.push(previous.clone());
+                }
+            }
+        }
+        offers
+    } else {
+        tracked.catalog_offers.clone()
+    };
 
     // Assign keyless ids up front (see `assign_keyless_ids`),
     // avoiding ids this sync already registered from the legacy
@@ -3532,6 +3896,7 @@ async fn apply_catalog_doc(
     for id in &malformed_provider_models {
         tracked.provider_model_seen.insert(id.clone(), stamp);
     }
+    tracked.catalog_offers = catalog_offers;
     tracked.cap_retention(
         registry,
         RetentionPresent {
@@ -3543,6 +3908,7 @@ async fn apply_catalog_doc(
         2 * MAX_FEED_PROVIDERS,
         2 * MAX_FEED_MODELS,
     );
+    registry.set_catalog_offers(tracked.catalog_offers.clone());
     let registered = current.len();
 
     // Publish the reconcile atomically, then build daily-free from
@@ -4190,7 +4556,7 @@ mod zero_limit_tests {
             "id": "m", "context_length": 0, "max_output": 0
         }))
         .unwrap();
-        let spec = radar.to_spec(None).unwrap();
+        let spec = radar.to_spec(None, None, None).unwrap();
         assert_eq!(spec.context, None);
         assert_eq!(spec.max_output, None);
 

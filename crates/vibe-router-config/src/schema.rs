@@ -4260,6 +4260,7 @@ impl ProviderConfig {
                 // arrives via the catalog overlay only.
                 stated_latency: None,
                 stated_limits: None,
+                stated_offer: None,
             })
             .collect()
     }

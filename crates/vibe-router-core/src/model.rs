@@ -276,6 +276,13 @@ pub struct StatedLimits {
     /// Where the statement came from (`docs` / `reported` /
     /// `measured`, verbatim from the source).
     pub source: Option<String>,
+    /// One-time credit grant in tokens, when stated
+    /// (wave 94 batch E). A finite grant is not recurring
+    /// quota: it never counts in [`Self::has_quota`], a
+    /// monthly estimate, or a free-tier headline total.
+    pub grant_tokens_total: Option<u64>,
+    /// The source's limit note, verbatim, when stated.
+    pub note: Option<String>,
 }
 
 /// How a monthly estimate was derived from stated limits. The
@@ -337,6 +344,8 @@ impl StatedLimits {
         basis: Option<String>,
         reset_window: Option<String>,
         source: Option<String>,
+        grant_tokens_total: Option<u64>,
+        note: Option<String>,
     ) -> Option<Self> {
         fn nonzero(value: Option<u64>) -> Option<u64> {
             value.filter(|&v| v > 0)
@@ -357,11 +366,15 @@ impl StatedLimits {
             basis: nonempty(basis),
             reset_window: nonempty(reset_window),
             source: nonempty(source),
+            grant_tokens_total: nonzero(grant_tokens_total),
+            note: nonempty(note),
         };
         (limits.has_quota()
             || limits.basis.is_some()
             || limits.reset_window.is_some()
-            || limits.source.is_some())
+            || limits.source.is_some()
+            || limits.grant_tokens_total.is_some()
+            || limits.note.is_some())
         .then_some(limits)
     }
 
@@ -433,6 +446,128 @@ fn monthly_estimate(daily: Option<u64>, monthly: Option<u64>) -> Option<MonthlyE
     }
 }
 
+/// What kind of stated offer a catalog source attaches to a
+/// model (wave 94 batch E). The distinction that matters:
+/// a one-time credit grant is finite and exhausts, so it is
+/// never daily/recurring free quota, however the source
+/// labels the route (`free: true`, `truly_free`, a zero
+/// stated price).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatedOfferKind {
+    /// Finite one-time credit grant (stated grant size, a
+    /// `free_credits` billing offer, or a `credits_only`
+    /// access section). Grant presence wins over every
+    /// free/truly-free label beside it.
+    OneTimeCredit,
+    /// Recurring free tier (stated truly-free access or a
+    /// free-tier billing offer, with no grant stated).
+    FreeTier,
+    /// Access gated on a card or deposit.
+    CardOrDeposit,
+}
+
+impl StatedOfferKind {
+    /// Wire name (`one_time_credit` / `free_tier` /
+    /// `card_or_deposit`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::OneTimeCredit => "one_time_credit",
+            Self::FreeTier => "free_tier",
+            Self::CardOrDeposit => "card_or_deposit",
+        }
+    }
+}
+
+/// A stated offer attached to a model by a catalog source:
+/// its kind, the one-time grant size when the source states
+/// one (`None` = size not stated, never invented), the
+/// source's note verbatim, stated card/deposit gates, and
+/// the claim URL when stated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatedOffer {
+    pub kind: StatedOfferKind,
+    pub grant_tokens_total: Option<u64>,
+    pub note: Option<String>,
+    pub requires_card: Option<bool>,
+    pub requires_deposit: Option<bool>,
+    pub claim_url: Option<String>,
+}
+
+impl StatedOffer {
+    pub fn is_one_time_credit(&self) -> bool {
+        self.kind == StatedOfferKind::OneTimeCredit
+    }
+
+    /// Derive an offer from the stated parts a feed carries,
+    /// fail-closed: unknown vocabulary states nothing, and
+    /// nothing stated is `None`, never a guessed kind.
+    /// Precedence, most honest label first: a stated grant
+    /// (or a credits offer/access section) is one-time
+    /// credit even beside `free: true` / `truly_free`; a
+    /// stated card/deposit gate beats a free-tier label;
+    /// only then does stated free access read as a
+    /// recurring free tier.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive(
+        access_section: Option<&str>,
+        offer_type: Option<&str>,
+        stated_free: Option<bool>,
+        grant_tokens_total: Option<u64>,
+        note: Option<String>,
+        requires_card: Option<bool>,
+        requires_deposit: Option<bool>,
+        claim_url: Option<String>,
+    ) -> Option<Self> {
+        fn norm(value: Option<&str>) -> Option<String> {
+            value
+                .map(|v| v.trim().to_ascii_lowercase().replace('-', "_"))
+                .filter(|v| !v.is_empty())
+        }
+        let access = norm(access_section);
+        let offer = norm(offer_type);
+        let grant = grant_tokens_total.filter(|&g| g > 0);
+        let one_time = grant.is_some()
+            || matches!(
+                offer.as_deref(),
+                Some("free_credits" | "one_time_credit" | "credits" | "credit" | "credits_only")
+            )
+            || access.as_deref() == Some("credits_only");
+        let card_gate = requires_card == Some(true)
+            || requires_deposit == Some(true)
+            || matches!(
+                offer.as_deref(),
+                Some("card_or_deposit" | "card" | "deposit")
+            )
+            || access.as_deref() == Some("card_or_deposit");
+        let free_tier = matches!(offer.as_deref(), Some("free_tier" | "truly_free" | "free"))
+            || access.as_deref() == Some("truly_free")
+            || stated_free == Some(true);
+        let kind = if one_time {
+            StatedOfferKind::OneTimeCredit
+        } else if card_gate {
+            StatedOfferKind::CardOrDeposit
+        } else if free_tier {
+            StatedOfferKind::FreeTier
+        } else {
+            return None;
+        };
+        Some(Self {
+            kind,
+            // A grant size is only ever the stated one; a
+            // non-credit kind carries none.
+            grant_tokens_total: if kind == StatedOfferKind::OneTimeCredit {
+                grant
+            } else {
+                None
+            },
+            note: note.filter(|n| !n.trim().is_empty()),
+            requires_card,
+            requires_deposit,
+            claim_url: claim_url.filter(|u| !u.trim().is_empty()),
+        })
+    }
+}
+
 /// A model as declared by a provider in configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelSpec {
@@ -479,6 +614,10 @@ pub struct ModelSpec {
     /// Free-tier quota limits stated by a catalog source, when
     /// it stated any. `None` is "not stated", never unlimited.
     pub stated_limits: Option<StatedLimits>,
+    /// Stated offer (one-time credit / free tier / card or
+    /// deposit gate) from a catalog source, when it stated
+    /// one (wave 94 batch E). `None` is "not stated".
+    pub stated_offer: Option<StatedOffer>,
 }
 
 impl ModelSpec {
@@ -526,7 +665,33 @@ impl ModelSpec {
     /// conflict; with no known price, only an explicit free statement is
     /// advertised.
     pub fn effective_free(&self) -> Option<bool> {
+        // Wave 94 batch E: a one-time credit grant is finite
+        // and exhausts, so the route is never known-free for
+        // budget/daily-free/free-only purposes, whatever
+        // free flag or zero stated price sits beside the
+        // grant (the atria shape: truly_free + 100M grant).
+        if self.is_one_time_credit() {
+            return Some(false);
+        }
         self.price_micros.map(|p| p.is_zero()).or(self.free)
+    }
+
+    /// True when a catalog source states this model rides a
+    /// finite one-time credit grant.
+    pub fn is_one_time_credit(&self) -> bool {
+        self.stated_offer
+            .as_ref()
+            .is_some_and(StatedOffer::is_one_time_credit)
+    }
+
+    /// The stated price consumers may judge/advertise: a
+    /// zero stated price beside a one-time credit grant
+    /// describes the grant window, not a recurring zero
+    /// price, so it reads unknown rather than free. A
+    /// positive stated price (the post-grant price) stands.
+    pub fn effective_price_micros(&self) -> Option<PriceMicros> {
+        self.price_micros
+            .filter(|price| !(self.is_one_time_credit() && price.is_zero()))
     }
 }
 
@@ -827,6 +992,7 @@ mod tests {
             quality: None,
             stated_latency: None,
             stated_limits: None,
+            stated_offer: None,
         };
         // A `:free` suffix and missing capability are not evidence.
         assert_eq!(spec.effective_supports_tools(), None);
@@ -921,7 +1087,7 @@ mod tests {
         tpmo: Option<u64>,
     ) -> Option<StatedLimits> {
         StatedLimits::stated(
-            rpm, rpd, rpw, rpmo, tpm, tpd, tpw, tpmo, None, None, None, None,
+            rpm, rpd, rpw, rpmo, tpm, tpd, tpw, tpmo, None, None, None, None, None, None,
         )
     }
 
@@ -951,6 +1117,8 @@ mod tests {
             None,
             Some("credits".into()),
             Some("  ".into()),
+            None,
+            None,
             None,
         )
         .unwrap();
@@ -1028,6 +1196,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(s.has_quota());
@@ -1039,6 +1209,141 @@ mod tests {
         assert_eq!(s.monthly_requests_estimate(), None);
         let s = limits(None, Some(u64::MAX), None, Some(42), None, None, None, None).unwrap();
         assert_eq!(s.monthly_requests_estimate().unwrap().value, 42);
+    }
+
+    #[test]
+    fn one_time_grant_is_not_quota_or_monthly_estimate() {
+        // Wave 94 batch E: a finite grant alone states no
+        // recurring quota and scales to no monthly figure.
+        let s = StatedLimits::stated(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(5_000_000),
+            Some("weighted tokens".into()),
+        )
+        .unwrap();
+        assert!(!s.has_quota());
+        assert_eq!(s.monthly_requests_estimate(), None);
+        assert_eq!(s.monthly_tokens_estimate(), None);
+        assert_eq!(s.grant_tokens_total, Some(5_000_000));
+        assert_eq!(s.note.as_deref(), Some("weighted tokens"));
+    }
+
+    #[test]
+    fn stated_offer_grant_wins_over_truly_free() {
+        // The atria shape: truly_free + free + a 100M
+        // one-time grant reads one-time credit, never a
+        // recurring free tier.
+        let offer = StatedOffer::derive(
+            Some("truly_free"),
+            Some("truly_free"),
+            Some(true),
+            Some(100_000_000),
+            Some("one-time".into()),
+            Some(false),
+            None,
+            Some("https://example.test/claim".into()),
+        )
+        .unwrap();
+        assert_eq!(offer.kind, StatedOfferKind::OneTimeCredit);
+        assert_eq!(offer.grant_tokens_total, Some(100_000_000));
+        assert_eq!(offer.note.as_deref(), Some("one-time"));
+        // free_credits with no stated size: one-time, size
+        // not stated (never invented).
+        let offer = StatedOffer::derive(
+            Some("credits_only"),
+            Some("free_credits"),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(offer.kind, StatedOfferKind::OneTimeCredit);
+        assert_eq!(offer.grant_tokens_total, None);
+        assert_eq!(offer.requires_card, Some(true));
+        // A card gate beats a free-tier label; unknown
+        // vocabulary states nothing.
+        let offer = StatedOffer::derive(
+            Some("truly_free"),
+            Some("free_tier"),
+            Some(true),
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(offer.kind, StatedOfferKind::CardOrDeposit);
+        assert_eq!(
+            StatedOffer::derive(
+                Some("mystery"),
+                Some("???"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn one_time_credit_is_never_effective_free_or_zero_priced() {
+        let mut spec = ModelSpec {
+            id: "m".into(),
+            name: None,
+            context: None,
+            max_output: None,
+            capabilities: Vec::new(),
+            effort_levels: None,
+            supports_tools: None,
+            supports_vision: None,
+            free: Some(true),
+            price_micros: Some(PriceMicros {
+                prompt: 0,
+                completion: 0,
+            }),
+            quality: None,
+            stated_latency: None,
+            stated_limits: None,
+            stated_offer: StatedOffer::derive(
+                Some("credits_only"),
+                Some("free_credits"),
+                Some(true),
+                Some(500_000),
+                None,
+                None,
+                None,
+                None,
+            ),
+        };
+        assert!(spec.is_one_time_credit());
+        assert_eq!(spec.effective_free(), Some(false));
+        assert_eq!(spec.effective_price_micros(), None);
+        // A positive stated price is the post-grant price
+        // and stands.
+        spec.price_micros = Some(PriceMicros {
+            prompt: 100,
+            completion: 200,
+        });
+        assert_eq!(spec.effective_price_micros(), spec.price_micros);
+        assert_eq!(spec.effective_free(), Some(false));
     }
 
     #[test]

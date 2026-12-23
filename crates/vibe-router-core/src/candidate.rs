@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Capability, ComboStrategy, DataPolicy, PersistedRate, PriceMicros};
+use crate::{Capability, ComboStrategy, DataPolicy, PersistedRate, PriceMicros, StatedOffer};
 
 /// One place a request could be sent, with enough context to fail over.
 ///
@@ -128,6 +128,15 @@ pub struct Candidate {
     /// chain the operator restricted to free members.
     /// Operator combos and direct models never carry it.
     pub require_unmetered: bool,
+    /// Stated offer of the concrete model (wave 94 batch
+    /// E), copied at resolve time. A one-time credit
+    /// candidate is never known-free / unmetered /
+    /// budget-exempt, whatever free flag or zero price
+    /// sits beside the grant; normal direct/combo/auto
+    /// routing with the operator's key is untouched.
+    /// Boxed like `persisted_rate`: candidates are
+    /// materialised per request in chains.
+    pub stated_offer: Option<Box<StatedOffer>>,
 }
 
 impl Candidate {
@@ -151,6 +160,7 @@ impl Candidate {
             provider_pool_less: false,
             provider_pool_empty: false,
             require_unmetered: false,
+            stated_offer: None,
         }
     }
 
@@ -174,6 +184,7 @@ impl Candidate {
             provider_pool_less: false,
             provider_pool_empty: false,
             require_unmetered: false,
+            stated_offer: None,
         }
     }
 
@@ -282,6 +293,40 @@ impl Candidate {
     pub fn with_require_unmetered(mut self, require_unmetered: bool) -> Self {
         self.require_unmetered = require_unmetered;
         self
+    }
+
+    /// Attach the concrete model's stated offer. A
+    /// one-time credit offer demotes `free` to known-paid
+    /// here as well as in `ModelSpec::effective_free`, so
+    /// a candidate built from raw parts cannot read
+    /// budget-exempt beside a finite grant.
+    pub fn with_stated_offer(mut self, stated_offer: Option<StatedOffer>) -> Self {
+        if stated_offer
+            .as_ref()
+            .is_some_and(StatedOffer::is_one_time_credit)
+        {
+            self.free = Some(false);
+        }
+        self.stated_offer = stated_offer.map(Box::new);
+        self
+    }
+
+    /// True when this candidate rides a finite one-time
+    /// credit grant.
+    pub fn is_one_time_credit(&self) -> bool {
+        self.stated_offer
+            .as_deref()
+            .is_some_and(StatedOffer::is_one_time_credit)
+    }
+
+    /// The persisted rate ceiling/budget judges may use:
+    /// an all-zero persisted rate beside a one-time credit
+    /// grant states the grant window, not recurring free,
+    /// so it reads as no stated rate. A nonzero rate (the
+    /// post-grant price) judges normally.
+    pub fn persisted_rate_for_ceiling(&self) -> Option<PersistedRate> {
+        self.persisted_rate()
+            .filter(|rate| !(self.is_one_time_credit() && !rate.is_nonzero()))
     }
 
     pub fn with_index(mut self, index: usize) -> Self {
