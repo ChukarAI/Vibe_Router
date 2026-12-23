@@ -6,6 +6,41 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 95 batch D numbers/deploy**: binary
+  15,875,960 bytes (15.88 MB / 15.14 MiB, sha256
+  `cbe4fd78...a46db`), 2674 tests listed (full run
+  2673 pass, 1 fail: sandbox UDP-loopback,
+  environmental), 95 waves, sampler frozen 2026-12-23 at
+  6210 one-minute samples (6121 assignment 200, 89
+  non-200 rows; current log at batch D 7302 samples,
+  7228 assignment 200, 74 non-200, mean RSS
+  16.54 MiB over assignment-200 rows, re-freeze before
+  1 Jan), frozen RSS mean 15.59 MiB, local models
+  63 entries (25 stated tier, 52 latency p50), Rust
+  247,351 lines (crates .rs), zero-key demo 12 beats
+  exit 0 on the final binary. Local deploy and external
+  VM `vibe-router1` both run the wave-95 binary (sha256
+  verified, wave-94 kept bak-pre-wave95, auth state
+  unchanged, no public address mapping): local
+  assignment 200 with tier/ready/`observed_success` on
+  all roles, `/api/free-tiers` `catalog_offers` shows
+  APMix as one-time credit, grant 5,000,000 tokens, no
+  recurring free tier, unregistered and absent from
+  `daily-free`; VM assignment with key 200 tier ready
+  `observed_success`, 401 without key, groq completion
+  exact `OK`.
+- **Wave 95 batch C first-touch**: fail-closed offer
+  vocabulary, worst-case combo offers, role/CLI offer
+  labels, empty text parts, proof.sh base URL.
+- **Wave 95 batch B load/assignment**: admin CRUD off
+  async workers, assignment TTL generation hardening,
+  readiness ping on blocking pool.
+- **Wave 95 batch A quota/key**: `count_tokens`
+  pooled-quota/408/529/invalid-model verdicts,
+  token-window rate headers and pacing, longest
+  duplicate stated wait, cosmetic pool identity on
+  reload.
+
 - **Wave 94 batch D numbers/deploy**: binary
   15,799,096 bytes (15.80 MB / 15.07 MiB, sha256
   `de4d6419...95f0b`), 2656 tests listed (full run
