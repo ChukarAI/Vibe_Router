@@ -51,6 +51,15 @@ def make_handler(name, healthy):
                                             "type": "invalid_request_error"}})
 
         def do_POST(self):
+            # Only the two documented endpoints exist
+            # (wave 92 batch C): an unknown POST path used
+            # to fall through to a chat completion, so a
+            # mistyped route read as a healthy upstream.
+            if not (self.path.endswith("/chat/completions")
+                    or self.path.endswith("/embeddings")):
+                self._json(404, {"error": {"message": "not found",
+                                            "type": "invalid_request_error"}})
+                return
             raw_length = self.headers.get("Content-Length")
             try:
                 n = int(raw_length) if raw_length is not None else 0
@@ -62,10 +71,22 @@ def make_handler(name, healthy):
                 self._json(413, {"error": {"message": "request body too large",
                                             "type": "invalid_request_error"}})
                 return
+            # Invalid or non-object JSON is a client error,
+            # not an empty request (wave 92 batch C): it
+            # used to be swallowed into `{}` and served a
+            # completion, and a JSON array crashed the
+            # handler on `req.get`.
             try:
-                req = json.loads(self.rfile.read(n) or b"{}")
-            except json.JSONDecodeError:
-                req = {}
+                req = json.loads(self.rfile.read(n))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._json(400, {"error": {"message": "invalid JSON body",
+                                            "type": "invalid_request_error"}})
+                return
+            if not isinstance(req, dict):
+                self._json(400, {"error": {
+                    "message": "JSON body must be an object",
+                    "type": "invalid_request_error"}})
+                return
             if not healthy:
                 self._json(503, {"error": {
                     "message": "mock primary is down (demo failover)",

@@ -336,6 +336,8 @@ const I18N_EN = {
   outcome_skipped_capability: "skipped (capability)",
   outcome_skipped_data_policy: "skipped (data policy)",
   outcome_skipped_price_ceiling: "skipped (price ceiling)",
+  outcome_skipped_provider_preference: "skipped (provider preference)",
+  outcome_skipped_require_parameters: "skipped (required parameters unsupported)",
   outcome_malformed: "malformed member",
   outcome_format_mismatch: "format mismatch",
   outcome_budget_blocked: "budget blocked",
@@ -525,6 +527,11 @@ const I18N_EN = {
   unpriced_warning: "Warning: {n} requests were served without a declared pricing rate — total spend is understated.",
   could_not_costs: "Could not load costs (unavailable): {msg}",
   tester_specify: "Specify a target model, combo, or alias",
+  tester_prompt_required: "Enter a prompt first",
+  tester_no_text: "Completed in {ms}ms, but no text content was returned",
+  tester_no_text_reasoning: "Completed in {ms}ms, but no text content was returned (reasoning only)",
+  tester_no_text_tool: "Completed in {ms}ms, but no text content was returned (tool call only)",
+  tester_no_text_reasoning_tool: "Completed in {ms}ms, but no text content was returned (reasoning and tool call only)",
   connecting: "Connecting...",
   tester_key_note: " — the playground needs an inference API key (server.api_keys); enter it in the inference-key field above if it differs from the admin key.",
   failed_in: "Failed in {ms}ms",
@@ -850,6 +857,8 @@ const I18N_FA = {
   outcome_skipped_capability: "ردشده (قابلیت)",
   outcome_skipped_data_policy: "ردشده (سیاست داده)",
   outcome_skipped_price_ceiling: "ردشده (سقف قیمت)",
+  outcome_skipped_provider_preference: "ردشده (ترجیح ارائه‌دهنده)",
+  outcome_skipped_require_parameters: "ردشده (پارامترهای لازم پشتیبانی نمی‌شوند)",
   outcome_malformed: "عضو نامعتبر",
   outcome_format_mismatch: "ناسازگاری قالب",
   outcome_budget_blocked: "مسدود با بودجه",
@@ -1039,6 +1048,11 @@ const I18N_FA = {
   unpriced_warning: "هشدار: {n} درخواست بدون نرخ قیمت اعلام‌شده سرویس گرفته‌اند — کل هزینه کمتر از واقع نشان داده شده است.",
   could_not_costs: "هزینه‌ها بارگذاری نشدند (در دسترس نیست): {msg}",
   tester_specify: "یک مدل، ترکیب یا نام مستعار مقصد مشخص کنید",
+  tester_prompt_required: "اول یک پرامپت وارد کنید",
+  tester_no_text: "در {ms} میلی‌ثانیه کامل شد، اما هیچ متن پاسخی برگردانده نشد",
+  tester_no_text_reasoning: "در {ms} میلی‌ثانیه کامل شد، اما هیچ متن پاسخی برگردانده نشد (فقط استدلال)",
+  tester_no_text_tool: "در {ms} میلی‌ثانیه کامل شد، اما هیچ متن پاسخی برگردانده نشد (فقط فراخوانی ابزار)",
+  tester_no_text_reasoning_tool: "در {ms} میلی‌ثانیه کامل شد، اما هیچ متن پاسخی برگردانده نشد (فقط استدلال و فراخوانی ابزار)",
   connecting: "در حال اتصال...",
   tester_key_note: " — تست به کلید API استنتاج نیاز دارد (server.api_keys)؛ اگر با کلید مدیر فرق دارد، آن را در فیلد کلید استنتاج بالا وارد کنید.",
   failed_in: "در {ms} میلی‌ثانیه ناموفق بود",
@@ -1415,23 +1429,30 @@ function applyTheme(theme) {
 // ---------------------------------------------------------------- NAVIGATION
 
 document.querySelectorAll(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => showPage(btn.dataset.page));
+  btn.addEventListener("click", () => showPage(btn.dataset.page, "push"));
 });
 
 document.querySelectorAll(".tab-link").forEach((link) => {
   link.addEventListener("click", (e) => {
     e.preventDefault();
-    showPage(link.dataset.page);
+    showPage(link.dataset.page, "push");
   });
 });
 
 let currentPage = "status";
 
-// Tab hash state (wave 91 batch C L4): the active page
-// rides in location.hash (`#usage`) so a reload, a
-// shared link, and the back/forward buttons land on
-// the same tab instead of always resetting to Status.
-// Only a real tab name counts; anything else is Status.
+// Tab hash state (wave 91 batch C L4, wave 92 batch C):
+// the active page rides in location.hash (`#usage`) so a
+// reload and a shared link land on the same tab instead
+// of always resetting to Status. Only a real tab name
+// counts; anything else is Status. A user click pushes a
+// history entry, so back/forward walk the tabs the user
+// actually visited (wave 91 wrote every click with
+// replaceState, so back left the dashboard instead of
+// returning to the previous tab); normalization — the
+// initial load and a hashchange the browser already
+// recorded, including an unknown hash resolving to
+// Status — replaces, so it adds no entry of its own.
 function pageFromHash() {
   const name = window.location.hash.replace(/^#/, "");
   const known = [...document.querySelectorAll(".tab")].some(
@@ -1442,17 +1463,27 @@ function pageFromHash() {
 
 window.addEventListener("hashchange", () => {
   const name = pageFromHash();
-  if (name !== currentPage) showPage(name);
+  // Also when the page is already current but the hash is
+  // not its name (an unknown hash typed over `#status`):
+  // showPage normalizes it back with replaceState.
+  if (name !== currentPage || window.location.hash !== "#" + name) {
+    showPage(name);
+  }
 });
 
-function showPage(name) {
+function showPage(name, historyMode = "replace") {
   currentPage = name;
-  // replaceState, not location.hash assignment: no
-  // scroll jump, no extra history entry per click, and
-  // no hashchange echo of our own write.
+  // pushState/replaceState, not location.hash assignment:
+  // no scroll jump and no hashchange echo of our own
+  // write. Clicking the already-active tab writes
+  // nothing, so it stacks no duplicate history entry.
   const hash = "#" + name;
   if (window.location.hash !== hash) {
-    window.history.replaceState(null, "", hash);
+    if (historyMode === "push") {
+      window.history.pushState(null, "", hash);
+    } else {
+      window.history.replaceState(null, "", hash);
+    }
   }
   document.querySelectorAll(".tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.page === name)
@@ -3493,6 +3524,14 @@ $("btn-run-test")?.addEventListener("click", async () => {
     statusEl.textContent = t("tester_specify");
     return;
   }
+  // An empty prompt used to spend a real inference
+  // request on a blank user message (wave 92 batch C):
+  // reject it here, in the UI language, before any fetch.
+  if (!prompt) {
+    statusEl.textContent = t("tester_prompt_required");
+    $("test-prompt").focus();
+    return;
+  }
 
   const runBtn = $("btn-run-test");
   testerInFlight = true;
@@ -3556,6 +3595,15 @@ $("btn-run-test")?.addEventListener("click", async () => {
     let dataLines = [];
     let sawDone = false;
     let streamError = null;
+    // A completion can finish with no text at all —
+    // reasoning-only (the cap spent thinking), a tool
+    // call with no prose, or an empty choice (wave 92
+    // batch C). Track what did arrive so the verdict
+    // names it instead of a plain "Completed" over an
+    // empty box.
+    let sawReasoning = false;
+    let sawToolCall = false;
+    let finishReason = null;
     const flushSseEvent = () => {
       if (dataLines.length === 0) return;
       const dataStr = dataLines.join("\n");
@@ -3573,11 +3621,56 @@ $("btn-run-test")?.addEventListener("click", async () => {
               : parsed.error.message || JSON.stringify(parsed.error);
           return;
         }
-        if (parsed.choices?.[0]?.finish_reason === "error") {
-          streamError = streamError || t("upstream_finish_error");
+        const choice = parsed.choices?.[0];
+        if (choice?.error) {
+          streamError =
+            streamError ||
+            (typeof choice.error === "string"
+              ? choice.error
+              : choice.error.message || JSON.stringify(choice.error));
         }
-        const delta = parsed.choices?.[0]?.delta?.content || "";
-        text += delta;
+        if (choice?.finish_reason) {
+          finishReason = choice.finish_reason;
+          if (finishReason === "error") {
+            streamError = streamError || t("upstream_finish_error");
+          }
+        }
+        const delta = choice?.delta || choice?.message || {};
+        if (
+          (typeof delta.reasoning_content === "string" &&
+            delta.reasoning_content) ||
+          (typeof delta.reasoning === "string" && delta.reasoning)
+        ) {
+          sawReasoning = true;
+        }
+        if (
+          (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) ||
+          delta.function_call
+        ) {
+          sawToolCall = true;
+        }
+        // Content is a string on the OpenAI shape, an
+        // array of text parts on some providers; a
+        // refusal is text the user should see, not an
+        // empty completion.
+        let deltaText = "";
+        if (typeof delta.content === "string") {
+          deltaText = delta.content;
+        } else if (Array.isArray(delta.content)) {
+          deltaText = delta.content
+            .map((part) =>
+              typeof part === "string"
+                ? part
+                : typeof part?.text === "string"
+                  ? part.text
+                  : ""
+            )
+            .join("");
+        }
+        if (!deltaText && typeof delta.refusal === "string") {
+          deltaText = delta.refusal;
+        }
+        text += deltaText;
         outBox.textContent = text;
       } catch {}
     };
@@ -3612,6 +3705,26 @@ $("btn-run-test")?.addEventListener("click", async () => {
       statusEl.textContent = t("failed_in_msg", { ms: elapsed, msg: streamError });
     } else if (!sawDone) {
       statusEl.textContent = t("truncated_in", { ms: elapsed });
+    } else if (!text) {
+      // Finished cleanly but produced no text: say what
+      // it did produce (reasoning and/or a tool call, or
+      // nothing) in both the status and the output box,
+      // with the finish reason when it explains the
+      // emptiness (e.g. `length`).
+      const key =
+        sawReasoning && sawToolCall
+          ? "tester_no_text_reasoning_tool"
+          : sawReasoning
+            ? "tester_no_text_reasoning"
+            : sawToolCall
+              ? "tester_no_text_tool"
+              : "tester_no_text";
+      let note = t(key, { ms: elapsed });
+      if (finishReason && finishReason !== "stop") {
+        note += ` (finish_reason: ${finishReason})`;
+      }
+      outBox.textContent = note;
+      statusEl.textContent = note;
     } else {
       statusEl.textContent = t("completed_in", { ms: elapsed });
     }
@@ -4099,6 +4212,8 @@ async function loadUsage() {
           skipped_capability: "outcome_skipped_capability",
           skipped_data_policy: "outcome_skipped_data_policy",
           skipped_price_ceiling: "outcome_skipped_price_ceiling",
+          skipped_provider_preference: "outcome_skipped_provider_preference",
+          skipped_require_parameters: "outcome_skipped_require_parameters",
           malformed: "outcome_malformed",
           format_mismatch: "outcome_format_mismatch",
           budget_blocked: "outcome_budget_blocked",
@@ -4144,7 +4259,9 @@ initLang();
 initTheme();
 initKeyUI();
 loadStatus();
-if (pageFromHash() !== "status") showPage(pageFromHash());
+// Always, not only off Status: an empty or unknown hash
+// normalizes to `#status` (replaceState, no new entry).
+showPage(pageFromHash());
 $("btn-refresh-status")?.addEventListener("click", () => loadStatus(true));
 $("btn-refresh-connect")?.addEventListener("click", loadConnect);
 $("btn-refresh-free-tiers")?.addEventListener("click", loadFreeTiers);

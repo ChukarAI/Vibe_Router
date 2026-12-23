@@ -86,15 +86,131 @@ mod tests {
         // Wave 91 batch C L4: reload/shared link/back
         // button reset to Status; the active tab now
         // rides in location.hash, validated against the
-        // real tab names, written via replaceState.
+        // real tab names. Wave 92 batch C: a user click
+        // pushState's so back/forward walk the visited
+        // tabs (replaceState on every click made back
+        // leave the dashboard), while normalization —
+        // initial load, hashchange, unknown hash to
+        // Status — replaceState's and adds no entry.
         let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
         for needle in [
             "function pageFromHash()",
             "window.addEventListener(\"hashchange\"",
             "window.history.replaceState(null, \"\", hash)",
-            "if (pageFromHash() !== \"status\") showPage(pageFromHash());",
+            "window.history.pushState(null, \"\", hash)",
+            "showPage(btn.dataset.page, \"push\")",
+            "showPage(link.dataset.page, \"push\")",
+            "function showPage(name, historyMode = \"replace\")",
+            "showPage(pageFromHash());",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        // The hashchange handler itself never pushes: the
+        // browser already recorded that entry.
+        let hashchange = js
+            .split("window.addEventListener(\"hashchange\"")
+            .nth(1)
+            .expect("hashchange handler present");
+        let handler = hashchange
+            .split("\n});")
+            .next()
+            .expect("hashchange handler body");
+        assert!(
+            handler.contains("showPage(name);") && !handler.contains("push"),
+            "hashchange normalizes, never pushes: {handler}"
+        );
+    }
+
+    #[test]
+    fn tester_empty_prompt_and_no_text_completion_wave92() {
+        // Wave 92 batch C: an empty tester prompt spent a
+        // real inference request, and a reasoning/tool-only
+        // or empty completion read as a plain "Completed"
+        // over an empty box. The prompt is rejected before
+        // any fetch, and the no-text verdict names what
+        // arrived — both languages.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        for key in [
+            "tester_prompt_required:",
+            "tester_no_text:",
+            "tester_no_text_reasoning:",
+            "tester_no_text_tool:",
+            "tester_no_text_reasoning_tool:",
+        ] {
+            assert_eq!(js.matches(key).count(), 2, "{key} in both languages");
+        }
+        let tester = js
+            .split("PLAYGROUND TESTER")
+            .nth(1)
+            .expect("tester present");
+        let prompt_guard = tester
+            .find("tester_prompt_required")
+            .expect("empty-prompt rejection");
+        let fetch_at = tester
+            .find("fetch(\"/v1/chat/completions\"")
+            .expect("tester fetch");
+        assert!(
+            prompt_guard < fetch_at,
+            "empty prompt rejected before any request"
+        );
+        for needle in [
+            "sawReasoning",
+            "sawToolCall",
+            "delta.reasoning_content",
+            "delta.tool_calls",
+            "delta.refusal",
+            "finishReason",
+        ] {
+            assert!(tester.contains(needle), "tester tracks {needle}");
+        }
+        // The no-text branch precedes the plain Completed
+        // verdict and fills the output box, not only the
+        // status line.
+        let no_text = tester.find("tester_no_text_reasoning_tool").unwrap();
+        let completed = tester.rfind("completed_in").unwrap();
+        assert!(no_text < completed, "no-text verdict before Completed");
+        assert!(
+            tester.contains("outBox.textContent = note;"),
+            "output box carries the no-text note, never stays empty"
+        );
+    }
+
+    #[test]
+    fn outcome_labels_cover_every_code_wave92() {
+        // Wave 92 batch C: skipped_provider_preference and
+        // skipped_require_parameters rendered as raw codes
+        // in the attempt trail. Every outcome code the
+        // driver can state maps to a label in both
+        // languages.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        for code in [
+            "served",
+            "failed",
+            "client_error",
+            "context_overflow",
+            "blocked_cooldown",
+            "blocked_rate_limited",
+            "demoted_capability",
+            "demoted_context",
+            "demoted_modality",
+            "skipped_budget",
+            "skipped_capability",
+            "skipped_data_policy",
+            "skipped_price_ceiling",
+            "skipped_provider_preference",
+            "skipped_require_parameters",
+            "malformed",
+            "format_mismatch",
+            "budget_blocked",
+            "not_tried_attempt_cap",
+            "not_tried_deadline",
+        ] {
+            let key = format!("outcome_{code}:");
+            assert_eq!(js.matches(&key).count(), 2, "{key} in both languages");
+            assert!(
+                js.contains(&format!("{code}: \"outcome_{code}\"")),
+                "{code} mapped in outcomeKeys"
+            );
         }
     }
 
@@ -769,7 +885,7 @@ mod tests {
             // [DONE]; neither may read as "Completed".
             "streamError",
             "sawDone",
-            "finish_reason === \"error\"",
+            "finishReason === \"error\"",
             "Truncated in ",
             "Failed in ",
             // #6 (wave 53 audit): combo save sends a cleared
@@ -1202,7 +1318,7 @@ mod tests {
         // `showPage` must scroll it into view inline,
         // nearest edge, without moving the page vertically.
         let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
-        let start = js.find("function showPage(name)").expect("showPage exists");
+        let start = js.find("function showPage(name,").expect("showPage exists");
         let body = &js[start..start + 1200.min(js.len() - start)];
         assert!(
             body.contains("scrollIntoView"),

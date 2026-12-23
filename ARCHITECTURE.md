@@ -451,8 +451,9 @@ backoff escalation, and custom rules are identical pre/post content. A stated
 converts a non-fallback verdict. Key marks mirror the rotation loop in both
 places: only 401/403 retire a key and only 429 cools one.
 Unclassified 4xx (except the account-scoped 401/402/403/429, which keep their
-configured rules / fallback verdict) does **not** fall back — a request-scoped
-error says nothing about the provider.
+configured rules / fallback verdict, and the candidate-scoped
+404/405/408/410/413/415/421/424/426/451, which fail over) does **not** fall
+back — a request-scoped error says nothing about the provider.
 
 ### Provider abstraction
 

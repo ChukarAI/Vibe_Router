@@ -37,10 +37,82 @@
 # one messages call, one stream. Never loops, never retries.
 set -u
 
+# Argument contract first (wave 92 batch C): `--help`
+# used to run the whole proof with the model literally
+# named "--help", and extra arguments were silently
+# ignored while real requests fired. Help prints usage
+# and exits 0; anything beyond one model argument (or a
+# flag-shaped one) is a usage error. Neither makes a
+# request.
+usage() {
+  cat <<'EOF'
+Usage: scripts/proof.sh [model]
+
+Runs one bounded proof pass against a running Vibe Router
+(health, assignment, catalog, one completion, Responses,
+Anthropic messages, streaming, usage row).
+
+Environment:
+  VIBE_ROUTER_URL        base URL (default http://127.0.0.1:20128)
+  VIBE_ROUTER_API_KEY    client key, if the router requires one
+  VIBE_ROUTER_ADMIN_KEY  admin key for the usage-row check
+  PROOF_MODEL            model/combo to prove (default daily-free;
+                         a positional argument wins)
+  PROOF_TIMEOUT          per-request timeout seconds (default 120)
+EOF
+}
+case "${1:-}" in
+  -h|--help)
+    [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+    usage
+    exit 0
+    ;;
+esac
+if [ "$#" -gt 1 ]; then
+  echo "FAIL setup: expected at most one argument (model), got $#" >&2
+  usage >&2
+  exit 2
+fi
+case "${1:-}" in
+  -*)
+    echo "FAIL setup: unknown option '$1'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
+
 BASE="${VIBE_ROUTER_URL:-http://127.0.0.1:20128}"
 BASE="${BASE%/}"
 MODEL="${1:-${PROOF_MODEL:-daily-free}}"
 TIMEOUT="${PROOF_TIMEOUT:-120}"
+
+# Display form of BASE with any userinfo, query, and
+# fragment redacted (wave 92 batch C): a base URL pasted
+# with credentials or a token query used to print them in
+# the proof header, where logs keep them. Requests still
+# use BASE itself; only the printed form is redacted.
+redact_base() {
+  local rest authority suffix
+  rest="${BASE%%#*}"
+  rest="${rest%%\?*}"
+  case "$rest" in
+    *://*)
+      local scheme="${rest%%://*}"
+      rest="${rest#*://}"
+      authority="${rest%%/*}"
+      suffix="${rest#"$authority"}"
+      authority="${authority##*@}"
+      printf '%s://%s%s' "$scheme" "$authority" "$suffix"
+      ;;
+    *)
+      authority="${rest%%/*}"
+      suffix="${rest#"$authority"}"
+      authority="${authority##*@}"
+      printf '%s%s' "$authority" "$suffix"
+      ;;
+  esac
+}
+DISPLAY_BASE="$(redact_base)"
 
 for tool in curl python3; do
   command -v "$tool" >/dev/null 2>&1 || {
@@ -143,7 +215,7 @@ print(json.dumps(bodies[sys.argv[1]]))
 ' "$1"
 }
 
-echo "== Vibe Router proof: $BASE model=$MODEL =="
+echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 
 # 1. Health probes (unauthenticated by design).
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
@@ -246,10 +318,22 @@ for line in text.splitlines():
     for choice in frame.get("choices") or []:
         if not isinstance(choice, dict):
             continue
+        # A per-choice error, or finish_reason "error", is
+        # a stream failure even beside content and [DONE]
+        # (wave 92 batch C: finish_reason "error" counted
+        # as a clean finish, so an errored stream PASSed).
+        if choice.get("error"):
+            error = True
         delta = choice.get("delta") or {}
-        if isinstance(delta, dict) and delta.get("content"):
-            content = True
-        if choice.get("finish_reason"):
+        if isinstance(delta, dict):
+            if delta.get("content"):
+                content = True
+            if delta.get("error"):
+                error = True
+        reason = choice.get("finish_reason")
+        if reason == "error":
+            error = True
+        elif reason:
             finish = True
 if error:
     print("error-frame")

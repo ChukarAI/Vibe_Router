@@ -6,6 +6,7 @@ or:  python3 examples/demo/test_mock_upstream.py
 """
 import http.client
 import json
+from http.server import BaseHTTPRequestHandler
 import os
 import re
 import socket
@@ -88,6 +89,44 @@ class MockUpstreamBoundsTest(unittest.TestCase):
         self.assertEqual(body["data"][0]["embedding"], [0.1, 0.2, 0.3])
         self.assertEqual(body["usage"]["prompt_tokens"], 3)
 
+    def _post_body(self, path, body):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        conn.request(
+            "POST", path, body=body,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        payload = resp.read()
+        conn.close()
+        return resp.status, payload
+
+    def test_invalid_json_rejected_400(self):
+        # Wave 92 batch C: invalid JSON used to be
+        # swallowed into `{}` and served a completion.
+        for body in (b"{not json", b"", b"\xff\xfe"):
+            status, payload = self._post_body("/v1/chat/completions", body)
+            self.assertEqual(status, 400, body)
+            self.assertIn(b"invalid JSON", payload)
+
+    def test_non_object_json_rejected_400(self):
+        # A JSON array used to crash the handler on
+        # `req.get`; scalars are not requests either.
+        for body in (b"[]", b'"hello"', b"42", b"null", b"true"):
+            status, payload = self._post_body("/v1/chat/completions", body)
+            self.assertEqual(status, 400, body)
+            self.assertIn(b"must be an object", payload)
+        status, _ = self._post_body("/v1/embeddings", b"[]")
+        self.assertEqual(status, 400)
+
+    def test_unknown_post_path_404(self):
+        # An unknown POST used to fall through to a chat
+        # completion, reading as a healthy upstream.
+        for path in ("/v1/unknown", "/v1/chat", "/nope"):
+            status, payload = self._post_body(
+                path, json.dumps({"model": "demo-model"}).encode())
+            self.assertEqual(status, 404, path)
+            self.assertNotIn(b"choices", payload)
+
     def test_handler_has_socket_timeout(self):
         handler = make_handler("mock-backup", True)
         self.assertIsNotNone(handler.timeout)
@@ -138,6 +177,203 @@ class DemoPreflightPortFreeTest(unittest.TestCase):
         client.close()
         server.close()
         self.assertEqual(self._port_free(port), 0, "TIME_WAIT is not busy")
+
+
+REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+
+
+def _script_env(**extra):
+    env = dict(os.environ)
+    for name in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+                 "all_proxy", "ALL_PROXY"):
+        env.pop(name, None)
+    env["no_proxy"] = "127.0.0.1,localhost"
+    env["NO_PROXY"] = env["no_proxy"]
+    env.update(extra)
+    return env
+
+
+class ScriptArgumentContractTest(unittest.TestCase):
+    """demo.sh / proof.sh argument contracts (wave 92 C).
+
+    `--help` used to run the proof with the model named
+    "--help" (real requests) and be treated as a binary
+    path by the demo; extra arguments were silently
+    ignored by both while they ran.
+    """
+
+    def _run(self, script, args, **env):
+        return subprocess.run(
+            ["bash", os.path.join(REPO_ROOT, script), *args],
+            capture_output=True, text=True, timeout=30,
+            env=_script_env(**env))
+
+    def test_demo_help_and_extra_args(self):
+        out = self._run("examples/demo/demo.sh", ["--help"])
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Usage:", out.stdout)
+        for args in (["a", "b"], ["--bogus"], ["--help", "x"]):
+            out = self._run("examples/demo/demo.sh", args)
+            self.assertEqual(out.returncode, 2, args)
+            self.assertIn("Usage:", out.stderr)
+
+    def test_proof_help_and_extra_args_make_no_requests(self):
+        hits = []
+
+        class Counting(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            do_POST = do_GET
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Counting)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            out = self._run("scripts/proof.sh", ["--help"],
+                            VIBE_ROUTER_URL=url)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("Usage:", out.stdout)
+            for args in (["a", "b"], ["--bogus"], ["--help", "x"]):
+                out = self._run("scripts/proof.sh", args,
+                                VIBE_ROUTER_URL=url)
+                self.assertEqual(out.returncode, 2, args)
+                self.assertIn("Usage:", out.stderr)
+            self.assertEqual(hits, [], "usage paths must not request")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class ProofStubTest(unittest.TestCase):
+    """proof.sh against a stub router (wave 92 batch C):
+    BASE userinfo/query redacted from the header, and a
+    per-choice error or finish_reason "error" is a stream
+    failure, not a clean finish.
+    """
+
+    stream_mode = "clean"
+
+    @classmethod
+    def setUpClass(cls):
+        outer = cls
+
+        class Stub(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _send(self, obj, headers=()):
+                body = obj if isinstance(obj, bytes) else json.dumps(obj).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                for name, value in headers:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                path = self.path
+                if "/health/live" in path or "/health/ready" in path:
+                    self._send({"status": "ok"})
+                elif "/v1/assignment" in path:
+                    self._send({"roles": {"daily": {
+                        "model": "m", "status": "ready",
+                        "readiness": {"basis": "observed"}}}})
+                elif "/v1/models" in path:
+                    self._send({"data": [{"id": "m", "tier": "free",
+                                           "latency_p50_ms": 10}]})
+                elif "/api/usage/recent" in path:
+                    self._send([{"request_id": "vr_stub"}])
+                else:
+                    self._send({})
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                req = json.loads(self.rfile.read(length) or b"{}")
+                path = self.path
+                if "/v1/responses" in path:
+                    self._send({"output_text": "OK"})
+                elif "/v1/messages" in path:
+                    self._send({"content": [{"type": "text", "text": "OK"}]})
+                elif req.get("stream"):
+                    frames = {
+                        "clean": [
+                            {"choices": [{"delta": {"content": "OK"},
+                                          "finish_reason": None}]},
+                            {"choices": [{"delta": {},
+                                          "finish_reason": "stop"}]},
+                        ],
+                        "choice_error": [
+                            {"choices": [{"delta": {"content": "OK"},
+                                          "error": {"message": "boom"},
+                                          "finish_reason": "stop"}]},
+                        ],
+                        "finish_error": [
+                            {"choices": [{"delta": {"content": "OK"},
+                                          "finish_reason": "error"}]},
+                        ],
+                    }[outer.stream_mode]
+                    body = "".join(
+                        f"data: {json.dumps(f)}\n\n" for f in frames
+                    ) + "data: [DONE]\n\n"
+                    self._send(body.encode())
+                else:
+                    self._send(
+                        {"choices": [{"message": {"content": "OK"}}]},
+                        headers=[("x-vibe-request-id", "vr_stub"),
+                                 ("x-vibe-router-provider", "stub")])
+
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        cls.port = cls.server.server_address[1]
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _proof(self, base):
+        return subprocess.run(
+            ["bash", os.path.join(REPO_ROOT, "scripts/proof.sh"), "m"],
+            capture_output=True, text=True, timeout=60,
+            env=_script_env(VIBE_ROUTER_URL=base, PROOF_TIMEOUT="10"))
+
+    def test_clean_stream_passes_and_base_is_redacted(self):
+        type(self).stream_mode = "clean"
+        base = (f"http://user:s3cr3t@127.0.0.1:{self.port}"
+                "?token=s3cr3t")
+        out = self._proof(base)
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertIn("PASS stream", out.stdout)
+        self.assertNotIn("s3cr3t", out.stdout + out.stderr)
+        self.assertIn(f"http://127.0.0.1:{self.port}", out.stdout)
+
+    def test_choice_error_is_stream_failure(self):
+        type(self).stream_mode = "choice_error"
+        out = self._proof(f"http://127.0.0.1:{self.port}")
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn("FAIL stream", out.stdout)
+        self.assertIn("error-frame", out.stdout)
+
+    def test_finish_reason_error_is_stream_failure(self):
+        type(self).stream_mode = "finish_error"
+        out = self._proof(f"http://127.0.0.1:{self.port}")
+        self.assertEqual(out.returncode, 1, out.stdout)
+        self.assertIn("FAIL stream", out.stdout)
+        self.assertIn("error-frame", out.stdout)
 
 
 if __name__ == "__main__":

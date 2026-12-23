@@ -34,9 +34,15 @@
 //!      400/409/422 whose wording/code clearly names a
 //!      content-filter refusal is the same candidate-scoped
 //!      verdict as a content-filter 403: fail over without
-//!      cooling (wave 90 batch A). Any other 400 is the
-//!      client's and stops the chain. An explicit operator
-//!      rule still wins.
+//!      cooling (wave 90 batch A). Candidate-scoped
+//!      upstream statuses (405/413/415/421/424/426/451,
+//!      wave 92 batch C) likewise fail over without
+//!      cooling: the router chose this candidate and its
+//!      endpoint/protocol/legal posture, so another member
+//!      may serve what this one refused, and the candidate
+//!      stays in rotation for requests it can serve. Any
+//!      other 400 is the client's and stops the chain. An
+//!      explicit operator rule still wins.
 //!
 //! The classifier returns an [`Outcome`] carrying the cooldown and backoff
 //! level it decided, so the routing loop passes one value to health accounting
@@ -327,9 +333,10 @@ impl ConfigClassifier {
         // 400 while one remains. No cooldown — the candidate
         // is healthy for smaller requests. Narrow wording
         // only: a rate-limit "request too large … tokens per
-        // minute" (429, or 413 without overflow wording) and
-        // a parameter error mentioning `context_length` stay
-        // what they were. The driver still answers the
+        // minute" on 429 keeps its backoff rule, a bare 413
+        // takes the candidate-scoped failover below, and a
+        // parameter error mentioning `context_length` stays
+        // a client error. The driver still answers the
         // honest terminal 400 when no larger (or unknown)
         // window remains, so this never makes a genuinely
         // oversized request retry pointlessly.
@@ -348,6 +355,37 @@ impl ConfigClassifier {
         // and an explicit operator rule was checked
         // earlier.
         if matches!(status, 400 | 409 | 422) && is_content_filter_wording(lower) {
+            return Outcome::FailoverNoCooldown { status };
+        }
+        // Candidate-scoped upstream statuses (wave 92
+        // batch C): each names this candidate's endpoint,
+        // protocol, dependency, or legal posture, not a
+        // defect in the client's request — the router
+        // chose the candidate, so another chain member
+        // may serve it, and stopping the chain handed the
+        // client a terminal error while a healthy member
+        // sat behind a misconfigured one. 405 (method not
+        // allowed on this endpoint), 415 (media type this
+        // endpoint refuses), 421 (misdirected request /
+        // authority mismatch on this connection), 424 (a
+        // dependency of this candidate failed), 426 (this
+        // candidate demands a protocol upgrade), and 451
+        // (legal/region block on this provider) all fail
+        // over. No cooldown: none of them states the
+        // candidate is unhealthy for the requests it can
+        // serve, and the attempt cap already bounds the
+        // re-burn if the refusal is permanent; an operator
+        // who wants one cooled states a status rule,
+        // which was checked earlier and still wins.
+        // Bare 413 is the same shape: payload too large
+        // for this candidate or its gateway (a smaller
+        // request, a larger-window member, or a later
+        // per-minute window may all serve), while the
+        // overflow-worded 413 above keeps its
+        // larger-window verdict. Generic 400/409/422
+        // wording above is unchanged and still stops the
+        // chain.
+        if matches!(status, 405 | 413 | 415 | 421 | 424 | 426 | 451) {
             return Outcome::FailoverNoCooldown { status };
         }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
@@ -1211,9 +1249,6 @@ mod tests {
             (400, "context capacity exceeded: too many tokens"),
             (400, "max_tokens is too large: 100000. This model supports at most 4096 completion tokens"),
             (400, "request failed (code: context_length_exceeded_parameter)"),
-            // Rate-limit size wording is not overflow: 429
-            // keeps its backoff rule, bare 413 stays client.
-            (413, "Request too large for model x on tokens per minute (TPM): Limit 30000, Requested 40000"),
             // 404 is a dead-candidate fallback by status,
             // never an overflow verdict. (422 overflow
             // wording widened in wave 89 batch B.)
@@ -1251,6 +1286,94 @@ mod tests {
             c.classify(400, "prompt is too long: 9 > 8", 0),
             Outcome::ClientError { status: 400 }
         );
+    }
+
+    #[test]
+    fn candidate_scoped_statuses_fail_over_wave92() {
+        // Wave 92 batch C: 405/415/421/424/426/451 (and a
+        // bare 413) fell into the generic client-4xx arm
+        // and stopped the chain, although each names the
+        // router-chosen candidate's endpoint, protocol,
+        // dependency, size limit, or legal posture — the
+        // next member may serve. All fail over without
+        // cooling; an explicit operator status rule still
+        // wins, and generic 400/409/422 still stop.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for (status, body) in [
+            (405, "Method Not Allowed"),
+            (415, "Unsupported Media Type"),
+            (421, "Misdirected Request"),
+            (424, "Failed Dependency"),
+            (426, "Upgrade Required"),
+            (451, "Unavailable For Legal Reasons"),
+            (413, "Payload Too Large"),
+            // Rate-limit size wording on 413 is not
+            // overflow, but it is still this candidate's
+            // per-minute window: fail over, do not cool.
+            (
+                413,
+                "Request too large for model x on tokens per minute (TPM): Limit 30000, Requested 40000",
+            ),
+            (405, ""),
+            (451, ""),
+        ] {
+            assert_eq!(
+                c.classify(status, body, 0),
+                Outcome::FailoverNoCooldown { status },
+                "{status} is candidate-scoped: {body}"
+            );
+        }
+        // Overflow-worded 413 keeps the larger-window
+        // verdict, not the bare-413 failover.
+        assert_eq!(
+            c.classify(413, "prompt is too long: 9000 tokens > 8192 maximum", 0),
+            Outcome::ContextOverflow { status: 413 }
+        );
+        // Defaults replaced: the builtin agrees.
+        let c = classifier(vec![]);
+        for status in [405, 413, 415, 421, 424, 426, 451] {
+            assert_eq!(
+                c.classify(status, "", 0),
+                Outcome::FailoverNoCooldown { status },
+                "builtin {status}"
+            );
+        }
+        // An explicit operator rule still wins, both as a
+        // terminal verdict and as a cooled fallback.
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(451),
+            fallback: false,
+            backoff: false,
+            cooldown_ms: None,
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            c.classify(451, "Unavailable For Legal Reasons", 0),
+            Outcome::ClientError { status: 451 },
+            "operator 451 rule wins over the builtin"
+        );
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(405),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(60_000),
+            failover_without_cooldown: false,
+        }]);
+        assert_eq!(
+            fb(&c.classify(405, "Method Not Allowed", 0)).cooldown,
+            Some(Duration::from_millis(60_000)),
+            "operator 405 rule cools as stated"
+        );
+        // Generic client errors are unchanged.
+        let c = classifier(vec![]);
+        for status in [400, 409, 422] {
+            assert_eq!(
+                c.classify(status, "invalid parameter: temperature", 0),
+                Outcome::ClientError { status },
+                "generic {status} still stops the chain"
+            );
+        }
     }
 
     #[test]

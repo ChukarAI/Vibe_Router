@@ -15,6 +15,26 @@ REPO="ChukarAI/Vibe_Router"
 
 fail() { echo "install: $*" >&2; exit 1; }
 
+# Cleanup + signal contract (wave 92 batch C): the old
+# cleanup-only EXIT/INT/TERM trap cleaned up on
+# INT/TERM but then let the script carry on (or exit 0),
+# so an interrupted install could report success, and a
+# signal during the version lookup — before the trap was
+# set — had no contract at all. Traps are set first,
+# INT exits 130 and TERM exits 143 through the EXIT
+# cleanup, and the staged install temp (below) is
+# removed if a signal lands before the atomic rename.
+tmp=""
+staged=""
+cleanup() {
+  [ -n "$staged" ] && rm -f "$staged"
+  [ -n "$tmp" ] && rm -rf "$tmp"
+  true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # HOME may be unset (cron/systemd/container shells): under
 # `set -u` the default expansion died with a bare
 # "HOME: parameter not set". Name the remedy instead.
@@ -87,7 +107,6 @@ base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v
 archive="vibe-router-${version}-${target}.tar.gz"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT INT TERM
 
 echo "Downloading Vibe Router ${version} (${target})..."
 curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" \
@@ -119,8 +138,20 @@ if ! "${tmp}/vibe-router-${version}-${target}/vibe-router" --version >/dev/null 
   fail "the downloaded binary does not run on this system (platform floor: glibc >= 2.39 on Linux, macOS 15 or newer on macOS). Nothing was installed; build from source or use the Docker image instead (see README Install)"
 fi
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" \
-  "${INSTALL_DIR}/vibe-router"
+# Atomic install (wave 92 batch C): stage the verified
+# binary in a temp file inside the install directory
+# (same filesystem) and rename it over the destination,
+# so a signal or crash mid-copy never leaves a truncated
+# binary at the installed path, and a running old binary
+# keeps its inode. The EXIT trap removes the staged temp
+# if the rename never happens.
+staged="$(mktemp "${INSTALL_DIR}/.vibe-router.tmp.XXXXXX")" \
+  || fail "could not create a staging file in ${INSTALL_DIR} (is it writable?)"
+install -m 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" "$staged" \
+  || fail "could not stage the binary in ${INSTALL_DIR}; nothing was installed"
+mv -f "$staged" "${INSTALL_DIR}/vibe-router" \
+  || fail "could not install into ${INSTALL_DIR}; nothing was installed"
+staged=""
 
 echo "Installed: ${INSTALL_DIR}/vibe-router"
 "${INSTALL_DIR}/vibe-router" --version

@@ -11524,6 +11524,33 @@ id = "m"
             staged < installed,
             "test-run before installing, so no dead binary is left in place"
         );
+        // Wave 92 batch C: INT/TERM exit 130/143 through
+        // the EXIT cleanup (the old trap cleaned up and
+        // let the script carry on), traps precede every
+        // download, and the install is atomic — staged
+        // temp inside the install dir, renamed over the
+        // destination, never copied straight onto it.
+        for needle in [
+            "trap cleanup EXIT",
+            "trap 'exit 130' INT",
+            "trap 'exit 143' TERM",
+            "mktemp \"${INSTALL_DIR}/.vibe-router.tmp.XXXXXX\"",
+            "mv -f \"$staged\" \"${INSTALL_DIR}/vibe-router\"",
+        ] {
+            assert!(install_sh.contains(needle), "install.sh: {needle}");
+        }
+        assert!(
+            !install_sh.contains("trap 'rm -rf"),
+            "signal trap must exit, not only clean up: {install_sh}"
+        );
+        let trap_at = install_sh.find("trap cleanup EXIT").unwrap();
+        // Not bare "curl -fsSL": the header comment's
+        // one-liner precedes the traps.
+        let download_at = install_sh.find("Downloading Vibe Router").unwrap();
+        assert!(trap_at < download_at, "traps precede downloads");
+        let stage_at = install_sh.find(".vibe-router.tmp").unwrap();
+        let rename_at = install_sh.find("mv -f").unwrap();
+        assert!(staged < stage_at && stage_at < rename_at);
         assert!(
             install_sh.contains("Nothing was installed")
                 && install_sh.contains("build from source"),
@@ -11581,6 +11608,51 @@ id = "m"
         );
         for needle in ["[DONE]", "finish_reason", "error-frame", "STREAM_CURL"] {
             assert!(proof.contains(needle), "stream verdict checks {needle}");
+        }
+        // Wave 92 batch C: --help/extra args print usage
+        // and make no requests (arg parsing precedes the
+        // first request), the printed BASE redacts
+        // userinfo/query, and a per-choice error or
+        // finish_reason "error" is a stream failure.
+        for needle in [
+            "usage()",
+            "DISPLAY_BASE",
+            "redact_base",
+            "choice.get(\"error\")",
+            "reason == \"error\"",
+        ] {
+            assert!(proof.contains(needle), "proof.sh wave92: {needle}");
+        }
+        assert!(
+            proof.contains("proof: $DISPLAY_BASE") && !proof.contains("proof: $BASE"),
+            "header prints the redacted base only: {proof}"
+        );
+        #[cfg(unix)]
+        for (script, args, want_success) in [
+            ("scripts/proof.sh", vec!["--help"], true),
+            ("scripts/proof.sh", vec!["a", "b"], false),
+            ("scripts/proof.sh", vec!["--bogus"], false),
+            ("examples/demo/demo.sh", vec!["--help"], true),
+            ("examples/demo/demo.sh", vec!["a", "b"], false),
+            ("examples/demo/demo.sh", vec!["--bogus"], false),
+        ] {
+            let out = std::process::Command::new("bash")
+                .arg(root.join(script))
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.success(),
+                want_success,
+                "{script} {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(text.contains("Usage:"), "{script} {args:?} usage: {text}");
         }
 
         // 5. demo.sh: trap before temp/exits, wait on
@@ -11647,8 +11719,36 @@ id = "m"
                 && readme.contains("dashboard admin open (no key required)"),
             "banner states inference and dashboard auth separately"
         );
+        // Wave 92 batch C: the README example banner is
+        // the banner the binary actually renders for that
+        // config — title centred over the 49-cell box
+        // (it sat five cells right), every line aligned.
+        let banner_lines = [
+            "VIBE ROUTER v0.1.0",
+            "Endpoint:  http://127.0.0.1:20128/v1",
+            "Claude:    http://127.0.0.1:20128/v1/messages",
+            "Dashboard: http://127.0.0.1:20128/",
+            "Auth:      inference open (no API key required)",
+            "           dashboard admin open (no key required)",
+            "Profile:   workstation (RAM: 8192MB, Cores: 4)",
+            "Providers: 2",
+            "Storage:   vibe-router.db",
+        ];
+        let width = banner_lines.iter().map(|l| l.len()).max().unwrap();
+        let mut lines: Vec<String> = banner_lines.iter().map(|l| l.to_string()).collect();
+        let pad = (width - banner_lines[0].len()) / 2;
+        lines[0] = format!("{}{}", " ".repeat(pad), banner_lines[0]);
+        let rendered = render_banner(&lines);
+        assert!(
+            readme.contains(&rendered),
+            "README banner matches render_banner output:\n{rendered}"
+        );
         let architecture = read("ARCHITECTURE.md");
-        for needle in ["15.36 MiB", "5514", "5542"] {
+        // Freeze values as documented in both files
+        // (wave 92 batch C: the needles still named the
+        // pre-wave-91 freeze, so this test failed at HEAD
+        // against the current README/ARCHITECTURE pair).
+        for needle in ["15.59 MiB", "6121", "6210"] {
             assert!(readme.contains(needle), "README RSS freeze {needle}");
             assert!(
                 architecture.contains(needle),

@@ -21,6 +21,48 @@ set -eu
 # not hide behind the consumer's exit status.
 set -o pipefail
 
+# Argument contract first (wave 92 batch C): `--help`
+# used to be treated as a binary path, and extra
+# arguments were silently ignored while the demo ran.
+# Help prints usage and exits 0; anything beyond one
+# binary path (or a flag-shaped one) is a usage error.
+# Neither starts anything.
+usage() {
+    cat <<'EOF'
+Usage: examples/demo/demo.sh [path-to-vibe-router-binary]
+
+Zero-key demo against loopback mock upstreams. With no
+argument the binary is target/release/vibe-router at the
+repository root (build it first: cargo build --release).
+
+Environment:
+  VIBE_DEMO_PORT           router port (default 20150)
+  VIBE_DEMO_PRIMARY_PORT   mock primary port (default 20151)
+  VIBE_DEMO_BACKUP_PORT    mock backup port (default 20152)
+  VIBE_DEMO_PEER_PORT      mock peer port (default 20153)
+  DEMO_KEEP_RUNNING=1      leave the demo up at the end
+EOF
+}
+case "${1:-}" in
+    -h|--help)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        usage
+        exit 0
+        ;;
+esac
+if [ "$#" -gt 1 ]; then
+    echo "error: expected at most one argument (binary path), got $#." >&2
+    usage >&2
+    exit 2
+fi
+case "${1:-}" in
+    -*)
+        echo "error: unknown option '$1'." >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BIN="${1:-$REPO_ROOT/target/release/vibe-router}"

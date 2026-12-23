@@ -808,8 +808,17 @@ input:focus {
 .tester-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 14px;
   margin-top: 14px;
+}
+
+/* The tester verdict can be a full sentence (no-text
+   completion, wave 92 batch C): it wraps under the button
+   at phone width instead of widening the row past 390px. */
+#test-status {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .test-output {
