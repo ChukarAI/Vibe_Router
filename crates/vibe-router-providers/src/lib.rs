@@ -1941,16 +1941,97 @@ fn combo_all(values: impl Iterator<Item = Option<bool>>) -> Option<bool> {
 /// True when two builds of a provider share a key-pool
 /// identity, so the existing pool's per-slot state still refers
 /// to the same keys presented the same way to the same
-/// endpoint: identical transport (`base_url`, wire format,
-/// static headers) and identical auth (scheme, header name,
-/// keys in the same order, strategy — `Auth` equality covers
-/// all four). Keys alone are not identity: the same key
+/// endpoint: the same transport (`base_url` up to cosmetic
+/// spelling, wire format, static headers) and the same auth
+/// (scheme, header name up to case, keys in the same order,
+/// strategy). Keys alone are not identity: the same key
 /// retired at one endpoint, or presented under a different
 /// header, may be perfectly healthy at the new one, and
 /// carrying its retirement/cooldown over would keep it benched
 /// for a fault that was never its own.
 pub(crate) fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> bool {
-    old.transport == new.transport && old.auth == new.auth
+    // Wave 95 batch A: cosmetic spellings of the same
+    // endpoint/presentation are the same identity — a
+    // trailing slash on the base URL, scheme/host case,
+    // an explicit default port, and auth header-name
+    // case. Byte equality rebuilt a fresh pool on such a
+    // reload edit and forgot retirements/cooldowns for
+    // the same keys at the same endpoint. Everything
+    // else (host, non-default port, path case, query,
+    // userinfo, static headers, auth scheme/keys/order)
+    // still compares exactly: a real change is fresh.
+    normalized_base_url(&old.transport.base_url) == normalized_base_url(&new.transport.base_url)
+        && old.transport.format == new.transport.format
+        && old.transport.headers == new.transport.headers
+        && same_auth_identity(&old.auth, &new.auth)
+}
+
+/// Base URL with cosmetic spelling normalized for pool
+/// identity: scheme/host lowercased and a default port
+/// dropped by the URL parser, trailing path slashes
+/// trimmed. Path case, query, fragment, and userinfo
+/// stay exact. An unparseable URL compares as written.
+fn normalized_base_url(raw: &str) -> String {
+    let Ok(url) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let mut out = String::new();
+    out.push_str(url.scheme());
+    out.push_str("://");
+    if !url.username().is_empty() || url.password().is_some() {
+        out.push_str(url.username());
+        if let Some(password) = url.password() {
+            out.push(':');
+            out.push_str(password);
+        }
+        out.push('@');
+    }
+    let host = url.host_str().unwrap_or_default();
+    if host.contains(':') && !host.starts_with('[') {
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
+    } else {
+        out.push_str(host);
+    }
+    if let Some(port) = url.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    out.push_str(url.path().trim_end_matches('/'));
+    if let Some(query) = url.query() {
+        out.push('?');
+        out.push_str(query);
+    }
+    if let Some(fragment) = url.fragment() {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    out
+}
+
+/// Auth identity with header-name case normalized (HTTP
+/// header names are case-insensitive); scheme, keys, and
+/// strategy compare exactly.
+fn same_auth_identity(old: &vibe_router_core::Auth, new: &vibe_router_core::Auth) -> bool {
+    use vibe_router_core::Auth;
+    match (old, new) {
+        (Auth::Bearer { key_pool: a }, Auth::Bearer { key_pool: b }) => a == b,
+        (
+            Auth::Header {
+                name: a_name,
+                scheme: a_scheme,
+                key_pool: a,
+            },
+            Auth::Header {
+                name: b_name,
+                scheme: b_scheme,
+                key_pool: b,
+            },
+        ) => a_name.eq_ignore_ascii_case(b_name) && a_scheme == b_scheme && a == b,
+        (Auth::None, Auth::None) => true,
+        _ => false,
+    }
 }
 
 /// The configured auth-fault cooldown, defaulting when unset. A
@@ -4219,6 +4300,98 @@ mod tests {
         r.set_runtime_combo(Combo::new("single", vec!["a/x".into()]));
         assert_eq!(r.rebuild_count(), before + 2);
         assert!(r.combo("single").is_some());
+    }
+
+    #[test]
+    fn reload_preserves_pool_across_cosmetic_identity_wave95() {
+        // Wave 95 batch A: pool identity compared the
+        // base URL and auth header name byte-for-byte, so
+        // a cosmetic reload edit (trailing slash,
+        // scheme/host case, an explicit default port, an
+        // auth header-name case change) rebuilt a fresh
+        // pool and forgot auth retirements/cooldowns for
+        // the same endpoint presenting the same keys. A
+        // real change still gets a fresh pool.
+        let mut p = provider("a", vec!["x"], false);
+        p.base_url = "https://api.example.test/v1/chat/completions".into();
+        p.auth.scheme = vibe_router_config::AuthScheme::Custom {
+            header_name: "x-api-key".into(),
+        };
+        p.auth.secret = "sk-a-key-1".into();
+        p.api_keys = vec!["sk-a-key-2".into()];
+        let r = Registry::from_config(&cfg(vec![p.clone()], vec![]));
+        let pool = r.provider("a").unwrap().key_pool.clone();
+        pool.mark_auth_fault(0);
+        assert_eq!(pool.healthy_keys(), 1);
+
+        for (what, mutate) in [
+            ("trailing slash", 0u8),
+            ("scheme/host case", 1),
+            ("explicit default port", 2),
+            ("auth header-name case", 3),
+            ("all cosmetic at once", 4),
+        ] {
+            let mut variant = p.clone();
+            match mutate {
+                0 => variant.base_url = format!("{}/", p.base_url),
+                1 => variant.base_url = "HTTPS://API.EXAMPLE.TEST/v1/chat/completions".into(),
+                2 => variant.base_url = "https://api.example.test:443/v1/chat/completions".into(),
+                3 => {
+                    variant.auth.scheme = vibe_router_config::AuthScheme::Custom {
+                        header_name: "X-Api-Key".into(),
+                    }
+                }
+                _ => {
+                    variant.base_url = "HTTPS://API.EXAMPLE.TEST:443/v1/chat/completions/".into();
+                    variant.auth.scheme = vibe_router_config::AuthScheme::Custom {
+                        header_name: "X-API-KEY".into(),
+                    };
+                }
+            }
+            r.reload(&cfg(vec![variant], vec![]));
+            let after = r.provider("a").unwrap().key_pool.clone();
+            assert!(
+                Arc::ptr_eq(&pool, &after),
+                "{what}: same endpoint, pool carried over"
+            );
+            assert_eq!(after.healthy_keys(), 1, "{what}: retirement survives");
+            // Back to the base spelling: still the same pool.
+            r.reload(&cfg(vec![p.clone()], vec![]));
+            assert!(Arc::ptr_eq(
+                &pool,
+                &r.provider("a").unwrap().key_pool.clone()
+            ));
+        }
+
+        // Real changes stay fresh: non-default port, path
+        // case, a different auth header, a different host.
+        for (what, mutate) in [
+            ("non-default port", 0u8),
+            ("path case", 1),
+            ("different auth header", 2),
+            ("different host", 3),
+        ] {
+            let mut variant = p.clone();
+            match mutate {
+                0 => variant.base_url = "https://api.example.test:8443/v1/chat/completions".into(),
+                1 => variant.base_url = "https://api.example.test/V1/chat/completions".into(),
+                2 => {
+                    variant.auth.scheme = vibe_router_config::AuthScheme::Custom {
+                        header_name: "x-other-key".into(),
+                    }
+                }
+                _ => variant.base_url = "https://api.other.test/v1/chat/completions".into(),
+            }
+            r.reload(&cfg(vec![variant], vec![]));
+            let fresh = r.provider("a").unwrap().key_pool.clone();
+            assert!(!Arc::ptr_eq(&pool, &fresh), "{what}: fresh pool");
+            assert_eq!(fresh.healthy_keys(), 2, "{what}: all keys healthy");
+            r.reload(&cfg(vec![p.clone()], vec![]));
+            let back = r.provider("a").unwrap().key_pool.clone();
+            assert!(!Arc::ptr_eq(&fresh, &back), "{what}: moving back is fresh");
+            back.mark_auth_fault(0);
+            assert_eq!(back.healthy_keys(), 1);
+        }
     }
 
     #[test]

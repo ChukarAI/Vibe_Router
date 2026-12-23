@@ -4980,9 +4980,13 @@ mod tests {
             ObservedLimit {
                 limit_requests: Some(10),
                 remaining_requests: Some(0),
+                limit_tokens: None,
+                remaining_tokens: None,
                 reset_after_ms: Some(60_000),
+                reset_tokens_after_ms: None,
                 retry_after_ms: None,
                 reset_clamped: false,
+                reset_tokens_clamped: false,
                 observed_at_ms: now_unix_ms(),
             },
         );
@@ -5022,9 +5026,13 @@ mod tests {
         let observed = |reset_after_ms: u64, observed_at_ms: u64| ObservedLimit {
             limit_requests: Some(10),
             remaining_requests: Some(0),
+            limit_tokens: None,
+            remaining_tokens: None,
             reset_after_ms: Some(reset_after_ms),
+            reset_tokens_after_ms: None,
             retry_after_ms: None,
             reset_clamped: false,
+            reset_tokens_clamped: false,
             observed_at_ms,
         };
         let h = cap_health(3, 100);

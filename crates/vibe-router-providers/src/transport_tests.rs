@@ -7418,3 +7418,127 @@ async fn literal_header_and_base_url_secrets_scrubbed_exactly_wave93() {
         other => panic!("expected Json, got {other:?}"),
     }
 }
+
+/// Wave 95 batch A: a 429 stating only the token window
+/// (remaining-tokens 0, reset-tokens 90s) cooled the key
+/// on the short default because token headers were never
+/// parsed; the stated 90s window must floor the key
+/// cooldown (operator/observed caps still apply above).
+#[tokio::test]
+async fn token_only_429_cools_key_for_stated_window_wave95() {
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::JsonWithHeaders(
+            429,
+            r#"{"error":{"message":"limited"}}"#.into(),
+            vec![
+                ("x-ratelimit-remaining-tokens".into(), "0".into()),
+                ("x-ratelimit-reset-tokens".into(), "90s".into()),
+            ],
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-one", "sk-two"],
+    ));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    let remaining = registry
+        .provider("mock")
+        .unwrap()
+        .key_pool
+        .earliest_cooldown()
+        .expect("token-window 429 cools the key");
+    assert!(
+        remaining > Duration::from_secs(88),
+        "token reset 90s floors the cooldown, got {remaining:?}"
+    );
+    assert!(
+        remaining <= Duration::from_secs(90),
+        "cooldown never exceeds the stated window here: {remaining:?}"
+    );
+}
+
+/// Wave 95 batch A: a 200 stating an exhausted token
+/// window (remaining-tokens 0 with a positive reset)
+/// proactively paces the key exactly like an exhausted
+/// request window; before, the next request collided
+/// with a guaranteed token-window 429.
+#[tokio::test]
+async fn token_window_exhausted_200_paces_key_wave95() {
+    let mock = MockUpstream::json_with_headers(
+        200,
+        OK_JSON,
+        vec![
+            ("x-ratelimit-remaining-requests".into(), "499".into()),
+            ("x-ratelimit-remaining-tokens".into(), "0".into()),
+            ("x-ratelimit-reset-tokens".into(), "300s".into()),
+        ],
+    )
+    .await;
+    let registry = registry_for(pooled_provider(
+        "mock",
+        &mock.url(),
+        vec!["sk-one", "sk-two"],
+    ));
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        1,
+        "exhausted token window paces the serving key"
+    );
+    let remaining = registry
+        .provider("mock")
+        .unwrap()
+        .key_pool
+        .earliest_cooldown()
+        .expect("paced key cooling");
+    assert!(
+        remaining > Duration::from_secs(290),
+        "paced to the token reset, got {remaining:?}"
+    );
+}
+
+/// Wave 95 batch A: duplicate `Retry-After` headers took
+/// the first parseable value on the terminal-error path,
+/// so a short duplicate understated the stated wait the
+/// client is told. The longest stated wait wins.
+#[tokio::test]
+async fn duplicate_retry_after_longest_wins_wave95() {
+    let mock = MockUpstream::json_with_headers(
+        429,
+        r#"{"error":{"message":"limited"}}"#,
+        vec![
+            ("retry-after".into(), "5".into()),
+            ("retry-after".into(), "90".into()),
+        ],
+    )
+    .await;
+    let resp = upstream_for(&mock)
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json {
+            status,
+            retry_after,
+            ..
+        } => {
+            assert_eq!(status, 429);
+            assert_eq!(
+                retry_after,
+                Some(Duration::from_secs(90)),
+                "longest duplicate Retry-After is the stated wait"
+            );
+        }
+        other => panic!("expected Json 429, got {other:?}"),
+    }
+}

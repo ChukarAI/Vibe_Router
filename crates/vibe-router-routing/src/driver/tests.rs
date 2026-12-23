@@ -1971,6 +1971,7 @@ impl ErrorClassifier for GenericAuthClassifier {
             }
             if vibe_router_core::is_account_billing_wording(body)
                 || vibe_router_core::is_clear_account_wording(body)
+                || vibe_router_core::is_quota_wording(body)
             {
                 return Outcome::Fallback(
                     vibe_router_core::Fallback::new(status)
@@ -12169,6 +12170,136 @@ async fn count_tokens_records_failure_verdicts_only_wave93() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn count_tokens_records_pooled_quota_overload_invalid_model_wave95() {
+    // Wave 95 batch A: the asymmetric count verdict had
+    // holes a generating attempt does not — a pooled
+    // 401/403 stating quota/account/billing wording, a
+    // bare 408/529, and a classifier invalid-model
+    // 400/409/422 recorded nothing, so every later count
+    // re-contacted the known-dead head (and the
+    // invalid-model 400 surfaced terminally instead of
+    // estimating). Each records at model scope (pooled
+    // provider-scope verdicts downgrade; siblings stay
+    // ready) and the second count is zero-contact.
+    // Generic pooled auth and a generic 400 are unchanged.
+    use super::CountTokensOutcome;
+    for (status, body) in [
+        (403u16, err_body("insufficient_quota: no quota left")),
+        (401, err_body("account suspended")),
+        (408, err_body("request timed out")),
+        (529, err_body("overloaded_error")),
+        (400, err_body("model_not_found: x")),
+        (409, err_body("unknown model: x")),
+        (422, err_body("invalid model: x")),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        let registry = MapRegistry::new(chains).with_formats(formats);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body.clone())]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        for round in 0..2 {
+            let outcome = r
+                .count_tokens(
+                    serde_json::json!({
+                        "model": "chain",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    }),
+                    None,
+                    vibe_router_core::DataPolicyRequirement::default(),
+                    true,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            match outcome {
+                CountTokensOutcome::Counted { native, .. } => {
+                    assert!(!native, "{status} {body} round {round}: estimate")
+                }
+                other => panic!("{status} {body} round {round}: expected estimate, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            1,
+            "{status} {body}: second count zero-contact"
+        );
+        assert!(
+            !health.peek("a/x").is_ready(),
+            "{status} {body}: model cooling"
+        );
+        assert!(
+            health.peek("a/z").is_ready(),
+            "{status} {body}: pooled verdict stays model scope, sibling ready"
+        );
+    }
+    // Unchanged: generic pooled auth records nothing (the
+    // transport owns key rotation; a count marks no key),
+    // so the second count contacts again.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = MapRegistry::new(chains).with_formats(formats);
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::Json(401, err_body("invalid api key"))],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let health = Arc::new(vibe_router_health::HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(1800),
+    ));
+    let r = Router::new(
+        Arc::new(registry),
+        health.clone(),
+        Arc::new(GenericAuthClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    for _ in 0..2 {
+        let outcome = r
+            .count_tokens(
+                serde_json::json!({
+                    "model": "chain",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, CountTokensOutcome::Counted { native: false, .. }),
+            "generic pooled 401 estimates: {outcome:?}"
+        );
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        health.peek("a/x").is_ready(),
+        "generic pooled 401 cools nothing"
+    );
 }
 
 #[tokio::test]

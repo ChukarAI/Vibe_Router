@@ -403,12 +403,15 @@ impl HttpUpstream {
         headers: &reqwest::header::HeaderMap,
         observed: Option<&ObservedLimit>,
     ) -> Option<Duration> {
+        // Duplicate `Retry-After` headers: the longest
+        // stated wait wins (wave 95 batch A: the first
+        // parseable value understated the wait a short
+        // duplicate stated beside a longer one).
         let mut header_wait = None;
         for value in headers.get_all(reqwest::header::RETRY_AFTER) {
             if let Ok(raw) = value.to_str() {
                 if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
-                    header_wait = Some(Duration::from_millis(ms));
-                    break;
+                    header_wait = header_wait.max(Some(Duration::from_millis(ms)));
                 }
             }
         }
@@ -2146,8 +2149,9 @@ fn is_success(resp: &UpstreamResponse) -> bool {
     }
 }
 
-/// The proactive cooldown implied by an observation: the window is
-/// exhausted (`remaining_requests == 0`) and the provider named a positive
+/// The proactive cooldown implied by an observation: a window is
+/// exhausted (`remaining_requests == 0` or, wave 95 batch A,
+/// `remaining_tokens == 0`) and the provider named a positive
 /// reset/retry delay. The delay is clamped to
 /// `[100ms, MAX_OBSERVED_COOLDOWN_MS]` — long enough to matter, never long
 /// enough to brick a key — and to the operator max when
@@ -2160,7 +2164,7 @@ fn proactive_cooldown(
     operator_max: Option<Duration>,
 ) -> Option<Duration> {
     let observed = observed?;
-    if observed.remaining_requests != Some(0) {
+    if observed.remaining_requests != Some(0) && observed.remaining_tokens != Some(0) {
         return None;
     }
     let hint_ms = observed.cooldown_hint_ms()?;

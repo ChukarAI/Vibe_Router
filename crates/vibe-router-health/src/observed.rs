@@ -23,10 +23,27 @@ pub struct ObservedLimit {
     pub limit_requests: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remaining_requests: Option<u64>,
-    /// Milliseconds until the provider says the window resets, derived from
-    /// its reset header and clamped to [`MAX_OBSERVED_COOLDOWN_MS`].
+    /// Token-window limit (wave 95 batch A), when the
+    /// provider states a combined token limit. Anthropic
+    /// input/output sub-window limits are not combined
+    /// into this figure.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_tokens: Option<u64>,
+    /// Token-window remaining: the most constrained
+    /// stated token window (combined, input, or output),
+    /// so an exhausted sub-window reads as 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_tokens: Option<u64>,
+    /// Milliseconds until the provider says the request window resets,
+    /// derived from its reset header and clamped to
+    /// [`MAX_OBSERVED_COOLDOWN_MS`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_after_ms: Option<u64>,
+    /// Milliseconds until the token window resets: the
+    /// longest stated token-window reset, clamped the
+    /// same way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_tokens_after_ms: Option<u64>,
     /// Milliseconds from a `Retry-After` header, clamped the same way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
@@ -40,6 +57,9 @@ pub struct ObservedLimit {
     /// serialized before this field existed readable.
     #[serde(default, skip_serializing_if = "is_false")]
     pub reset_clamped: bool,
+    /// [`Self::reset_clamped`] for the token window.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reset_tokens_clamped: bool,
     /// When this observation was taken (Unix epoch milliseconds).
     pub observed_at_ms: u64,
 }
@@ -63,11 +83,13 @@ impl ObservedLimit {
     /// clamped horizon, which is a floor on the real wait —
     /// consumers must not present it as the reset instant.
     pub fn reset_in_ms(&self, now_ms: u64) -> Option<u64> {
-        self.reset_after_ms.map(|reset| {
-            self.observed_at_ms
-                .saturating_add(reset)
-                .saturating_sub(now_ms)
-        })
+        self.reset_after_ms
+            .max(self.reset_tokens_after_ms)
+            .map(|reset| {
+                self.observed_at_ms
+                    .saturating_add(reset)
+                    .saturating_sub(now_ms)
+            })
     }
 
     /// The cooldown the upstream is asking for, if it stated one:
@@ -76,9 +98,14 @@ impl ObservedLimit {
     /// reset and reopened the key inside the window).
     /// `Retry-After: 0` ("retry now") likewise must not
     /// suppress a valid reset hint — with `remaining == 0`
-    /// the reset is the pacing information.
+    /// the reset is the pacing information. The token
+    /// window counts the same as the request window
+    /// (wave 95 batch A): the longest stated wait across
+    /// both windows and `Retry-After` wins.
     pub fn cooldown_hint_ms(&self) -> Option<u64> {
-        self.retry_after_ms.max(self.reset_after_ms)
+        self.retry_after_ms
+            .max(self.reset_after_ms)
+            .max(self.reset_tokens_after_ms)
     }
 
     /// True when this observation's stated window has passed:
@@ -90,10 +117,17 @@ impl ObservedLimit {
     /// limit/remaining figures are still the latest word until
     /// a newer observation replaces them.
     pub fn is_expired(&self, now_ms: u64) -> bool {
-        match (self.reset_after_ms, self.retry_after_ms) {
-            (None, None) => false,
-            (reset, retry) => {
-                let horizon = reset.unwrap_or(0).max(retry.unwrap_or(0));
+        match (
+            self.reset_after_ms,
+            self.reset_tokens_after_ms,
+            self.retry_after_ms,
+        ) {
+            (None, None, None) => false,
+            (reset, reset_tokens, retry) => {
+                let horizon = reset
+                    .unwrap_or(0)
+                    .max(reset_tokens.unwrap_or(0))
+                    .max(retry.unwrap_or(0));
                 self.observed_at_ms.saturating_add(horizon) <= now_ms
             }
         }
@@ -108,12 +142,18 @@ impl ObservedLimit {
     ) -> Option<Self> {
         let mut limit_requests = None;
         let mut remaining_requests = None;
-        // Reset / retry-after values are parsed eagerly and the first value
-        // that *parses* wins: a garbage first header must not poison a valid
-        // duplicate or generic fallback that follows it (the numeric slots
-        // already behaved this way; the raw-string slots did not).
+        let mut limit_tokens = None;
+        let mut remaining_tokens: Option<u64> = None;
+        // Reset / retry-after values are parsed eagerly; a
+        // garbage header must not poison a valid duplicate
+        // or generic fallback, and duplicate stated waits
+        // take the longest (wave 95 batch A: the first
+        // parseable value won, so a short duplicate
+        // reopened the key inside the longer stated
+        // window).
         let mut reset_ms: Option<u64> = None;
         let mut reset_generic_ms: Option<u64> = None;
+        let mut reset_tokens_ms: Option<u64> = None;
         let mut retry_ms: Option<u64> = None;
 
         // Dialect-specific slots first, generic fallbacks second: iterate
@@ -139,14 +179,33 @@ impl ObservedLimit {
                 "x-ratelimit-remaining" => {
                     remaining_generic = remaining_generic.or_else(|| value.parse::<u64>().ok());
                 }
+                "x-ratelimit-limit-tokens" | "anthropic-ratelimit-tokens-limit" => {
+                    limit_tokens = limit_tokens.or_else(|| value.parse::<u64>().ok());
+                }
+                "x-ratelimit-remaining-tokens"
+                | "anthropic-ratelimit-tokens-remaining"
+                | "anthropic-ratelimit-input-tokens-remaining"
+                | "anthropic-ratelimit-output-tokens-remaining" => {
+                    // Most constrained stated token window.
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        remaining_tokens =
+                            Some(remaining_tokens.map_or(parsed, |cur| cur.min(parsed)));
+                    }
+                }
                 "x-ratelimit-reset-requests" | "anthropic-ratelimit-requests-reset" => {
-                    reset_ms = reset_ms.or_else(|| parse_reset_ms(value, now_ms));
+                    reset_ms = reset_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset" => {
-                    reset_generic_ms = reset_generic_ms.or_else(|| parse_reset_ms(value, now_ms));
+                    reset_generic_ms = reset_generic_ms.max(parse_reset_ms(value, now_ms));
+                }
+                "x-ratelimit-reset-tokens"
+                | "anthropic-ratelimit-tokens-reset"
+                | "anthropic-ratelimit-input-tokens-reset"
+                | "anthropic-ratelimit-output-tokens-reset" => {
+                    reset_tokens_ms = reset_tokens_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "retry-after" => {
-                    retry_ms = retry_ms.or_else(|| parse_retry_after_ms(value, now_ms));
+                    retry_ms = retry_ms.max(parse_retry_after_ms(value, now_ms));
                 }
                 _ => {}
             }
@@ -154,24 +213,29 @@ impl ObservedLimit {
 
         let limit_requests = limit_requests.or(limit_generic);
         let remaining_requests = remaining_requests.or(remaining_generic);
-        // A specific reset that already passed parses to 0; it
-        // must not shadow a valid generic reset carrying the
-        // real window. A positive specific still wins, and a
-        // lone zero specific is preserved as stated.
-        let reset_raw_ms = reset_ms
-            .filter(|&ms| ms > 0)
-            .or(reset_generic_ms)
-            .or(reset_ms);
+        // Longest stated wait wins across the specific and
+        // generic reset pair too (wave 95 batch A): a
+        // specific reset that already passed parses to 0
+        // and must not shadow a valid generic reset, and a
+        // longer generic window must not be suppressed by
+        // a shorter specific one. A lone zero is preserved
+        // as stated.
+        let reset_raw_ms = reset_ms.max(reset_generic_ms);
         // Remember the clamp: the dashboard must not count down
         // to a reset the provider placed further out than the
         // 10-minute ceiling (see `reset_clamped`).
         let reset_clamped = reset_raw_ms.is_some_and(|ms| ms > MAX_OBSERVED_COOLDOWN_MS);
         let reset_after_ms = reset_raw_ms.map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
+        let reset_tokens_clamped = reset_tokens_ms.is_some_and(|ms| ms > MAX_OBSERVED_COOLDOWN_MS);
+        let reset_tokens_after_ms = reset_tokens_ms.map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
         let retry_after_ms = retry_ms.map(|ms| ms.min(MAX_OBSERVED_COOLDOWN_MS));
 
         if limit_requests.is_none()
             && remaining_requests.is_none()
+            && limit_tokens.is_none()
+            && remaining_tokens.is_none()
             && reset_after_ms.is_none()
+            && reset_tokens_after_ms.is_none()
             && retry_after_ms.is_none()
         {
             return None;
@@ -179,9 +243,13 @@ impl ObservedLimit {
         Some(Self {
             limit_requests,
             remaining_requests,
+            limit_tokens,
+            remaining_tokens,
             reset_after_ms,
+            reset_tokens_after_ms,
             retry_after_ms,
             reset_clamped,
+            reset_tokens_clamped,
             observed_at_ms: now_ms,
         })
     }
@@ -884,13 +952,16 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.reset_after_ms, Some(30_000));
-        // A positive specific reset still wins over the generic.
+        // Wave 95 batch A: the longer generic reset wins
+        // over a shorter specific one (longest stated
+        // wait); before, the positive specific suppressed
+        // it and reopened inside the generic window.
         let o = parse(vec![
             ("x-ratelimit-reset-requests", "10"),
             ("x-ratelimit-reset", "30"),
         ])
         .unwrap();
-        assert_eq!(o.reset_after_ms, Some(10_000));
+        assert_eq!(o.reset_after_ms, Some(30_000));
     }
 
     #[test]
@@ -911,5 +982,114 @@ mod tests {
         let o = parse(vec![("retry-after", "0.5")]).unwrap();
         assert_eq!(o.retry_after_ms, Some(500));
         assert_eq!(o.cooldown_hint_ms(), Some(500));
+    }
+
+    #[test]
+    fn token_window_headers_parse_and_hint_wave95() {
+        // Wave 95 batch A: only the request window was
+        // parsed, so a token-window exhaustion (the
+        // binding limit on most free tiers) stated in
+        // headers paced nothing and a token-only 429
+        // cooled on the short default. Generic and
+        // Anthropic token windows parse; the cooldown
+        // hint is the longest window stated.
+        let o = parse(vec![
+            ("x-ratelimit-limit-tokens", "100000"),
+            ("x-ratelimit-remaining-tokens", "0"),
+            ("x-ratelimit-reset-tokens", "90s"),
+        ])
+        .expect("token-only observation parses");
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["limit_tokens"], 100_000, "{v}");
+        assert_eq!(v["remaining_tokens"], 0, "{v}");
+        assert_eq!(v["reset_tokens_after_ms"], 90_000, "{v}");
+        assert!(!o.is_expired(NOW + 89_999));
+        assert!(o.is_expired(NOW + 90_000), "token window reset expires it");
+
+        // Anthropic combined + input/output token windows:
+        // remaining is the most constrained stated, reset
+        // the longest stated.
+        let o = parse(vec![
+            ("anthropic-ratelimit-tokens-limit", "80000"),
+            ("anthropic-ratelimit-tokens-remaining", "5000"),
+            ("anthropic-ratelimit-tokens-reset", "2026-11-27T12:00:30Z"),
+            ("anthropic-ratelimit-input-tokens-remaining", "0"),
+            (
+                "anthropic-ratelimit-input-tokens-reset",
+                "2026-11-27T12:01:30Z",
+            ),
+            ("anthropic-ratelimit-output-tokens-remaining", "900"),
+            (
+                "anthropic-ratelimit-output-tokens-reset",
+                "2026-11-27T12:00:45Z",
+            ),
+        ])
+        .expect("anthropic token observation parses");
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
+        let v = serde_json::to_value(&o).unwrap();
+        assert_eq!(v["remaining_tokens"], 0, "{v}");
+        assert_eq!(v["reset_tokens_after_ms"], 90_000, "{v}");
+
+        // Both windows stated: the hint is the max, either
+        // way round.
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "10"),
+            ("x-ratelimit-reset-tokens", "90"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "90"),
+            ("x-ratelimit-reset-tokens", "10"),
+            ("retry-after", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
+        // Token reset clamps like every header hint.
+        let o = parse(vec![("x-ratelimit-reset-tokens", "2h")]).unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(MAX_OBSERVED_COOLDOWN_MS));
+    }
+
+    #[test]
+    fn duplicate_stated_waits_take_longest_wave95() {
+        // Wave 95 batch A: duplicate stated waits took
+        // the first parseable value, so a short duplicate
+        // reopened the key inside the longer stated
+        // window. Longest stated wait wins for duplicate
+        // Retry-After, duplicate resets, and the
+        // specific-vs-generic reset pair.
+        let o = parse(vec![("retry-after", "5"), ("retry-after", "90")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(90_000));
+        let o = parse(vec![("retry-after", "90"), ("retry-after", "5")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(90_000));
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "5"),
+            ("x-ratelimit-reset-requests", "90"),
+        ])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(90_000));
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "10"),
+            ("x-ratelimit-reset", "30"),
+        ])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(30_000), "max(specific, generic)");
+        let o = parse(vec![
+            ("x-ratelimit-reset-requests", "30"),
+            ("x-ratelimit-reset", "10"),
+        ])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(30_000));
+        let o = parse(vec![
+            ("x-ratelimit-reset-tokens", "5"),
+            ("x-ratelimit-reset-tokens", "90"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(90_000));
+        // A garbage duplicate still does not poison a
+        // valid one.
+        let o = parse(vec![("retry-after", "soon"), ("retry-after", "45")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(45_000));
     }
 }

@@ -1764,6 +1764,7 @@ where
         // the stated wait floors the cooldown exactly as
         // on a generating attempt.
         let mut effective_status = None;
+        let mut invalid_model = false;
         if let UpstreamResponse::Json {
             status,
             body,
@@ -1787,14 +1788,29 @@ where
                 // books (and marks its tried key for);
                 // the count still marks no key and
                 // rotates nothing.
+                // Wave 95 batch A: the remaining holes —
+                // a pooled 401/403 stating quota/clear/
+                // billing wording is the account verdict,
+                // not one key's generic auth fault, so it
+                // records (downgraded to model scope
+                // below; generic pooled auth still records
+                // nothing); a bare 408/529 is the candidate
+                // not answering / overloaded and always
+                // records like 429; and a classifier
+                // invalid-model 400/409/422 is the dead-
+                // catalog verdict in client-error clothing,
+                // so it records and estimates below instead
+                // of surfacing a terminal 400 (a generic
+                // 400 is unchanged).
+                let account_wording = vibe_router_core::is_quota_wording(&detail)
+                    || vibe_router_core::is_clear_account_wording(&detail)
+                    || vibe_router_core::is_account_billing_wording(&detail);
+                invalid_model = matches!(effective, 400 | 409 | 422)
+                    && vibe_router_core::is_invalid_model_wording(&detail);
                 let record = match effective {
-                    401 | 403 => selected.provider_pool_empty,
-                    402 | 404 | 410 | 429 => true,
-                    _ => {
-                        vibe_router_core::is_quota_wording(&detail)
-                            || vibe_router_core::is_clear_account_wording(&detail)
-                            || vibe_router_core::is_account_billing_wording(&detail)
-                    }
+                    401 | 403 => selected.provider_pool_empty || account_wording,
+                    402 | 404 | 408 | 410 | 429 | 529 => true,
+                    _ => account_wording || invalid_model,
                 };
                 if record {
                     let stated = (*retry_after)
@@ -1851,6 +1867,7 @@ where
             UpstreamResponse::Json {
                 status, body: resp, ..
             } if (status == 400 || status == 413)
+                && !invalid_model
                 && effective_status.is_none_or(|effective| effective == status) =>
             {
                 Ok(CountTokensOutcome::UpstreamError { status, body: resp })

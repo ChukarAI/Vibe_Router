@@ -19180,9 +19180,12 @@ fn provider_rollup_json(
                         "model": model,
                         "remaining_requests": observed.remaining_requests,
                         "limit_requests": observed.limit_requests,
+                        "remaining_tokens": observed.remaining_tokens,
+                        "limit_tokens": observed.limit_tokens,
                         "reset_in_ms": observed.reset_in_ms(now_ms),
                         "age_ms": observed.age_ms(now_ms),
                         "reset_clamped": observed.reset_clamped,
+                        "reset_tokens_clamped": observed.reset_tokens_clamped,
                     })
                 }),
             ),
