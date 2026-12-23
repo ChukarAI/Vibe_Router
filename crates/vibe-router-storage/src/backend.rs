@@ -4,7 +4,7 @@
 //! implementations differ in *where* rows live, never in what a row means, so
 //! adding a backend is a new module rather than a change to any caller.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -134,6 +134,27 @@ pub trait StorageBackend: Send + Sync {
         &self,
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>>;
+
+    /// Addressable ids with at least one recorded success in
+    /// all retained history (raw rows plus retention rollup),
+    /// keyed exactly like the aggregates: served
+    /// `provider/model`, plus the requested id when the client
+    /// addressed a combo/alias. This is the proven-history
+    /// evidence assignment ranking reads: the trailing-24h
+    /// aggregates answer "how is it doing lately", and a route
+    /// that demonstrably served must not evaporate into
+    /// never-observed (and lose to a higher-quality untested
+    /// route) merely because its last success aged past 24h
+    /// or the process restarted and health forgot it
+    /// (wave 92 batch B). Cache hits and non-upstream error
+    /// rows are not success evidence, same predicate as the
+    /// aggregates. Default: no history stated — a backend
+    /// without retained usage simply proves nothing, and
+    /// callers must not read the empty set as evidence of
+    /// absence beyond that backend's own record.
+    async fn get_proven_model_keys(&self) -> BackendResult<HashSet<String>> {
+        Ok(HashSet::new())
+    }
 
     /// Recorded spend in micro-dollars since `since_unix_secs`
     /// (inclusive) up to now — future-dated rows are excluded

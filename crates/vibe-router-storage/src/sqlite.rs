@@ -100,7 +100,7 @@
 //! corrupt/legacy negative-cost row can never cancel real spend
 //! or make the totals disagree.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -363,11 +363,42 @@ const PRUNE_BATCH_ROWS: i64 = 5_000;
 /// Batches per explicit prune call: a bound on one call's work.
 const PRUNE_MAX_BATCHES: usize = 1_000;
 
-/// Batches per writer-thread prune check (100k rows). Smaller: the
-/// writer is not receiving while it prunes, and a multi-million-row
-/// backlog must not fill the usage queue behind one check — the
-/// hourly / per-1,000-inserts cadence keeps draining it.
-const PRUNE_WRITER_MAX_BATCHES: usize = 20;
+/// Rows folded per writer-thread prune batch (wave 92
+/// batch B). Smaller than the explicit prune's batch: the
+/// writer yields to queued messages between batches, so
+/// batch size is the head-of-line stall a flush or usage
+/// row queued behind the prune can see.
+const PRUNE_WRITER_BATCH_ROWS: i64 = 1_000;
+
+/// Batches per writer-thread prune check (100k rows, as
+/// before). A multi-million-row backlog must not fill the
+/// usage queue behind one check — the check is also
+/// time-boxed ([`PRUNE_WRITER_TIME_BOX`]) and a deferred
+/// remainder retries soon ([`PRUNE_DEFERRED_RETRY`])
+/// instead of waiting for the hourly cadence.
+const PRUNE_WRITER_MAX_BATCHES: usize = 100;
+
+/// Wall-clock box on one writer-thread prune check (wave
+/// 92 batch B): past it the remainder defers, so a slow
+/// disk cannot turn one check into an unbounded FIFO
+/// stall even though each batch yields. One batch may
+/// overrun the box (it is a single transaction); the box
+/// is checked between batches.
+const PRUNE_WRITER_TIME_BOX: Duration = Duration::from_secs(2);
+
+/// Queued messages the writer drains between prune
+/// batches before folding the next one. Bounded so a
+/// continuous producer cannot starve the prune forever;
+/// a flush queued behind more than this many rows still
+/// waits for those rows (FIFO honesty), just not for
+/// prune batches interleaved after them.
+const PRUNE_YIELD_DRAIN_MAX: usize = 128;
+
+/// Retry delay after a writer prune check deferred with
+/// backlog remaining (batch cap or time box hit): soon
+/// enough that a backlog drains in minutes, far enough
+/// that the prune never monopolizes the writer.
+const PRUNE_DEFERRED_RETRY: Duration = Duration::from_secs(60);
 
 /// Writer-thread prune cadence: hourly, or every this many usage
 /// inserts, whichever comes first.
@@ -1628,6 +1659,8 @@ impl SqliteStore {
             self.retention_days.load(Ordering::Relaxed),
             now_secs,
             PRUNE_MAX_BATCHES,
+            PRUNE_BATCH_ROWS,
+            true,
         )
     }
 
@@ -3168,7 +3201,9 @@ impl ReadOnlyStore {
 /// prune batch delays later rows and flushes behind it. That is
 /// deliberate — a single writer is what makes flush ordering and
 /// the portable dirty flag exact — and bounded by
-/// [`WRITER_RETRY_DELAYS`] and the writer prune batch cap.
+/// [`WRITER_RETRY_DELAYS`]; the prune check itself yields to
+/// queued messages between small batches and is time-boxed
+/// (wave 92 batch B), so it adds at most one batch of stall.
 ///
 /// Every synchronous body (insert attempt, flush, prune) runs
 /// under [`contain_writer_panic`]: a panic drops at most that
@@ -3209,134 +3244,117 @@ fn spawn_writer(
             rt.block_on(async move {
                 let mut inserts_since_prune: u64 = 0;
                 let mut next_prune = tokio::time::Instant::now() + first_prune_delay;
-                loop {
+                'writer: loop {
                     let wait = next_prune.saturating_duration_since(tokio::time::Instant::now());
                     let msg = match tokio::time::timeout(wait, rx.recv()).await {
                         Ok(Some(msg)) => Some(msg),
                         Ok(None) => break,
                         Err(_elapsed) => None,
                     };
-                    match msg {
-                        Some(Message::Usage(record)) => {
-                            // Bounded retry: each attempt already
-                            // waits out the busy timeout inside
-                            // SQLite; the sleeps between attempts
-                            // hold no lock. Each attempt is
-                            // panic-contained: a panicking insert
-                            // drops this row (recorded below, never
-                            // retried — a deterministic panic would
-                            // just repeat) instead of killing the
-                            // writer thread.
-                            let mut attempt = contain_writer_panic("usage insert", || {
-                                write_usage(&conn, &dirty, &record)
-                            });
-                            for delay in WRITER_RETRY_DELAYS {
-                                if !matches!(attempt, Ok(Err(_))) {
-                                    break;
-                                }
-                                tokio::time::sleep(delay).await;
-                                attempt = contain_writer_panic("usage insert", || {
-                                    write_usage(&conn, &dirty, &record)
-                                });
-                            }
-                            match attempt {
-                                Ok(Ok(())) => {}
-                                Ok(Err(e)) => {
-                                    health.record_drop(format!(
-                                        "usage insert failed after {} attempts: {e}",
-                                        WRITER_RETRY_DELAYS.len() + 1
-                                    ));
-                                }
-                                Err(detail) => {
-                                    health.record_drop(format!(
-                                        "usage insert panicked ({detail}); row dropped, writer continues"
-                                    ));
-                                }
-                            }
-                            inserts_since_prune += 1;
-                            if inserts_since_prune < PRUNE_EVERY_INSERTS {
-                                continue;
-                            }
-                        }
-                        Some(Message::Flush(reply)) => {
-                            // Report any drop since the previous
-                            // flush exactly once, here. Contained
-                            // like every writer body: on panic the
-                            // reply sender drops, which the flush
-                            // caller already surfaces as "writer
-                            // stopped" for that flush, and the loop
-                            // keeps draining.
-                            // Wave 91 batch B: an abandoned flush
-                            // (caller timed out / disconnected,
-                            // reply receiver dropped) must not
-                            // consume the one-shot dropped-row
-                            // error — nobody would ever see it,
-                            // and the next live flush would
-                            // certify completeness over a lost
-                            // row. Leave it pending for the
-                            // first live flush.
-                            if !reply.is_closed() {
-                                let _ = contain_writer_panic("writer flush", || {
-                                    let result = match health.take_pending_error() {
-                                        Some(reason) => {
-                                            Err(BackendError::Unavailable(reason))
-                                        }
-                                        None => Ok(()),
-                                    };
-                                    if let Err(Err(BackendError::Unavailable(reason))) =
-                                        reply.send(result)
-                                    {
-                                        // Receiver dropped between
-                                        // the is_closed check and the
-                                        // send: restore the error
-                                        // unless a newer drop has
-                                        // already replaced it.
-                                        let mut pending = health.pending_error.lock();
-                                        if pending.is_none() {
-                                            *pending = Some(reason);
-                                        }
-                                    }
-                                });
-                            }
+                    if let Some(msg) = msg {
+                        inserts_since_prune +=
+                            handle_writer_message(msg, &conn, &dirty, &health).await;
+                        if inserts_since_prune < PRUNE_EVERY_INSERTS {
                             continue;
                         }
-                        None => {}
                     }
-                    // Hourly tick, or the insert threshold was reached.
+                    // Hourly tick, or the insert threshold was
+                    // reached. Wave 92 batch B: the prune
+                    // check yields to queued messages between
+                    // small batches and is time-boxed, instead
+                    // of folding up to 100k rows while the
+                    // FIFO (flushes and usage rows) waits
+                    // behind it. A deferred remainder retries
+                    // in [`PRUNE_DEFERRED_RETRY`], not at the
+                    // hourly cadence, so a backlog still
+                    // drains. Record enqueue stays the
+                    // bounded queue's blocking send: dropping
+                    // a billing row to bound the wait would
+                    // break accepted-row accounting, and the
+                    // yield keeps the writer progressing.
                     inserts_since_prune = 0;
-                    next_prune = tokio::time::Instant::now() + PRUNE_INTERVAL;
-                    // Contained like the message bodies: a
-                    // panicking prune is logged (by the helper)
-                    // and retried next interval; it is not a
-                    // dropped accepted row, so no record_drop.
-                    match contain_writer_panic("usage retention prune", || {
-                        // Through the clock-skew guard: a forward
-                        // wall-clock jump (NTP, VM resume) clamps
-                        // to monotonic elapsed + allowance instead
-                        // of mass-folding live history.
-                        let effective_now = prune_clock
-                            .lock()
-                            .effective_now(now_secs(), Instant::now());
-                        prune_expired_usage(
-                            &conn,
-                            &dirty,
-                            retention_days.load(Ordering::Relaxed),
-                            effective_now,
-                            PRUNE_WRITER_MAX_BATCHES,
-                        )
-                    }) {
-                        Ok(Ok(report)) if report.pruned_rows > 0 => {
-                            tracing::info!(
-                                pruned_rows = report.pruned_rows,
-                                "folded expired usage rows into the rollup"
-                            );
+                    let effective_now =
+                        prune_clock.lock().effective_now(now_secs(), Instant::now());
+                    let retention = retention_days.load(Ordering::Relaxed);
+                    let deadline = Instant::now() + PRUNE_WRITER_TIME_BOX;
+                    let mut batches = 0usize;
+                    let mut pruned_total = 0u64;
+                    let mut deferred = false;
+                    loop {
+                        if batches >= PRUNE_WRITER_MAX_BATCHES || Instant::now() >= deadline {
+                            deferred = true;
+                            break;
                         }
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => {
-                            tracing::warn!("usage retention prune failed: {e}")
+                        // Contained like the message bodies: a
+                        // panicking prune batch is logged (by
+                        // the helper) and retried next check;
+                        // it is not a dropped accepted row, so
+                        // no record_drop.
+                        let batch = contain_writer_panic("usage retention prune", || {
+                            prune_expired_usage(
+                                &conn,
+                                &dirty,
+                                retention,
+                                effective_now,
+                                1,
+                                PRUNE_WRITER_BATCH_ROWS,
+                                false,
+                            )
+                        });
+                        batches += 1;
+                        match batch {
+                            Ok(Ok(report)) => {
+                                pruned_total += report.pruned_rows;
+                                if report.pruned_rows < PRUNE_WRITER_BATCH_ROWS as u64 {
+                                    break;
+                                }
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!("usage retention prune failed: {e}");
+                                break;
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) => {}
+                        // Yield: drain queued messages (flush
+                        // included, in FIFO order) before the
+                        // next batch, bounded so a continuous
+                        // producer cannot starve the prune.
+                        for _ in 0..PRUNE_YIELD_DRAIN_MAX {
+                            match rx.try_recv() {
+                                Ok(queued) => {
+                                    inserts_since_prune +=
+                                        handle_writer_message(queued, &conn, &dirty, &health).await;
+                                }
+                                Err(mpsc::error::TryRecvError::Empty) => break,
+                                Err(mpsc::error::TryRecvError::Disconnected) => {
+                                    if pruned_total > 0 {
+                                        prune_finish(&conn, &dirty);
+                                    }
+                                    break 'writer;
+                                }
+                            }
+                        }
                     }
+                    if pruned_total > 0 {
+                        prune_finish(&conn, &dirty);
+                        tracing::info!(
+                            pruned_rows = pruned_total,
+                            deferred,
+                            "folded expired usage rows into the rollup"
+                        );
+                    }
+                    // Inserts drained mid-prune may already
+                    // re-reach the threshold: recheck at
+                    // once instead of waiting for the next
+                    // message or the hourly tick.
+                    next_prune = tokio::time::Instant::now()
+                        + if inserts_since_prune >= PRUNE_EVERY_INSERTS {
+                            Duration::ZERO
+                        } else if deferred {
+                            PRUNE_DEFERRED_RETRY
+                        } else {
+                            PRUNE_INTERVAL
+                        };
                 }
             });
         })
@@ -3344,6 +3362,90 @@ fn spawn_writer(
             BackendError::Unavailable(format!("failed to spawn sqlite writer thread: {e}"))
         })?;
     Ok(())
+}
+
+/// Handle one writer message; returns 1 for a usage row
+/// (prune cadence counting), 0 for a flush. Extracted
+/// (wave 92 batch B) so the prune check can drain queued
+/// messages between batches through exactly the same
+/// bodies the main loop runs — a flush handled mid-prune
+/// certifies the rows queued before it, which the FIFO
+/// drain has already committed, and nothing after it.
+async fn handle_writer_message(
+    msg: Message,
+    conn: &Arc<Mutex<rusqlite::Connection>>,
+    dirty: &AtomicBool,
+    health: &WriterHealth,
+) -> u64 {
+    match msg {
+        Message::Usage(record) => {
+            // Bounded retry: each attempt already waits out
+            // the busy timeout inside SQLite; the sleeps
+            // between attempts hold no lock. Each attempt is
+            // panic-contained: a panicking insert drops this
+            // row (recorded below, never retried — a
+            // deterministic panic would just repeat) instead
+            // of killing the writer thread.
+            let mut attempt =
+                contain_writer_panic("usage insert", || write_usage(conn, dirty, &record));
+            for delay in WRITER_RETRY_DELAYS {
+                if !matches!(attempt, Ok(Err(_))) {
+                    break;
+                }
+                tokio::time::sleep(delay).await;
+                attempt =
+                    contain_writer_panic("usage insert", || write_usage(conn, dirty, &record));
+            }
+            match attempt {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    health.record_drop(format!(
+                        "usage insert failed after {} attempts: {e}",
+                        WRITER_RETRY_DELAYS.len() + 1
+                    ));
+                }
+                Err(detail) => {
+                    health.record_drop(format!(
+                        "usage insert panicked ({detail}); row dropped, writer continues"
+                    ));
+                }
+            }
+            1
+        }
+        Message::Flush(reply) => {
+            // Report any drop since the previous flush
+            // exactly once, here. Contained like every
+            // writer body: on panic the reply sender drops,
+            // which the flush caller already surfaces as
+            // "writer stopped" for that flush, and the loop
+            // keeps draining. Wave 91 batch B: an abandoned
+            // flush (caller timed out / disconnected, reply
+            // receiver dropped) must not consume the
+            // one-shot dropped-row error — nobody would ever
+            // see it, and the next live flush would certify
+            // completeness over a lost row. Leave it pending
+            // for the first live flush.
+            if !reply.is_closed() {
+                let _ = contain_writer_panic("writer flush", || {
+                    let result = match health.take_pending_error() {
+                        Some(reason) => Err(BackendError::Unavailable(reason)),
+                        None => Ok(()),
+                    };
+                    if let Err(Err(BackendError::Unavailable(reason))) = reply.send(result) {
+                        // Receiver dropped between the
+                        // is_closed check and the send: restore
+                        // the error unless a newer drop has
+                        // already replaced it.
+                        let mut pending = health.pending_error.lock();
+                        if pending.is_none() {
+                            *pending = Some(reason);
+                        }
+                    }
+                });
+            }
+            0
+        }
+    }
 }
 
 // ---------------------------------------------------------------- sync traits
@@ -3958,6 +4060,18 @@ impl StorageBackend for SqliteStore {
         // client immediately re-reads the model list.
         self.flush().await?;
         self.model_usage_aggregates(window).await
+    }
+
+    async fn get_proven_model_keys(&self) -> BackendResult<HashSet<String>> {
+        // Flush first, like the aggregates: a just-served
+        // request is proven history immediately.
+        self.flush().await?;
+        let conn = self.conn.clone();
+        run_blocking_backend("proven model keys scan", move || {
+            let conn = conn.lock();
+            proven_model_keys_conn(&conn)
+        })
+        .await
     }
 
     async fn get_spend_micros_since(&self, since_unix_secs: i64) -> BackendResult<u64> {
@@ -4697,6 +4811,76 @@ fn model_aggregates_sql() -> String {
     )
 }
 
+/// All-retained-history proven keys (wave 92 batch B): ids
+/// with at least one recorded success, from raw rows unioned
+/// with the retention rollup, so folding old rows never
+/// un-proves a route. Raw success predicate mirrors the
+/// aggregates exactly (non-cached 2xx, no non-upstream error
+/// code, not future-dated); the rollup's `succeeded` counter
+/// is the fold's own 2xx count, so a folded cache-hit-only
+/// history could prove a key the raw predicate would not —
+/// stated, bounded by the fold having seen a 2xx at all.
+/// Keys mirror the aggregate keying: served
+/// `provider/model` (prefix added only when absent), plus
+/// the requested id / folded combo name when the client
+/// addressed something else. The rollup overflow bucket and
+/// empty names prove nothing addressable and are excluded.
+/// Distinct-key output only; the scan is O(retained rows)
+/// and callers cache it (assignment polls must not rescan).
+fn proven_model_keys_conn(conn: &rusqlite::Connection) -> BackendResult<HashSet<String>> {
+    let now = now_secs();
+    let sql = format!(
+        "SELECT DISTINCT k FROM (
+             SELECT CASE WHEN provider = ''
+                              OR substr(served_model, 1, length(provider) + 1)
+                                 = provider || '/'
+                         THEN served_model
+                         ELSE provider || '/' || served_model
+                    END AS k
+             FROM usage
+             WHERE ts <= ?1 AND cached = 0
+               AND status BETWEEN 200 AND 299
+               AND (error_code IS NULL
+                    OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
+               AND served_model != ''
+             UNION
+             SELECT requested_model AS k
+             FROM usage
+             WHERE ts <= ?1 AND cached = 0
+               AND status BETWEEN 200 AND 299
+               AND (error_code IS NULL
+                    OR error_code NOT IN ({NON_UPSTREAM_ERROR_CODES}))
+               AND requested_model != ''
+             UNION
+             SELECT CASE WHEN provider = ''
+                              OR substr(served_model, 1, length(provider) + 1)
+                                 = provider || '/'
+                         THEN served_model
+                         ELSE provider || '/' || served_model
+                    END AS k
+             FROM usage_rollup
+             WHERE day <= ?1 AND succeeded > 0
+               AND served_model != ''
+               AND served_model != '{ROLLUP_OVERFLOW_MODEL}'
+             UNION
+             SELECT combo AS k
+             FROM usage_rollup
+             WHERE day <= ?1 AND succeeded > 0 AND combo != ''
+         ) WHERE k != ''"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mapped = stmt
+        .query_map([now], |r| r.get::<_, String>(0))
+        .map_err(|e| BackendError::Query(e.to_string()))?;
+    let mut keys = HashSet::new();
+    for row in mapped {
+        keys.insert(row.map_err(|e| BackendError::Query(e.to_string()))?);
+    }
+    Ok(keys)
+}
+
 /// The metrics aggregate: one row of rollup sums + raw sums.
 /// Column order is the contract `usage_metrics` reads:
 /// requests, succeeded, failed, prompt, completion, cost,
@@ -4856,7 +5040,7 @@ fn hist_percentile_bounds(hist: &[u64], bounds: &[i64], total: u64, p: f64) -> u
 /// counts/costs stay exact while the rollup key space stays
 /// finite however many distinct client-supplied roles or
 /// passthrough model names arrive.
-fn prune_fold_sql() -> String {
+fn prune_fold_sql(batch_rows: i64) -> String {
     // Saturating aggregate for the fold: `total()` (float)
     // clamped into the i64 column range, so folding absurd or
     // corrupt rows saturates the rollup instead of failing the
@@ -4983,7 +5167,7 @@ fn prune_fold_sql() -> String {
             FROM usage
             WHERE id IN (SELECT id FROM usage
                          WHERE ts < ?1 AND id < ?2
-                         ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})
+                         ORDER BY ts, id LIMIT {batch_rows})
             GROUP BY 1, 2, 3, 4, 5
          ),
          existing_roles AS (
@@ -5086,6 +5270,8 @@ fn prune_expired_usage(
     retention_days: i64,
     now_secs: i64,
     max_batches: usize,
+    batch_rows: i64,
+    finish: bool,
 ) -> BackendResult<UsagePruneReport> {
     if retention_days <= 0 {
         return Ok(UsagePruneReport::default());
@@ -5094,7 +5280,7 @@ fn prune_expired_usage(
         .saturating_mul(24 * 60 * 60)
         .max(RETENTION_FLOOR_SECS);
     let cutoff = now_secs.saturating_sub(retention_secs);
-    let fold_sql = prune_fold_sql();
+    let fold_sql = prune_fold_sql(batch_rows);
     let mut pruned_rows = 0u64;
     for _ in 0..max_batches {
         let deleted = {
@@ -5133,7 +5319,7 @@ fn prune_expired_usage(
                     "DELETE FROM usage_tag
                      WHERE usage_id IN (SELECT id FROM usage
                                         WHERE ts < ?1 AND id < ?2
-                                        ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})"
+                                        ORDER BY ts, id LIMIT {batch_rows})"
                 ),
                 rusqlite::params![cutoff, keep_from],
             )
@@ -5144,7 +5330,7 @@ fn prune_expired_usage(
                         "DELETE FROM usage
                          WHERE id IN (SELECT id FROM usage
                                       WHERE ts < ?1 AND id < ?2
-                                      ORDER BY ts, id LIMIT {PRUNE_BATCH_ROWS})"
+                                      ORDER BY ts, id LIMIT {batch_rows})"
                     ),
                     rusqlite::params![cutoff, keep_from],
                 )
@@ -5154,26 +5340,31 @@ fn prune_expired_usage(
             deleted as u64
         };
         pruned_rows += deleted;
-        if deleted < PRUNE_BATCH_ROWS as u64 {
+        if deleted < batch_rows as u64 {
             break;
         }
     }
-    if pruned_rows > 0 {
-        // Portable mode must snapshot the folded state.
-        dirty.store(true, Ordering::Relaxed);
-        // Hand freed pages back when the database was created with
-        // incremental auto-vacuum; a no-op otherwise (see
-        // `open_sync`). Best-effort: the fold already committed,
-        // and a vacuum hiccup must not report the prune as failed.
-        let conn = conn.lock();
-        if let Err(e) = conn.execute_batch("PRAGMA incremental_vacuum(1024)") {
-            tracing::warn!("incremental_vacuum after usage prune failed: {e}");
-        }
+    if finish && pruned_rows > 0 {
+        prune_finish(conn, dirty);
     }
     Ok(UsagePruneReport {
         pruned_rows,
         cutoff_ts: Some(cutoff),
     })
+}
+
+/// Post-prune bookkeeping once per prune check (not per
+/// batch): portable mode must snapshot the folded state,
+/// and freed pages go back when the database was created
+/// with incremental auto-vacuum (a no-op otherwise; see
+/// `open_sync`). Best-effort: the fold already committed,
+/// and a vacuum hiccup must not report the prune failed.
+fn prune_finish(conn: &Mutex<rusqlite::Connection>, dirty: &AtomicBool) {
+    dirty.store(true, Ordering::Relaxed);
+    let conn = conn.lock();
+    if let Err(e) = conn.execute_batch("PRAGMA incremental_vacuum(1024)") {
+        tracing::warn!("incremental_vacuum after usage prune failed: {e}");
+    }
 }
 
 /// Refuse a database stamped by a newer schema, returning the
@@ -7753,6 +7944,102 @@ mod tests {
         assert!(after.by_tag.retention_truncated);
         assert!(after.by_tag.tags.is_empty(), "folded tags are gone");
         assert_eq!(after.by_tag.untagged.requests, 5_000);
+    }
+
+    #[tokio::test]
+    async fn proven_model_keys_cover_all_history_wave92() {
+        // Wave 92 batch B regression: proven evidence must
+        // not evaporate when the last success ages past the
+        // trailing-24h aggregate window or folds into the
+        // retention rollup. Old raw success, folded rollup
+        // success, and combo-addressed success all prove;
+        // failures, cache hits, disconnects, future rows,
+        // and the rollup overflow bucket prove nothing.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let now = now_secs();
+        let old = now - 30 * 86_400;
+        {
+            let conn = store.conn.lock();
+            let insert = |ts: i64,
+                          requested: &str,
+                          served: &str,
+                          provider: &str,
+                          status: i64,
+                          cached: i64,
+                          error: Option<&str>| {
+                conn.execute(
+                    "INSERT INTO usage (ts, requested_model, served_model, provider,
+                        status, streamed, prompt_tokens, completion_tokens,
+                        usage_estimated, latency_ms, failovers, cached, error_code)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 0, 10, 5, 0, 42, 0, ?6, ?7)",
+                    rusqlite::params![ts, requested, served, provider, status, cached, error],
+                )
+                .unwrap();
+            };
+            // 30 days old: outside the 24h aggregates, still proven.
+            insert(old, "chain", "openai/gpt-oss-120b", "groq", 200, 0, None);
+            insert(
+                old,
+                "gemini/flash-lite",
+                "flash-lite",
+                "gemini",
+                200,
+                0,
+                None,
+            );
+            // Not evidence.
+            insert(old, "p/failed", "failed", "p", 503, 0, None);
+            insert(old, "p/cached", "cached", "p", 200, 1, None);
+            insert(
+                old,
+                "p/gone",
+                "gone",
+                "p",
+                200,
+                0,
+                Some("client_disconnected"),
+            );
+            insert(now + 86_400, "p/future", "future", "p", 200, 0, None);
+            // Folded history: served key + combo name prove;
+            // overflow bucket and zero-success rows do not.
+            conn.execute(
+                "INSERT INTO usage_rollup (day, provider, served_model, combo, requests, succeeded)
+                 VALUES (?1, 'old', 'model-x', 'old-chain', 9, 7),
+                        (?1, 'old', '__other__', '', 5, 5),
+                        (?1, 'old', 'never', '', 3, 0)",
+                [old - old.rem_euclid(86_400)],
+            )
+            .unwrap();
+        }
+        // The 24h aggregates see none of the old successes.
+        let aggregates = store
+            .get_model_usage_aggregates(Duration::from_secs(86_400))
+            .await
+            .unwrap();
+        assert!(
+            !aggregates.contains_key("groq/openai/gpt-oss-120b"),
+            "precondition: aged out of the measured window"
+        );
+        let keys = store.get_proven_model_keys().await.unwrap();
+        for expected in [
+            "groq/openai/gpt-oss-120b",
+            "chain",
+            "gemini/flash-lite",
+            "old/model-x",
+            "old-chain",
+        ] {
+            assert!(keys.contains(expected), "proven: {expected} in {keys:?}");
+        }
+        for absent in [
+            "p/failed",
+            "p/cached",
+            "p/gone",
+            "p/future",
+            "old/__other__",
+            "old/never",
+        ] {
+            assert!(!keys.contains(absent), "not proven: {absent} in {keys:?}");
+        }
     }
 
     #[tokio::test]
@@ -10343,6 +10630,71 @@ mod tests {
             .flush()
             .await
             .expect("reported exactly once, then flush recovers");
+    }
+
+    #[tokio::test]
+    async fn writer_prune_yields_to_queued_flush_wave92() {
+        // Wave 92 batch B: the writer prune ran up to 20
+        // batches of 5,000 rows without receiving, so a
+        // flush (and every usage row) queued behind it
+        // waited for the whole 100k-row check. The prune
+        // now yields to queued messages between smaller
+        // batches: a flush queued as the prune starts
+        // answers while most of the backlog still stands.
+        let store = SqliteStore::open_in_memory().await.unwrap();
+        let old_ts = now_secs() - 200 * 86_400;
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "WITH RECURSIVE c(x) AS (
+                     SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 65000
+                 )
+                 INSERT INTO usage (ts, requested_model, served_model, provider,
+                     status, streamed, prompt_tokens, completion_tokens,
+                     usage_estimated, latency_ms, failovers, cost_micros,
+                     cached, unpriced)
+                 SELECT ?1, 'm', 'm', 'p', 200, 0, 1, 1, 0, 1, 0, 1, 0, 0
+                 FROM c",
+                [old_ts],
+            )
+            .unwrap();
+        }
+        // A second writer on the same connection with an
+        // immediate first prune; the store's own writer is
+        // idle inside its first-prune delay.
+        let (tx, rx) = mpsc::channel::<Message>(16);
+        spawn_writer(
+            store.conn.clone(),
+            rx,
+            store.dirty.clone(),
+            Arc::new(AtomicI64::new(90)),
+            Arc::new(Mutex::new(PruneClock::seeded(
+                now_secs(),
+                Some(now_secs()),
+                Instant::now(),
+            ))),
+            Arc::new(WriterHealth::new()),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(Message::Flush(reply_tx)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(30), reply_rx)
+            .await
+            .expect("flush answers during prune")
+            .expect("writer alive")
+            .expect("flush ok");
+        let remaining: i64 = store
+            .conn
+            .lock()
+            .query_row("SELECT COUNT(*) FROM usage", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            remaining > KEEP_NEWEST_ROWS + 10_000,
+            "flush answered only after the prune drained the backlog \
+             (remaining {remaining}); prune must yield between batches"
+        );
+        drop(tx);
     }
 
     #[tokio::test]

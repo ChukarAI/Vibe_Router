@@ -1153,7 +1153,12 @@ unauthenticated on every configuration, including a keyed server:
   green probe (including the Docker `HEALTHCHECK`) does not
   mean inference can serve: zero providers configured, a
   remote-catalog replay still pending, or every upstream down
-  all stay green by design.
+  all stay green by design. The storage verdict is shared
+  between concurrent probes and cached for one second; a
+  failing ping still answers ready for up to ten seconds
+  after the last successful one, so a transiently busy store
+  does not pull a healthy gateway out of rotation, while a
+  store that stays down flips red once that grace expires.
 
 On a loopback bind the probes keep the DNS-rebinding Host guard
 (only loopback `Host` values are served), exactly because they

@@ -16,7 +16,7 @@
 //! windows) and the usage store survive reloads — they are facts about the
 //! world, not about the config file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -319,6 +319,10 @@ pub struct AppState {
     /// process that is leaving; liveness stays `200` while
     /// the process still serves.
     draining: AtomicBool,
+    /// Brief readiness storage-verdict cache with
+    /// single-flight (wave 92 batch B; see
+    /// [`ReadinessCache`]).
+    readiness_cache: ReadinessCache,
     /// TTL cache for the trailing-24h per-model usage aggregates
     /// behind `GET /v1/models`, `GET /v1/assignment`, and the
     /// measured-stats feed. The aggregate scan is O(rows in
@@ -333,6 +337,14 @@ pub struct AppState {
     /// invalidated per usage record (that would defeat it under
     /// load); the TTL bounds staleness.
     aggregates_cache: FlightCache<Arc<HashMap<String, ModelUsageAggregate>>, ()>,
+    /// TTL cache for the all-history proven-model key set
+    /// behind assignment ranking/readiness (wave 92 batch
+    /// B): the scan is O(retained rows), the set only grows
+    /// (a key, once proven, stays proven), and consumers
+    /// tolerate minutes of staleness — a just-proven route
+    /// is already proven via health and the 24h aggregates.
+    /// Same single-flight/stale-serving discipline.
+    proven_cache: FlightCache<Arc<HashSet<String>>, ()>,
     /// TTL cache for `GET /api/costs` (breakdown + metrics):
     /// measured ~307ms CPU per poll at 100k rows, polled every
     /// 5s by the dashboard. Same single-flight/TTL discipline.
@@ -980,6 +992,216 @@ const STORAGE_WAITER_BOUND: Duration = Duration::from_secs(2);
 /// failure instead of each re-entering a wedged store.
 const STORAGE_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 
+/// Brief readiness storage-verdict cache with
+/// single-flight (wave 92 batch B). Every probe used to
+/// ping storage itself: a herd of orchestrator/dashboard
+/// probes contended the ping connection, and a ping that
+/// lost the try-lock race past its bounded retry flipped
+/// readiness red while storage was healthy (false-red).
+/// Now one claimer pings; concurrent probes share the
+/// verdict, a verdict younger than
+/// [`READINESS_VERDICT_TTL`] answers without a ping, and
+/// a failed ping still answers ready while the last
+/// success is inside [`READINESS_OK_GRACE`] — a brief,
+/// stated grace so a transient busy store does not pull
+/// a healthy gateway out of rotation, while a store
+/// that stays down flips red once the grace expires.
+/// The ping's synchronous portion (stat + sqlite_master
+/// count, try-lock with async retry) stays on the
+/// claimer's task: it is already bounded and
+/// non-blocking by construction, so no blocking-pool
+/// hop is needed.
+struct ReadinessCache {
+    inner: Mutex<ReadinessInner>,
+    done: tokio::sync::Notify,
+}
+
+struct ReadinessInner {
+    /// Last ping verdict and when it landed.
+    verdict: Option<(Instant, bool)>,
+    /// Last successful ping, for the false-red grace.
+    last_ok: Option<Instant>,
+    /// A claimer currently owns the ping.
+    flight: bool,
+}
+
+/// How long a readiness verdict answers without a new
+/// ping. Probes arrive every few seconds; one second
+/// collapses a herd without materially delaying a real
+/// state change.
+const READINESS_VERDICT_TTL: Duration = Duration::from_secs(1);
+/// How long after the last successful ping a failing
+/// ping still answers ready (false-red grace).
+const READINESS_OK_GRACE: Duration = Duration::from_secs(10);
+
+impl ReadinessCache {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(ReadinessInner {
+                verdict: None,
+                last_ok: None,
+                flight: false,
+            }),
+            done: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// The effective verdict from standing state: the
+    /// last ping's answer, with a failing verdict
+    /// forgiven while the last success is inside the
+    /// grace. `None` = nothing judged yet.
+    fn effective(inner: &ReadinessInner) -> Option<bool> {
+        let (_, ok) = inner.verdict?;
+        if ok {
+            return Some(true);
+        }
+        Some(
+            inner
+                .last_ok
+                .is_some_and(|at| at.elapsed() < READINESS_OK_GRACE),
+        )
+    }
+
+    /// Storage-ready verdict, pinging at most once per
+    /// TTL window however many probes arrive together.
+    /// `ping` runs only on the claimer, bounded by
+    /// `timeout`; waiters with a standing verdict answer
+    /// it immediately, cold waiters wait for the flight
+    /// (bounded by the same timeout plus slack).
+    async fn storage_ok<Fut>(&self, timeout: Duration, ping: impl FnOnce() -> Fut) -> bool
+    where
+        Fut: std::future::Future<Output = bool>,
+    {
+        let waiter_deadline = Instant::now() + timeout + Duration::from_secs(1);
+        let mut ping = Some(ping);
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            {
+                let mut inner = self.inner.lock();
+                if let Some((at, _)) = inner.verdict {
+                    if at.elapsed() < READINESS_VERDICT_TTL {
+                        return Self::effective(&inner).unwrap_or(false);
+                    }
+                }
+                if inner.flight {
+                    if let Some(standing) = Self::effective(&inner) {
+                        return standing;
+                    }
+                    if Instant::now() >= waiter_deadline {
+                        return false;
+                    }
+                    notified.as_mut().enable();
+                } else {
+                    inner.flight = true;
+                    break;
+                }
+            }
+            let remaining = waiter_deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
+        // Claimer: ping bounded, publish the verdict, wake
+        // cold waiters. The guard clears the flight if
+        // this future is dropped mid-ping.
+        struct FlightGuard<'a> {
+            cache: &'a ReadinessCache,
+            armed: bool,
+        }
+        impl Drop for FlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cache.inner.lock().flight = false;
+                    self.cache.done.notify_waiters();
+                }
+            }
+        }
+        let mut guard = FlightGuard {
+            cache: self,
+            armed: true,
+        };
+        let ping = ping.take().expect("claimer holds the ping");
+        let ok = matches!(tokio::time::timeout(timeout, ping()).await, Ok(true));
+        let effective = {
+            let mut inner = self.inner.lock();
+            inner.flight = false;
+            inner.verdict = Some((Instant::now(), ok));
+            if ok {
+                inner.last_ok = Some(Instant::now());
+            }
+            Self::effective(&inner).unwrap_or(false)
+        };
+        guard.armed = false;
+        self.done.notify_waiters();
+        effective
+    }
+}
+
+/// Per-`(days, today)` daily-series caches (see
+/// `AppState::daily_caches`), each with a last-used
+/// sequence for idle LRU eviction (wave 92 batch B).
+type DailyCacheEntry = (FlightCache<Vec<DailyUsage>, ()>, u64);
+
+struct DailyCaches {
+    entries: HashMap<(u32, i64), DailyCacheEntry>,
+    next_seq: u64,
+}
+
+/// Bound on per-key daily-series caches. Past it, idle
+/// entries evict least-recently-used first; entries with
+/// an active flight are never evicted (see
+/// `FlightCache::has_active_flight`), so the map may
+/// exceed the bound only by flights actually running —
+/// each of which a caller is waiting on, and which
+/// becomes evictable the moment it lands.
+const MAX_DAILY_CACHES: usize = 32;
+
+impl DailyCaches {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    /// The cache for `(days, today)`, minting and
+    /// evicting as needed. Yesterday's series can never
+    /// answer again, so other-day entries are dropped —
+    /// unless a flight is active on one, which is kept
+    /// until it lands (its waiters still hold it, and
+    /// dropping it would let a same-key caller duplicate
+    /// the scan).
+    fn cache_for(&mut self, days: u32, today_start_ts: i64) -> FlightCache<Vec<DailyUsage>, ()> {
+        self.entries
+            .retain(|(_, today), (cache, _)| *today == today_start_ts || cache.has_active_flight());
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        if let Some((cache, last_used)) = self.entries.get_mut(&(days, today_start_ts)) {
+            *last_used = seq;
+            return cache.clone();
+        }
+        while self.entries.len() >= MAX_DAILY_CACHES {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|(_, (cache, _))| !cache.has_active_flight())
+                .min_by_key(|(_, (_, last_used))| *last_used)
+                .map(|(key, _)| *key);
+            match victim {
+                Some(key) => {
+                    self.entries.remove(&key);
+                }
+                // Every entry is mid-flight: exceed the
+                // bound rather than break a single-flight.
+                None => break,
+            }
+        }
+        let cache = FlightCache::new();
+        self.entries
+            .insert((days, today_start_ts), (cache.clone(), seq));
+        cache
+    }
+}
+
 /// TTL cache with true single-flight and a bounded
 /// waiter (wave 90 incident batch D), shared by the
 /// aggregates/costs/totals/daily reads. One claimer
@@ -1017,10 +1239,6 @@ const STORAGE_ERROR_BACKOFF: Duration = Duration::from_secs(5);
 /// the bump still completes and answers its claimer, but
 /// does not store over the invalidation, and waiters
 /// re-claim after it lands.
-/// Per-`(days, today)` daily-series caches (see
-/// `AppState::daily_caches`).
-type DailyCaches = HashMap<(u32, i64), FlightCache<Vec<DailyUsage>, ()>>;
-
 struct FlightCache<T, K> {
     shared: Arc<FlightShared<T, K>>,
 }
@@ -1072,6 +1290,16 @@ impl<T, K> FlightCache<T, K> {
         inner.snapshot = None;
         inner.error = None;
         inner.epoch = inner.epoch.wrapping_add(1);
+    }
+
+    /// Whether a flight currently owns a fetch. Eviction
+    /// must never drop a cache in this state (wave 92
+    /// batch B): the flight's waiters hold clones, but a
+    /// later caller for the same key would mint a fresh
+    /// cache and start a duplicate scan, breaking the
+    /// single-flight the cache exists for.
+    fn has_active_flight(&self) -> bool {
+        self.shared.inner.lock().flight.is_some()
     }
 }
 
@@ -1293,6 +1521,10 @@ impl<T, K> Drop for FlightGuard<T, K> {
 
 /// How long the 24h aggregates may be served from cache.
 pub(crate) const AGGREGATES_CACHE_TTL: Duration = Duration::from_secs(45);
+/// How long the proven-history key set may be served from
+/// cache. Longer than the aggregates: the set is monotone
+/// and the scan covers all retained history.
+pub(crate) const PROVEN_CACHE_TTL: Duration = Duration::from_secs(300);
 /// How long costs/totals may be served from cache.
 pub(crate) const COSTS_CACHE_TTL: Duration = Duration::from_secs(10);
 
@@ -2665,10 +2897,12 @@ impl AppState {
             admin_mutations: tokio::sync::Mutex::new(()),
             started_at_unix: now_unix_secs().max(0) as u64,
             draining: AtomicBool::new(false),
+            readiness_cache: ReadinessCache::new(),
             aggregates_cache: FlightCache::new(),
+            proven_cache: FlightCache::new(),
             costs_cache: FlightCache::new(),
             totals_cache: FlightCache::new(),
-            daily_caches: Mutex::new(HashMap::new()),
+            daily_caches: Mutex::new(DailyCaches::new()),
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         // Stated prices must price usage from the first request:
@@ -2786,6 +3020,16 @@ impl AppState {
     /// Whether shutdown drain has begun (readiness probe).
     pub fn is_draining(&self) -> bool {
         self.draining.load(Ordering::Relaxed)
+    }
+
+    /// Storage-ready verdict for `GET /health/ready`,
+    /// through the brief single-flight verdict cache
+    /// (wave 92 batch B; see [`ReadinessCache`]).
+    pub async fn storage_ready(&self, timeout: Duration) -> bool {
+        let backend = self.backend.clone();
+        self.readiness_cache
+            .storage_ok(timeout, move || async move { backend.ping().await.is_ok() })
+            .await
     }
 
     /// Whether inference keys are configured. Read from the same
@@ -3399,13 +3643,23 @@ impl AppState {
     /// `GET /v1/assignment`, the periodic background refresh) so
     /// the surfaces cannot drift. Throttled inside the registry.
     pub fn feed_measured_stats(&self, aggregates: &HashMap<String, ModelUsageAggregate>) {
-        // Throttle check before converting: polls inside the
-        // registry's 60s window used to clone/convert the whole
-        // aggregates map only for the refresh to discard it.
-        if !self.registry.should_feed_measured_stats() {
+        // Claim the feed slot before converting (wave 92
+        // batch B): polls inside the registry's 60s window
+        // used to clone/convert the whole aggregates map
+        // only for the refresh to discard it, and the
+        // advisory check let a concurrent herd all convert
+        // before any feed stamped the throttle.
+        if !self.registry.try_claim_measured_stats_feed() {
             return;
         }
-        self.registry.refresh_measured_stats(
+        self.feed_measured_stats_claimed(aggregates);
+    }
+
+    /// Convert + feed for a slot already claimed with
+    /// `try_claim_measured_stats_feed` (the deferred path
+    /// claims before spawning).
+    fn feed_measured_stats_claimed(&self, aggregates: &HashMap<String, ModelUsageAggregate>) {
+        self.registry.refresh_measured_stats_claimed(
             aggregates
                 .iter()
                 .map(|(id, a)| {
@@ -3431,19 +3685,22 @@ impl AppState {
     /// accepted feed is O(models) CPU that used to run inline in
     /// `GET /v1/models` / `GET /v1/assignment`. Spawn it so the
     /// response does not wait for ordering bookkeeping. The
-    /// throttle is checked before spawning, so a poll inside the
-    /// registry's 60s window spawns nothing and converts
-    /// nothing. Must be called from within the tokio runtime.
+    /// feed slot is claimed atomically before spawning (wave
+    /// 92 batch B), so a poll inside the registry's 60s
+    /// window spawns nothing and converts nothing, and a
+    /// concurrent herd spawns exactly one feed instead of
+    /// one conversion per poll. Must be called from within
+    /// the tokio runtime.
     pub fn feed_measured_stats_deferred(
         self: &Arc<Self>,
         aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
     ) {
-        if !self.registry.should_feed_measured_stats() {
+        if !self.registry.try_claim_measured_stats_feed() {
             return;
         }
         let state = self.clone();
         tokio::spawn(async move {
-            state.feed_measured_stats(&aggregates);
+            state.feed_measured_stats_claimed(&aggregates);
         });
     }
 
@@ -3498,6 +3755,38 @@ impl AppState {
     /// need the measured block immediately.
     pub async fn invalidate_aggregates_cache(&self) {
         self.aggregates_cache.invalidate();
+    }
+
+    /// All-history proven-model keys, TTL-cached and
+    /// single-flight like the aggregates (stale-while-
+    /// revalidate: a snapshot answers immediately, only a
+    /// cold cache waits, bounded by
+    /// [`STORAGE_READ_TIMEOUT`]). Assignment ranking and
+    /// readiness read this beside the trailing-24h
+    /// aggregates so proven evidence does not evaporate
+    /// when the last success ages past the measured window
+    /// or a restart clears health (wave 92 batch B). On a
+    /// cold-cache storage error the error surfaces and the
+    /// caller reads evidence as unavailable, never as
+    /// never-observed.
+    pub async fn proven_model_keys_cached(&self) -> Result<Arc<HashSet<String>>, String> {
+        let backend = self.backend.clone();
+        self.proven_cache
+            .get_or_fetch(
+                (),
+                PROVEN_CACHE_TTL,
+                STORAGE_READ_TIMEOUT,
+                format!("proven model keys query timed out after {STORAGE_READ_TIMEOUT:?}"),
+                true,
+                move || async move {
+                    backend
+                        .get_proven_model_keys()
+                        .await
+                        .map(Arc::new)
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .await
     }
 
     /// Cost breakdown + usage metrics, TTL-cached and
@@ -3605,18 +3894,12 @@ impl AppState {
         let sqlite = self.sqlite.clone();
         let store = self.store.clone();
         let from = today_start_ts - (i64::from(days) - 1) * 86_400;
-        let cache = {
-            let mut caches = self.daily_caches.lock();
-            // Yesterday's series can never answer again.
-            caches.retain(|(_, today), _| *today == today_start_ts);
-            if caches.len() >= 32 && !caches.contains_key(&(days, today_start_ts)) {
-                caches.clear();
-            }
-            caches
-                .entry((days, today_start_ts))
-                .or_insert_with(FlightCache::new)
-                .clone()
-        };
+        // Idle-LRU bounded, never evicting a cache with
+        // an active flight (wave 92 batch B): the old
+        // clear-all at the bound dropped in-flight caches,
+        // so the next same-key caller minted a fresh one
+        // and duplicated the scan the flight was running.
+        let cache = self.daily_caches.lock().cache_for(days, today_start_ts);
         cache
             .get_or_fetch(
                 (),
@@ -6610,6 +6893,121 @@ mod tests {
             .expect_err("owned flight degrades the retry");
         assert!(retry.contains("still in flight"), "{retry}");
         assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn readiness_cache_single_flight_and_false_red_grace_wave92() {
+        // Wave 92 batch B: every probe pinged storage
+        // itself, so a herd contended the ping connection
+        // and a busy-store ping false-red readiness. One
+        // claimer pings per TTL window; a failing ping
+        // inside the grace after a success still answers
+        // ready, and red once the grace expires.
+        let cache = Arc::new(ReadinessCache::new());
+        let pings = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let cache = cache.clone();
+            let pings = pings.clone();
+            handles.push(tokio::spawn(async move {
+                cache
+                    .storage_ok(Duration::from_secs(2), move || {
+                        let pings = pings.clone();
+                        async move {
+                            pings.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            true
+                        }
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.unwrap(), "herd shares the ok verdict");
+        }
+        assert_eq!(pings.load(Ordering::Relaxed), 1, "one ping for the herd");
+        // Expire the verdict TTL but stay inside the
+        // grace: a failing ping still answers ready.
+        cache.inner.lock().verdict = Some((Instant::now() - Duration::from_secs(2), true));
+        let ok = cache
+            .storage_ok(Duration::from_secs(2), || async { false })
+            .await;
+        assert!(ok, "false-red grace after a recent success");
+        // Grace expired: the failing verdict stands.
+        {
+            let mut inner = cache.inner.lock();
+            inner.verdict = Some((Instant::now() - Duration::from_secs(2), false));
+            inner.last_ok = Some(Instant::now() - READINESS_OK_GRACE - Duration::from_secs(1));
+        }
+        let ok = cache
+            .storage_ok(Duration::from_secs(2), || async { false })
+            .await;
+        assert!(!ok, "sustained storage failure flips red");
+    }
+
+    #[tokio::test]
+    async fn daily_cache_eviction_never_drops_active_flight_wave92() {
+        // Wave 92 batch B: at 32 keys the daily-cache map
+        // cleared wholesale, including caches with an
+        // active flight — the next same-key caller minted
+        // a fresh cache and duplicated the running scan.
+        // Eviction is idle-LRU now and never drops a
+        // mid-flight cache.
+        let today = 1_800_000_000i64;
+        let mut caches = DailyCaches::new();
+        let active = caches.cache_for(7, today);
+        for days in 1..=MAX_DAILY_CACHES as u32 {
+            if days != 7 {
+                caches.cache_for(days, today);
+            }
+        }
+        assert_eq!(caches.entries.len(), MAX_DAILY_CACHES);
+        // Start a flight on the day-7 cache and hold it.
+        let released = Arc::new(AtomicBool::new(false));
+        let flight_cache = active.clone();
+        let flight_released = released.clone();
+        let flight = tokio::spawn(async move {
+            flight_cache
+                .get_or_fetch(
+                    (),
+                    Duration::from_secs(10),
+                    Duration::from_secs(30),
+                    "timed out".to_string(),
+                    false,
+                    move || {
+                        let released = flight_released.clone();
+                        async move {
+                            while !released.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Ok(Vec::new())
+                        }
+                    },
+                )
+                .await
+        });
+        while !active.has_active_flight() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // A new key at the bound evicts an idle LRU entry,
+        // not the active flight; the same key still
+        // resolves to the very same cache.
+        caches.cache_for(366, today);
+        assert_eq!(caches.entries.len(), MAX_DAILY_CACHES);
+        let again = caches.cache_for(7, today);
+        assert!(
+            Arc::ptr_eq(&active.shared, &again.shared),
+            "active-flight cache survived eviction"
+        );
+        // A new UTC day drops idle yesterday entries but
+        // keeps the active flight until it lands.
+        caches.cache_for(7, today + 86_400);
+        assert!(
+            caches.entries.contains_key(&(7, today)),
+            "yesterday's active flight kept"
+        );
+        released.store(true, Ordering::Relaxed);
+        flight.await.unwrap().unwrap();
     }
 
     #[tokio::test]

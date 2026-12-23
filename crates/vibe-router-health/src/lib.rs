@@ -1960,6 +1960,19 @@ impl HealthState {
         self.provider_cooldowns.write().remove(provider);
     }
 
+    /// Advance every breaker's lazy state machine
+    /// (expired OPEN -> HALF_OPEN) without cloning
+    /// snapshots (wave 92 batch B): the maintenance tick
+    /// called `circuit_snapshots()` and discarded the
+    /// result, cloning every tracked circuit every 15s
+    /// for the side effect alone.
+    pub fn advance_circuits(&self) {
+        let mut cg = self.circuits.write();
+        for cb in cg.values_mut() {
+            let _ = cb.current_state();
+        }
+    }
+
     /// Collect circuit breaker snapshots across all tracked providers.
     pub fn circuit_snapshots(&self) -> Vec<CircuitSnapshot> {
         let now = Instant::now();
@@ -2037,6 +2050,142 @@ impl HealthState {
                 })
             })
             .collect()
+    }
+
+    /// Capped snapshot for admin surfaces (wave 92 batch
+    /// B): at most `limit` rows cloned, selected inside
+    /// the lock — in-flight / cooling / degraded entries
+    /// first (name order), then the rest (name order) —
+    /// plus the exact tracked total. The dashboard poll
+    /// used to clone every tracked entry (client-minted
+    /// passthrough names, up to [`MAX_HEALTH_ENTRIES`])
+    /// and cap afterwards. Selected rows are name-sorted,
+    /// matching the order the capped admin payload has
+    /// always emitted.
+    pub fn snapshot_capped(&self, limit: usize) -> (Vec<ModelHealth>, usize) {
+        let pg = self.provider_cooldowns.read();
+        let g = self.inner.read();
+        let now = Instant::now();
+        let total = g.len();
+        let mut selected: Vec<ModelHealth> = Vec::with_capacity(limit.min(total));
+        for active_pass in [true, false] {
+            if selected.len() >= limit {
+                break;
+            }
+            for (model, e) in g.iter() {
+                if selected.len() >= limit {
+                    break;
+                }
+                let provider_cooling = provider_cooldown_blocker(&pg, provider_of(model), now);
+                if entry_active(e, provider_cooling, now) != active_pass {
+                    continue;
+                }
+                selected.push(model_health(model, e, now, provider_cooling));
+            }
+        }
+        selected.sort_by(|a, b| a.model.cmp(&b.model));
+        (selected, total)
+    }
+
+    /// Capped circuit snapshots, same discipline as
+    /// [`Self::snapshot_capped`]: non-closed breakers
+    /// first (name order), then closed, at most `limit`
+    /// cloned inside the lock, exact total beside them.
+    pub fn circuit_snapshots_capped(&self, limit: usize) -> (Vec<CircuitSnapshot>, usize) {
+        let now = Instant::now();
+        let mut cg = self.circuits.write();
+        let total = cg.len();
+        let mut selected: Vec<CircuitSnapshot> = Vec::with_capacity(limit.min(total));
+        for active_pass in [true, false] {
+            if selected.len() >= limit {
+                break;
+            }
+            for (provider, cb) in cg.iter_mut() {
+                if selected.len() >= limit {
+                    break;
+                }
+                let active = cb.current_state() != CircuitState::Closed;
+                if active != active_pass {
+                    continue;
+                }
+                selected.push(circuit_snapshot(provider, cb, now));
+            }
+        }
+        selected.sort_by(|a, b| a.provider.cmp(&b.provider));
+        (selected, total)
+    }
+
+    /// Per-provider health summary over tracked entries
+    /// for exactly `providers`, computed inside the lock
+    /// (wave 92 batch B): health-word counts, how many
+    /// tracked models report a remaining quota, and the
+    /// lowest such report (ties break by model name, the
+    /// BTree walk order). The admin health rollup used to
+    /// clone every tracked entry to compute these; the
+    /// scan still walks the map but clones only the
+    /// winning observed limit per requested provider.
+    pub fn provider_summaries(&self, providers: &[&str]) -> HashMap<String, ProviderHealthSummary> {
+        let wanted: std::collections::HashSet<&str> = providers.iter().copied().collect();
+        let pg = self.provider_cooldowns.read();
+        let g = self.inner.read();
+        let now = Instant::now();
+        let now_ms = now_unix_ms();
+        let mut out: HashMap<String, ProviderHealthSummary> = HashMap::new();
+        for (model, e) in g.iter() {
+            let provider = provider_of(model);
+            if !wanted.contains(provider) {
+                continue;
+            }
+            let summary = out.entry(provider.to_string()).or_default();
+            match entry_health_word(e, provider_cooldown_blocker(&pg, provider, now), now) {
+                "cooling" => summary.cooling += 1,
+                "degraded" => summary.degraded += 1,
+                "healthy" => summary.healthy += 1,
+                _ => summary.unknown += 1,
+            }
+            if let Some(observed) = e.observed_limit.as_ref().filter(|o| !o.is_expired(now_ms)) {
+                if let Some(remaining) = observed.remaining_requests {
+                    summary.models_reporting += 1;
+                    let wins = summary.lowest_quota.as_ref().is_none_or(|(_, current)| {
+                        remaining < current.remaining_requests.unwrap_or(u64::MAX)
+                    });
+                    if wins {
+                        summary.lowest_quota = Some((model.clone(), observed.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Pool caller-scored samples over tracked models of
+    /// exactly `providers`, inside the lock (wave 92
+    /// batch B): `samples(model)` returns
+    /// `(samples, success_samples)` or `None`. Lets the
+    /// admin health rollup pool measured aggregates over
+    /// declared ∪ tracked models without cloning every
+    /// tracked name out of the map. Providers with no
+    /// scored tracked model are absent.
+    pub fn pool_tracked_samples(
+        &self,
+        providers: &[&str],
+        samples: impl Fn(&str) -> Option<(u64, u64)>,
+    ) -> HashMap<String, (u64, u64)> {
+        let wanted: std::collections::HashSet<&str> = providers.iter().copied().collect();
+        let g = self.inner.read();
+        let mut out: HashMap<String, (u64, u64)> = HashMap::new();
+        for model in g.keys() {
+            let provider = provider_of(model);
+            if !wanted.contains(provider) {
+                continue;
+            }
+            if let Some((count, successes)) = samples(model) {
+                let entry = out.entry(provider.to_string()).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(count);
+                entry.1 = entry.1.saturating_add(successes);
+            }
+        }
+        out
     }
 
     /// Current stored backoff level for a model.
@@ -2180,7 +2329,63 @@ impl HealthState {
     }
 }
 
-/// One tracked entry as a [`ModelHealth`] snapshot row.
+/// The health word for one entry without cloning it into
+/// a [`ModelHealth`]: the same verdict
+/// [`ModelHealth::health_word`] gives the snapshot row
+/// built from this entry (cooling includes the
+/// provider-scope blocker, as `model_health` folds it in).
+fn entry_health_word(
+    e: &Entry,
+    provider_cooling_until: Option<Instant>,
+    now: Instant,
+) -> &'static str {
+    if e.active_cooldown(now).is_some() || provider_cooling_until.is_some() {
+        return "cooling";
+    }
+    if let Some(err) = &e.last_error {
+        let fresher_than_success = match e.last_success_at {
+            Some(at) => err.at > at,
+            None => true,
+        };
+        if err.provider_fault && fresher_than_success {
+            return "degraded";
+        }
+    }
+    if e.last_success_at.is_some() {
+        "healthy"
+    } else {
+        "unknown"
+    }
+}
+
+/// Whether an entry is "active" for capped-snapshot
+/// selection: an attempt in flight, or a cooling /
+/// degraded verdict an operator poll must not lose to
+/// the cap.
+fn entry_active(e: &Entry, provider_cooling_until: Option<Instant>, now: Instant) -> bool {
+    e.in_flight > 0
+        || matches!(
+            entry_health_word(e, provider_cooling_until, now),
+            "cooling" | "degraded"
+        )
+}
+
+/// Per-provider tracked-entry summary for the admin
+/// health rollup (see [`HealthState::provider_summaries`]).
+/// Counts cover tracked entries only; declared-but-
+/// untracked models are the caller's `unknown` addition.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderHealthSummary {
+    pub healthy: usize,
+    pub cooling: usize,
+    pub degraded: usize,
+    pub unknown: usize,
+    /// Tracked models reporting a remaining quota.
+    pub models_reporting: usize,
+    /// Lowest remaining-quota report: `(model, observed)`.
+    pub lowest_quota: Option<(String, ObservedLimit)>,
+}
+
 fn model_health(
     model: &str,
     e: &Entry,
@@ -3841,6 +4046,42 @@ mod tests {
                 "{kept} kept: {providers:?}"
             );
         }
+    }
+
+    #[test]
+    fn snapshot_capped_selects_active_first_inside_lock_wave92() {
+        // Wave 92 batch B: admin polls cloned every tracked
+        // entry and capped afterwards. The capped snapshot
+        // selects cooling/degraded/in-flight first inside
+        // the lock and reports the exact total.
+        let h = HealthState::default();
+        for m in ["a/quiet1", "a/quiet2", "a/quiet3"] {
+            h.record(m, Outcome::Success);
+        }
+        h.record("y/cooling", Outcome::fallback(503));
+        h.record("z/degraded", Outcome::fallback(503));
+        h.inner
+            .write()
+            .get_mut("z/degraded")
+            .unwrap()
+            .cooldown_until = None;
+        let (selected, total) = h.snapshot_capped(2);
+        assert_eq!(total, 5);
+        let names: Vec<&str> = selected.iter().map(|m| m.model.as_str()).collect();
+        assert_eq!(names, ["y/cooling", "z/degraded"], "active kept over quiet");
+        // Provider summary agrees with the snapshot words.
+        let summaries = h.provider_summaries(&["a", "y", "z", "absent"]);
+        assert_eq!(summaries["a"].healthy, 3);
+        assert_eq!(summaries["y"].cooling, 1);
+        assert_eq!(summaries["z"].degraded, 1);
+        assert!(!summaries.contains_key("absent"));
+        // Circuits: non-closed first under the cap.
+        h.trip_circuit("zzz", Some(Duration::from_secs(3600)));
+        let (circuits, circuit_total) = h.circuit_snapshots_capped(1);
+        assert!(circuit_total >= 2);
+        assert_eq!(circuits.len(), 1);
+        assert_eq!(circuits[0].provider, "zzz");
+        assert_ne!(circuits[0].state, "closed");
     }
 
     #[test]

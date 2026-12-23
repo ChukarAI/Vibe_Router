@@ -1238,13 +1238,39 @@ impl Registry {
     }
 
     pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
-        {
-            let mut refreshed = self.measured_refreshed.write();
-            if refreshed.is_some_and(|t| t.elapsed() < MEASURED_STATS_FEED_INTERVAL) {
-                return;
-            }
-            *refreshed = Some(Instant::now());
+        if self.try_claim_measured_stats_feed() {
+            self.refresh_measured_stats_claimed(stats);
         }
+    }
+
+    /// Atomically claim the one measured-stats feed slot
+    /// for this interval (wave 92 batch B): stamps the
+    /// throttle under its lock and returns true only for
+    /// the claimer. The deferred feed used to check
+    /// [`Self::should_feed_measured_stats`] (advisory),
+    /// spawn, and only stamp after converting the whole
+    /// aggregates map inside the spawned task — a herd of
+    /// concurrent models/assignment polls all passed the
+    /// check, spawned, and converted before any of them
+    /// stamped. Claiming before the spawn/conversion
+    /// makes exactly one caller do that work; the trade
+    /// is that a claimed feed whose task never runs
+    /// (runtime shutdown) consumes the interval, which
+    /// the next interval heals.
+    pub fn try_claim_measured_stats_feed(&self) -> bool {
+        let mut refreshed = self.measured_refreshed.write();
+        if refreshed.is_some_and(|t| t.elapsed() < MEASURED_STATS_FEED_INTERVAL) {
+            return false;
+        }
+        *refreshed = Some(Instant::now());
+        true
+    }
+
+    /// Feed stats for a slot already claimed with
+    /// [`Self::try_claim_measured_stats_feed`]: no second
+    /// throttle check (the claim stamped it), just the
+    /// map swap and remerge.
+    pub fn refresh_measured_stats_claimed(&self, stats: HashMap<String, MeasuredStats>) {
         *self.measured.write() = stats;
         self.remerge();
     }
@@ -4396,6 +4422,37 @@ mod tests {
         *r.measured_refreshed.write() =
             Some(Instant::now() - MEASURED_STATS_FEED_INTERVAL - Duration::from_secs(1));
         assert!(r.should_feed_measured_stats(), "window passed: due again");
+    }
+
+    #[test]
+    fn measured_stats_feed_claim_is_single_winner_wave92() {
+        // Wave 92 batch B: the deferred feed checked the
+        // advisory predicate, spawned, and stamped only
+        // after converting — a concurrent herd all spawned
+        // and converted. The claim stamps atomically, so
+        // exactly one concurrent caller wins the interval.
+        let r = Registry::from_config(&cfg(
+            vec![provider("a", vec!["deepseek-chat"], false)],
+            vec![],
+        ));
+        let wins = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                let r = r.clone();
+                let wins = &wins;
+                scope.spawn(move || {
+                    if r.try_claim_measured_stats_feed() {
+                        wins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(wins.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!r.should_feed_measured_stats(), "claim stamps the throttle");
+        // After the interval the slot can be claimed again.
+        *r.measured_refreshed.write() =
+            Some(Instant::now() - MEASURED_STATS_FEED_INTERVAL - Duration::from_secs(1));
+        assert!(r.try_claim_measured_stats_feed());
     }
 
     #[test]

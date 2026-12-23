@@ -1513,6 +1513,56 @@ fn localhost_bind_addrs(host: &str, port: u16) -> Option<Vec<std::net::SocketAdd
     }
 }
 
+/// Bound on bind-host DNS resolution at startup (wave
+/// 92 batch B). Generous for a slow resolver, finite so
+/// startup cannot hang on one.
+const BIND_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Bind every resolved address (wave 92 batch B).
+/// `AddrInUse` on ANY address fails startup: another
+/// process already serves that family/address, and
+/// serving the remaining addresses would split-brain —
+/// clients resolving to the taken address reach the
+/// other instance (separate health/cache/registry over
+/// possibly the same database) while the rest reach
+/// this one, with only a warning in the log. Other
+/// per-address errors (address not assigned here, family
+/// unsupported) keep the warn-and-serve-the-rest
+/// tolerance: nothing else is serving there, so no
+/// split-brain, and a hostname naming an address this
+/// host does not own must not brick startup. All
+/// addresses failing is the bind error, as before.
+/// Listeners already bound are dropped on failure, so a
+/// refused start leaves no socket held.
+async fn bind_all_resolved(
+    addrs: &[std::net::SocketAddr],
+    bind_addr: &str,
+) -> Result<Vec<tokio::net::TcpListener>> {
+    let mut listeners = Vec::new();
+    let mut bind_errors = Vec::new();
+    for addr in addrs {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => listeners.push(listener),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                anyhow::bail!(
+                    "Server failed to bind to {bind_addr}: {addr}: {e}; another process already serves this address, and serving only the remaining resolved addresses would split traffic between two instances — stop the other process or change server.host/port"
+                );
+            }
+            Err(e) => bind_errors.push(format!("{addr}: {e}")),
+        }
+    }
+    if listeners.is_empty() {
+        anyhow::bail!(
+            "Server failed to bind to {bind_addr}: {}",
+            bind_errors.join("; ")
+        );
+    }
+    for error in &bind_errors {
+        tracing::warn!("could not bind {error}; serving on the remaining resolved addresses");
+    }
+    Ok(listeners)
+}
+
 /// Resolve the configured bind host to every address it
 /// names (wave 78 batch C): `localhost` is both `::1` and
 /// `127.0.0.1`, and binding only the first resolution
@@ -1527,10 +1577,19 @@ async fn resolve_bind_addrs(host: &str, port: u16) -> Result<Vec<std::net::Socke
         return Ok(addrs);
     }
     let mut addrs: Vec<std::net::SocketAddr> = Vec::new();
-    for addr in tokio::net::lookup_host((host, port))
+    // Bounded DNS (wave 92 batch B): a wedged resolver
+    // must not hang startup forever. The lookup itself
+    // runs on tokio's blocking pool and may finish after
+    // the timeout; its result is simply discarded.
+    let resolved = tokio::time::timeout(BIND_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
         .await
-        .map_err(|e| anyhow::anyhow!("cannot resolve bind host `{host}`: {e}"))?
-    {
+        .map_err(|_| {
+            anyhow::anyhow!(
+            "cannot resolve bind host `{host}`: DNS lookup timed out after {BIND_DNS_TIMEOUT:?}"
+        )
+        })?
+        .map_err(|e| anyhow::anyhow!("cannot resolve bind host `{host}`: {e}"))?;
+    for addr in resolved {
         if !addrs.contains(&addr) {
             addrs.push(addr);
         }
@@ -1970,28 +2029,12 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // bind now leaves no side effects; a failed build
         // drops the listener.
         // Bind every resolved address (hostname binds name
-        // several): one family failing warns and the rest
-        // serve; all failing is the bind error.
+        // several): AddrInUse on any fails startup (no
+        // split-brain partial serve), other per-address
+        // failures warn and the rest serve; all failing is
+        // the bind error (see `bind_all_resolved`).
         let addrs = resolve_bind_addrs(&bind_host, bind_port).await?;
-        let mut listeners = Vec::new();
-        let mut bind_errors = Vec::new();
-        for addr in &addrs {
-            match tokio::net::TcpListener::bind(addr).await {
-                Ok(listener) => listeners.push(listener),
-                Err(e) => bind_errors.push(format!("{addr}: {e}")),
-            }
-        }
-        if listeners.is_empty() {
-            anyhow::bail!(
-                "Server failed to bind to {bind_addr}: {}",
-                bind_errors.join("; ")
-            );
-        }
-        for error in &bind_errors {
-            tracing::warn!(
-                "could not bind {error}; serving on the remaining resolved addresses"
-            );
-        }
+        let listeners = bind_all_resolved(&addrs, &bind_addr).await?;
         // No public exposure without auth (wave 78 batch E):
         // refuse open serving on a non-loopback listener here,
         // before the instance lock and before AppState::build
@@ -2405,7 +2448,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                     let _ = vibe_router_providers::contain_panic(
                         "health maintenance",
                         async {
-                            let _ = health_state.health.circuit_snapshots();
+                            health_state.health.advance_circuits();
                             // Reap stale health entries/circuits (client-
                             // minted passthrough names) on the timer, so
                             // reaping does not depend on request traffic
@@ -8797,6 +8840,38 @@ mod tests {
             assert_eq!(addrs.len(), 2, "{name}: {addrs:?}");
             assert!(addrs.iter().all(|a| a.ip().is_loopback()), "{name}");
         }
+    }
+
+    #[tokio::test]
+    async fn partial_bind_addr_in_use_fails_startup_wave92() {
+        // Wave 92 batch B: a hostname resolving to several
+        // addresses served on whichever bound, so an
+        // AddrInUse family meant clients resolving there
+        // reached the other instance — split-brain with
+        // only a warning. AddrInUse on any address now
+        // fails; a non-AddrInUse failure (address not
+        // assigned here) still warns and serves the rest.
+        let occupier = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = occupier.local_addr().unwrap().port();
+        let taken: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let free: std::net::SocketAddr = format!("127.0.0.2:{port}").parse().unwrap();
+        let err = bind_all_resolved(&[free, taken], "localhost:0")
+            .await
+            .expect_err("AddrInUse on one address fails the whole bind");
+        assert!(err.to_string().contains("another process"), "{err}");
+        // The already-bound listener was dropped on failure.
+        assert!(
+            std::net::TcpListener::bind(free).is_ok(),
+            "failed bind leaves no socket held"
+        );
+        // Address-not-assigned (TEST-NET, never local) beside
+        // a free loopback: tolerated, serves the rest.
+        let unassigned: std::net::SocketAddr = format!("192.0.2.1:{port}").parse().unwrap();
+        let listeners = bind_all_resolved(&[unassigned, free], "example:0")
+            .await
+            .expect("non-AddrInUse failure is tolerated");
+        assert_eq!(listeners.len(), 1);
+        assert_eq!(listeners[0].local_addr().unwrap(), free);
     }
 
     #[test]

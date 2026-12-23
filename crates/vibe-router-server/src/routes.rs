@@ -15300,10 +15300,21 @@ async fn models_data(
             (Arc::new(HashMap::new()), false)
         }
     };
+    // All-history proven keys (wave 92 batch B), same
+    // degradation: a cold-cache error augments from the
+    // aggregates/role names only, never a 500.
+    let proven_history = match state.proven_model_keys_cached().await {
+        Ok(keys) => keys,
+        Err(e) => {
+            tracing::warn!("models proven history unavailable: {e}");
+            Arc::new(std::collections::HashSet::new())
+        }
+    };
     augment_advertised_models(
         &mut list,
         state,
         &aggregates,
+        &proven_history,
         &configured_role_model_names(&state.roles.read().clone()),
     );
 
@@ -15447,9 +15458,19 @@ async fn models_data(
     if aggregates_available {
         state.feed_measured_stats_deferred(aggregates.clone());
     }
+    // Only the listed models' health (plus alias targets,
+    // whose state aliases advertise): cloning every
+    // tracked entry per listing paid for client-minted
+    // passthrough names this response never shows (wave
+    // 92 batch B).
+    let health_keys: Vec<&str> = list
+        .iter()
+        .map(|m| m.id.as_str())
+        .chain(alias_targets.values().map(String::as_str))
+        .collect();
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
         .health
-        .snapshot()
+        .snapshot_for(&health_keys)
         .into_iter()
         .map(|h| (h.model.clone(), h))
         .collect();
@@ -15760,10 +15781,11 @@ pub async fn health_ready(State(state): State<Arc<AppState>>) -> Response {
     let verdict = if state.is_draining() {
         readiness(true, false)
     } else {
-        let storage_ok = matches!(
-            tokio::time::timeout(READINESS_PING_TIMEOUT, state.backend.ping()).await,
-            Ok(Ok(()))
-        );
+        // Brief verdict cache + single-flight (wave 92
+        // batch B): a probe herd shares one ping, and a
+        // transient busy store does not false-red a
+        // gateway whose last ping just succeeded.
+        let storage_ok = state.storage_ready(READINESS_PING_TIMEOUT).await;
         readiness(false, storage_ok)
     };
     match verdict {
@@ -15805,7 +15827,10 @@ pub async fn api_status(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    let health = state.health.snapshot();
+    // Capped inside the health lock (wave 92 batch B):
+    // cooling/degraded/in-flight first, exact omitted
+    // count beside the array (`health_omitted`).
+    let (health, health_total) = state.health.snapshot_capped(MAX_HEALTH_MODELS);
     // `auth_required` describes this admin surface: with distinct
     // admin keys configured it is true even when inference is open.
     // The explicit additive fields say which surface is which.
@@ -15987,6 +16012,7 @@ pub async fn api_status(
         "providers": providers,
         "combos": combos,
         "health": health_metrics,
+        "health_omitted": health_total - health.len(),
         "totals": {
             "requests": totals.requests,
             "succeeded": totals.succeeded,
@@ -16344,7 +16370,6 @@ pub async fn api_providers(
         return err;
     }
     let registry = state.registry.clone();
-    let health = state.health.snapshot();
     // Stored runtime providers carry the operator's enabled flag;
     // disabled ones are not in the registry at all (they must not
     // route or be advertised), so the list merges both sources or
@@ -16357,11 +16382,28 @@ pub async fn api_providers(
         .iter()
         .map(|rp| (rp.id.as_str(), rp.enabled))
         .collect();
+    // Health for exactly the declared models this
+    // response shows (wave 92 batch B), not a clone of
+    // every tracked entry.
+    let serving: Vec<_> = registry
+        .provider_ids()
+        .iter()
+        .filter_map(|id| registry.provider(id))
+        .collect();
+    let declared: Vec<String> = serving
+        .iter()
+        .flat_map(|p| p.models.iter().map(move |m| format!("{}/{}", p.id, m.id)))
+        .collect();
+    let declared_refs: Vec<&str> = declared.iter().map(String::as_str).collect();
+    let health: HashMap<String, vibe_router_health::ModelHealth> = state
+        .health
+        .snapshot_for(&declared_refs)
+        .into_iter()
+        .map(|h| (h.model.clone(), h))
+        .collect();
     let mut out = Vec::new();
-    for id in registry.provider_ids() {
-        let Some(p) = registry.provider(&id) else {
-            continue;
-        };
+    for p in &serving {
+        let p = &**p;
         // A file provider always serves (config has no enabled
         // flag); a runtime registration serves unless explicitly
         // disabled in storage.
@@ -16376,7 +16418,7 @@ pub async fn api_providers(
             .iter()
             .map(|m| {
                 let qualified = format!("{}/{}", p.id, m.id);
-                let h = health.iter().find(|x| x.model == qualified);
+                let h = health.get(&qualified);
                 // Never "healthy" by mere existence: a model
                 // whose freshest verdict is a 503 reads
                 // "degraded" even after its cooldown lapses
@@ -18734,82 +18776,100 @@ struct ProviderRollupSeed {
 /// p50s do not pool into an honest provider p50.
 fn provider_rollup_json(
     seed: &ProviderRollupSeed,
-    tracked: &[&str],
-    health_by_model: &HashMap<&str, &vibe_router_health::ModelHealth>,
-    circuits_by_provider: &HashMap<&str, &vibe_router_health::CircuitSnapshot>,
+    summary: Option<&vibe_router_health::ProviderHealthSummary>,
+    declared_tracked: &std::collections::HashSet<String>,
+    circuit: Option<&vibe_router_health::CircuitSnapshot>,
+    pooled_tracked: Option<(u64, u64)>,
     aggregates: Option<&HashMap<String, vibe_router_storage::ModelUsageAggregate>>,
     now_ms: u64,
 ) -> Value {
-    // Declared ∪ tracked for a serving provider (passthrough
-    // models are tracked but undeclared; declared models may
-    // be untracked). A disabled provider serves nothing: its
-    // stale tracked entries are history, so health/quota read
-    // unknown/none and only declared keys pool measured rows.
-    // `tracked` is pre-grouped by provider in the handler:
-    // scanning every tracked name per provider made the
-    // dashboard poll O(providers × tracked), with the tracked
-    // set client-mintable within the prune age.
-    let mut union: std::collections::BTreeSet<&str> =
-        seed.declared_models.iter().map(String::as_str).collect();
-    if seed.enabled {
-        union.extend(tracked.iter().copied());
-    }
-
+    // Declared ∪ tracked for a serving provider
+    // (passthrough models are tracked but undeclared;
+    // declared models may be untracked). A disabled
+    // provider serves nothing: its stale tracked entries
+    // are history, so health/quota read unknown/none and
+    // only declared keys pool measured rows. Wave 92
+    // batch B: the tracked side arrives as a summary
+    // computed inside the health lock (counts, quota
+    // lowest, pooled samples) instead of a clone of
+    // every tracked entry; declared-but-untracked models
+    // are this function's `unknown` addition, and their
+    // aggregates pool beside the tracked pool.
     let mut health_counts = json!({
         "healthy": 0, "cooling": 0, "degraded": 0, "unknown": 0,
     });
-    for model in &union {
-        let word = if seed.enabled {
-            health_by_model
-                .get(*model)
-                .map(|h| h.health_word())
-                .unwrap_or("unknown")
-        } else {
-            "unknown"
-        };
-        health_counts[word] = json!(health_counts[word].as_u64().unwrap_or(0) + 1);
-    }
-
-    // Quota: models reporting a remaining figure, and the
-    // lowest such report (ties break by model name via the
-    // BTreeSet walk, so the answer is deterministic).
-    let mut models_reporting = 0usize;
-    let mut lowest: Option<Value> = None;
-    let mut lowest_remaining = u64::MAX;
     if seed.enabled {
-        for model in &union {
-            let Some(observed) = health_by_model
-                .get(*model)
-                .and_then(|h| h.observed_limit.as_ref())
-            else {
-                continue;
-            };
-            let Some(remaining) = observed.remaining_requests else {
-                continue;
-            };
-            models_reporting += 1;
-            if remaining < lowest_remaining {
-                lowest_remaining = remaining;
-                lowest = Some(json!({
-                    "model": model,
-                    "remaining_requests": remaining,
-                    "limit_requests": observed.limit_requests,
-                    "reset_in_ms": observed.reset_in_ms(now_ms),
-                    "age_ms": observed.age_ms(now_ms),
-                    "reset_clamped": observed.reset_clamped,
-                }));
-            }
+        if let Some(summary) = summary {
+            health_counts["healthy"] = json!(summary.healthy);
+            health_counts["cooling"] = json!(summary.cooling);
+            health_counts["degraded"] = json!(summary.degraded);
+            health_counts["unknown"] = json!(summary.unknown);
         }
+        // Declared ids deduped, as the old union set did.
+        let untracked_declared = seed
+            .declared_models
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|model| !declared_tracked.contains(*model))
+            .count();
+        health_counts["unknown"] =
+            json!(health_counts["unknown"].as_u64().unwrap_or(0) + untracked_declared as u64);
+    } else {
+        health_counts["unknown"] = json!(seed
+            .declared_models
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len());
     }
 
-    // Measured: pool samples/successes over served keys only.
-    // `null` when storage failed (aggregates `None`) or no
-    // pooled samples exist — the top-level `measured_available`
-    // distinguishes the two.
+    // Quota: models reporting a remaining figure, and
+    // the lowest such report (ties break by model name
+    // in the summary's BTree walk, so the answer is
+    // deterministic).
+    let (models_reporting, lowest) = if seed.enabled {
+        match summary {
+            Some(summary) => (
+                summary.models_reporting,
+                summary.lowest_quota.as_ref().map(|(model, observed)| {
+                    json!({
+                        "model": model,
+                        "remaining_requests": observed.remaining_requests,
+                        "limit_requests": observed.limit_requests,
+                        "reset_in_ms": observed.reset_in_ms(now_ms),
+                        "age_ms": observed.age_ms(now_ms),
+                        "reset_clamped": observed.reset_clamped,
+                    })
+                }),
+            ),
+            None => (0, None),
+        }
+    } else {
+        (0, None)
+    };
+
+    // Measured: pool samples/successes over served keys
+    // only. `null` when storage failed (aggregates
+    // `None`) or no pooled samples exist — the top-level
+    // `measured_available` distinguishes the two.
     let measured = aggregates.and_then(|aggregates| {
-        let (mut samples, mut success_samples) = (0u64, 0u64);
-        for model in &union {
-            if let Some(a) = aggregates.get(*model) {
+        let (mut samples, mut success_samples) = if seed.enabled {
+            pooled_tracked.unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        for model in seed
+            .declared_models
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            // Enabled: tracked declared models already
+            // pooled via the tracked side. Disabled: only
+            // declared keys pool, tracked or not.
+            if seed.enabled && declared_tracked.contains(model) {
+                continue;
+            }
+            if let Some(a) = aggregates.get(model) {
                 samples = samples.saturating_add(a.samples);
                 success_samples = success_samples.saturating_add(a.success_samples);
             }
@@ -18827,7 +18887,7 @@ fn provider_rollup_json(
         "id": seed.id,
         "display_name": seed.display_name,
         "enabled": seed.enabled,
-        "circuit": circuits_by_provider.get(seed.id.as_str()).map(|c| json!({
+        "circuit": circuit.map(|c| json!({
             "state": c.state,
             "consecutive_failures": c.consecutive_failures,
             "tripped_until_ms": c.tripped_until_ms,
@@ -18876,8 +18936,13 @@ pub async fn api_health(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    let circuits = state.health.circuit_snapshots();
-    let models = state.health.snapshot();
+    // Capped inside the health lock (wave 92 batch B):
+    // cooling/degraded/in-flight models and non-closed
+    // circuits first, exact totals beside the arrays.
+    // The rollup below reads per-provider summaries
+    // computed in the lock instead of a full clone.
+    let (circuits, circuits_total) = state.health.circuit_snapshots_capped(MAX_HEALTH_CIRCUITS);
+    let (models, models_total) = state.health.snapshot_capped(MAX_HEALTH_MODELS);
     let now = Instant::now();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -18894,47 +18959,7 @@ pub async fn api_health(
             (None, false)
         }
     };
-    let health_by_model: HashMap<&str, &vibe_router_health::ModelHealth> =
-        models.iter().map(|m| (m.model.as_str(), m)).collect();
-    let circuits_by_provider: HashMap<&str, &vibe_router_health::CircuitSnapshot> =
-        circuits.iter().map(|c| (c.provider.as_str(), c)).collect();
-    // Tracked names grouped by provider once (see
-    // provider_rollup_json): the rollup must not rescan the
-    // whole tracked set per provider.
-    let mut tracked_by_provider: HashMap<&str, Vec<&str>> = HashMap::new();
-    for m in &models {
-        tracked_by_provider
-            .entry(provider_of_model(&m.model))
-            .or_default()
-            .push(m.model.as_str());
-    }
-    // Capped model selection: cooling/degraded/in-flight
-    // first, then the rest (snapshot order is name-sorted);
-    // emission re-sorted by name for a stable dashboard.
-    let selected_models: Vec<&vibe_router_health::ModelHealth> = {
-        let (active, quiet): (Vec<_>, Vec<_>) = models
-            .iter()
-            .partition(|m| m.in_flight > 0 || matches!(m.health_word(), "cooling" | "degraded"));
-        let mut selected: Vec<_> = active
-            .into_iter()
-            .chain(quiet)
-            .take(MAX_HEALTH_MODELS)
-            .collect();
-        selected.sort_by(|a, b| a.model.cmp(&b.model));
-        selected
-    };
-    let selected_circuits: Vec<&vibe_router_health::CircuitSnapshot> = {
-        let (active, quiet): (Vec<_>, Vec<_>) = circuits.iter().partition(|c| c.state != "closed");
-        let mut selected: Vec<_> = active
-            .into_iter()
-            .chain(quiet)
-            .take(MAX_HEALTH_CIRCUITS)
-            .collect();
-        selected.sort_by(|a, b| a.provider.cmp(&b.provider));
-        selected
-    };
-
-    let models_json: Vec<Value> = selected_models
+    let models_json: Vec<Value> = models
         .iter()
         .map(|m| {
             let mut entry = json!({
@@ -19070,17 +19095,46 @@ pub async fn api_health(
             enabled: false,
         });
     }
+    // Rollup inputs without cloning the tracked set
+    // (wave 92 batch B): per-provider summaries and
+    // tracked-sample pooling computed inside the health
+    // lock, circuits and declared-model health for
+    // exactly the seed providers/models.
+    let seed_ids: Vec<&str> = seeds.iter().map(|seed| seed.id.as_str()).collect();
+    let summaries = state.health.provider_summaries(&seed_ids);
+    let pooled_tracked = match aggregates.as_deref() {
+        Some(aggregates) => state.health.pool_tracked_samples(&seed_ids, |model| {
+            aggregates
+                .get(model)
+                .map(|a| (a.samples, a.success_samples))
+        }),
+        None => HashMap::new(),
+    };
+    let seed_circuits: HashMap<String, vibe_router_health::CircuitSnapshot> = state
+        .health
+        .circuit_snapshots_for(&seed_ids)
+        .into_iter()
+        .map(|c| (c.provider.clone(), c))
+        .collect();
+    let declared_refs: Vec<&str> = seeds
+        .iter()
+        .flat_map(|seed| seed.declared_models.iter().map(String::as_str))
+        .collect();
+    let declared_health: std::collections::HashSet<String> = state
+        .health
+        .snapshot_for(&declared_refs)
+        .into_iter()
+        .map(|h| h.model)
+        .collect();
     let providers_json: Vec<Value> = seeds
         .iter()
         .map(|seed| {
             provider_rollup_json(
                 seed,
-                tracked_by_provider
-                    .get(seed.id.as_str())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                &health_by_model,
-                &circuits_by_provider,
+                summaries.get(seed.id.as_str()),
+                &declared_health,
+                seed_circuits.get(seed.id.as_str()),
+                pooled_tracked.get(seed.id.as_str()).copied(),
                 aggregates.as_deref(),
                 now_ms,
             )
@@ -19093,10 +19147,10 @@ pub async fn api_health(
     // yet", not "nothing is registered" or "health is broken".
     let now_unix = now_ms / 1000;
     Json(json!({
-        "circuits": selected_circuits,
-        "circuits_omitted": circuits.len() - selected_circuits.len(),
-        "tracked_models": models.len(),
-        "models_omitted": models.len() - selected_models.len(),
+        "circuits": circuits,
+        "circuits_omitted": circuits_total - circuits.len(),
+        "tracked_models": models_total,
+        "models_omitted": models_total - models.len(),
         "registry_models": state.registry.list().len(),
         "started_at_unix": state.started_at_unix,
         "uptime_secs": now_unix.saturating_sub(state.started_at_unix),

@@ -424,14 +424,31 @@ struct SnapshotGates<'a> {
     over_budget: bool,
 }
 
+/// Persisted success evidence one snapshot judges against:
+/// the trailing-24h aggregates (recent measured outcomes)
+/// plus the all-history proven key set (wave 92 batch B).
+/// Proven is the union — a route whose last success aged
+/// past the measured window, or whose health evidence a
+/// restart cleared, stays proven while usage history
+/// exists. `available` is false when either fetch failed
+/// cold: persisted success is then unknown, and the
+/// readiness basis must read `evidence_unavailable`, never
+/// `never_observed`.
+struct SnapshotEvidence<'a> {
+    aggregates: &'a HashMap<String, ModelUsageAggregate>,
+    proven_history: &'a HashSet<String>,
+    available: bool,
+}
+
 fn model_snapshot(
     model_str: &str,
     state: &AppState,
     gates: &SnapshotGates<'_>,
-    aggregates: &HashMap<String, ModelUsageAggregate>,
-    aggregates_available: bool,
+    persisted: &SnapshotEvidence<'_>,
     credential_cache: &CredentialCache,
 ) -> ModelSnapshot {
+    let aggregates = persisted.aggregates;
+    let aggregates_available = persisted.available;
     let SnapshotGates {
         floor,
         ceiling,
@@ -505,7 +522,10 @@ fn model_snapshot(
         "unavailable"
     };
 
-    let aggregate_proven = |id: &str| aggregates.get(id).is_some_and(|a| a.success_samples >= 1);
+    let aggregate_proven = |id: &str| {
+        aggregates.get(id).is_some_and(|a| a.success_samples >= 1)
+            || persisted.proven_history.contains(id)
+    };
     let persisted_own = aggregate_proven(model_str);
     // Own-name aggregate success proves a ready member only
     // when one resolvable member could have served it. A
@@ -665,8 +685,11 @@ pub fn get_model_status(
             ceiling,
             over_budget: state.budget.over_budget(),
         },
-        &HashMap::new(),
-        true,
+        &SnapshotEvidence {
+            aggregates: &HashMap::new(),
+            proven_history: &HashSet::new(),
+            available: true,
+        },
         &CredentialCache::default(),
     )
     .status
@@ -698,6 +721,7 @@ pub fn get_model_readiness(
     floor: &DataPolicyRequirement,
     ceiling: &PriceCeiling,
     aggregates: &HashMap<String, ModelUsageAggregate>,
+    proven_history: &HashSet<String>,
 ) -> serde_json::Value {
     model_snapshot(
         model_str,
@@ -707,8 +731,11 @@ pub fn get_model_readiness(
             ceiling,
             over_budget: state.budget.over_budget(),
         },
-        aggregates,
-        true,
+        &SnapshotEvidence {
+            aggregates,
+            proven_history,
+            available: true,
+        },
         &CredentialCache::default(),
     )
     .readiness
@@ -792,6 +819,25 @@ fn resolve_model_context(model_str: &str, state: &AppState) -> Option<u32> {
 /// routes a ranked pick needs survive the cap.
 pub(crate) const AUGMENTED_MODEL_CAP: usize = 64;
 
+/// Hard cap on observed candidates *examined* for
+/// augmentation (wave 92 batch B): the aggregates map is
+/// keyed by client-minted model names, so its size is
+/// client-controlled, and screening (guardrail PII scan
+/// plus registry resolve) ran per candidate until 64 were
+/// added — a map of mostly-unresolvable names made
+/// every assignment/models poll screen all of them.
+/// Only the top this many observed names by success
+/// samples are examined (selected without a full sort);
+/// a resolvable name ranked below the bound while the
+/// examined names fail screening/resolution is omitted
+/// — stated trade, the proven routes rank first by
+/// construction. Configured role names (operator-
+/// authored, at most four) are always examined and do
+/// not count against the bound. The aggregates query
+/// itself is not truncated: listed models' measured
+/// figures need their rows wherever they rank.
+pub(crate) const AUGMENT_EXAMINED_CAP: usize = 512;
+
 /// Configured role model names in role order, for
 /// augmentation (see [`augment_advertised_models`]).
 pub(crate) fn configured_role_model_names(
@@ -839,20 +885,45 @@ pub(crate) fn augment_advertised_models(
     list: &mut Vec<ModelInfo>,
     state: &AppState,
     aggregates: &HashMap<String, ModelUsageAggregate>,
+    proven_history: &HashSet<String>,
     role_names: &[String],
 ) {
     let mut seen: HashSet<String> = list.iter().map(|m| m.id.clone()).collect();
-    let mut observed: Vec<&ModelUsageAggregate> = aggregates.values().collect();
-    observed.sort_by(|a, b| {
-        b.success_samples
-            .cmp(&a.success_samples)
-            .then_with(|| b.samples.cmp(&a.samples))
-            .then_with(|| a.model.cmp(&b.model))
-    });
+    // Observed candidates: trailing-24h aggregate keys plus
+    // all-history proven keys (wave 92 batch B), so a
+    // passthrough route proven only by older usage stays
+    // advertised/rankable instead of evaporating with the
+    // measured window. A history-only name ranks as one
+    // success sample — its true count is not stated here,
+    // and inventing more would outrank measured routes on
+    // fabricated evidence.
+    let mut observed: Vec<(&str, u64, u64)> = aggregates
+        .values()
+        .map(|a| (a.model.as_str(), a.success_samples, a.samples))
+        .chain(
+            proven_history
+                .iter()
+                .filter(|name| !aggregates.contains_key(name.as_str()))
+                .map(|name| (name.as_str(), 1, 1)),
+        )
+        .collect();
+    // Top-K selection without sorting the whole
+    // client-sized map (wave 92 batch B): partition at
+    // the examined bound, sort only the examined head.
+    let rank = |a: &(&str, u64, u64), b: &(&str, u64, u64)| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(b.0))
+    };
+    if observed.len() > AUGMENT_EXAMINED_CAP {
+        observed.select_nth_unstable_by(AUGMENT_EXAMINED_CAP - 1, rank);
+        observed.truncate(AUGMENT_EXAMINED_CAP);
+    }
+    observed.sort_by(rank);
     let candidates = role_names
         .iter()
         .map(String::as_str)
-        .chain(observed.iter().map(|a| a.model.as_str()));
+        .chain(observed.iter().map(|(name, _, _)| *name));
     let mut added = 0usize;
     for name in candidates {
         if added >= AUGMENTED_MODEL_CAP {
@@ -978,6 +1049,24 @@ pub async fn get_assignment(
         // Off the request path: the remerge is O(models) CPU.
         state.feed_measured_stats_deferred(aggregates);
     }
+    // All-history proven keys beside the 24h aggregates
+    // (wave 92 batch B): proven evidence must not evaporate
+    // when the last success ages past the measured window
+    // or a restart clears health — that flip handed every
+    // role to a never-observed higher-quality route while
+    // usage history proved the incumbent. TTL-cached +
+    // single-flight like the aggregates; a cold-cache error
+    // marks persisted evidence unavailable (basis
+    // `evidence_unavailable`), never never-observed.
+    let (proven_history, proven_available): (Arc<HashSet<String>>, bool) =
+        match state.proven_model_keys_cached().await {
+            Ok(keys) => (keys, true),
+            Err(e) => {
+                tracing::warn!("assignment proven history unavailable: {e}");
+                (Arc::new(HashSet::new()), false)
+            }
+        };
+    let evidence_available = aggregates_available && proven_available;
     // Bounded observed/role augmentation (wave 82 batch
     // C): an undeclared passthrough model with recorded
     // successes (or named by a configured role) joins the
@@ -990,6 +1079,7 @@ pub async fn get_assignment(
         &mut models_list,
         &state,
         &aggregates,
+        &proven_history,
         &configured_role_model_names(&roles_cfg),
     );
     // Ranked picks rank only floor-eligible entries (a combo
@@ -1083,8 +1173,11 @@ pub async fn get_assignment(
                 ceiling: &ceiling,
                 over_budget,
             },
-            &aggregates,
-            aggregates_available,
+            &SnapshotEvidence {
+                aggregates: &aggregates,
+                proven_history: &proven_history,
+                available: evidence_available,
+            },
             &credential_cache,
         ));
         snapshot_cache
@@ -2871,13 +2964,27 @@ mod tests {
                 },
             );
         }
-        let chain = get_model_readiness("chain", &state, &floor, &ceiling, &aggregates);
+        let chain = get_model_readiness(
+            "chain",
+            &state,
+            &floor,
+            &ceiling,
+            &aggregates,
+            &HashSet::new(),
+        );
         assert_eq!(
             chain["basis"], "observed_success_not_ready_member",
             "{chain}"
         );
         assert!(chain["last_success_age_secs"].is_null(), "{chain}");
-        let solo = get_model_readiness("solo", &state, &floor, &ceiling, &aggregates);
+        let solo = get_model_readiness(
+            "solo",
+            &state,
+            &floor,
+            &ceiling,
+            &aggregates,
+            &HashSet::new(),
+        );
         assert_eq!(solo["basis"], "observed_success", "{solo}");
     }
 
@@ -3050,6 +3157,65 @@ mod tests {
         assert_eq!(
             v["roles"]["debug"]["readiness"]["basis"], "data_policy_ineligible",
             "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn augment_examines_bounded_observed_candidates_wave92() {
+        // Wave 92 batch B: augmentation screened every
+        // aggregate key (client-minted cardinality) until
+        // 64 were added. Only the top AUGMENT_EXAMINED_CAP
+        // observed names by success samples are examined
+        // now; a resolvable name ranked below a wall of
+        // unresolvable ones is omitted, while one ranked
+        // inside the bound still augments.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"q\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             passthrough = true\n",
+        )
+        .expect("fixture");
+        let state = AppState::build(&cfg, None).await.expect("state builds");
+        let aggregate = |model: &str, success_samples: u64| ModelUsageAggregate {
+            model: model.to_string(),
+            latency_p50_ms: Some(10),
+            success_rate: 1.0,
+            samples: success_samples,
+            success_samples,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
+        };
+        let mut aggregates: HashMap<String, ModelUsageAggregate> = (0..AUGMENT_EXAMINED_CAP + 100)
+            .map(|i| {
+                let name = format!("nope/m{i}");
+                (name.clone(), aggregate(&name, 1_000))
+            })
+            .collect();
+        aggregates.insert("q/proven".to_string(), aggregate("q/proven", 1));
+        let mut list = state.registry.list();
+        augment_advertised_models(&mut list, &state, &aggregates, &HashSet::new(), &[]);
+        assert!(
+            !list.iter().any(|m| m.id == "q/proven"),
+            "below the examined bound: omitted, not screened to"
+        );
+        // Ranked inside the bound, the same name augments.
+        aggregates.insert("q/proven".to_string(), aggregate("q/proven", 2_000));
+        let mut list = state.registry.list();
+        augment_advertised_models(&mut list, &state, &aggregates, &HashSet::new(), &[]);
+        assert!(
+            list.iter().any(|m| m.id == "q/proven"),
+            "inside the examined bound: augmented"
+        );
+        // History-only proven name (aged out of the 24h
+        // aggregates) still augments.
+        let history: HashSet<String> = ["q/proven".to_string()].into_iter().collect();
+        let mut list = state.registry.list();
+        augment_advertised_models(&mut list, &state, &HashMap::new(), &history, &[]);
+        assert!(
+            list.iter().any(|m| m.id == "q/proven"),
+            "proven history augments without a fresh aggregate"
         );
     }
 
@@ -3328,6 +3494,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_proven_history_survives_aggregate_window_wave92() {
+        // Wave 92 batch B live flip: the incumbent's successes
+        // aged past the trailing-24h aggregate window (and a
+        // restart cleared health), so it read never-observed
+        // and every role flipped to a higher-quality
+        // never-observed route. All-history proven keys must
+        // keep the incumbent proven: it wins every role and
+        // its basis stays observed_success. No health record
+        // here — persisted history alone carries it.
+        let cfg = vibe_router_config::AppConfig::parse_str(PROVEN_TOML).expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as i64;
+        state
+            .record_usage(vibe_router_storage::UsageRecord {
+                requested_model: "q/m".to_string(),
+                served_model: "q/m".to_string(),
+                provider: "q".to_string(),
+                status: 200,
+                ts: now - 30 * 86_400,
+                ..Default::default()
+            })
+            .await;
+        let v = assignment_json(&state).await;
+        for role in ["boss", "code", "debug", "chat"] {
+            assert_eq!(v["roles"][role]["model"], "q/m", "{role}: {v}");
+            assert_eq!(v["roles"][role]["status"], "ready", "{role}: {v}");
+            assert_eq!(
+                v["roles"][role]["readiness"]["basis"], "observed_success",
+                "{role}: {v}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn assignment_configured_role_untouched_by_proven_ranking() {
         // Proven-first ranking is for unconfigured picks only:
         // an operator-configured role keeps its model even when
@@ -3423,8 +3626,11 @@ mod tests {
                     ceiling: &ceiling,
                     over_budget: false,
                 },
-                aggregates,
-                true,
+                &SnapshotEvidence {
+                    aggregates,
+                    proven_history: &HashSet::new(),
+                    available: true,
+                },
                 &CredentialCache::default(),
             )
             .ranked_proven
