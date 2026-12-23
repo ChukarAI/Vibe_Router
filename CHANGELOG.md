@@ -6,6 +6,57 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 92 batch D numbers/deploy**: binary
+  15,466,808 bytes (15.47 MB / 14.75 MiB, sha256
+  `79367810...5c642`), 2610 tests listed (full run
+  2608 pass, 2 fail: sandbox UDP-loopback and a stale
+  e2e expectation that a pool-less 401 must not cool,
+  superseded by batch A pool-less model-scope cooling;
+  e2e reproduced isolated, UDP failed in both full runs), 92 waves, sampler frozen
+  2026-12-23 at 6210 one-minute samples (6121
+  assignment 200, 89 non-200 rows), RSS mean
+  15.59 MiB, local models 62 entries (23 stated tier,
+  47 latency p50), Rust 238,586 lines (crates .rs),
+  zero-key demo 12 beats exit 0 on the final binary.
+  Local deploy and external VM `vibe-router1` both run
+  the wave-92 binary (sha256 verified, wave-91 kept
+  bak-pre-wave92, auth on, no public address mapping);
+  assignment all roles ready `observed_success`
+  (proven-history fix: evidence no longer evaporates
+  with the trailing-24h aggregate window), VM
+  assignment with key `200`, `401` without key,
+  completions via groq and via
+  `nararouter/mistral-5-0-nano` returned exact `OK`.
+- **Wave 92 batch C first-touch**: candidate-scoped
+  failover for upstream 405/413/415/421/424/426/451
+  (bare 413; overflow-worded 413 keeps the
+  larger-window verdict, operator status rule wins),
+  dashboard tester empty/textless honesty (en/fa) and
+  tab back/forward, demo/proof/install argument and
+  atomic-install hardening.
+- **Wave 92 batch B load/SQLite**: writer retention
+  prune yields and time-boxes, daily-series cache
+  eviction never drops an active flight, hostname
+  AddrInUse fails startup, measured-stats feed
+  claimed atomically, listings snapshot only shown
+  health, readiness shares one ping per verdict
+  window, assignment augmentation bounded to the top
+  512 observed candidates, and all-history proven
+  keys (raw plus retention-rollup successes) union
+  into assignment proven class, readiness basis and
+  augmentation so proven evidence survives the 24h
+  aggregate window and restarts.
+- **Wave 92 batch A quota/key**: generated free-only
+  chains revalidate known-free/subscription plus
+  persisted rate at transport, assignment binds
+  daily-budget exhaustion, advisory count_tokens
+  contacts at most one pooled key without moving
+  rotation, pool-less generic 401/403 cools the model
+  scope (content-filter exempt), key marks floor at
+  classifier cooldowns, quota 429 long stated waits
+  honoured, has_alternative requires a
+  credential-servable tail.
+
 - **Wave 91 batch D numbers/deploy**: binary
   15,345,272 bytes (15.35 MB / 14.63 MiB, sha256
   `06882ade...274bf`), 2588 tests listed (batch C full
