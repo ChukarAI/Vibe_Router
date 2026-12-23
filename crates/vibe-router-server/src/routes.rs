@@ -3666,7 +3666,26 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
                      or an array of content parts"
                 ));
             }
+            // Wave 94 batch C: `content: ""` / `[]` passed
+            // as an empty turn forwarded or dropped by
+            // candidate. Empty content is loud for every
+            // role; the assistant tool-call/refusal turn
+            // keeps its empty-string spelling (the array
+            // spelling states no parts at all and refuses
+            // even there).
+            Some(Value::String(text)) if text.is_empty() && !assistant_call_turn => {
+                return Some(format!(
+                    "`messages[{i}].content` must not be empty: a non-empty \
+                     string or an array of content parts"
+                ));
+            }
             Some(Value::String(_)) => {}
+            Some(Value::Array(parts)) if parts.is_empty() => {
+                return Some(format!(
+                    "`messages[{i}].content` must not be empty: a non-empty \
+                     string or an array of content parts"
+                ));
+            }
             Some(Value::Array(parts)) => {
                 for (j, part) in parts.iter().enumerate() {
                     if !part.is_object() {
@@ -4279,13 +4298,17 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
 /// dropping the constraint to auto, sampling knobs ignored.
 /// Unknown top-level fields stay allowed (forward compatibility:
 /// a newer Anthropic field must not 400 here). (`messages` itself
-/// is validated by the translator. `max_tokens` is required —
-/// wave 93 batch C: missing, the cap depended on the candidate,
-/// unbounded toward OpenAI shapes and a fabricated 4096 toward
-/// Anthropic; Anthropic's own API requires it and Claude Code
-/// sends it. A lone `max_completion_tokens` states the cap in
-/// the other spelling and passes; `count_tokens` shares this
-/// validator, so the count describes a sendable request.)
+/// is validated by the translator. `max_tokens` is required on
+/// the generating surface — wave 93 batch C: missing, the cap
+/// depended on the candidate, unbounded toward OpenAI shapes
+/// and a fabricated 4096 toward Anthropic; Anthropic's own API
+/// requires it and Claude Code sends it. A lone
+/// `max_completion_tokens` states the cap in the other spelling
+/// and passes. Wave 94 batch C: `count_tokens` shares this
+/// validator but not the cap rules — the standard count shape
+/// carries no `max_tokens` at all, so on a count the
+/// generating-only fields are type-checked when present, never
+/// required, and the budget-below-cap relation does not bind.)
 /// `max_tokens: 0` is the one zero allowed — Anthropic's cache
 /// pre-warm spelling, on this surface only (an OpenAI chat or
 /// Responses zero keeps its existing handling) — and only in a
@@ -4293,6 +4316,16 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
 /// forced-tool-choice pre-warms refuse locally here, before any
 /// candidate is contacted.
 fn validate_anthropic_shape(body: &Value) -> Option<String> {
+    validate_anthropic_shape_for(body, true)
+}
+
+/// [`validate_anthropic_shape`] parameterized by surface:
+/// `generating` is `/v1/messages`; a count (`false`) keeps
+/// every type check but none of the generating-only verdicts
+/// (required cap, cap-spelling disagreement, pre-warm
+/// incompatibility, budget below the cap) — those fields are
+/// inert on a count and strip before a native forward.
+fn validate_anthropic_shape_for(body: &Value, generating: bool) -> Option<String> {
     // Null spells unset for the known fields below (wave
     // 78 batch B: `max_tokens` / sampling /
     // `stop_sequences` / `tool_choice` nulls were 400s
@@ -4315,25 +4348,27 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
     // so a disagreeing pair capped by candidate. Same
     // rule as chat: equal/null pass, disagreement (and a
     // wrong type, which no candidate could read) is a
-    // loud 400 naming the field. `count_tokens` shares
-    // this validator, so the count describes a sendable
-    // request here too.
+    // loud 400 naming the field. On a count only the
+    // type check binds (wave 94 batch C): both spellings
+    // are inert there and strip before a native forward.
     if let Some(max_completion_tokens) = body.get("max_completion_tokens").filter(|v| !v.is_null())
     {
         let Some(max_completion_tokens) = max_completion_tokens.as_u64() else {
             return Some("`max_completion_tokens` must be a non-negative integer".into());
         };
-        if let Some(max_tokens) = body
-            .get("max_tokens")
-            .filter(|v| !v.is_null())
-            .and_then(Value::as_u64)
-        {
-            if max_tokens != max_completion_tokens {
-                return Some(
-                    "`max_tokens` and `max_completion_tokens` disagree; \
-                     state one output-token cap"
-                        .into(),
-                );
+        if generating {
+            if let Some(max_tokens) = body
+                .get("max_tokens")
+                .filter(|v| !v.is_null())
+                .and_then(Value::as_u64)
+            {
+                if max_tokens != max_completion_tokens {
+                    return Some(
+                        "`max_tokens` and `max_completion_tokens` disagree; \
+                         state one output-token cap"
+                            .into(),
+                    );
+                }
             }
         }
     }
@@ -4342,16 +4377,24 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
     // `max_completion_tokens: 0` refuses stream/thinking/
     // structured/forced-tool combinations exactly like
     // `max_tokens: 0`. After the disagreement check above,
-    // so a disagreeing pair answers that first.
-    // `count_tokens` shares this validator and inherits.
-    if let Some(message) = vibe_router_translate::anthropic_prewarm_error(body) {
-        return Some(message);
+    // so a disagreeing pair answers that first. A count
+    // generates nothing, so no pre-warm verdict binds it
+    // (wave 94 batch C).
+    if generating {
+        if let Some(message) = vibe_router_translate::anthropic_prewarm_error(body) {
+            return Some(message);
+        }
     }
     // `system: null` spells unset, like `tools: null`
     // (wave 77 batch B: the two surfaces disagreed, and
     // this one rejected the null the translator reads
-    // as absent).
+    // as absent). An empty string is not unset (wave 94
+    // batch C): it is an empty system prompt, refused
+    // like every other empty content spelling.
     if let Some(system) = body.get("system").filter(|v| !v.is_null()) {
+        if system.as_str() == Some("") {
+            return Some("`system` must not be empty".into());
+        }
         if !system.is_string() && !system.is_array() {
             return Some("`system` must be a string or an array of content blocks".into());
         }
@@ -4586,11 +4629,14 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
     if let Some(message) = validate_anthropic_nested(body) {
         return Some(message);
     }
-    // Required cap (wave 93 batch C): neither spelling
+    // Required cap (wave 93 batch C, generating surface
+    // only since wave 94 batch C): neither spelling
     // stated (null spells unset) is a loud 400 naming
     // `max_tokens`, before any candidate is contacted —
-    // never a candidate-dependent cap.
-    if body.get("max_tokens").is_none_or(Value::is_null)
+    // never a candidate-dependent cap. A count states no
+    // cap in the standard shape and is never required to.
+    if generating
+        && body.get("max_tokens").is_none_or(Value::is_null)
         && body.get("max_completion_tokens").is_none_or(Value::is_null)
     {
         return Some(
@@ -4599,14 +4645,15 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
                 .into(),
         );
     }
-    // Thinking budget below the cap (wave 93 batch C):
+    // Thinking budget below the cap (wave 93 batch C,
+    // generating surface only since wave 94 batch C):
     // Anthropic requires `budget_tokens < max_tokens`;
     // at/above it served 200 and clamped or rejected by
     // candidate. Judged on the effective cap, so the
     // `max_completion_tokens` spelling binds too. The
     // pre-warm zero keeps its own incompatibility
-    // verdict below.
-    {
+    // verdict below. A count has no cap to sit below.
+    if generating {
         let cap = body
             .get("max_tokens")
             .filter(|v| !v.is_null())
@@ -4754,7 +4801,12 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
             }
             let bad = match block.get("type").and_then(Value::as_str) {
                 Some("text") => {
-                    if !block.get("text").is_some_and(Value::is_string) {
+                    // Wave 94 batch C: an empty text block
+                    // is empty content in block spelling,
+                    // refused like the empty string.
+                    if block.get("text").and_then(Value::as_str) == Some("") {
+                        Some(format!("`{label}.text` must not be empty"))
+                    } else if !block.get("text").is_some_and(Value::is_string) {
                         Some(format!("`{label}.text` must be a string"))
                     } else {
                         None
@@ -4815,6 +4867,16 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
                             "`{label}.content` must be a string or an array \
                              of content blocks"
                         ))
+                    } else if block.get("content").and_then(Value::as_str) == Some("")
+                        || block
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|nested| nested.is_empty())
+                    {
+                        // Wave 94 batch C: an empty tool
+                        // result is empty content, like the
+                        // chat tool turn's `""`.
+                        Some(format!("`{label}.content` must not be empty"))
                     } else if let Some(nested) = block.get("content").and_then(Value::as_array) {
                         validate_blocks(nested, &format!("{label}.content"))
                     } else {
@@ -4848,6 +4910,9 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
         None
     }
     if let Some(system) = body.get("system").and_then(Value::as_array) {
+        if system.is_empty() {
+            return Some("`system` must not be empty".into());
+        }
         if let Some(message) = validate_blocks(system, "system") {
             return Some(message);
         }
@@ -4877,9 +4942,11 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
             // 400 — three spellings of no content, three
             // verdicts. Content is required: a string or a
             // non-empty block array, on messages and
-            // count_tokens alike (shared validator).
+            // count_tokens alike (shared validator). Wave
+            // 94 batch C closes the fourth spelling: an
+            // empty string is the same empty turn.
             match message.get("content") {
-                Some(Value::String(_)) => {}
+                Some(Value::String(text)) if !text.is_empty() => {}
                 Some(Value::Array(blocks)) if !blocks.is_empty() => {
                     if let Some(message) =
                         validate_blocks(blocks, &format!("messages[{i}].content"))
@@ -4889,8 +4956,8 @@ fn validate_anthropic_nested(body: &Value) -> Option<String> {
                 }
                 _ => {
                     return Some(format!(
-                        "`messages[{i}].content` is required and must be a string \
-                         or a non-empty array of content blocks"
+                        "`messages[{i}].content` is required and must be a \
+                         non-empty string or a non-empty array of content blocks"
                     ));
                 }
             }
@@ -7086,12 +7153,17 @@ pub async fn anthropic_count_tokens(
     // `temperature`, a bogus `tool_choice`, or a bad
     // `stop_sequences` counted here described a request
     // `/v1/messages` would reject, so the count lied
-    // about a request that can never be sent.
+    // about a request that can never be sent. The one
+    // surface difference (wave 94 batch C): the standard
+    // count shape states no output cap, so the cap rules
+    // do not bind here — generating-only fields are
+    // type-checked when present, inert, and strip before
+    // a native forward.
     // `tools: null` / `system: null` spell unset on both
     // surfaces and leave the body here, so a native count
     // forward never carries a null the generating
     // translation would have dropped.
-    if let Some(message) = validate_anthropic_shape(&body) {
+    if let Some(message) = validate_anthropic_shape_for(&body, false) {
         return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", &message);
     }
     // Translator tool validations (wave 87 batch A): tool
@@ -21396,8 +21468,9 @@ mod panic_guard_tests {
         // native upstreams while an OpenAI upstream picked
         // its own spelling, so one request capped by
         // candidate. Disagreement is a loud 400 naming both
-        // on chat and Anthropic (count_tokens shares the
-        // Anthropic validator); equal and null-unset pass.
+        // on chat and Anthropic messages (a count states no
+        // cap and both spellings strip there, wave 94);
+        // equal and null-unset pass.
         let chat = |extra: Value| {
             let mut body = json!({"model": "a/m",
                 "messages": [{"role": "user", "content": "hi"}]});
@@ -21542,9 +21615,8 @@ mod panic_guard_tests {
             assert!(message.contains("max_tokens"), "{body}: {message}");
         }
         // A stated cap in either spelling, and the
-        // pre-warm zero, pass (count_tokens shares this
-        // validator, so the count describes a sendable
-        // request).
+        // pre-warm zero, pass on the generating surface
+        // (a count requires no cap at all, wave 94).
         for body in [
             json!({"model": "a/m", "max_tokens": 16,
                 "messages": [{"role": "user", "content": "hi"}]}),
@@ -28158,6 +28230,227 @@ mod wave77_batch_b_tests {
         assert_eq!(validate_anthropic_shape(&nulls), None, "{nulls}");
         let resp = request(state, "POST", "/v1/messages/count_tokens", &[], nulls).await;
         assert_eq!(resp.status(), StatusCode::OK, "null tools/system count");
+    }
+
+    #[tokio::test]
+    async fn count_tokens_standard_shape_without_cap_wave94() {
+        // Wave 94 batch C: the standard Anthropic
+        // count_tokens shape carries no `max_tokens` (it
+        // generates nothing), but the shared validator
+        // required the generating cap, so a conforming
+        // client got a 400. The cap (and the
+        // budget-below-cap relation) binds only
+        // /v1/messages; on a count the generating-only
+        // fields are type-checked when present and inert.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nhost = \"127.0.0.1\"\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        for body in [
+            // The standard count shape: no cap at all.
+            json!({"model": "p/m",
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "p/m", "max_tokens": null,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            // Generating-only fields present and well-typed:
+            // inert on a count, budget relation included.
+            json!({"model": "p/m", "max_tokens": 16, "stream": true,
+                   "temperature": 0.5, "top_p": 0.9, "top_k": 40,
+                   "stop_sequences": ["STOP"],
+                   "thinking": {"type": "enabled", "budget_tokens": 1024},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "p/m", "max_completion_tokens": 16,
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &[],
+                body.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK, "count {body}");
+            let counted = body_json(resp).await;
+            assert!(
+                counted["input_tokens"].is_number(),
+                "count {body}: {counted}"
+            );
+        }
+        // Wrong-typed generating fields still name the
+        // field on a count; the generating surface keeps
+        // requiring the cap and the budget relation.
+        for (body, needle) in [
+            (
+                json!({"model": "p/m", "max_tokens": "16",
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                "max_tokens",
+            ),
+            (
+                json!({"model": "p/m", "stream": "yes",
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                "stream",
+            ),
+            (
+                json!({"model": "p/m", "temperature": "hot",
+                       "messages": [{"role": "user", "content": "hi"}]}),
+                "temperature",
+            ),
+        ] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                "/v1/messages/count_tokens",
+                &[],
+                body.clone(),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "count {body}");
+            let resp_body = body_json(resp).await;
+            assert!(
+                resp_body["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "count {body}: {resp_body}"
+            );
+        }
+        for body in [
+            json!({"model": "p/m",
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "p/m", "max_tokens": 16,
+                   "thinking": {"type": "enabled", "budget_tokens": 1024},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+        ] {
+            let resp = request(state.clone(), "POST", "/v1/messages", &[], body.clone()).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "messages keeps the cap rules: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_content_rejected_wave94() {
+        // Wave 94 batch C: `content: []` and `content: ""`
+        // passed chat validation (an empty turn forwarded
+        // or dropped by candidate), and Anthropic accepted
+        // an empty-string turn / empty text block. Empty
+        // content is a loud 400 naming the entry; the
+        // assistant tool-call/refusal turn keeps its
+        // empty-string spelling.
+        let chat =
+            |messages: Value| validate_chat_shape(&json!({"model": "a/m", "messages": messages}));
+        for messages in [
+            json!([{"role": "user", "content": []}]),
+            json!([{"role": "user", "content": ""}]),
+            json!([{"role": "system", "content": ""},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "developer", "content": ""},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "tool", "tool_call_id": "c1", "content": ""}]),
+            json!([{"role": "tool", "tool_call_id": "c1", "content": []}]),
+            json!([{"role": "assistant", "content": ""},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "assistant", "content": [],
+                    "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": "f", "arguments": "{}"}}]},
+                   {"role": "user", "content": "hi"}]),
+        ] {
+            let message = chat(messages.clone())
+                .unwrap_or_else(|| panic!("empty content accepted: {messages}"));
+            assert!(
+                message.contains("messages[0].content"),
+                "{messages}: {message}"
+            );
+        }
+        for messages in [
+            json!([{"role": "user", "content": "hi"}]),
+            json!([{"role": "assistant", "content": "",
+                    "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": "f", "arguments": "{}"}}]},
+                   {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+                   {"role": "user", "content": "hi"}]),
+            json!([{"role": "assistant", "content": "",
+                    "refusal": "cannot help"},
+                   {"role": "user", "content": "hi"}]),
+        ] {
+            assert_eq!(chat(messages.clone()), None, "{messages}");
+        }
+
+        // Anthropic: the same policy on the string and
+        // text-block spellings, system included; a
+        // tool_use turn and a non-empty text block pass.
+        let anthropic = |extra: Value| {
+            let mut body = json!({"model": "a/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_anthropic_shape(&body)
+        };
+        for (extra, needle) in [
+            (
+                json!({"messages": [{"role": "user", "content": ""}]}),
+                "messages[0].content",
+            ),
+            (
+                json!({"messages": [{"role": "assistant", "content": ""},
+                                    {"role": "user", "content": "hi"}]}),
+                "messages[0].content",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": ""}]}]}),
+                "messages[0].content[0].text",
+            ),
+            (
+                json!({"messages": [{"role": "user", "content": [
+                    {"type": "text", "text": "hi"},
+                    {"type": "text", "text": ""}]}]}),
+                "messages[0].content[1].text",
+            ),
+            (json!({"system": ""}), "system"),
+            (
+                json!({"system": [{"type": "text", "text": ""}]}),
+                "system[0].text",
+            ),
+            (
+                json!({"messages": [
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "t1", "name": "f",
+                         "input": {}}]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t1",
+                         "content": ""}]}]}),
+                "messages[1].content[0].content",
+            ),
+        ] {
+            let message = anthropic(extra.clone())
+                .unwrap_or_else(|| panic!("empty content accepted: {extra}"));
+            assert!(message.contains(needle), "{extra}: {message}");
+        }
+        for extra in [
+            json!({}),
+            json!({"system": "be brief"}),
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi"}]}]}),
+            json!({"messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t1", "name": "f",
+                     "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1",
+                     "content": "ok"}]},
+                {"role": "user", "content": "hi"}]}),
+        ] {
+            assert_eq!(anthropic(extra.clone()), None, "{extra}");
+        }
     }
 
     #[test]

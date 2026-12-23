@@ -6869,6 +6869,62 @@ async fn count_tokens_contacts_one_pooled_key_wave92() {
     );
 }
 
+/// Wave 94 batch C: a native count forward carried the
+/// generating-only fields (`max_tokens`, `stream`,
+/// sampling) verbatim to the Anthropic count endpoint,
+/// which does not define them. They strip before the
+/// forward; the counting fields ride untouched.
+#[tokio::test]
+async fn count_tokens_strips_generating_fields_wave94() {
+    let mut mock = MockUpstream::json(200, "OK", r#"{"input_tokens":7}"#).await;
+    let upstream = HttpUpstream::new(registry_for(anthropic_provider(&mock.url())));
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+    request.body = serde_json::json!({
+        "model": "m1",
+        "system": "be brief",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"name": "f", "input_schema": {"type": "object"}}],
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "max_tokens": 16,
+        "max_completion_tokens": 16,
+        "stream": true,
+        "temperature": 0.5,
+        "top_p": 0.9,
+        "top_k": 40,
+        "stop_sequences": ["STOP"]
+    });
+    let resp = upstream.execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "native count serves: {resp:?}"
+    );
+    let text = mock.request_text(0).await;
+    assert!(
+        text.starts_with("POST /v1/messages/count_tokens "),
+        "{text}"
+    );
+    let sent: serde_json::Value =
+        serde_json::from_str(text.split("\r\n\r\n").nth(1).expect("request body"))
+            .expect("sent body is JSON");
+    for field in [
+        "max_tokens",
+        "max_completion_tokens",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+    ] {
+        assert!(sent.get(field).is_none(), "{field} forwarded: {sent}");
+    }
+    assert_eq!(sent["model"], "m1", "{sent}");
+    assert_eq!(sent["system"], "be brief", "{sent}");
+    assert_eq!(sent["messages"][0]["content"], "hi", "{sent}");
+    assert_eq!(sent["tools"][0]["name"], "f", "{sent}");
+    assert_eq!(sent["thinking"]["budget_tokens"], 1024, "{sent}");
+}
+
 /// Wave 92 batch A: clear account/billing wording the
 /// classifier scopes to the provider (account suspended,
 /// insufficient credits/balance, billing disabled) marks

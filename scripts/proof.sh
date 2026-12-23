@@ -82,15 +82,27 @@ case "${1:-}" in
 esac
 
 BASE="${VIBE_ROUTER_URL:-http://127.0.0.1:20128}"
+# A query or fragment on the base URL mangles every
+# request path (`$BASE/health` lands after the query and
+# 404s as a different route; wave 94 batch C). Refuse it
+# as a named setup error before the first request; the
+# pasted value itself is never printed (it may carry a
+# token).
+case "$BASE" in
+  *'?'*|*'#'*)
+    echo "FAIL setup: VIBE_ROUTER_URL must not contain a query string or fragment; give the bare base URL" >&2
+    exit 1
+    ;;
+esac
 BASE="${BASE%/}"
 MODEL="${1:-${PROOF_MODEL:-daily-free}}"
 TIMEOUT="${PROOF_TIMEOUT:-120}"
 
-# Display form of BASE with any userinfo, query, and
-# fragment redacted (wave 92 batch C): a base URL pasted
-# with credentials or a token query used to print them in
-# the proof header, where logs keep them. Requests still
-# use BASE itself; only the printed form is redacted.
+# Display form of BASE with any userinfo redacted (wave
+# 92 batch C): a base URL pasted with credentials used
+# to print them in the proof header, where logs keep
+# them. Requests still use BASE itself; only the printed
+# form is redacted. (Query/fragment bases refuse above.)
 redact_base() {
   local rest authority suffix
   rest="${BASE%%#*}"

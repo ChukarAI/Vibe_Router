@@ -2550,8 +2550,10 @@ impl UpstreamClient for HttpUpstream {
             ));
         }
 
-        // count_tokens forwards verbatim to an Anthropic-format
-        // upstream only; any other dialect refuses locally,
+        // count_tokens forwards to an Anthropic-format
+        // upstream only (generating-only fields stripped
+        // below, wave 94 batch C); any other dialect
+        // refuses locally,
         // pre-contact (the routing layer estimates instead of
         // selecting such a candidate, so this is the second
         // lock against a generation swap).
@@ -2810,6 +2812,29 @@ impl UpstreamClient for HttpUpstream {
                     ));
                 }
             };
+            // A native count defines no generating fields
+            // (wave 94 batch C): the cap spellings, `stream`
+            // and the sampling knobs a client may have
+            // stated (type-checked at ingress, inert on a
+            // count) strip here, so the Anthropic count
+            // endpoint never receives fields it does not
+            // define. The counting fields ride untouched.
+            let mut request_body = request_body;
+            if req.operation == UpstreamOperation::CountTokens {
+                if let Some(obj) = request_body.as_object_mut() {
+                    for field in [
+                        "max_tokens",
+                        "max_completion_tokens",
+                        "stream",
+                        "temperature",
+                        "top_p",
+                        "top_k",
+                        "stop_sequences",
+                    ] {
+                        obj.remove(field);
+                    }
+                }
+            }
             (request_body, url)
         } else {
             // Merge with the router-owned strip above (the

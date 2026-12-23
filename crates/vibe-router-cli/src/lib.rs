@@ -11674,6 +11674,44 @@ id = "m"
             assert!(text.contains("Usage:"), "{script} {args:?} usage: {text}");
         }
 
+        // Wave 94 batch C: a query/fragment on
+        // VIBE_ROUTER_URL mangled every request path
+        // (`$BASE/health` landed after the query). It is
+        // a named setup error before the first request,
+        // and the pasted value (a token query) is never
+        // printed back.
+        #[cfg(unix)]
+        for base in [
+            "http://127.0.0.1:20128?token=sekrit",
+            "http://127.0.0.1:20128#frag",
+            "http://127.0.0.1:20128/base?x=1",
+        ] {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", base)
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "proof.sh {base} must refuse");
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                text.contains("FAIL setup: VIBE_ROUTER_URL"),
+                "named setup error: {text}"
+            );
+            assert!(
+                text.contains("query") && text.contains("fragment"),
+                "names the defect: {text}"
+            );
+            assert!(!text.contains("sekrit"), "value never printed: {text}");
+            assert!(
+                !text.contains("== proof:") && !text.contains("PASS "),
+                "refused before the first request: {text}"
+            );
+        }
+
         // 5. demo.sh: trap before temp/exits, wait on
         // cleanup, numeric port validation.
         let demo = read("examples/demo/demo.sh");

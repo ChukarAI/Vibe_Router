@@ -344,9 +344,10 @@ enum Terminal {
     /// Upstream truncated (content, then EOF with zero
     /// terminal evidence): error frame, then `[DONE]`.
     Truncated(String),
-    /// The event channel closed with no terminal event: no
-    /// `[DONE]` is synthesized (the pump died; inventing a clean
-    /// end would hide it).
+    /// The event channel closed with no terminal event
+    /// (the pump died). A shapeless stream still owes the
+    /// synthesized error frame then `[DONE]` (wave 94
+    /// batch C); inventing a clean end would hide it.
     Closed,
 }
 
@@ -977,6 +978,19 @@ pub(crate) async fn relay_with_heartbeat(
             "upstream stream ended with an error finish_reason".to_string(),
             "server_error",
         ))
+    } else if !completed_upstream && !saw_usable && choice_error.is_none() {
+        // Shapeless stream (wave 94 batch C): only
+        // envelope/garbage chunks, then a clean `[DONE]`,
+        // EOF, or a dead pump — no error payload ever
+        // reached the client, so the committed 200 read
+        // as an empty success. Synthesize the error frame
+        // (then `[DONE]` below) for every such terminal;
+        // a stated choice error already relayed is the
+        // error payload and is not duplicated.
+        Some((
+            "upstream stream ended without any content".to_string(),
+            "server_error",
+        ))
     } else {
         None
     };
@@ -1009,10 +1023,12 @@ pub(crate) async fn relay_with_heartbeat(
         }
         return outcome;
     }
-    if saw_error {
+    if saw_error || (!completed_upstream && !saw_usable && choice_error.is_some()) {
         // An error payload chunk already reached the
-        // client; it still owes the `[DONE]` terminator
-        // after it (wave 93 batch C), never a completion.
+        // client (top-level, or a stated choice error with
+        // no usable sibling); it still owes the `[DONE]`
+        // terminator after it (wave 93 batch C), never a
+        // completion and never a second error frame.
         if send_frame(&out, encode_frame(DONE_TOKEN), deadline)
             .await
             .is_err()
@@ -2505,11 +2521,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shapeless_stream_error_frame_before_done_wave94() {
+        // Wave 94 batch C: an early-committed chat stream
+        // whose upstream sent only shapeless chunks ended
+        // as a clean `[DONE]` (DoneToken), a bare close
+        // (Eof), or silence (Closed) with no error frame,
+        // so parsers read a failed stream as an empty
+        // success. Every non-completed terminal with no
+        // error payload already relayed now synthesizes
+        // the error frame, then `[DONE]`; booking and
+        // cache eligibility are untouched.
+        let garbage = r#"{"choices":[{}]}"#;
+        for (label, events) in [
+            (
+                "DoneToken",
+                vec![
+                    StreamEvent::Chunk(garbage.into()),
+                    StreamEvent::Chunk(DONE_TOKEN.into()),
+                ],
+            ),
+            (
+                "Eof",
+                vec![StreamEvent::Chunk(garbage.into()), StreamEvent::Done],
+            ),
+            ("Closed", vec![StreamEvent::Chunk(garbage.into())]),
+            ("ClosedEmpty", vec![]),
+        ] {
+            let (frames, outcome) = run(events, "a/x").await;
+            assert!(!outcome.completed, "{label}: {frames:?}");
+            assert!(outcome.upstream_failed, "{label}: {frames:?}");
+            assert!(!outcome.terminal_marker_seen, "{label}: {frames:?}");
+            assert_eq!(
+                frames.last().map(String::as_str),
+                Some("data: [DONE]"),
+                "{label}: error frame then [DONE]: {frames:?}"
+            );
+            let error_at = frames.len() - 2;
+            assert!(
+                frames[error_at].contains("\"error\"") && frames[error_at].contains("server_error"),
+                "{label}: synthesized error frame before [DONE]: {frames:?}"
+            );
+            assert!(
+                !outcome
+                    .recorded_frames
+                    .iter()
+                    .any(|f| String::from_utf8_lossy(f).contains("server_error")),
+                "{label}: the synthesized frame is never recorded"
+            );
+        }
+        // A stated top-level error payload already reached
+        // the client: no second synthesized frame, just
+        // the `[DONE]` terminator after it.
+        let (frames, outcome) = run(
+            vec![
+                StreamEvent::Chunk(r#"{"error":{"message":"boom","type":"api_error"}}"#.into()),
+                StreamEvent::Chunk(DONE_TOKEN.into()),
+            ],
+            "a/x",
+        )
+        .await;
+        assert!(!outcome.completed, "{frames:?}");
+        assert_eq!(frames.len(), 2, "error payload + [DONE]: {frames:?}");
+        assert!(frames[0].contains("boom"), "{frames:?}");
+        assert_eq!(frames[1], "data: [DONE]");
+    }
+
+    #[tokio::test]
     async fn empty_stream_reports_zero_and_incomplete() {
+        // Wave 94 batch C: the empty (Closed) stream owes
+        // the synthesized error frame then `[DONE]`; usage
+        // still reports zero and nothing completes.
         let (frames, outcome) = run(vec![], "a/x").await;
         assert!(!outcome.completed);
-        assert_eq!(outcome.events_sent, 0);
-        assert!(frames.is_empty());
+        assert_eq!(frames.len(), 2, "error frame + [DONE]: {frames:?}");
+        assert!(frames[0].contains("server_error"), "{frames:?}");
+        assert_eq!(frames[1], "data: [DONE]");
         assert!(outcome.usage.is_zero());
     }
 
