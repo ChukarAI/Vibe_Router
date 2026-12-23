@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 91 batch D numbers/deploy**: binary
+  15,345,272 bytes (15.35 MB / 14.63 MiB, sha256
+  `06882ade...274bf`), 2588 tests listed (batch C full
+  run 2582+ pass, 4 fail: sandbox UDP, timing and
+  prewarm-expectation classes), 91 waves, sampler 6210
+  one-minute samples (6121 assignment 200, 89 non-200
+  rows, frozen 2026-12-23), RSS mean 15.59 MiB, local
+  models 59 entries (23 stated tier, 47 latency p50),
+  Rust 235,569 lines (crates .rs), zero-key demo 12
+  beats exit 0 on the final binary. Local deploy and
+  external VM `vibe-router1` both run the wave-91
+  binary (sha256 verified, wave-90 kept
+  bak-pre-wave91, auth on, no public address mapping);
+  VM assignment with key `200` tier standard ready
+  observed_success, `401` without key, completions via
+  groq and via `nararouter/mistral-5-0-nano` returned
+  exact `OK`.
+- **Wave 91 batch C first-touch**: exact secret scrub,
+  format-refusal terminal, zero-cap and known-field
+  validation, demo/proof hardening, dashboard tab hash.
+- **Wave 91 batch A quota/key**: typed error detail,
+  clear-account key mark and sibling skip,
+  rotation-exhaustion evidence, quota auth stated
+  waits, assignment and daily-free free-only re-judge.
 - **Wave 91 batch B load/SQLite**: an abandoned writer
   flush no longer consumes the one-shot dropped-row
   error; usage totals serve their 10s TTL snapshot
