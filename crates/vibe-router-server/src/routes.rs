@@ -3140,10 +3140,17 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     }
     // Wrong-typed consumed fields: loud, naming the field.
     let present = |field: &str| body.get(field).filter(|v| !v.is_null());
-    for field in ["max_tokens", "max_completion_tokens", "top_k"] {
-        if present(field).is_some_and(|v| v.as_u64().is_none()) {
-            return Some(format!("`{field}` must be a non-negative integer"));
+    // Wave 91 batch C M1: a zero output cap on chat
+    // forwarded to burn an attempt, reinterpreted by
+    // candidate (the Anthropic pre-warm zero belongs to
+    // /v1/messages only). Local 400, zero contact.
+    for field in ["max_tokens", "max_completion_tokens"] {
+        if present(field).is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+            return Some(format!("`{field}` must be a positive integer"));
         }
+    }
+    if present("top_k").is_some_and(|v| v.as_u64().is_none()) {
+        return Some("`top_k` must be a non-negative integer".into());
     }
     // Conflicting output-cap spellings (wave 83 batch A):
     // `max_tokens` silently won toward Anthropic/Gemini/
@@ -3354,6 +3361,60 @@ fn validate_chat_shape(body: &Value) -> Option<String> {
     }
     if present("store").is_some_and(|v| !v.is_boolean()) {
         return Some("`store` must be a boolean".into());
+    }
+    // Wave 91 batch C M3: `web_search_options` /
+    // `prompt_cache_retention` were type-unchecked, so
+    // a wrong type forwarded to an OpenAI upstream to
+    // reject or vanished toward native shapes. Valid
+    // shapes forward verbatim toward OpenAI and signal
+    // as dropped toward native formats (translator's
+    // dropped-fields list); wrong types are local
+    // 400s naming the field.
+    if let Some(options) = present("web_search_options") {
+        if !options.is_object() {
+            return Some("`web_search_options` must be an object".into());
+        }
+        if options
+            .get("search_context_size")
+            .filter(|v| !v.is_null())
+            .is_some_and(|v| !v.is_string())
+        {
+            return Some("`web_search_options.search_context_size` must be a string".into());
+        }
+        if let Some(location) = options.get("user_location").filter(|v| !v.is_null()) {
+            if !location.is_object() {
+                return Some("`web_search_options.user_location` must be an object".into());
+            }
+            if location
+                .get("type")
+                .filter(|v| !v.is_null())
+                .is_some_and(|v| !v.is_string())
+            {
+                return Some("`web_search_options.user_location.type` must be a string".into());
+            }
+            if let Some(approximate) = location.get("approximate").filter(|v| !v.is_null()) {
+                if !approximate.is_object() {
+                    return Some(
+                        "`web_search_options.user_location.approximate` must be an object".into(),
+                    );
+                }
+                for field in ["country", "city", "region", "timezone"] {
+                    if approximate
+                        .get(field)
+                        .filter(|v| !v.is_null())
+                        .is_some_and(|v| !v.is_string())
+                    {
+                        return Some(format!(
+                            "`web_search_options.user_location.approximate.{field}` \
+                             must be a string"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if present("prompt_cache_retention").is_some_and(|v| !v.is_string()) {
+        return Some("`prompt_cache_retention` must be a string".into());
     }
     if let Some(metadata) = present("metadata") {
         let Some(metadata) = metadata.as_object() else {
@@ -4198,27 +4259,161 @@ fn validate_anthropic_shape(body: &Value) -> Option<String> {
     // count_tokens alike. Null spells unset. `container`
     // accepts the object form (`{"id": …}`) and the
     // string-id form; every other type is loud.
-    if let Some(container) = body.get("container").filter(|v| !v.is_null()) {
+    // Wave 91 batch C M2: the known Anthropic fields
+    // below bag verbatim and require an Anthropic
+    // candidate when valid; a wrong type used to bag
+    // just the same and forward for the upstream to
+    // reject. Type-check the known fields and the
+    // nested entries of `mcp_servers` / `container` /
+    // `context_management`, naming the field; unknown
+    // keys inside them stay verbatim (forward
+    // compatibility), null spells unset.
+    fn present(value: Option<&Value>) -> Option<&Value> {
+        value.filter(|v| !v.is_null())
+    }
+    fn string_field(holder: &Value, label: &str, field: &str) -> Option<String> {
+        present(holder.get(field))
+            .filter(|v| !v.is_string())
+            .map(|_| format!("`{label}.{field}` must be a string"))
+    }
+    if let Some(cache_control) = present(body.get("cache_control")) {
+        if !cache_control.is_object() {
+            return Some("`cache_control` must be an object".into());
+        }
+        for field in ["type", "ttl"] {
+            if let Some(message) = string_field(cache_control, "cache_control", field) {
+                return Some(message);
+            }
+        }
+    }
+    for field in ["inference_geo", "speed"] {
+        if present(body.get(field)).is_some_and(|v| !v.is_string()) {
+            return Some(format!("`{field}` must be a string"));
+        }
+    }
+    if let Some(diagnostics) = present(body.get("diagnostics")) {
+        if !diagnostics.is_object() {
+            return Some("`diagnostics` must be an object".into());
+        }
+        if let Some(message) = string_field(diagnostics, "diagnostics", "previous_message_id") {
+            return Some(message);
+        }
+    }
+    if let Some(container) = present(body.get("container")) {
         let valid =
             container.is_object() || container.as_str().is_some_and(|id| !id.trim().is_empty());
         if !valid {
             return Some("`container` must be an object or a non-empty string id".into());
         }
-    }
-    if let Some(servers) = body.get("mcp_servers").filter(|v| !v.is_null()) {
-        let valid = servers
-            .as_array()
-            .is_some_and(|items| items.iter().all(Value::is_object));
-        if !valid {
-            return Some("`mcp_servers` must be an array of objects".into());
+        if container.is_object() {
+            if let Some(message) = string_field(container, "container", "id") {
+                return Some(message);
+            }
+            if let Some(skills) = present(container.get("skills")) {
+                let Some(skills) = skills.as_array() else {
+                    return Some("`container.skills` must be an array of objects".into());
+                };
+                for (i, skill) in skills.iter().enumerate() {
+                    if !skill.is_object() {
+                        return Some(format!("`container.skills[{i}]` must be an object"));
+                    }
+                    for field in ["type", "skill_id", "version"] {
+                        if let Some(message) =
+                            string_field(skill, &format!("container.skills[{i}]"), field)
+                        {
+                            return Some(message);
+                        }
+                    }
+                }
+            }
         }
     }
-    if body
-        .get("context_management")
-        .filter(|v| !v.is_null())
-        .is_some_and(|v| !v.is_object())
-    {
-        return Some("`context_management` must be an object".into());
+    if let Some(servers) = present(body.get("mcp_servers")) {
+        let Some(servers) = servers.as_array() else {
+            return Some("`mcp_servers` must be an array of objects".into());
+        };
+        for (i, server) in servers.iter().enumerate() {
+            if !server.is_object() {
+                return Some("`mcp_servers` must be an array of objects".into());
+            }
+            let label = format!("mcp_servers[{i}]");
+            for field in ["type", "url", "name", "authorization_token"] {
+                if let Some(message) = string_field(server, &label, field) {
+                    return Some(message);
+                }
+            }
+            if let Some(config) = present(server.get("tool_configuration")) {
+                if !config.is_object() {
+                    return Some(format!("`{label}.tool_configuration` must be an object"));
+                }
+                if present(config.get("enabled")).is_some_and(|v| !v.is_boolean()) {
+                    return Some(format!(
+                        "`{label}.tool_configuration.enabled` must be a boolean"
+                    ));
+                }
+                if present(config.get("allowed_tools")).is_some_and(|v| {
+                    v.as_array()
+                        .is_none_or(|items| !items.iter().all(Value::is_string))
+                }) {
+                    return Some(format!(
+                        "`{label}.tool_configuration.allowed_tools` \
+                         must be an array of strings"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(management) = present(body.get("context_management")) {
+        if !management.is_object() {
+            return Some("`context_management` must be an object".into());
+        }
+        if let Some(edits) = present(management.get("edits")) {
+            let Some(edits) = edits.as_array() else {
+                return Some("`context_management.edits` must be an array of objects".into());
+            };
+            for (i, edit) in edits.iter().enumerate() {
+                if !edit.is_object() {
+                    return Some(format!("`context_management.edits[{i}]` must be an object"));
+                }
+                let label = format!("context_management.edits[{i}]");
+                if let Some(message) = string_field(edit, &label, "type") {
+                    return Some(message);
+                }
+                for field in ["trigger", "keep", "clear_at_least"] {
+                    if let Some(bound) = present(edit.get(field)) {
+                        if !bound.is_object() {
+                            return Some(format!("`{label}.{field}` must be an object"));
+                        }
+                        if let Some(message) =
+                            string_field(bound, &format!("{label}.{field}"), "type")
+                        {
+                            return Some(message);
+                        }
+                        if present(bound.get("value")).is_some_and(|v| !v.is_number()) {
+                            return Some(format!("`{label}.{field}.value` must be a number"));
+                        }
+                    }
+                }
+                if present(edit.get("exclude_tools")).is_some_and(|v| {
+                    v.as_array()
+                        .is_none_or(|items| !items.iter().all(Value::is_string))
+                }) {
+                    return Some(format!(
+                        "`{label}.exclude_tools` must be an array of strings"
+                    ));
+                }
+                if present(edit.get("clear_tool_inputs")).is_some_and(|v| {
+                    !v.is_boolean()
+                        && v.as_array()
+                            .is_none_or(|items| !items.iter().all(Value::is_string))
+                }) {
+                    return Some(format!(
+                        "`{label}.clear_tool_inputs` must be a boolean \
+                         or an array of strings"
+                    ));
+                }
+            }
+        }
     }
     if let Some(metadata) = body.get("metadata").filter(|v| !v.is_null()) {
         if !metadata.is_object() {
@@ -20896,7 +21091,7 @@ mod panic_guard_tests {
         body["messages"][0]["tool_calls"] = Value::Null;
         assert_eq!(validate_chat_shape(&body), None, "{body}");
         let mut body = base;
-        body["max_tokens"] = json!(0);
+        body["max_tokens"] = json!(16);
         body["temperature"] = json!(0);
         body["seed"] = json!(-7);
         body["tools"] = json!([]);
@@ -20959,6 +21154,178 @@ mod panic_guard_tests {
         let message = anthropic(json!({"max_completion_tokens": "20"}))
             .expect("wrong-typed cap accepted on Anthropic");
         assert!(message.contains("max_completion_tokens"), "{message}");
+    }
+
+    #[test]
+    fn chat_zero_cap_and_known_field_types_wave91() {
+        // Wave 91 batch C M1: chat `max_tokens: 0` /
+        // `max_completion_tokens: 0` forwarded to burn an
+        // attempt (or reinterpret by candidate); local 400
+        // naming the field. Anthropic pre-warm zero is
+        // unchanged on its surface.
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "a/m",
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_chat_shape(&body)
+        };
+        for field in ["max_tokens", "max_completion_tokens"] {
+            let message =
+                chat(json!({field: 0})).unwrap_or_else(|| panic!("chat {field}: 0 accepted"));
+            assert!(message.contains(field), "{message}");
+        }
+        assert_eq!(
+            validate_anthropic_shape(&json!({"model": "a/m", "max_tokens": 0,
+                "messages": [{"role": "user", "content": "hi"}]})),
+            None,
+            "Anthropic pre-warm unchanged"
+        );
+        // M3: wrong-typed known chat fields are local
+        // 400s naming the field; valid shapes pass (the
+        // drop toward native formats is signalled by the
+        // translator's dropped-fields list).
+        for (extra, needle) in [
+            (json!({"web_search_options": "high"}), "web_search_options"),
+            (
+                json!({"web_search_options": {"search_context_size": 3}}),
+                "web_search_options.search_context_size",
+            ),
+            (
+                json!({"web_search_options": {"user_location": "us"}}),
+                "web_search_options.user_location",
+            ),
+            (
+                json!({"web_search_options": {"user_location": {
+                    "type": "approximate", "approximate": {"country": 1}}}}),
+                "web_search_options.user_location.approximate.country",
+            ),
+            (
+                json!({"prompt_cache_retention": 24}),
+                "prompt_cache_retention",
+            ),
+            (
+                json!({"prompt_cache_retention": true}),
+                "prompt_cache_retention",
+            ),
+        ] {
+            let message = chat(extra.clone()).unwrap_or_else(|| panic!("{extra} accepted"));
+            assert!(message.contains(needle), "{extra}: {message}");
+        }
+        for extra in [
+            json!({"web_search_options": {"search_context_size": "high",
+                "user_location": {"type": "approximate",
+                    "approximate": {"country": "DE", "city": "Berlin"}}}}),
+            json!({"web_search_options": {}}),
+            json!({"web_search_options": null}),
+            json!({"prompt_cache_retention": "24h"}),
+            json!({"prompt_cache_retention": null}),
+        ] {
+            assert_eq!(chat(extra.clone()), None, "{extra}");
+        }
+    }
+
+    #[test]
+    fn anthropic_known_field_types_wave91() {
+        // Wave 91 batch C M2: known Anthropic fields
+        // bagged verbatim whatever their type, so a
+        // wrong type forwarded to an Anthropic candidate
+        // to reject (messages + count_tokens share this
+        // validator). Valid shapes still pass and bag
+        // (require-Anthropic marking is the translator's,
+        // unchanged).
+        let anthropic = |extra: Value| {
+            let mut body = json!({"model": "a/m", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            validate_anthropic_shape(&body)
+        };
+        for (extra, needle) in [
+            (json!({"cache_control": "ephemeral"}), "cache_control"),
+            (json!({"cache_control": {"type": 1}}), "cache_control.type"),
+            (json!({"cache_control": {"ttl": 300}}), "cache_control.ttl"),
+            (json!({"inference_geo": 1}), "inference_geo"),
+            (json!({"speed": 1}), "speed"),
+            (json!({"diagnostics": "on"}), "diagnostics"),
+            (
+                json!({"diagnostics": {"previous_message_id": 1}}),
+                "diagnostics.previous_message_id",
+            ),
+            (json!({"mcp_servers": [{"type": 1}]}), "mcp_servers[0].type"),
+            (json!({"mcp_servers": [{"url": 1}]}), "mcp_servers[0].url"),
+            (json!({"mcp_servers": [{"name": 1}]}), "mcp_servers[0].name"),
+            (
+                json!({"mcp_servers": [{"authorization_token": 1}]}),
+                "mcp_servers[0].authorization_token",
+            ),
+            (
+                json!({"mcp_servers": [{"tool_configuration": "x"}]}),
+                "mcp_servers[0].tool_configuration",
+            ),
+            (
+                json!({"mcp_servers": [{"tool_configuration": {"enabled": "yes"}}]}),
+                "mcp_servers[0].tool_configuration.enabled",
+            ),
+            (
+                json!({"mcp_servers": [{"tool_configuration": {"allowed_tools": [1]}}]}),
+                "mcp_servers[0].tool_configuration.allowed_tools",
+            ),
+            (json!({"container": {"id": 1}}), "container.id"),
+            (json!({"container": {"skills": "x"}}), "container.skills"),
+            (
+                json!({"container": {"skills": [{"skill_id": 1}]}}),
+                "container.skills[0].skill_id",
+            ),
+            (
+                json!({"context_management": {"edits": "x"}}),
+                "context_management.edits",
+            ),
+            (
+                json!({"context_management": {"edits": [42]}}),
+                "context_management.edits[0]",
+            ),
+            (
+                json!({"context_management": {"edits": [{"type": 1}]}}),
+                "context_management.edits[0].type",
+            ),
+            (
+                json!({"context_management": {"edits": [{"trigger": "x"}]}}),
+                "context_management.edits[0].trigger",
+            ),
+            (
+                json!({"context_management": {"edits": [{"exclude_tools": [1]}]}}),
+                "context_management.edits[0].exclude_tools",
+            ),
+        ] {
+            let message = anthropic(extra.clone()).unwrap_or_else(|| panic!("{extra} accepted"));
+            assert!(message.contains(needle), "{extra}: {message}");
+        }
+        for extra in [
+            json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}),
+            json!({"cache_control": null}),
+            json!({"inference_geo": "us"}),
+            json!({"speed": "fast"}),
+            json!({"diagnostics": {"previous_message_id": "msg_1"}}),
+            json!({"diagnostics": {}}),
+            json!({"mcp_servers": [{"type": "url",
+                "url": "https://mcp.example", "name": "x",
+                "authorization_token": "tok",
+                "tool_configuration": {"enabled": true,
+                    "allowed_tools": ["search"]}}]}),
+            json!({"container": {"id": "cont_1", "skills": [
+                {"type": "anthropic", "skill_id": "xlsx", "version": "latest"}]}}),
+            json!({"context_management": {"edits": [
+                {"type": "clear_tool_uses_20250919",
+                 "trigger": {"type": "input_tokens", "value": 30000},
+                 "keep": {"type": "tool_uses", "value": 3},
+                 "exclude_tools": ["web_search"],
+                 "clear_tool_inputs": true}]}}),
+        ] {
+            assert_eq!(anthropic(extra.clone()), None, "{extra}");
+        }
     }
 
     #[test]

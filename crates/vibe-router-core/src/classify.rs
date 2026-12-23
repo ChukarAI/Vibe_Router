@@ -939,6 +939,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("xoxr-", 10),
         ("xoxs-", 10),
         ("AIza", 35),
+        // Wave 91 batch C defence in depth: Groq,
+        // NVIDIA, xAI, Perplexity, Cerebras,
+        // Hugging Face, and Replicate key prefixes.
+        // The exact presented secret is scrubbed
+        // separately at the transport; these shapes
+        // catch a sibling/rotated key echoed beside it.
+        ("gsk_", 20),
+        ("nvapi-", 20),
+        ("xai-", 20),
+        ("pplx-", 20),
+        ("csk-", 20),
+        ("hf_", 20),
+        ("r8_", 20),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -1139,6 +1152,39 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         cursor = end;
     }
     out.push_str(&text[cursor..]);
+    out
+}
+
+/// Scrub the exact secret(s) presented to a candidate
+/// out of an upstream error surface (wave 91 batch C
+/// H1): the shape scrubber above cannot know a short
+/// custom key (`k7x9q2`) or a short prefixed tail, and
+/// an upstream echoing the presented credential in its
+/// refusal relayed it verbatim to the terminal body,
+/// the logs, and committed stream error frames. The
+/// transport, which resolved the secret, replaces
+/// every exact occurrence with `[redacted]` before the
+/// body/frame leaves it. Longest first, so a secret
+/// containing another is removed whole; empty secrets
+/// state nothing. Wording around the secret survives,
+/// so classifier verdicts (quota, auth) are unchanged.
+pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut ordered: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    if ordered.is_empty() {
+        return text.to_string();
+    }
+    ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
+    ordered.dedup();
+    let mut out = text.to_string();
+    for secret in ordered {
+        if out.contains(secret) {
+            out = out.replace(secret, "[redacted]");
+        }
+    }
     out
 }
 
@@ -1500,6 +1546,36 @@ mod in_stream_error_status_tests {
             (
                 format!("token ghp_{} revoked", "abc123def456ghi789jkl012"),
                 "token [redacted] revoked",
+            ),
+            // Wave 91 batch C defence in depth: provider
+            // key prefixes the shape list missed.
+            (
+                format!("invalid key gsk_{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
+            ),
+            (
+                format!("invalid key nvapi-{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
+            ),
+            (
+                format!("invalid key xai-{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
+            ),
+            (
+                format!("invalid key pplx-{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
+            ),
+            (
+                format!("invalid key csk-{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
+            ),
+            (
+                format!("invalid key hf_{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
+            ),
+            (
+                format!("invalid key r8_{}", "abc123def456ghi789jkl012mno345"),
+                "invalid key [redacted]",
             ),
         ];
         for (input, want) in cases {

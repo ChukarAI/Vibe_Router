@@ -4397,9 +4397,11 @@ async fn anthropic_prewarm_incompatible_local_400_and_other_surfaces_zero_unchan
     );
     assert_eq!(anthropic.request_count(), 1);
 
-    // OpenAI chat zero is unchanged: forwarded as spelled to
-    // the OpenAI upstream, and a forged `_vibe_prewarm` body
-    // field is stripped at ingress, never honoured.
+    // Wave 91 batch C M1: OpenAI chat zero is a local
+    // 400 with zero upstream contact (the pre-warm zero
+    // belongs to /v1/messages only); a forged
+    // `_vibe_prewarm` body field is stripped at
+    // ingress, never honoured.
     let mut openai = openai;
     let resp = c
         .post(format!("{base}/v1/chat/completions"))
@@ -4410,10 +4412,29 @@ async fn anthropic_prewarm_incompatible_local_400_and_other_surfaces_zero_unchan
         .send()
         .await
         .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("max_tokens"),
+        "{v}"
+    );
+    assert_eq!(openai.request_count(), 0, "chat zero never contacted");
+    let resp = c
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "bad/m", "max_tokens": 16, "_vibe_prewarm": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
     let _ = resp.text().await.unwrap();
     let sent = openai.request_text(0).await;
-    assert!(sent.contains("\"max_tokens\":0"), "{sent}");
+    assert!(sent.contains("\"max_tokens\":16"), "{sent}");
     assert!(!sent.contains("_vibe_"), "forged marker leaked: {sent}");
 
     // Responses zero is unchanged: still a local 400.

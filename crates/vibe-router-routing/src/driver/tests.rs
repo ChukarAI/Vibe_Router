@@ -11141,6 +11141,55 @@ async fn converter_refusal_chain_terminals() {
         "blocked reopen advertised"
     );
 
+    // Wave 91 batch C H2: an Anthropic-only request, a
+    // format refusal, and a merely-cooling sibling whose
+    // format also cannot serve it: the 400 format refusal
+    // is the verdict, not a 503 inviting a retry that can
+    // never succeed. The mirror (cooling Anthropic
+    // sibling, which could serve) stays 503 + Retry-After.
+    for (sibling_format, want) in [
+        (vibe_router_core::WireFormat::OpenAi, 400),
+        (vibe_router_core::WireFormat::Anthropic, 503),
+    ] {
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        ));
+        health.record("b/y", Outcome::fallback(503));
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let mut formats = HashMap::new();
+        formats.insert("b/y".to_string(), sibling_format);
+        let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::FormatMismatch]);
+        let r = Router::new(
+            registry,
+            health,
+            Arc::new(TestClassifier),
+            Arc::new(ScriptedUpstream::new(scripts)),
+            quick_policy(),
+        );
+        let err = r
+            .route(serde_json::json!({
+                "model": "chain", "messages": [],
+                "_vibe_require_anthropic_format": true,
+                "_vibe_require_anthropic_reason": "`mcp_servers`"
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), want, "{sibling_format}: {}", err.message());
+        if want == 503 {
+            assert!(
+                err.retry_after_secs().is_some_and(|secs| secs > 0),
+                "blocked reopen advertised"
+            );
+        }
+    }
+
     // A generic local refusal (SSRF block, missing secret)
     // stays 503: it is not the request's fault.
     let mut chains = HashMap::new();

@@ -49,16 +49,49 @@ for tool in curl python3; do
   }
 done
 
+# Wave 91 batch C L3: a garbage PROOF_TIMEOUT used to
+# reach curl verbatim and fail every step as a transport
+# error. Validate up front with a named setup error.
+case "$TIMEOUT" in
+  ''|*[!0-9.]*|*.*.*|.*|*.)
+    echo "FAIL setup: PROOF_TIMEOUT must be a positive number of seconds (got '$TIMEOUT')" >&2
+    exit 1
+    ;;
+esac
+if ! awk -v t="$TIMEOUT" 'BEGIN { exit !(t > 0 && t <= 3600) }'; then
+  echo "FAIL setup: PROOF_TIMEOUT must be > 0 and <= 3600 seconds (got '$TIMEOUT')" >&2
+  exit 1
+fi
+
 PASS=0; FAIL=0; SKIP=0
 pass() { PASS=$((PASS+1)); echo "PASS $1"; }
 fail() { FAIL=$((FAIL+1)); echo "FAIL $1"; }
 skip() { SKIP=$((SKIP+1)); echo "SKIP $1"; }
 
-AUTH=()
-if [ -n "${VIBE_ROUTER_API_KEY:-}" ]; then
-  AUTH=(-H "Authorization: Bearer ${VIBE_ROUTER_API_KEY}")
-fi
+# Keys travel to curl through its config on stdin
+# (`-K -`), never argv, where `ps` would show them
+# (wave 91 batch C L3). The config value is quoted with
+# backslash/quote escaped; a key carrying CR/LF cannot
+# be a header at all and is a named setup error (the
+# key itself is never printed).
+curl_config_for_key() { # $1 = key (may be empty); config on stdout
+  local key="$1" escaped
+  [ -n "$key" ] || return 0
+  case "$key" in
+    *$'\n'*|*$'\r'*)
+      echo "FAIL setup: API key contains a newline; cannot send it as a header" >&2
+      exit 1
+      ;;
+  esac
+  escaped="${key//\\/\\\\}"
+  escaped="${escaped//\"/\\\"}"
+  printf 'header = "Authorization: Bearer %s"\n' "$escaped"
+}
+API_KEY="${VIBE_ROUTER_API_KEY:-}"
 ADMIN_KEY="${VIBE_ROUTER_ADMIN_KEY:-${VIBE_ROUTER_API_KEY:-}}"
+# Validate both keys' shape before any request.
+curl_config_for_key "$API_KEY" >/dev/null
+curl_config_for_key "$ADMIN_KEY" >/dev/null
 
 # req METHOD PATH [JSON_BODY] -> body on stdout, status in $STATUS,
 # response headers in $HDRS (temp file). One attempt, bounded.
@@ -70,10 +103,10 @@ STATUS=""
 req() {
   local method="$1" path="$2" body="${3:-}"
   local args=(-sS -m "$TIMEOUT" -X "$method" -D "$HDRS" -w $'\n%{http_code}'
-    ${AUTH[@]+"${AUTH[@]}"} -H 'Content-Type: application/json')
+    -K - -H 'Content-Type: application/json')
   [ -n "$body" ] && args+=(-d "$body")
   local out
-  out="$(curl "${args[@]}" "$BASE$path" 2>/dev/null)" || out=$'\n000'
+  out="$(curl_config_for_key "$API_KEY" | curl "${args[@]}" "$BASE$path" 2>/dev/null)" || out=$'\n000'
   # Runs in a command-substitution subshell: the status must
   # travel back through a file, not a variable.
   printf '%s' "${out##*$'\n'}" > "$STATUS_FILE"
@@ -183,7 +216,7 @@ fi
 # HTTP 200, curl success (a timeout is a FAIL, never a
 # partial pass), at least one content delta, a finish
 # reason or [DONE], and no error frame anywhere.
-STREAM_STATUS="$(curl -sS -m "$TIMEOUT" --max-filesize 4194304 -N ${AUTH[@]+"${AUTH[@]}"} -H 'Content-Type: application/json' \
+STREAM_STATUS="$(curl_config_for_key "$API_KEY" | curl -sS -m "$TIMEOUT" --max-filesize 4194304 -N -K - -H 'Content-Type: application/json' \
   -d "$(json_body stream)" -o "$STREAM_FILE" -w '%{http_code}' \
   "$BASE/v1/chat/completions" 2>/dev/null)"
 STREAM_CURL=$?
@@ -244,13 +277,23 @@ fi
 if [ -z "$REQ_ID" ]; then
   skip "usage row (no request-id captured)"
 else
-  ADMIN_AUTH=()
-  [ -n "$ADMIN_KEY" ] && ADMIN_AUTH=(-H "Authorization: Bearer $ADMIN_KEY")
-  UOUT="$(curl -sS -m 10 ${ADMIN_AUTH[@]+"${ADMIN_AUTH[@]}"} -w $'\n%{http_code}' \
+  UOUT="$(curl_config_for_key "$ADMIN_KEY" | curl -sS -m 10 -K - -w $'\n%{http_code}' \
     "$BASE/api/usage/recent?request_id=$REQ_ID" 2>/dev/null)" || UOUT=$'\n000'
   USTATUS="${UOUT##*$'\n'}"
   UBODY="${UOUT%$'\n'*}"
-  if [ "$USTATUS" = 200 ] && printf '%s' "$UBODY" | grep -q "$REQ_ID"; then
+  # Exact request-id match (wave 91 batch C L3): a
+  # substring/regex grep passed on a longer id merely
+  # containing this one. Parse and compare the field.
+  if [ "$USTATUS" = 200 ] && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" python3 -c '
+import json, os, sys
+want = os.environ["REQ_ID_VALUE"]
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+rows = data if isinstance(data, list) else data.get("rows") or data.get("data") or [data]
+sys.exit(0 if any(isinstance(r, dict) and r.get("request_id") == want for r in rows) else 1)
+'; then
     pass "usage row recorded for $REQ_ID"
   elif [ "$USTATUS" = 401 ] || [ "$USTATUS" = 403 ] || [ "$USTATUS" = 000 ]; then
     skip "usage row (admin API status=$USTATUS; set VIBE_ROUTER_ADMIN_KEY)"

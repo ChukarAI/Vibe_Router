@@ -82,6 +82,23 @@ mod tests {
     }
 
     #[test]
+    fn tab_hash_state_wave91() {
+        // Wave 91 batch C L4: reload/shared link/back
+        // button reset to Status; the active tab now
+        // rides in location.hash, validated against the
+        // real tab names, written via replaceState.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        for needle in [
+            "function pageFromHash()",
+            "window.addEventListener(\"hashchange\"",
+            "window.history.replaceState(null, \"\", hash)",
+            "if (pageFromHash() !== \"status\") showPage(pageFromHash());",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+    }
+
+    #[test]
     fn passthrough_badge_beside_declared_models_wave82() {
         // Wave 82 batch C: loadProviders only mentioned
         // passthrough when no models were declared, hiding

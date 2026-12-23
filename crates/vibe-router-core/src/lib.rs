@@ -39,7 +39,8 @@ pub use classify::{
     body_stated_wait, body_stated_wait_at, error_detail, floor_fallback_cooldown,
     in_stream_error_detail, in_stream_error_status, is_clear_account_wording,
     is_content_filter_error, is_content_filter_wording, is_quota_account_wording,
-    parse_stated_wait, scrub_upstream_error_message, ErrorClassifier, RetryHint,
+    parse_stated_wait, scrub_exact_secrets, scrub_upstream_error_message, ErrorClassifier,
+    RetryHint,
 };
 pub use client_deadline::{
     parse_client_deadline_ms, ClientDeadline, DeadlineSource, CLIENT_DEADLINE_DISABLED_MESSAGE,

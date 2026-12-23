@@ -3911,7 +3911,22 @@ where
                 && !attempt_cap_hit
                 && pass + 1 < MAX_PASSES
             {
-                let reopen = if contacted_any {
+                // A format refusal plus only blocked
+                // candidates whose format cannot serve:
+                // waiting buys a second refusal (wave 91
+                // batch C H2), so report the 400 now.
+                let format_blocked_dead = failures > 0
+                    && all_format_mismatch
+                    && !self.blocked_format_servable(
+                        &candidates,
+                        &blocked_records,
+                        &attempted,
+                        &body,
+                        operation,
+                    );
+                let reopen = if format_blocked_dead {
+                    None
+                } else if contacted_any {
                     // Contacted only for the overflow: wait
                     // for the blocked larger window, not for
                     // any blocked candidate.
@@ -4028,6 +4043,20 @@ where
             // once it reopens. Fall through to the blocked
             // reporting below.
             let blocked_known = blocked_rate_limited.is_some() || blocked_cooldown.is_some();
+            // Blocked reporting wins over a format
+            // refusal only when a blocked candidate's
+            // format could serve (wave 91 batch C H2);
+            // malformed-only chains keep the old rule.
+            let blocked_wins = blocked_known
+                && (all_malformed
+                    || (all_format_mismatch
+                        && self.blocked_format_servable(
+                            &candidates,
+                            &blocked_records,
+                            &attempted,
+                            &body,
+                            operation,
+                        )));
             if best.context_overflow {
                 if let Some((rate_limited, until)) = blocked_larger_terminal {
                     return Err(if rate_limited {
@@ -4047,7 +4076,7 @@ where
                     });
                 }
             }
-            if !((all_malformed || all_format_mismatch) && blocked_known) {
+            if !blocked_wins {
                 // Every attempt was a malformed stored member: that is
                 // a configuration/not-found error (404), not an
                 // availability failure (503).
@@ -5334,6 +5363,60 @@ where
                 ),
             }),
         }
+    }
+
+    /// Whether any merely-blocked candidate's wire
+    /// format could serve this request once it reopens
+    /// (wave 91 batch C H2): blocked reporting (503 +
+    /// Retry-After) wins over a format refusal only
+    /// then. A cooling sibling in a format that would
+    /// refuse the same way (Anthropic-only request,
+    /// non-Anthropic sibling; side operation,
+    /// non-OpenAI sibling; inexpressible
+    /// `response_format`) can never serve, so the 400
+    /// format refusal is the honest verdict and no
+    /// wait is spent on it. Unknown format (absent
+    /// provider) states no servability.
+    fn blocked_format_servable(
+        &self,
+        candidates: &[Candidate],
+        blocked_records: &std::collections::HashMap<String, (bool, Instant)>,
+        attempted: &std::collections::HashSet<String>,
+        body: &serde_json::Value,
+        operation: UpstreamOperation,
+    ) -> bool {
+        use vibe_router_core::WireFormat;
+        let require_anthropic = body
+            .get("_vibe_require_anthropic_format")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || body
+                .get("_vibe_prewarm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || operation == UpstreamOperation::CountTokens;
+        candidates.iter().any(|cand| {
+            if !blocked_records.contains_key(&cand.model) || attempted.contains(&cand.model) {
+                return false;
+            }
+            let Some(format) = self.registry.candidate_format(cand) else {
+                return false;
+            };
+            if require_anthropic && format != WireFormat::Anthropic {
+                return false;
+            }
+            if let Some(required) = operation.required_capability() {
+                if format != WireFormat::OpenAi || !cand.capabilities.contains(&required) {
+                    return false;
+                }
+            }
+            let inexpressible = if operation == UpstreamOperation::CountTokens {
+                count_response_format_inexpressible(body, Some(format))
+            } else {
+                response_format_inexpressible(body, Some(format))
+            };
+            !inexpressible
+        })
     }
 
     /// The soonest any candidate reopens per health, reported

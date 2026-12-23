@@ -1427,8 +1427,33 @@ document.querySelectorAll(".tab-link").forEach((link) => {
 
 let currentPage = "status";
 
+// Tab hash state (wave 91 batch C L4): the active page
+// rides in location.hash (`#usage`) so a reload, a
+// shared link, and the back/forward buttons land on
+// the same tab instead of always resetting to Status.
+// Only a real tab name counts; anything else is Status.
+function pageFromHash() {
+  const name = window.location.hash.replace(/^#/, "");
+  const known = [...document.querySelectorAll(".tab")].some(
+    (b) => b.dataset.page === name
+  );
+  return known ? name : "status";
+}
+
+window.addEventListener("hashchange", () => {
+  const name = pageFromHash();
+  if (name !== currentPage) showPage(name);
+});
+
 function showPage(name) {
   currentPage = name;
+  // replaceState, not location.hash assignment: no
+  // scroll jump, no extra history entry per click, and
+  // no hashchange echo of our own write.
+  const hash = "#" + name;
+  if (window.location.hash !== hash) {
+    window.history.replaceState(null, "", hash);
+  }
   document.querySelectorAll(".tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.page === name)
   );
@@ -4119,6 +4144,7 @@ initLang();
 initTheme();
 initKeyUI();
 loadStatus();
+if (pageFromHash() !== "status") showPage(pageFromHash());
 $("btn-refresh-status")?.addEventListener("click", () => loadStatus(true));
 $("btn-refresh-connect")?.addEventListener("click", loadConnect);
 $("btn-refresh-free-tiers")?.addEventListener("click", loadFreeTiers);

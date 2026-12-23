@@ -1225,6 +1225,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn web_search_and_cache_retention_drop_signal_wave91() {
+        // Wave 91 batch C M3: valid shapes forward
+        // verbatim toward OpenAI (no drop) and signal
+        // as dropped toward every native format.
+        let body = json!({
+            "model": "m", "messages": [],
+            "web_search_options": {"search_context_size": "high"},
+            "prompt_cache_retention": "24h",
+        });
+        assert_eq!(
+            dropped_fields(WireFormat::OpenAi, &body, false),
+            Vec::<String>::new()
+        );
+        for format in [
+            WireFormat::Anthropic,
+            WireFormat::Gemini,
+            WireFormat::Ollama,
+        ] {
+            assert_eq!(
+                dropped_fields(format, &body, false),
+                ["prompt_cache_retention", "web_search_options"],
+                "{format}"
+            );
+        }
+    }
+
+    #[test]
     fn unknown_and_unmapped_fields_signal_per_format() {
         let body = json!({
             "model": "m", "messages": [], "temperature": 0.5,

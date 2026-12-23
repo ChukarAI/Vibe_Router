@@ -4648,6 +4648,12 @@ mod tests {
             json!({"mcp_servers": [{"type": "url", "url": "https://mcp.example.com", "name": "x"}]}),
             json!({"container": {"id": "cont_1"}}),
             json!({"context_management": {"edits": [{"type": "clear_tool_uses_20250919"}]}}),
+            // Wave 91 batch C M2: valid known fields
+            // still bag and require Anthropic.
+            json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}),
+            json!({"inference_geo": "us"}),
+            json!({"speed": "fast"}),
+            json!({"diagnostics": {"previous_message_id": "msg_1"}}),
         ] {
             let mut req = json!({
                 "model": "m",

@@ -599,6 +599,71 @@ async fn upstream_error_status_passes_through_with_body() {
 }
 
 #[tokio::test]
+async fn presented_secret_scrubbed_exactly_wave91() {
+    // Wave 91 batch C H1: the shape scrubber cannot know a
+    // short custom key or a short `gsk_` tail; the exact
+    // presented secret must not ride the terminal error
+    // body (driver detail, logs) or a committed stream
+    // error frame. Fake fixtures only.
+    for secret in ["k7x9q2", "gsk_abc123"] {
+        let body = format!(
+            r#"{{"error":{{"message":"invalid key {secret} quota","detail":"echo {secret}"}}}}"#
+        );
+        let mock = MockUpstream::json(401, "Unauthorized", &body).await;
+        let p = provider("mock", &mock.url(), secret);
+        let resp = HttpUpstream::new(registry_for(p))
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        match resp {
+            UpstreamResponse::Json { status, body, .. } => {
+                assert_eq!(status, 401);
+                assert!(
+                    !body.to_string().contains(secret),
+                    "exact secret leaked in terminal body: {body}"
+                );
+                assert!(body.to_string().contains("[redacted]"), "{body}");
+                assert!(body.to_string().contains("quota"), "{body}");
+            }
+            other => panic!("expected Json, got {other:?}"),
+        }
+        // Committed stream: usable content first (gate
+        // releases), then an error frame echoing the key.
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            format!(
+                "data: {{\"error\":{{\"message\":\"key {secret} revoked\",\"type\":\"authentication_error\"}}}}\n\n"
+            ),
+        ])
+        .await;
+        let p = provider("mock", &mock.url(), secret);
+        let resp = HttpUpstream::new(registry_for(p))
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        let mut seen = Vec::new();
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(d)) => seen.push(d),
+                Some(StreamEvent::Done) => break,
+                Some(StreamEvent::Error(e)) => seen.push(e),
+                Some(StreamEvent::Truncated(e)) => seen.push(e),
+                None => break,
+            }
+        }
+        assert!(
+            seen.iter().all(|d| !d.contains(secret)),
+            "exact secret leaked in committed stream frame: {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|d| d.contains("[redacted]")),
+            "error frame scrubbed, not dropped: {seen:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unparseable_body_is_kept_as_text_for_the_classifier() {
     // The provider lied about JSON; we must still hand the classifier its
     // wording so text rules ("rate limit", "overloaded") can match.

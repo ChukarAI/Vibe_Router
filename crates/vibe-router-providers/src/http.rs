@@ -53,11 +53,11 @@ use vibe_router_core::{
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_clear_account_wording,
     is_content_filter_error, is_content_filter_wording, is_quota_account_wording,
     ollama_body_usable, openai_body_usable, openai_choice_error, openai_choice_error_finished,
-    openai_choice_usable, read_canonical_usage, token_field_unreadable, Auth, ChoiceFrameMode,
-    ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome,
-    PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent,
-    TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    openai_choice_usable, read_canonical_usage, scrub_exact_secrets, scrub_upstream_error_message,
+    token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
+    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
+    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -700,7 +700,7 @@ impl HttpUpstream {
         url: &str,
         relay_target: Option<&str>,
         format: WireFormat,
-    ) -> Result<reqwest::RequestBuilder, TransportError> {
+    ) -> Result<(reqwest::RequestBuilder, Vec<String>), TransportError> {
         let t = &provider.transport;
         // Multipart (transcriptions): re-encode the parsed parts
         // under a fresh boundary with this candidate's model id.
@@ -708,6 +708,12 @@ impl HttpUpstream {
         // static value would not carry the boundary and the
         // upstream could not parse the form — so the header loop
         // below skips a configured `content-type` for multipart.
+        // Exact secrets presented on this attempt (wave
+        // 91 batch C H1): auth, secret-reference headers,
+        // and the relay secret, so an upstream echoing
+        // one in an error is scrubbed exactly at this
+        // layer, whatever its shape or length.
+        let mut presented_secrets: Vec<String> = Vec::new();
         let mut builder = match &req.multipart {
             Some(parts) => {
                 let (content_type, bytes) = encode_multipart(parts, &req.model);
@@ -818,6 +824,7 @@ impl HttpUpstream {
                     let resolved = resolve_secret(&reference).map_err(|e| {
                         transport(e.kind, format!("header `{name}`: {}", e.message))
                     })?;
+                    presented_secrets.push(resolved.clone());
                     builder = set_header(builder, name, &resolved)?;
                 }
                 None => {
@@ -832,13 +839,14 @@ impl HttpUpstream {
             // and this process's VIBE_ROUTER_RELAY_SECRET.
             if let Ok(secret) = std::env::var("VIBE_ROUTER_RELAY_SECRET") {
                 if !secret.is_empty() {
+                    presented_secrets.push(secret.clone());
                     builder = set_header(builder, "X-Relay-Secret", &secret)?;
                 }
             }
         }
 
         let (secret, scheme) = match (&provider.auth, key) {
-            (Auth::None, _) => return Ok(builder),
+            (Auth::None, _) => return Ok((builder, presented_secrets)),
             (Auth::Bearer { .. }, Some(k)) => (resolve_secret(k)?, HeaderScheme::Bearer),
             (Auth::Bearer { key_pool }, None) => {
                 let Some(k) = key_pool.first() else {
@@ -876,7 +884,8 @@ impl HttpUpstream {
             }
             (Auth::None, _) => {}
         }
-        Ok(builder)
+        presented_secrets.push(secret);
+        Ok((builder, presented_secrets))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -892,9 +901,9 @@ impl HttpUpstream {
         contact: &ContactSignal,
         dropped_fields: &[String],
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
-        let builder =
+        let (builder, presented_secrets) =
             match self.build_request(provider, client, req, key, url, relay_target, format) {
-                Ok(b) => b,
+                Ok(pair) => pair,
                 Err(e) => return (UpstreamResponse::Transport(e), None),
             };
         // Headers + body share one budget: the phase timeout capped
@@ -921,7 +930,15 @@ impl HttpUpstream {
                     None,
                 )
             }
-            Ok(Err(e)) => return (UpstreamResponse::Transport(map_reqwest_error(&e)), None),
+            Ok(Err(e)) => {
+                return (
+                    UpstreamResponse::Transport(scrub_transport_error(
+                        map_reqwest_error(&e),
+                        &presented_secrets,
+                    )),
+                    None,
+                )
+            }
             Ok(Ok(r)) => r,
         };
         let status = response.status().as_u16();
@@ -962,7 +979,13 @@ impl HttpUpstream {
                     )
                 }
                 Ok(Err(ReadBodyError::Io(e))) => {
-                    return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed)
+                    return (
+                        UpstreamResponse::Transport(scrub_transport_error(
+                            map_reqwest_error(&e),
+                            &presented_secrets,
+                        )),
+                        observed,
+                    )
                 }
                 Ok(Ok(t)) => t,
             }
@@ -1038,10 +1061,13 @@ impl HttpUpstream {
             }
         }
         let text = String::from_utf8_lossy(&bytes);
-        let body: serde_json::Value = match serde_json::from_str(&text) {
+        let mut body: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
             Err(_) => serde_json::Value::String(truncate_text(&text)),
         };
+        if !is_success || error_bearing(&body) {
+            scrub_error_value(&mut body, &presented_secrets);
+        }
 
         if is_success {
             // A 2xx that is not a usable completion is a broken upstream,
@@ -1068,6 +1094,10 @@ impl HttpUpstream {
                 if !usable_json_completion(format, &body, &req.model)
                     && !prewarm_empty_success(req.prewarm, format, &body)
                 {
+                    // The unusable verdict quotes upstream
+                    // text (Gemini block / Ollama error):
+                    // scrub before it becomes the detail.
+                    scrub_error_value(&mut body, &presented_secrets);
                     return (unusable_json_response(format, &body), observed);
                 }
             } else if !usable_side_json(req.operation, &req.body, req.multipart.as_deref(), &body) {
@@ -1133,9 +1163,9 @@ impl HttpUpstream {
         contact: &ContactSignal,
         dropped_fields: &[String],
     ) -> (UpstreamResponse, Option<ObservedLimit>) {
-        let builder =
+        let (builder, presented_secrets) =
             match self.build_request(provider, client, req, key, url, relay_target, format) {
-                Ok(b) => b,
+                Ok(pair) => pair,
                 Err(e) => return (UpstreamResponse::Transport(e), None),
             };
         // Header wait is charged against both the connect budget
@@ -1157,7 +1187,15 @@ impl HttpUpstream {
                     None,
                 )
             }
-            Ok(Err(e)) => return (UpstreamResponse::Transport(map_reqwest_error(&e)), None),
+            Ok(Err(e)) => {
+                return (
+                    UpstreamResponse::Transport(scrub_transport_error(
+                        map_reqwest_error(&e),
+                        &presented_secrets,
+                    )),
+                    None,
+                )
+            }
             Ok(Ok(r)) => r,
         };
         let status = response.status().as_u16();
@@ -1174,10 +1212,11 @@ impl HttpUpstream {
             // status verdict is preserved either way.
             let body_budget = header_budget.saturating_sub(started.elapsed());
             let text = read_error_body(response, body_budget).await;
-            let body: serde_json::Value = match serde_json::from_str(&text) {
+            let mut body: serde_json::Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
+            scrub_error_value(&mut body, &presented_secrets);
             return (
                 UpstreamResponse::Json {
                     status,
@@ -1238,14 +1277,23 @@ impl HttpUpstream {
                     )
                 }
                 Ok(Err(ReadBodyError::Io(e))) => {
-                    return (UpstreamResponse::Transport(map_reqwest_error(&e)), observed)
+                    return (
+                        UpstreamResponse::Transport(scrub_transport_error(
+                            map_reqwest_error(&e),
+                            &presented_secrets,
+                        )),
+                        observed,
+                    )
                 }
                 Ok(Ok(t)) => t,
             };
-            let body: serde_json::Value = match serde_json::from_str(&text) {
+            let mut body: serde_json::Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
                 Err(_) => serde_json::Value::String(truncate_text(&text)),
             };
+            if error_bearing(&body) {
+                scrub_error_value(&mut body, &presented_secrets);
+            }
             if req.operation == UpstreamOperation::Chat {
                 if let Some(error) = top_level_error_response(&body, dropped_fields, stated_wait) {
                     return (error, observed);
@@ -1256,6 +1304,10 @@ impl HttpUpstream {
                 if !usable_json_completion(format, &body, &req.model)
                     && !prewarm_empty_success(req.prewarm, format, &body)
                 {
+                    // The unusable verdict quotes upstream
+                    // text (Gemini block / Ollama error):
+                    // scrub before it becomes the detail.
+                    scrub_error_value(&mut body, &presented_secrets);
                     return (unusable_json_response(format, &body), observed);
                 }
             } else if !usable_side_json(req.operation, &req.body, req.multipart.as_deref(), &body) {
@@ -1331,6 +1383,7 @@ impl HttpUpstream {
                 model: req.model.clone(),
                 attempt_started: started,
                 ttft: req.ttft.clone(),
+                presented_secrets,
             },
             completion,
         ));
@@ -1615,6 +1668,68 @@ fn gate_json_failure(status: u16, message: &str, dropped_fields: &[String]) -> U
         served_format: None,
         served_allow_ollama_client_options: false,
         rotation_exhausted: false,
+    }
+}
+
+/// Scrub an upstream error body in place (wave 91
+/// batch C H1): every string (keys included) loses the
+/// exact presented secret(s) and any credential shape,
+/// so the terminal body, driver detail, logs, and the
+/// count_tokens relay never carry the candidate's key.
+/// Success content is never scrubbed: only error
+/// bodies and error-bearing 2xx bodies pass through.
+fn scrub_error_value(value: &mut serde_json::Value, presented_secrets: &[String]) {
+    match value {
+        serde_json::Value::String(text) => {
+            *text = scrub_upstream_error_message(&scrub_exact_secrets(text, presented_secrets));
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                scrub_error_value(item, presented_secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (key, mut item) in old {
+                scrub_error_value(&mut item, presented_secrets);
+                let key =
+                    scrub_upstream_error_message(&scrub_exact_secrets(&key, presented_secrets));
+                map.insert(key, item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a 2xx body states an error (top-level or a
+/// typed choice error) whose text must be scrubbed
+/// before it becomes the terminal verdict.
+fn error_bearing(body: &serde_json::Value) -> bool {
+    body_has_top_level_error(body) || openai_choice_error(body).is_some()
+}
+
+/// Scrub a converted stream chunk when it carries an
+/// error (wave 91 batch C H1): a committed stream's
+/// error frame reaches every client surface verbatim,
+/// so the exact presented secret goes here; content
+/// chunks pass untouched.
+fn scrub_error_chunk(chunk: String, presented_secrets: &[String]) -> String {
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&chunk) else {
+        return chunk;
+    };
+    let choice_error = value
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|choices| {
+            choices
+                .iter()
+                .any(|choice| choice.get("error").is_some_and(|error| !error.is_null()))
+        });
+    if error_bearing(&value) || choice_error {
+        scrub_error_value(&mut value, presented_secrets);
+        value.to_string()
+    } else {
+        chunk
     }
 }
 
@@ -3165,6 +3280,10 @@ struct PumpParams {
     /// Measured-TTFT cell stamped at the first
     /// content-bearing canonical chunk (wave 63 batch B).
     ttft: TtftSignal,
+    /// Exact secrets presented on this attempt (wave 91
+    /// batch C H1), scrubbed from error frames and the
+    /// typed verdict detail.
+    presented_secrets: Vec<String>,
 }
 
 /// Stamp measured TTFT when a canonical chunk first carries
@@ -3293,6 +3412,10 @@ struct StreamVerdict {
     /// The shared per-choice mixed-verdict tracker,
     /// fed every converted canonical chunk.
     choices: ChoiceTracker,
+    /// Exact presented secrets (wave 91 batch C H1):
+    /// the typed detail is scrubbed with them before it
+    /// books health/logs or reaches a client surface.
+    presented_secrets: Vec<String>,
 }
 
 /// What the pump does with one converted chunk after
@@ -3346,12 +3469,16 @@ impl StreamVerdict {
         AbandonedVerdict::Neutral
     }
 
-    fn note_typed(slot: &mut Option<TypedStreamError>, error: &serde_json::Value) {
+    fn note_typed(
+        slot: &mut Option<TypedStreamError>,
+        error: &serde_json::Value,
+        presented_secrets: &[String],
+    ) {
         let (status, retry_after) = in_stream_error_status(error);
         let candidate = TypedStreamError {
             status,
             retry_after,
-            detail: in_stream_error_detail(error, status),
+            detail: scrub_exact_secrets(&in_stream_error_detail(error, status), presented_secrets),
         };
         match slot {
             None => *slot = Some(candidate),
@@ -3377,7 +3504,7 @@ impl StreamVerdict {
     /// with a stated wait the first spelling lacked.
     fn note_error(&mut self, error: &serde_json::Value) {
         self.saw_error = true;
-        Self::note_typed(&mut self.error_status, error);
+        Self::note_typed(&mut self.error_status, error, &self.presented_secrets);
     }
 
     /// Record a chunk's top-level error under the shared
@@ -3610,12 +3737,20 @@ impl StreamVerdict {
             self.saw_error_finish = true;
         }
         if let Some(error) = &outcome.typed_error {
-            Self::note_typed(&mut self.choice_error_status, error);
+            Self::note_typed(
+                &mut self.choice_error_status,
+                error,
+                &self.presented_secrets,
+            );
         } else if let Some(error) = self.choices.stated_typed_error() {
             // A stated typed error whose finish has not
             // arrived yet is already the pending
             // classification a disconnect/stall books.
-            Self::note_typed(&mut self.choice_error_status, &error);
+            Self::note_typed(
+                &mut self.choice_error_status,
+                &error,
+                &self.presented_secrets,
+            );
         }
         ConvertedDisposition::Forward(value.to_string())
     }
@@ -4004,6 +4139,7 @@ async fn pump_stream_inner(
         model,
         attempt_started,
         ttft,
+        presented_secrets,
     } = params;
     // A failure before any usable converted chunk on a
     // gated stream books no pump verdict (see `gate`): the
@@ -4014,7 +4150,10 @@ async fn pump_stream_inner(
     let gated = |verdict: &StreamVerdict| gate && verdict.usable_chunks == 0;
     let mut decoder = PumpDecoder::new(format);
     let mut converter = UpstreamStream::new(format, model);
-    let mut verdict = StreamVerdict::default();
+    let mut verdict = StreamVerdict {
+        presented_secrets: presented_secrets.clone(),
+        ..StreamVerdict::default()
+    };
     // Phase deadline anchored to meaningful output
     // (wave 87 batch B): the first-chunk budget runs
     // until the first usable converted chunk, then the
@@ -4102,7 +4241,10 @@ async fn pump_stream_inner(
             Ok(Err(e)) => {
                 send_terminal(
                     &tx,
-                    StreamEvent::Error(format!("upstream read failed: {e}")),
+                    StreamEvent::Error(scrub_exact_secrets(
+                        &format!("upstream read failed: {e}"),
+                        &presented_secrets,
+                    )),
                     deadline,
                 )
                 .await;
@@ -4246,6 +4388,7 @@ async fn pump_stream_inner(
                 };
             }
             for chunk in forwarded {
+                let chunk = scrub_error_chunk(chunk, &presented_secrets);
                 stamp_ttft(&ttft, attempt_started, &chunk);
                 match forward(&tx, chunk, deadline).await {
                     Ok(()) => {}
@@ -6166,6 +6309,18 @@ async fn read_error_body(response: reqwest::Response, budget: Duration) -> Strin
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Scrub the exact presented secret(s) from a transport
+/// error message (wave 91 batch C H1): a reqwest error
+/// can embed the request URL, query credential included.
+fn scrub_transport_error(
+    mut error: TransportError,
+    presented_secrets: &[String],
+) -> TransportError {
+    error.message =
+        scrub_upstream_error_message(&scrub_exact_secrets(&error.message, presented_secrets));
+    error
 }
 
 fn map_reqwest_error(e: &reqwest::Error) -> TransportError {

@@ -16,6 +16,10 @@
 # inspection); Ctrl+C then cleans up. Everything started here is
 # killed on exit either way, and the demo database is removed.
 set -eu
+# Wave 91 batch C L2: a curl failure inside a pipe
+# (stream/models/messages beats) must fail the beat,
+# not hide behind the consumer's exit status.
+set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -169,7 +173,7 @@ check_port_free "$PEER_PORT" VIBE_DEMO_PEER_PORT "mock peer upstream"
 # alive and the models list must carry the demo's own ids.
 mock_ready() { # $1 = port, $2 = expected owned_by
     kill -0 "$MOCK_PID" 2>/dev/null || return 1
-    curl -fsS "http://127.0.0.1:$1/v1/models" 2>/dev/null | python3 -c '
+    curl -fsS -m 2 "http://127.0.0.1:$1/v1/models" 2>/dev/null | python3 -c '
 import json, sys
 data = json.load(sys.stdin)["data"]
 assert any(m["id"] == "demo-model" and m.get("owned_by") == sys.argv[1]
@@ -178,7 +182,7 @@ assert any(m["id"] == "demo-model" and m.get("owned_by") == sys.argv[1]
 }
 router_ready() {
     kill -0 "$ROUTER_PID" 2>/dev/null || return 1
-    curl -fsS "$BASE/v1/models" 2>/dev/null | python3 -c '
+    curl -fsS -m 2 "$BASE/v1/models" 2>/dev/null | python3 -c '
 import json, sys
 ids = [m["id"] for m in json.load(sys.stdin)["data"]]
 assert "demo" in ids, ids
@@ -218,7 +222,7 @@ done
 router_ready || fail "router did not come up as the demo instance on $BASE (demo combo missing from /v1/models)"
 
 beat "4. Models: the demo combo is addressable next to both providers"
-curl -fsS "$BASE/v1/models" | python3 -c '
+curl -fsS -m 30 "$BASE/v1/models" | python3 -c '
 import json, sys
 ids = [m["id"] for m in json.load(sys.stdin)["data"]]
 print("  " + ", ".join(ids))
@@ -226,12 +230,12 @@ assert "demo" in ids, "demo combo missing from /v1/models"
 '
 
 completion() { # $1 = model, $2 = header dump file
-    curl -fsS -D "$2" "$BASE/v1/chat/completions" \
+    curl -fsS -m 30 -D "$2" "$BASE/v1/chat/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello\"}]}"
 }
 completion_msg() { # $1 = model, $2 = header dump file, $3 = message text
-    curl -fsS -D "$2" "$BASE/v1/chat/completions" \
+    curl -fsS -m 30 -D "$2" "$BASE/v1/chat/completions" \
         -H 'Content-Type: application/json' \
         -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"$3\"}]}"
 }
@@ -268,7 +272,7 @@ echo "  content:  $(printf '%s' "$BODY" | content_of)"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
 
 beat "8. Streaming via combo \"demo\": full text, first word included"
-curl -fsS -N "$BASE/v1/chat/completions" \
+curl -fsS -m 30 -N "$BASE/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Say hello"}]}' \
     | python3 -c '
@@ -291,7 +295,7 @@ assert text == "Hello from the mock-backup upstream, routed by Vibe Router.", te
 '
 
 beat "9. Anthropic surface: POST /v1/messages with the same combo"
-curl -fsS "$BASE/v1/messages" \
+curl -fsS -m 30 "$BASE/v1/messages" \
     -H 'Content-Type: application/json' \
     -H 'anthropic-version: 2023-06-01' \
     -d '{"model":"demo","max_tokens":64,"messages":[{"role":"user","content":"Say hello"}]}' \
@@ -323,7 +327,7 @@ echo "  Rotation is the stated strategy, not failover: both members are"
 echo "  healthy, each success advances the cursor (sticky_limit = 1)."
 
 beat "11. Side endpoint: POST /v1/embeddings via the same combo (stated capability, priced usage)"
-curl -fsS -D "$HDRS" "$BASE/v1/embeddings" \
+curl -fsS -m 30 -D "$HDRS" "$BASE/v1/embeddings" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","input":"hello"}' \
     | python3 -c '
@@ -339,7 +343,7 @@ echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
 
 beat "12. Dashboard"
-curl -fsS "$BASE/" | grep -q "Vibe Router" || fail "dashboard did not serve"
+curl -fsS -m 30 "$BASE/" | grep -q "Vibe Router" || fail "dashboard did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."
