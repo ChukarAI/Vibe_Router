@@ -91,10 +91,14 @@
 //! both flights from boot). The registry re-lists after
 //! the evidence waits, so catalog metadata landing
 //! mid-wait is reflected in tier/quality. Concurrent
-//! polls share one payload computation (no TTL serving
-//! past the flight), its synchronous segment runs on
-//! the blocking pool, credential verdicts judge in
-//! parallel under one total deadline with expired
+//! polls share one payload computation and the landed
+//! payload serves sequential polls for a short stated
+//! TTL (400ms, wave 94 batch B) unless readiness moved
+//! since it was claimed, its synchronous segment runs
+//! on the blocking pool, credential verdicts judge in
+//! parallel under one payload deadline (the
+//! missing-provider second pass spends only the
+//! remaining budget) with expired
 //! verdicts stale-served behind a background refresh,
 //! and health evidence batch-fetches under one lock
 //! set. Each computation logs its phase durations and
@@ -539,17 +543,38 @@ fn credential_provider_ids(model_ids: &[String], state: &AppState) -> Vec<String
 }
 
 /// Prefetch credential verdicts for `provider_ids` into
-/// a fresh cache, judged in parallel under
-/// [`CREDENTIAL_JUDGE_DEADLINE`] (wave 93 batch B).
-/// Runs on the blocking pool beside the evidence wait
-/// so a cold secret filesystem overlaps the cold
-/// evidence bound instead of stacking behind it.
+/// a fresh cache, judged in parallel under the payload
+/// credential `deadline` (wave 93 batch B; one deadline
+/// per payload, wave 94 batch B). Runs on the blocking
+/// pool beside the evidence wait so a cold secret
+/// filesystem overlaps the cold evidence bound instead
+/// of stacking behind it. The missing-provider second
+/// pass in the sync segment spends only the budget
+/// remaining to the same deadline — a fresh
+/// [`CREDENTIAL_JUDGE_DEADLINE`] there stacked a second
+/// 2s behind the first, so the cold cap was not a
+/// payload bound at all. Past the deadline every
+/// missing provider reads `Unavailable` for this
+/// payload (its background refresh lands for the next
+/// poll), exactly like a cold-wait expiry.
+/// Credential verdicts prefetched beside the evidence
+/// wait plus the payload deadline they were judged
+/// under (wave 94 batch B): the sync segment's
+/// missing-provider pass spends only the remaining
+/// budget to the same deadline.
+struct CredentialPrefetch {
+    verdicts: HashMap<String, CredentialServability>,
+    deadline: std::time::Instant,
+}
+
 fn prefetch_credentials(
     state: &AppState,
     provider_ids: Vec<String>,
+    deadline: std::time::Instant,
 ) -> HashMap<String, CredentialServability> {
     let registry = state.registry.clone();
-    judge_credentials_parallel(provider_ids, CREDENTIAL_JUDGE_DEADLINE, move |id| {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    judge_credentials_parallel(provider_ids, remaining, move |id| {
         registry
             .provider(id)
             .map_or(CredentialServability::Servable, |provider| {
@@ -1190,9 +1215,10 @@ pub async fn get_assignment(
     // (wave 93 batch B): the synchronous snapshot /
     // ranking segment used to re-run per poll on a tokio
     // worker, so a herd under load multiplied the very
-    // CPU that made assignment slow. No TTL serving past
-    // the flight — the next poll after it lands
-    // recomputes, bounding staleness by the flight.
+    // CPU that made assignment slow. The landed payload
+    // serves sequential polls for a short stated TTL
+    // (400ms) unless health moved since it was claimed
+    // (wave 94 batch B; see `AssignmentFlight`).
     let payload = state
         .assignment_payload(|| {
             let state = state.clone();
@@ -1219,6 +1245,10 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
     // it. Providers a catalog landing adds mid-wait are
     // judged in a second bounded pass in the sync
     // segment (missing-only).
+    // One credential deadline for the whole payload
+    // (wave 94 batch B): the first pass and the
+    // missing-provider second pass share it.
+    let credential_deadline = started + CREDENTIAL_JUDGE_DEADLINE;
     let roles_initial = state.roles.read().clone();
     let credential_state = state.clone();
     let credential_task = tokio::task::spawn_blocking(move || {
@@ -1233,7 +1263,7 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
                 .collect()
         };
         let providers = credential_provider_ids(&model_ids, &credential_state);
-        prefetch_credentials(&credential_state, providers)
+        prefetch_credentials(&credential_state, providers, credential_deadline)
     });
     // Measured aggregates feed the ranked picks AND the
     // readiness basis (wave 78 batch E): a configured
@@ -1322,7 +1352,10 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
             aggregates,
             proven_history,
             evidence_available,
-            credential_verdicts,
+            CredentialPrefetch {
+                verdicts: credential_verdicts,
+                deadline: credential_deadline,
+            },
         )
     })
     .await
@@ -1390,8 +1423,12 @@ fn assignment_payload_sync(
     aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
     proven_history: Arc<HashSet<String>>,
     evidence_available: bool,
-    credential_verdicts: HashMap<String, CredentialServability>,
+    credential_prefetch: CredentialPrefetch,
 ) -> serde_json::Value {
+    let CredentialPrefetch {
+        verdicts: credential_verdicts,
+        deadline: credential_deadline,
+    } = credential_prefetch;
     let all_configured = all_roles_configured(&roles_cfg);
     // Operator data-policy floor snapshot (wave 40 audit A2):
     // statuses, readiness, and unconfigured picks all judge
@@ -1516,7 +1553,11 @@ fn assignment_payload_sync(
         .filter(|id| !credential_verdicts.contains_key(id))
         .collect();
     if !missing_providers.is_empty() {
-        credential_verdicts.extend(prefetch_credentials(state, missing_providers));
+        credential_verdicts.extend(prefetch_credentials(
+            state,
+            missing_providers,
+            credential_deadline,
+        ));
     }
     let evidence_cache = EvidenceCache::default();
     {
@@ -4661,6 +4702,30 @@ mod tests {
             });
         assert_eq!(verdicts["p7"], CredentialServability::Unavailable);
         assert_eq!(verdicts["p0"], CredentialServability::Servable);
+    }
+
+    #[tokio::test]
+    async fn credential_second_pass_spends_remaining_budget_wave94() {
+        // Wave 94 batch B: the missing-provider second
+        // prefetch took a fresh 2s deadline behind the
+        // first pass's 2s, so the cold cap was not a
+        // payload bound. Both passes now share one
+        // payload deadline: past it, a missing provider
+        // reads Unavailable for this payload instead of
+        // starting a new cold wait; inside it, verdicts
+        // judge normally.
+        let state = readiness_state().await;
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        let verdicts = prefetch_credentials(&state, vec!["p".to_string()], past);
+        assert_eq!(verdicts["p"], CredentialServability::Unavailable);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "expired payload deadline starts no new cold wait"
+        );
+        let future = std::time::Instant::now() + CREDENTIAL_JUDGE_DEADLINE;
+        let verdicts = prefetch_credentials(&state, vec!["p".to_string()], future);
+        assert_eq!(verdicts["p"], CredentialServability::Servable);
     }
 
     async fn barrier_state() -> (Arc<AppState>, Arc<BarrierEvidenceBackend>) {

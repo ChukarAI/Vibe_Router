@@ -1827,6 +1827,18 @@ fn merge_keyless_id_assignments(
 /// the batch's cross-collection collision set, which only
 /// matters when a legacy/catalog registration this sync creates
 /// takes a `radar-…` id — the same deferral covers it.
+///
+/// Wave 94 batch B: the checks themselves run with bounded
+/// concurrency ([`CATALOG_PREVALIDATE_CONCURRENCY`]) and
+/// same-host URLs share one check. Awaiting each provider's
+/// DNS serially (3s timeout each) made a cold replay/sync
+/// over hundreds of providers take minutes to register
+/// anything, however healthy the feed; the need decision
+/// above is unchanged, verdicts land per entry in feed
+/// order, and registration order in the batch is untouched.
+/// The dedupe key is exactly what the SSRF verdict depends
+/// on — scheme, userinfo presence, host — never path/query,
+/// so sharing a verdict cannot change an accept/reject.
 async fn prevalidate_catalog_urls<F, Fut>(
     catalog: &RemoteCatalog,
     registry: &Registry,
@@ -1837,9 +1849,18 @@ async fn prevalidate_catalog_urls<F, Fut>(
     check: F,
 ) -> CatalogUrlSafety
 where
-    F: Fn(String) -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
 {
+    // (collection, index, url) for every entry the need
+    // decision below selects; checks run after the scan.
+    #[derive(Clone, Copy)]
+    enum Collection {
+        Legacy,
+        Catalog,
+        Keyless,
+    }
+    let mut jobs: Vec<(Collection, usize, String)> = Vec::new();
     let mut safety = CatalogUrlSafety {
         legacy: vec![None; catalog.providers.len()],
         catalog: vec![None; catalog.providers_catalog.len()],
@@ -1878,7 +1899,7 @@ where
                 continue;
             }
         }
-        safety.legacy[index] = Some(check(cp.base_url.clone()).await);
+        jobs.push((Collection::Legacy, index, cp.base_url.clone()));
     }
 
     let mut seen: HashSet<&str> = HashSet::new();
@@ -1913,7 +1934,7 @@ where
                 continue;
             }
         }
-        safety.catalog[index] = Some(check(base_url).await);
+        jobs.push((Collection::Catalog, index, base_url));
     }
 
     let assigned = assign_keyless_ids(
@@ -1948,10 +1969,84 @@ where
         }) {
             continue;
         }
-        safety.keyless[index] = Some(check(base_url).await);
+        jobs.push((Collection::Keyless, index, base_url));
+    }
+
+    // Group by dedupe key (first-seen order), then run
+    // the group checks with bounded concurrency. A
+    // panicked check task reads unsafe (fail-closed, the
+    // same verdict a rejected URL gets); the batch's
+    // conditional installs still guard registration.
+    let mut groups: Vec<(String, Vec<(Collection, usize)>)> = Vec::new();
+    let mut group_of: HashMap<String, usize> = HashMap::new();
+    for (collection, index, url) in jobs {
+        let key = catalog_url_check_key(&url);
+        match group_of.get(&key) {
+            Some(&group) => groups[group].1.push((collection, index)),
+            None => {
+                group_of.insert(key, groups.len());
+                groups.push((url, vec![(collection, index)]));
+            }
+        }
+    }
+    let mut verdicts: Vec<Option<bool>> = vec![None; groups.len()];
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut next_group = 0usize;
+    while next_group < groups.len() || !in_flight.is_empty() {
+        while next_group < groups.len() && in_flight.len() < CATALOG_PREVALIDATE_CONCURRENCY {
+            let group = next_group;
+            next_group += 1;
+            let check = check.clone();
+            let url = groups[group].0.clone();
+            in_flight.spawn(async move { (group, check(url).await) });
+        }
+        match in_flight.join_next().await {
+            Some(Ok((group, safe))) => verdicts[group] = Some(safe),
+            // A panicked check task carries no group id;
+            // its group stays `None` and reads unsafe
+            // below. Other groups are unaffected.
+            Some(Err(_)) => {}
+            None => break,
+        }
+    }
+    for ((_, entries), verdict) in groups.into_iter().zip(verdicts) {
+        let safe = verdict.unwrap_or(false);
+        for (collection, index) in entries {
+            match collection {
+                Collection::Legacy => safety.legacy[index] = Some(safe),
+                Collection::Catalog => safety.catalog[index] = Some(safe),
+                Collection::Keyless => safety.keyless[index] = Some(safe),
+            }
+        }
     }
 
     safety
+}
+
+/// Bounded concurrency for catalog SSRF/DNS prevalidation
+/// (wave 94 batch B): enough to collapse a cold replay's
+/// serial DNS window, small enough not to stampede the
+/// resolver with a whole feed at once.
+const CATALOG_PREVALIDATE_CONCURRENCY: usize = 16;
+
+/// Dedupe key for one prevalidation check: exactly the
+/// inputs [`catalog_url_is_safe`]'s verdict depends on
+/// (scheme, userinfo presence, host), so URLs sharing a
+/// key always share a verdict. Unparseable/hostless URLs
+/// key on themselves (their verdict is unsafe regardless).
+fn catalog_url_check_key(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(parsed) => match parsed.host_str() {
+            Some(host) => format!(
+                "{}|{}|{}",
+                parsed.scheme(),
+                !parsed.username().is_empty() || parsed.password().is_some(),
+                host.trim_end_matches('.').to_ascii_lowercase()
+            ),
+            None => raw.to_string(),
+        },
+        Err(_) => raw.to_string(),
+    }
 }
 
 /// Reconcile one parsed catalog document into `registry` — the
@@ -4486,6 +4581,71 @@ mod prevalidation_tests {
             checked.lock().unwrap().len(),
             4,
             "only fresh/moved/qualifying/keyless URLs pay a check"
+        );
+    }
+
+    #[tokio::test]
+    async fn prevalidation_parallel_bounded_and_host_deduped_wave94() {
+        // Wave 94 batch B: replay/sync prevalidation awaited
+        // each provider's SSRF/DNS check serially (3s timeout
+        // each), so a cold catalog with slow DNS took minutes
+        // to register. Checks now run with bounded
+        // concurrency and same-host URLs share one check;
+        // verdicts still land per entry in feed order.
+        let registry = Registry::from_config(&AppConfig::minimal());
+        // 32 entries over 16 hosts (two paths per host).
+        let providers: Vec<serde_json::Value> = (0..32)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("p{i}"),
+                    "base_url": format!(
+                        "https://93.184.216.{}/v{}/chat/completions",
+                        10 + (i % 16),
+                        i / 16
+                    ),
+                    "models": [{"id": "m1"}]
+                })
+            })
+            .collect();
+        let catalog = feed(serde_json::json!({ "providers": providers }));
+        let tracked = CatalogTracked::default();
+        let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = std::time::Instant::now();
+        let safety =
+            prevalidate_catalog_urls(&catalog, &registry, &tracked, &[false; 32], &[], &[], {
+                let in_flight = in_flight.clone();
+                let max_in_flight = max_in_flight.clone();
+                let checks = checks.clone();
+                move |_url: String| {
+                    let in_flight = in_flight.clone();
+                    let max_in_flight = max_in_flight.clone();
+                    let checks = checks.clone();
+                    async move {
+                        checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let now = in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        max_in_flight.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    }
+                }
+            })
+            .await;
+        let wall = started.elapsed();
+        assert_eq!(safety.legacy, vec![Some(true); 32]);
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::Relaxed),
+            16,
+            "same-host URLs share one SSRF/DNS check"
+        );
+        let peak = max_in_flight.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(peak > 1, "checks overlap, peak in flight {peak}");
+        assert!(peak <= 16, "concurrency bounded, peak in flight {peak}");
+        assert!(
+            wall < Duration::from_millis(900),
+            "32 serial 100ms checks would take 3.2s, took {wall:?}"
         );
     }
 }

@@ -7,12 +7,31 @@
 //!   * Dynamic key addition via API or CLI.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use vibe_router_core::{KeySelectionStrategy, SecretRef};
+
+/// Process-wide key-pool readiness generation (wave 94
+/// batch B): bumped whenever any pool's cooldown state
+/// moves, so a cached assignment payload can tell a
+/// whole-pool cooldown started inside its TTL and
+/// refuse to serve a stale `ready`. Process-wide, not
+/// per-pool: the assignment token needs one cheap
+/// counter, and a spurious bump only costs one
+/// recompute. (Tests share the process; same trade.)
+static KEY_POOL_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Current [`KEY_POOL_GENERATION`].
+pub fn key_pool_generation() -> u64 {
+    KEY_POOL_GENERATION.load(Ordering::Relaxed)
+}
+
+fn bump_key_pool_generation() {
+    KEY_POOL_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
 
 /// State of an individual API key in the provider pool.
 #[derive(Debug, Clone)]
@@ -698,6 +717,7 @@ impl ProviderKeyPool {
     /// shrinks a longer auth retirement recorded concurrently,
     /// and vice versa.
     pub fn mark_cooldown(&self, idx: usize, duration: Option<Duration>) {
+        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = duration.unwrap_or(self.default_cooldown);
@@ -764,6 +784,7 @@ impl ProviderKeyPool {
         floor: Duration,
         cap: Duration,
     ) {
+        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let base = match hint {
@@ -798,6 +819,8 @@ impl ProviderKeyPool {
         }
         let until = Instant::now() + duration;
         let mut slots = self.slots.lock();
+        bump_key_pool_generation();
+
         if let Some(slot) = slots.get_mut(idx) {
             if slot.pacing_until.is_none_or(|t| t < until) {
                 slot.pacing_until = Some(until);
@@ -820,6 +843,7 @@ impl ProviderKeyPool {
     /// only a cooldown that predates the attempt is this
     /// attempt's to clear.
     pub fn mark_success_since(&self, idx: usize, started: Option<Instant>) {
+        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             let predates = match (started, slot.cooldown_recorded_at) {
@@ -873,6 +897,7 @@ impl ProviderKeyPool {
         let auth_cooldown = (*self.auth_cooldown.lock())
             .max(stated_wait.unwrap_or(Duration::ZERO))
             .min(operator_max.unwrap_or(Duration::MAX));
+        bump_key_pool_generation();
         let mut slots = self.slots.lock();
         if let Some(slot) = slots.get_mut(idx) {
             extend_cooldown(slot, Instant::now() + auth_cooldown);

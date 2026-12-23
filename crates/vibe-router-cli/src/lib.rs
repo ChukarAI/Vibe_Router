@@ -2105,10 +2105,162 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 .with_config_path(config_path.clone()),
         );
 
+        // Every background producer (catalog, portable
+        // snapshot, config reload, health, measured-stats,
+        // discovery) is retained here, never detached:
+        // shutdown aborts them at its start and joins them
+        // before the deferred-record drain / snapshot sync /
+        // writer flush barriers, so none can write after a
+        // barrier has passed (a catalog snapshot saved after
+        // the final sync, a reload swapping mid-drain) and
+        // lose the write silently. Declared before
+        // `serve_many` so the catalog loop spawns first
+        // (wave 94 batch B, see its comment).
+        let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+        // Remote model catalog (Vibe_Radar): an initial non-fatal sync on
+        // startup, then a periodic refresh that merges advertised models,
+        // registers new public providers, and rebuilds the `daily-free` combo.
+        // The snapshot replay stays in this background loop
+        // rather than synchronously before serving (wave 87
+        // batch C): replay runs the catalog SSRF
+        // prevalidation, which resolves provider hostnames
+        // over DNS, so replaying inline could stall startup
+        // on a slow resolver. The loop is spawned before
+        // `serve_many` (wave 94 batch B) so the replay
+        // claims the storage connection before the evidence
+        // warm inside `serve_many` queues its aggregates /
+        // proven scans on the same mutex — replay used to
+        // start after the banner and every other producer,
+        // behind both scans. Readiness can still go green
+        // before catalog providers register; gating
+        // readiness on that is an owner decision, and the
+        // probe docs say green is not inference-ready.
+        if let Some(url) = cfg.server.remote_catalog_url.clone() {
+            let cat_state = state.clone();
+            let interval = cfg.server.remote_catalog_interval_secs.max(30);
+            background_tasks.push(tokio::spawn(async move {
+                let mut client: Option<reqwest::Client> = None;
+                let mut tracked = vibe_router_providers::CatalogTracked::default();
+                let mut consecutive_failures: u32 = 0;
+                let mut saved_payload_hash: Option<u64> = None;
+                let mut replayed = false;
+                loop {
+                    // Panic containment (handle joined only at shutdown) over the
+                    // WHOLE iteration — client construction, the
+                    // one-time snapshot replay, the sync, and the
+                    // Ok-arm purge/rates/save. The sync/replay
+                    // futures contain their own panics, but the
+                    // code around them did not: a panic there
+                    // unwound this task and catalog sync silently
+                    // stopped. contain_panic logs it; counting it
+                    // as a failed attempt below gives the same
+                    // backoff as a sync error, and a panicked
+                    // replay (replayed still false) retries next
+                    // iteration instead of being skipped forever.
+                    let contained = vibe_router_providers::contain_panic(
+                        "remote catalog loop",
+                        async {
+                            if !replayed {
+                                // Replay the persisted snapshot
+                                // before the first fetch, so a
+                                // restart serves the catalog it
+                                // already had instead of starting
+                                // nearly empty while the feed mirror
+                                // is down. Only a snapshot saved
+                                // from this exact feed URL replays:
+                                // repointing the feed must not
+                                // resurrect the old feed's
+                                // providers, and its watermark must
+                                // not reject the new feed.
+                                saved_payload_hash =
+                                    replay_catalog_snapshot(&cat_state, &url, &mut tracked)
+                                        .await;
+                                replayed = true;
+                            }
+                            // No redirects: a 3xx from the feed
+                            // host must not bounce the sync to an
+                            // unvetted URL (sync error + backoff
+                            // instead). Built lazily inside the
+                            // containment so its expect cannot kill
+                            // the task before the first iteration.
+                            let client = client
+                                .get_or_insert_with(vibe_router_providers::default_client);
+                            // Purge the prompt cache only when the
+                            // sync changed routing identity — not
+                            // on every tick.
+                            let before = cat_state.registry.identity_fingerprint();
+                            match vibe_router_providers::catalog::sync_remote_catalog(
+                                client,
+                                &cat_state.registry,
+                                &url,
+                                &mut tracked,
+                            )
+                            .await
+                            {
+                                Ok(n) => {
+                                    cat_state.purge_cache_on_identity_change(&before);
+                                    // Catalog declarations may state
+                                    // prices; pricing must see them.
+                                    cat_state.refresh_declared_rates();
+                                    save_catalog_snapshot_if_changed(
+                                        &cat_state,
+                                        &url,
+                                        &tracked,
+                                        &mut saved_payload_hash,
+                                    )
+                                    .await;
+                                    if consecutive_failures > 0 {
+                                        tracing::info!(
+                                            "remote catalog synced after {consecutive_failures} failed attempt(s): {n} providers"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            "remote catalog synced: {n} providers"
+                                        );
+                                    }
+                                    consecutive_failures = 0;
+                                }
+                                Err(e) => {
+                                    consecutive_failures += 1;
+                                    // Retry soon (30s backoff)
+                                    // instead of waiting the full
+                                    // interval: a mirror that was
+                                    // not up at startup used to leave
+                                    // the registry nearly empty for
+                                    // 900s (live incident).
+                                    tracing::warn!(
+                                        "remote catalog sync failed (attempt {consecutive_failures}, retrying in {:?}): {e}",
+                                        catalog_sync_delay(interval, consecutive_failures)
+                                    );
+                                }
+                            }
+                        },
+                    )
+                    .await;
+                    if contained.is_err() {
+                        consecutive_failures += 1;
+                    }
+                    tokio::time::sleep(catalog_sync_delay(interval, consecutive_failures)).await;
+                }
+            }));
+        }
+
         let (bound_addrs, server_handle) =
-            vibe_router_server::serve_many(state.clone(), listeners)
-                .await
-                .map_err(|e| anyhow::anyhow!("Server failed to start on {bind_addr}: {e}"))?;
+            match vibe_router_server::serve_many(state.clone(), listeners).await {
+                Ok(serving) => serving,
+                Err(e) => {
+                    // The catalog loop already spawned; a
+                    // refused start must not leave it running
+                    // against a state nobody serves.
+                    for task in &background_tasks {
+                        task.abort();
+                    }
+                    return Err(anyhow::anyhow!(
+                        "Server failed to start on {bind_addr}: {e}"
+                    ));
+                }
+            };
         let bound = bound_addrs[0];
         let base_url = banner_base_url(bound);
 
@@ -2199,16 +2351,6 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         }
         emit("Press Ctrl+C to stop.\n")?;
 
-        // Every background producer (portable snapshot, config
-        // reload, health, measured-stats, discovery, catalog)
-        // is retained here, never detached: shutdown aborts
-        // them at its start and joins them before the
-        // deferred-record drain / snapshot sync / writer
-        // flush barriers, so none can write after a barrier
-        // has passed (a catalog snapshot saved after the final
-        // sync, a reload swapping mid-drain) and lose the
-        // write silently.
-        let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
         // RAM-first portable mode: periodically snapshot dirty in-memory state
         // back to disk so a crash loses at most one interval of writes, while
@@ -2518,129 +2660,6 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                         discovery_pass(&disc_state, &mut tracked),
                     )
                     .await;
-                }
-            }));
-        }
-
-        // Remote model catalog (Vibe_Radar): an initial non-fatal sync on
-        // startup, then a periodic refresh that merges advertised models,
-        // registers new public providers, and rebuilds the `daily-free` combo.
-        // The snapshot replay stays in this background loop
-        // rather than before `serve_many` (wave 87 batch C,
-        // deferred deliberately): replay runs the catalog
-        // SSRF prevalidation, which resolves provider
-        // hostnames over DNS, so replaying synchronously
-        // could stall the bind on a slow resolver. Readiness
-        // can therefore go green before catalog providers
-        // register; gating readiness on that is an owner
-        // decision, and the probe docs say green is not
-        // inference-ready.
-        if let Some(url) = cfg.server.remote_catalog_url.clone() {
-            let cat_state = state.clone();
-            let interval = cfg.server.remote_catalog_interval_secs.max(30);
-            background_tasks.push(tokio::spawn(async move {
-                let mut client: Option<reqwest::Client> = None;
-                let mut tracked = vibe_router_providers::CatalogTracked::default();
-                let mut consecutive_failures: u32 = 0;
-                let mut saved_payload_hash: Option<u64> = None;
-                let mut replayed = false;
-                loop {
-                    // Panic containment (handle joined only at shutdown) over the
-                    // WHOLE iteration — client construction, the
-                    // one-time snapshot replay, the sync, and the
-                    // Ok-arm purge/rates/save. The sync/replay
-                    // futures contain their own panics, but the
-                    // code around them did not: a panic there
-                    // unwound this task and catalog sync silently
-                    // stopped. contain_panic logs it; counting it
-                    // as a failed attempt below gives the same
-                    // backoff as a sync error, and a panicked
-                    // replay (replayed still false) retries next
-                    // iteration instead of being skipped forever.
-                    let contained = vibe_router_providers::contain_panic(
-                        "remote catalog loop",
-                        async {
-                            if !replayed {
-                                // Replay the persisted snapshot
-                                // before the first fetch, so a
-                                // restart serves the catalog it
-                                // already had instead of starting
-                                // nearly empty while the feed mirror
-                                // is down. Only a snapshot saved
-                                // from this exact feed URL replays:
-                                // repointing the feed must not
-                                // resurrect the old feed's
-                                // providers, and its watermark must
-                                // not reject the new feed.
-                                saved_payload_hash =
-                                    replay_catalog_snapshot(&cat_state, &url, &mut tracked)
-                                        .await;
-                                replayed = true;
-                            }
-                            // No redirects: a 3xx from the feed
-                            // host must not bounce the sync to an
-                            // unvetted URL (sync error + backoff
-                            // instead). Built lazily inside the
-                            // containment so its expect cannot kill
-                            // the task before the first iteration.
-                            let client = client
-                                .get_or_insert_with(vibe_router_providers::default_client);
-                            // Purge the prompt cache only when the
-                            // sync changed routing identity — not
-                            // on every tick.
-                            let before = cat_state.registry.identity_fingerprint();
-                            match vibe_router_providers::catalog::sync_remote_catalog(
-                                client,
-                                &cat_state.registry,
-                                &url,
-                                &mut tracked,
-                            )
-                            .await
-                            {
-                                Ok(n) => {
-                                    cat_state.purge_cache_on_identity_change(&before);
-                                    // Catalog declarations may state
-                                    // prices; pricing must see them.
-                                    cat_state.refresh_declared_rates();
-                                    save_catalog_snapshot_if_changed(
-                                        &cat_state,
-                                        &url,
-                                        &tracked,
-                                        &mut saved_payload_hash,
-                                    )
-                                    .await;
-                                    if consecutive_failures > 0 {
-                                        tracing::info!(
-                                            "remote catalog synced after {consecutive_failures} failed attempt(s): {n} providers"
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            "remote catalog synced: {n} providers"
-                                        );
-                                    }
-                                    consecutive_failures = 0;
-                                }
-                                Err(e) => {
-                                    consecutive_failures += 1;
-                                    // Retry soon (30s backoff)
-                                    // instead of waiting the full
-                                    // interval: a mirror that was
-                                    // not up at startup used to leave
-                                    // the registry nearly empty for
-                                    // 900s (live incident).
-                                    tracing::warn!(
-                                        "remote catalog sync failed (attempt {consecutive_failures}, retrying in {:?}): {e}",
-                                        catalog_sync_delay(interval, consecutive_failures)
-                                    );
-                                }
-                            }
-                        },
-                    )
-                    .await;
-                    if contained.is_err() {
-                        consecutive_failures += 1;
-                    }
-                    tokio::time::sleep(catalog_sync_delay(interval, consecutive_failures)).await;
                 }
             }));
         }

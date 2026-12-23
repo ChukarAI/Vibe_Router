@@ -35,7 +35,9 @@ pub use http::{default_client, HttpUpstream};
 pub(crate) mod ssrf;
 
 pub mod pool;
-pub use pool::{CredentialServability, InFlightGuard, KeySlot, ProviderKeyPool};
+pub use pool::{
+    key_pool_generation, CredentialServability, InFlightGuard, KeySlot, ProviderKeyPool,
+};
 
 pub mod proxy;
 pub use proxy::{

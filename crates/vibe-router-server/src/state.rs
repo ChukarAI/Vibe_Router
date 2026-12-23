@@ -395,6 +395,13 @@ pub struct AppState {
     /// polls share one computation instead of each
     /// re-running the synchronous snapshot/ranking scan.
     assignment_flight: AssignmentFlight,
+    /// Assignment-cache invalidation generation (wave 94
+    /// batch B): bumped when aggregates are invalidated
+    /// or config swaps, joining the health and key-pool
+    /// generations in the payload TTL token so a landed
+    /// payload never answers past a change its inputs
+    /// already know about.
+    assignment_generation: AtomicU64,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -1063,6 +1070,14 @@ const READINESS_VERDICT_TTL: Duration = Duration::from_secs(1);
 /// How long after the last successful ping a failing
 /// ping still answers ready (false-red grace).
 const READINESS_OK_GRACE: Duration = Duration::from_secs(10);
+/// Age cap on a standing verdict answering a waiter
+/// while a fresh ping is in flight (wave 94 batch B,
+/// audit #6): after a quiet period the first probe's
+/// concurrent twin used to read the pre-quiet verdict
+/// however old it was. Past this age the waiter waits
+/// (bounded by its own deadline) for the flight's
+/// fresh verdict instead.
+const READINESS_STANDING_MAX_AGE: Duration = READINESS_OK_GRACE;
 
 impl ReadinessCache {
     fn new() -> Self {
@@ -1115,8 +1130,17 @@ impl ReadinessCache {
                     }
                 }
                 if inner.flight {
-                    if let Some(standing) = Self::effective(&inner) {
-                        return standing;
+                    // Standing verdict answers only inside
+                    // its age cap (wave 94 batch B); an
+                    // older one is history, and the waiter
+                    // waits for the flight's fresh verdict.
+                    let standing_fresh = inner
+                        .verdict
+                        .is_some_and(|(at, _)| at.elapsed() < READINESS_STANDING_MAX_AGE);
+                    if standing_fresh {
+                        if let Some(standing) = Self::effective(&inner) {
+                            return standing;
+                        }
                     }
                     if Instant::now() >= waiter_deadline {
                         return false;
@@ -1564,23 +1588,43 @@ impl<T, K> Drop for FlightGuard<T, K> {
     }
 }
 
+/// How long the last assignment payload serves without
+/// recomputing (wave 94 batch B): sequential polls used
+/// to each re-run the whole snapshot/ranking computation
+/// (only concurrent polls shared the flight), so a tight
+/// poll loop multiplied the CPU it was polling about.
+/// 400ms stated staleness, single-flight preserved, and
+/// a readiness-generation change (health outcome,
+/// key-pool cooldown, aggregates invalidation, config
+/// swap) invalidates inside the TTL so a cooldown
+/// recorded after the payload landed never reads
+/// `ready` from cache. Registry changes with no
+/// generation signal (a catalog landing) inside the
+/// window are bounded by the same stated staleness.
+pub(crate) const ASSIGNMENT_PAYLOAD_TTL: Duration = Duration::from_millis(400);
+
 /// Single-flight assignment payload computation (wave
-/// 93 batch B). Assignment polls arrive in herds
-/// (orchestrator + dashboard + keepalive), and each one
-/// used to re-run the whole synchronous segment —
-/// credential verdicts, per-member health evidence,
-/// augment screening, snapshot-all ranking — on a tokio
-/// worker, multiplying CPU exactly when the box was
-/// already loaded. Now concurrent polls share one
-/// computation: the claimer computes (its synchronous
-/// segment on the blocking pool, see the assignment
-/// handler), waiters park on a watch channel and answer
-/// the same payload. There is deliberately no TTL
-/// serving past the flight: a poll arriving after the
-/// computation lands recomputes, so readiness staleness
-/// is bounded by the flight's own duration, never by a
-/// cache window. A claimer that panics or disconnects
-/// clears the flight and one waiter re-claims.
+/// 93 batch B, TTL wave 94 batch B). Assignment polls
+/// arrive in herds (orchestrator + dashboard +
+/// keepalive), and each one used to re-run the whole
+/// synchronous segment — credential verdicts, per-member
+/// health evidence, augment screening, snapshot-all
+/// ranking — on a tokio worker, multiplying CPU exactly
+/// when the box was already loaded. Concurrent polls
+/// share one computation: the claimer computes (its
+/// synchronous segment on the blocking pool, see the
+/// assignment handler), waiters park on a watch channel
+/// and answer the same payload. The landed payload then
+/// serves sequential polls for
+/// [`ASSIGNMENT_PAYLOAD_TTL`] unless the health
+/// generation moved since it landed. A claimer that
+/// panics or disconnects clears the flight and one
+/// waiter re-claims; the last payload is untouched.
+/// Readiness generations an assignment payload was
+/// claimed under: (health, key-pool, state) — wave 94
+/// batch B TTL invalidation token.
+type AssignmentGeneration = (u64, u64, u64);
+
 struct AssignmentFlight {
     inner: Mutex<AssignmentFlightInner>,
 }
@@ -1591,6 +1635,10 @@ struct AssignmentFlightInner {
         tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>,
     )>,
     next_id: u64,
+    /// Last landed payload, when it landed, and the
+    /// health generation it was claimed under (wave 94
+    /// batch B TTL serving).
+    last: Option<(Instant, AssignmentGeneration, Arc<serde_json::Value>)>,
 }
 
 impl AssignmentFlight {
@@ -1599,16 +1647,38 @@ impl AssignmentFlight {
             inner: Mutex::new(AssignmentFlightInner {
                 flight: None,
                 next_id: 0,
+                last: None,
             }),
         }
     }
 
+    #[cfg(test)]
     async fn get_or_compute<Fut>(&self, compute: impl FnOnce() -> Fut) -> Arc<serde_json::Value>
     where
         Fut: std::future::Future<Output = Arc<serde_json::Value>>,
     {
+        self.get_or_compute_with_generation((0, 0, 0), compute)
+            .await
+    }
+
+    /// [`Self::get_or_compute`] keyed on the readiness
+    /// generations (health, key-pool, state; wave 94
+    /// batch B): the last payload serves inside
+    /// [`ASSIGNMENT_PAYLOAD_TTL`] only while every
+    /// generation stands where it was when that payload
+    /// was claimed.
+    async fn get_or_compute_with_generation<Fut>(
+        &self,
+        generation: AssignmentGeneration,
+        compute: impl FnOnce() -> Fut,
+    ) -> Arc<serde_json::Value>
+    where
+        Fut: std::future::Future<Output = Arc<serde_json::Value>>,
+    {
+        let mut compute = Some(compute);
         loop {
             enum Role {
+                Cached(Arc<serde_json::Value>),
                 Claimer(
                     u64,
                     tokio::sync::watch::Sender<Option<Arc<serde_json::Value>>>,
@@ -1617,18 +1687,31 @@ impl AssignmentFlight {
             }
             let role = {
                 let mut inner = self.inner.lock();
-                match &inner.flight {
-                    Some((_, receiver)) => Role::Waiter(receiver.clone()),
-                    None => {
-                        inner.next_id = inner.next_id.wrapping_add(1);
-                        let id = inner.next_id;
-                        let (sender, receiver) = tokio::sync::watch::channel(None);
-                        inner.flight = Some((id, receiver));
-                        Role::Claimer(id, sender)
+                let cached = match &inner.last {
+                    Some((landed, claimed_generation, payload))
+                        if *claimed_generation == generation
+                            && landed.elapsed() < ASSIGNMENT_PAYLOAD_TTL =>
+                    {
+                        Some(payload.clone())
                     }
+                    _ => None,
+                };
+                match cached {
+                    Some(payload) => Role::Cached(payload),
+                    None => match &inner.flight {
+                        Some((_, receiver)) => Role::Waiter(receiver.clone()),
+                        None => {
+                            inner.next_id = inner.next_id.wrapping_add(1);
+                            let id = inner.next_id;
+                            let (sender, receiver) = tokio::sync::watch::channel(None);
+                            inner.flight = Some((id, receiver));
+                            Role::Claimer(id, sender)
+                        }
+                    },
                 }
             };
             match role {
+                Role::Cached(payload) => return payload,
                 Role::Waiter(mut receiver) => {
                     match receiver.wait_for(|value| value.is_some()).await {
                         Ok(value) => {
@@ -1661,6 +1744,7 @@ impl AssignmentFlight {
                         id,
                         armed: true,
                     };
+                    let compute = compute.take().expect("claimer holds the compute");
                     let payload = compute().await;
                     // Publish before clearing: waiters hold
                     // receiver clones and read the payload
@@ -1671,6 +1755,7 @@ impl AssignmentFlight {
                         if matches!(&inner.flight, Some((flight_id, _)) if *flight_id == id) {
                             inner.flight = None;
                         }
+                        inner.last = Some((Instant::now(), generation, payload.clone()));
                     }
                     guard.armed = false;
                     return payload;
@@ -3079,6 +3164,7 @@ impl AppState {
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             daily_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             assignment_flight: AssignmentFlight::new(),
+            assignment_generation: AtomicU64::new(0),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -3930,6 +4016,10 @@ impl AppState {
     /// need the measured block immediately.
     pub async fn invalidate_aggregates_cache(&self) {
         self.aggregates_cache.invalidate();
+        // The assignment payload judged readiness against
+        // those aggregates; its TTL cache must not answer
+        // past the invalidation (wave 94 batch B).
+        self.assignment_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// All-history proven-model keys, TTL-cached and
@@ -4054,8 +4144,10 @@ impl AppState {
 
     /// Assignment payload through the single-flight
     /// (wave 93 batch B; see [`AssignmentFlight`]):
-    /// concurrent polls share one computation, a poll
-    /// after it lands recomputes.
+    /// concurrent polls share one computation, the
+    /// landed payload serves sequential polls for
+    /// [`ASSIGNMENT_PAYLOAD_TTL`] unless health moved
+    /// since it was claimed (wave 94 batch B).
     pub(crate) async fn assignment_payload<Fut>(
         &self,
         compute: impl FnOnce() -> Fut,
@@ -4063,7 +4155,16 @@ impl AppState {
     where
         Fut: std::future::Future<Output = Arc<serde_json::Value>>,
     {
-        self.assignment_flight.get_or_compute(compute).await
+        self.assignment_flight
+            .get_or_compute_with_generation(
+                (
+                    self.health.generation(),
+                    vibe_router_providers::key_pool_generation(),
+                    self.assignment_generation.load(Ordering::Relaxed),
+                ),
+                compute,
+            )
+            .await
     }
 
     /// Cost breakdown + usage metrics, TTL-cached and
@@ -4295,6 +4396,11 @@ impl AppState {
     /// rejected while the new inference keys were already live.
     /// The cache purge likewise happens only on a successful swap.
     pub fn swap_config(&self, cfg: &AppConfig) -> Result<(), String> {
+        // Roles/registry/policy may all move under a swap;
+        // the assignment TTL cache must not answer past it
+        // (wave 94 batch B). Bumped even for a refused
+        // swap: one recompute is the whole cost.
+        self.assignment_generation.fetch_add(1, Ordering::Relaxed);
         let auth = Auth::from_config(cfg)?;
         let admin_auth = Auth::from_admin_config(cfg)?;
         // Auth-downgrade guard (wave 78 batch E): the guard
@@ -7408,8 +7514,9 @@ mod tests {
     #[tokio::test]
     async fn assignment_flight_shares_one_computation_wave93() {
         // Concurrent warm polls share one payload
-        // computation; a poll after it lands recomputes
-        // (no TTL staleness past the flight).
+        // computation; sequential polls inside the TTL
+        // serve the landed payload, past it recompute
+        // (wave 94 batch B).
         let flight = Arc::new(AssignmentFlight::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let released = Arc::new(AtomicBool::new(false));
@@ -7447,8 +7554,61 @@ mod tests {
                 Arc::new(serde_json::json!({"n": 2}))
             })
             .await;
-        assert_eq!(again["n"], 2);
-        assert_eq!(computes.load(Ordering::Relaxed), 2, "sequential recompute");
+        assert_eq!(again["n"], 1, "inside the TTL the landed payload serves");
+        assert_eq!(computes.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(ASSIGNMENT_PAYLOAD_TTL + Duration::from_millis(50)).await;
+        let recomputed = flight
+            .get_or_compute(|| async {
+                computes.fetch_add(1, Ordering::Relaxed);
+                Arc::new(serde_json::json!({"n": 2}))
+            })
+            .await;
+        assert_eq!(recomputed["n"], 2);
+        assert_eq!(computes.load(Ordering::Relaxed), 2, "past-TTL recompute");
+    }
+
+    #[tokio::test]
+    async fn assignment_payload_ttl_serves_last_then_recomputes_wave94() {
+        // Wave 94 batch B: sequential polls each re-ran
+        // the whole payload computation (only concurrent
+        // polls shared the flight), so a tight poll loop
+        // multiplied the snapshot/ranking CPU it was
+        // polling about. The last payload now serves for
+        // a short stated TTL (400ms) under the same
+        // single-flight; past it the next poll recomputes.
+        let flight = Arc::new(AssignmentFlight::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let compute = |computes: Arc<AtomicUsize>| {
+            move || {
+                let computes = computes.clone();
+                async move {
+                    let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                    Arc::new(serde_json::json!({ "n": n }))
+                }
+            }
+        };
+        let first = flight
+            .get_or_compute_with_generation((7, 0, 0), compute(computes.clone()))
+            .await;
+        assert_eq!(first["n"], 1);
+        let second = flight
+            .get_or_compute_with_generation((7, 0, 0), compute(computes.clone()))
+            .await;
+        assert_eq!(second["n"], 1, "inside the TTL the last payload serves");
+        assert_eq!(computes.load(Ordering::Relaxed), 1);
+        // Health moved (a cooldown/outcome landed): the
+        // cached payload must not answer even inside TTL.
+        let third = flight
+            .get_or_compute_with_generation((8, 0, 0), compute(computes.clone()))
+            .await;
+        assert_eq!(third["n"], 2, "health change invalidates the TTL cache");
+        // Past the TTL the next poll recomputes.
+        tokio::time::sleep(ASSIGNMENT_PAYLOAD_TTL + Duration::from_millis(50)).await;
+        let fourth = flight
+            .get_or_compute_with_generation((8, 0, 0), compute(computes.clone()))
+            .await;
+        assert_eq!(fourth["n"], 3, "past the TTL the payload recomputes");
+        assert_eq!(computes.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]
@@ -7537,6 +7697,45 @@ mod tests {
             .storage_ok(Duration::from_secs(2), || async { false })
             .await;
         assert!(!ok, "sustained storage failure flips red");
+    }
+
+    #[tokio::test]
+    async fn readiness_standing_verdict_age_capped_wave94() {
+        // Wave 94 batch B (audit #6): a waiter joining a
+        // readiness flight answered the standing verdict
+        // however old it was — after a quiet period the
+        // first probe's concurrent twin read a verdict
+        // from before the quiet period (ready, from when
+        // storage was last seen healthy) while the fresh
+        // ping was still running. A standing verdict past
+        // the age cap no longer answers; the waiter waits
+        // (bounded) for the flight's fresh verdict.
+        let cache = Arc::new(ReadinessCache::new());
+        {
+            let mut inner = cache.inner.lock();
+            inner.verdict = Some((Instant::now() - Duration::from_secs(3600), true));
+            inner.last_ok = Some(Instant::now() - Duration::from_secs(3600));
+        }
+        let claimer = {
+            let cache = cache.clone();
+            tokio::spawn(async move {
+                cache
+                    .storage_ok(Duration::from_secs(2), || async {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        false
+                    })
+                    .await
+            })
+        };
+        // Let the claimer take the flight, then join as a
+        // waiter: the hour-old standing verdict must not
+        // answer ready.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let waiter = cache
+            .storage_ok(Duration::from_secs(2), || async { true })
+            .await;
+        assert!(!waiter, "waiter reads the fresh verdict, not the stale one");
+        assert!(!claimer.await.unwrap());
     }
 
     #[tokio::test]

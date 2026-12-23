@@ -621,6 +621,14 @@ pub struct HealthState {
     /// cycle exists.
     cap_cursors: Arc<Mutex<PruneCursors>>,
     cap_counters: Arc<CapCounters>,
+    /// Readiness generation (wave 94 batch B): bumped on
+    /// every recorded outcome / observed cooldown /
+    /// manual trip, reset, or clear, so a cached
+    /// assignment payload can tell health moved since it
+    /// landed and refuse to serve a stale `ready` past a
+    /// cooldown that started inside its TTL. Shared
+    /// across clones like the maps it describes.
+    generation: Arc<AtomicU64>,
 }
 
 /// The two cooldown bounds as atomic milliseconds. Values are
@@ -712,6 +720,7 @@ impl Default for HealthState {
             max_circuits: MAX_HEALTH_CIRCUITS,
             cap_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             cap_counters: Arc::new(CapCounters::default()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -743,6 +752,7 @@ impl HealthState {
             max_circuits: MAX_HEALTH_CIRCUITS,
             cap_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             cap_counters: Arc::new(CapCounters::default()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -766,6 +776,7 @@ impl HealthState {
             max_circuits: MAX_HEALTH_CIRCUITS,
             cap_cursors: Arc::new(Mutex::new(PruneCursors::default())),
             cap_counters: Arc::new(CapCounters::default()),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -785,6 +796,19 @@ impl HealthState {
     /// Current `(transient, max_cooldown)` bounds.
     pub fn cooldown_bounds(&self) -> (Duration, Duration) {
         self.cooldown_bounds.get()
+    }
+
+    /// Readiness generation (wave 94 batch B): moves on
+    /// every health verdict that could change a member's
+    /// ready/cooling state. Consumers caching a readiness
+    /// verdict compare generations instead of trusting a
+    /// TTL alone.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
+    }
+
+    fn bump_generation(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Shrink the hard caps so cap behaviour is testable
@@ -1607,6 +1631,7 @@ impl HealthState {
         claim: Option<u64>,
         in_flight_owned: bool,
     ) {
+        self.bump_generation();
         self.maybe_prune();
         let provider = provider_of(model);
         {
@@ -1910,6 +1935,7 @@ impl HealthState {
         if duration.is_zero() {
             return;
         }
+        self.bump_generation();
         self.maybe_prune();
         let until = instant_plus(Instant::now(), duration);
         let mut g = self.inner.write();
@@ -1950,6 +1976,7 @@ impl HealthState {
 
     /// Trip a provider's circuit breaker manually.
     pub fn trip_circuit(&self, provider: &str, duration: Option<Duration>) {
+        self.bump_generation();
         self.maybe_prune();
         let mut cg = self.circuits.write();
         let dur = duration.unwrap_or(self.circuit_cooldown);
@@ -1979,6 +2006,7 @@ impl HealthState {
     /// never does this — only expiry or this reset reopens
     /// a dead allowance.
     pub fn reset_circuit(&self, provider: &str) {
+        self.bump_generation();
         let mut cg = self.circuits.write();
         if let Some(cb) = cg.get_mut(provider) {
             cb.record_success(None);
@@ -2026,6 +2054,7 @@ impl HealthState {
     /// An explicit manual reset clears both the failure cooldown and the
     /// observed pacing window.
     pub fn clear(&self, model: &str) {
+        self.bump_generation();
         let mut g = self.inner.write();
         if let Some(e) = g.get_mut(model) {
             e.cooldown_until = None;

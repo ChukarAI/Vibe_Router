@@ -752,7 +752,15 @@ pub struct SqliteStore {
     /// the rates table under the connection mutex. Another process
     /// editing the table directly is picked up only on restart — the
     /// store is single-owner, so that trade is deliberate.
-    persisted_rates: RwLock<Arc<HashMap<String, Rates>>>,
+    persisted_rates: Arc<RwLock<Arc<HashMap<String, Rates>>>>,
+    /// Serializes rate write-throughs (wave 94 batch B):
+    /// held across the DB write + cache swap inside the
+    /// blocking closure so concurrent set/delete cannot
+    /// leave the cache holding the loser's value, while
+    /// the cache lock itself is taken only for the swap
+    /// and pricing snapshot reads never queue behind a
+    /// connection-mutex wait.
+    rates_write_lock: Arc<Mutex<()>>,
     /// Declared `price_micros` per concrete `provider/model`, pushed
     /// in by the server from the live registry (config / catalog /
     /// runtime declarations). In-memory only: never seeded into the
@@ -1439,7 +1447,8 @@ impl SqliteStore {
             retention_days,
             prune_clock,
             snapshot_lock: Arc::new(Mutex::new(())),
-            persisted_rates: RwLock::new(Arc::new(persisted_rates)),
+            persisted_rates: Arc::new(RwLock::new(Arc::new(persisted_rates))),
+            rates_write_lock: Arc::new(Mutex::new(())),
             declared_rates: RwLock::new(Arc::new(HashMap::new())),
             path: path_str,
             portable_stamp: Arc::new(Mutex::new(None)),
@@ -4199,74 +4208,104 @@ impl StorageBackend for SqliteStore {
         // no caller may persist a rate whose cost can wrap the i64
         // column negative and silently disable the budget gate.
         rates.validate().map_err(BackendError::Invalid)?;
-        // Write-through: the cache lock is held across the DB write so
-        // concurrent `set_rate` calls cannot leave the cache holding
-        // the loser's value for a key. `set_rate` is an operator
-        // action, not a hot path; pricing only clones the Arc.
-        let mut cache = self.persisted_rates.write();
-        {
-            let conn = self.conn.lock();
-            conn.execute(
-                "INSERT INTO rates (model, prompt_micros, completion_micros,
-                                    cache_read_micros, cache_creation_micros,
-                                    image_micros, speech_char_micros,
-                                    transcription_second_micros, search_unit_micros)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(model) DO UPDATE SET
-                    prompt_micros = ?2, completion_micros = ?3,
-                    cache_read_micros = ?4, cache_creation_micros = ?5,
-                    image_micros = ?6, speech_char_micros = ?7,
-                    transcription_second_micros = ?8,
-                    search_unit_micros = ?9",
-                rusqlite::params![
-                    model,
-                    saturating_i64(rates.prompt_micros),
-                    saturating_i64(rates.completion_micros),
-                    // NULL = unstated (multiplier pricing); an
-                    // explicit 0 persists as a stated free cache.
-                    rates.cache_read_micros.map(saturating_i64),
-                    rates.cache_creation_micros.map(saturating_i64),
-                    // NULL = unstated unit rate (a stated unit
-                    // quantity then books unpriced); explicit 0
-                    // persists as a stated free unit side.
-                    rates.image_micros.map(saturating_i64),
-                    rates.speech_char_micros.map(saturating_i64),
-                    rates.transcription_second_micros.map(saturating_i64),
-                    rates.search_unit_micros.map(saturating_i64)
-                ],
-            )
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-        }
-        let mut map = (**cache).clone();
-        map.insert(model.to_string(), rates);
-        *cache = Arc::new(map);
-        drop(cache);
-        self.mark_dirty();
-        Ok(())
+        // Wave 94 batch B: the connection lock + upsert run
+        // on the blocking pool, not inline on the async
+        // worker (a dashboard scan holding the connection
+        // mutex parked the worker for the scan's whole
+        // run). Write-through discipline is unchanged but
+        // re-homed: `rates_write_lock` serializes the DB
+        // write and the cache swap inside the closure, so
+        // concurrent `set_rate` calls cannot leave the
+        // cache holding the loser's value, while the cache
+        // lock itself is held only for the swap — pricing
+        // snapshot reads no longer queue behind the
+        // connection wait. `set_rate` is an operator
+        // action, not a hot path.
+        let conn = self.conn.clone();
+        let cache = self.persisted_rates.clone();
+        let write_lock = self.rates_write_lock.clone();
+        let dirty = self.dirty.clone();
+        let model = model.to_string();
+        run_blocking_backend("rate save", move || {
+            let _serialized = write_lock.lock();
+            {
+                let conn = conn.lock();
+                conn.execute(
+                    "INSERT INTO rates (model, prompt_micros, completion_micros,
+                                        cache_read_micros, cache_creation_micros,
+                                        image_micros, speech_char_micros,
+                                        transcription_second_micros, search_unit_micros)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(model) DO UPDATE SET
+                        prompt_micros = ?2, completion_micros = ?3,
+                        cache_read_micros = ?4, cache_creation_micros = ?5,
+                        image_micros = ?6, speech_char_micros = ?7,
+                        transcription_second_micros = ?8,
+                        search_unit_micros = ?9",
+                    rusqlite::params![
+                        model,
+                        saturating_i64(rates.prompt_micros),
+                        saturating_i64(rates.completion_micros),
+                        // NULL = unstated (multiplier pricing); an
+                        // explicit 0 persists as a stated free cache.
+                        rates.cache_read_micros.map(saturating_i64),
+                        rates.cache_creation_micros.map(saturating_i64),
+                        // NULL = unstated unit rate (a stated unit
+                        // quantity then books unpriced); explicit 0
+                        // persists as a stated free unit side.
+                        rates.image_micros.map(saturating_i64),
+                        rates.speech_char_micros.map(saturating_i64),
+                        rates.transcription_second_micros.map(saturating_i64),
+                        rates.search_unit_micros.map(saturating_i64)
+                    ],
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+            }
+            let mut guard = cache.write();
+            let mut map = (**guard).clone();
+            map.insert(model, rates);
+            *guard = Arc::new(map);
+            drop(guard);
+            dirty.store(true, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
     }
 
     async fn delete_rate(&self, model: &str) -> BackendResult<bool> {
-        // Same write-through discipline as `set_rate`: cache lock
-        // held across the DB delete so a concurrent set/delete
-        // cannot leave the cache pricing a rate the table dropped
-        // (or vice versa).
-        let mut cache = self.persisted_rates.write();
-        let changed = {
-            let conn = self.conn.lock();
-            conn.execute(
-                "DELETE FROM rates WHERE model = ?1",
-                rusqlite::params![model],
-            )
-            .map_err(|e| BackendError::Query(e.to_string()))?
-        };
-        if changed > 0 {
-            let mut map = (**cache).clone();
-            map.remove(model);
-            *cache = Arc::new(map);
-            drop(cache);
-            self.mark_dirty();
-        }
-        Ok(changed > 0)
+        // Same write-through discipline as `set_rate`
+        // (wave 94 batch B): blocking pool, write lock
+        // serializing DB delete + cache swap, cache lock
+        // only for the swap, so a concurrent set/delete
+        // cannot leave the cache pricing a rate the table
+        // dropped (or vice versa) and no async worker or
+        // pricing read parks behind the connection mutex.
+        let conn = self.conn.clone();
+        let cache = self.persisted_rates.clone();
+        let write_lock = self.rates_write_lock.clone();
+        let dirty = self.dirty.clone();
+        let model = model.to_string();
+        run_blocking_backend("rate delete", move || {
+            let _serialized = write_lock.lock();
+            let changed = {
+                let conn = conn.lock();
+                conn.execute(
+                    "DELETE FROM rates WHERE model = ?1",
+                    rusqlite::params![model],
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?
+            };
+            if changed > 0 {
+                let mut guard = cache.write();
+                let mut map = (**guard).clone();
+                map.remove(&model);
+                *guard = Arc::new(map);
+                drop(guard);
+                dirty.store(true, Ordering::Relaxed);
+            }
+            Ok(changed > 0)
+        })
+        .await
     }
 
     async fn get_rates(&self) -> BackendResult<HashMap<String, Rates>> {
@@ -4366,17 +4405,26 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn delete_catalog_snapshot(&self) -> BackendResult<()> {
-        let changed = {
-            let conn = self.conn.lock();
-            conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
-                .map_err(|e| BackendError::Query(e.to_string()))?
-        };
-        if changed > 0 {
-            // Portable mode must drop the catalog row on disk too,
-            // or the deleted snapshot resurrects on restart.
-            self.mark_dirty();
-        }
-        Ok(())
+        // Wave 94 batch B: blocking pool like the snapshot
+        // load/save beside it — the connection lock wait
+        // must not park an async worker behind a scan.
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        run_blocking_backend("catalog snapshot delete", move || {
+            let changed = {
+                let conn = conn.lock();
+                conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
+                    .map_err(|e| BackendError::Query(e.to_string()))?
+            };
+            if changed > 0 {
+                // Portable mode must drop the catalog row on
+                // disk too, or the deleted snapshot
+                // resurrects on restart.
+                dirty.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
@@ -8484,6 +8532,84 @@ mod tests {
         let reopened = SqliteStore::open(&path).await.unwrap();
         assert!(reopened.get_rates().await.unwrap().is_empty());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rate_and_snapshot_writes_do_not_block_async_worker_wave94() {
+        // Wave 94 batch B: set_rate/delete_rate/
+        // delete_catalog_snapshot locked SQLite inline on
+        // the async worker (set_rate also held the rates
+        // cache write lock across the connection wait, so
+        // pricing snapshot reads queued behind a wedged
+        // scan). The writes now run on the blocking pool;
+        // the cache lock is taken only for the final swap,
+        // serialized by a dedicated write lock. On a
+        // current-thread runtime a 50ms timer must still
+        // fire while the connection mutex is held
+        // elsewhere for 300ms.
+        let store = Arc::new(SqliteStore::open_in_memory().await.unwrap());
+        store.set_rate("paid/m", rate(1_000_000)).await.unwrap();
+        store
+            .save_catalog_snapshot(&CatalogSnapshot {
+                url: "https://feed.example/catalog.json".to_string(),
+                generated_at: None,
+                saved_at: 1,
+                payload: "{\"providers\":[]}".to_string(),
+            })
+            .await
+            .unwrap();
+
+        async fn assert_worker_free<Fut>(
+            store: &Arc<SqliteStore>,
+            what: &str,
+            op: impl FnOnce(Arc<SqliteStore>) -> Fut,
+        ) where
+            Fut: std::future::Future<Output = BackendResult<bool>> + Send + 'static,
+        {
+            // Hold the connection mutex on a side thread
+            // for 300ms: the write under test must queue
+            // on the blocking pool, not on this worker.
+            let conn = store.conn.clone();
+            let holder = std::thread::spawn(move || {
+                let _guard = conn.lock();
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            std::thread::sleep(Duration::from_millis(20));
+            let task = tokio::spawn(op(store.clone()));
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let tick = started.elapsed();
+            assert!(
+                tick < Duration::from_millis(200),
+                "{what} blocked the async worker for {tick:?} behind the connection mutex"
+            );
+            assert!(
+                store.persisted_rates.try_read().is_some(),
+                "{what} held the rates cache lock across the connection wait"
+            );
+            assert!(!task.is_finished(), "{what} still queued on the mutex");
+            assert!(task.await.unwrap().unwrap(), "{what} lands after release");
+            holder.join().unwrap();
+        }
+
+        assert_worker_free(&store, "set_rate", |store| async move {
+            store
+                .set_rate("paid/m", rate(2_000_000))
+                .await
+                .map(|()| true)
+        })
+        .await;
+        assert_eq!(store.get_rates().await.unwrap()["paid/m"], rate(2_000_000));
+        assert_worker_free(&store, "delete_rate", |store| async move {
+            store.delete_rate("paid/m").await
+        })
+        .await;
+        assert!(store.get_rates().await.unwrap().is_empty());
+        assert_worker_free(&store, "delete_catalog_snapshot", |store| async move {
+            store.delete_catalog_snapshot().await.map(|()| true)
+        })
+        .await;
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), None);
     }
 
     #[tokio::test]
