@@ -580,6 +580,10 @@ response = client.chat.completions.create(
 )
 
 for chunk in response:
+    # The terminal usage chunk carries no choices; guard it
+    # instead of indexing [0] blindly.
+    if not chunk.choices:
+        continue
     content = chunk.choices[0].delta.content or ""
     print(content, end="", flush=True)
 ```

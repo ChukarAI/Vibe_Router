@@ -176,6 +176,42 @@ mod tests {
     }
 
     #[test]
+    fn enter_submits_and_onboarding_one_path_wave101() {
+        // Wave 101 batch C: only the admin-key field wired
+        // Enter; the tester/alias/proxy/combo fields ignored
+        // it (phone keyboard "go" included). Each field now
+        // submits its own button, except the combo models
+        // datalist field where Enter confirms a suggestion.
+        // The onboarding snippet also now says to comment
+        // the catalog line when switching to an own
+        // provider, so exactly one path stays live.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        for pair in [
+            "[\"test-prompt\", \"btn-run-test\"]",
+            "[\"alias-target\", \"alias-save\"]",
+            "[\"proxy-url\", \"proxy-save\"]",
+            "[\"combo-name\", \"combo-save\"]",
+        ] {
+            assert!(js.contains(pair), "Enter wiring {pair}");
+        }
+        assert!(
+            !js.contains("[\"combo-models\", \"combo-save\"]"),
+            "datalist field keeps Enter for suggestions"
+        );
+        assert!(
+            js.contains("comment the") && js.contains("remote_catalog_url line above"),
+            "onboarding names the switch-off step"
+        );
+        // No-JS: a named notice, not eternal loading
+        // skeletons.
+        let html = String::from_utf8_lossy(&index().unwrap().data).into_owned();
+        assert!(
+            html.contains("<noscript>") && html.contains("needs JavaScript"),
+            "noscript notice present"
+        );
+    }
+
+    #[test]
     fn outcome_labels_cover_every_code_wave92() {
         // Wave 92 batch C: skipped_provider_preference and
         // skipped_require_parameters rendered as raw codes

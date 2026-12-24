@@ -1810,7 +1810,8 @@ impl RouterConfig {
         for model in l.rate_limits.keys() {
             if self.model_known(model, &known).is_none() {
                 return Err(ConfigError::invalid(format!(
-                    "rate limit for unknown model `{model}` (expected a declared `provider/model`)"
+                    "rate limit for unknown model `{model}`: {}",
+                    self.unknown_model_guidance(model)
                 )));
             }
         }
@@ -1886,7 +1887,11 @@ impl RouterConfig {
                     )));
                 }
                 if self.model_known(m, &known).is_none() {
-                    return Err(ConfigError::unknown_model(&c.name, m));
+                    return Err(ConfigError::invalid(format!(
+                        "combo `{}` refers to unknown model `{m}`: {}",
+                        c.name,
+                        self.unknown_model_guidance(m)
+                    )));
                 }
             }
         }
@@ -1914,8 +1919,9 @@ impl RouterConfig {
                     if !is_combo && !is_auto_model && self.model_known(&rc.model, &known).is_none()
                     {
                         return Err(ConfigError::invalid(format!(
-                            "role `{name}` refers to unknown model or combo `{}`",
-                            rc.model
+                            "role `{name}` refers to unknown model or combo `{}`: {}",
+                            rc.model,
+                            self.unknown_model_guidance(&rc.model)
                         )));
                     }
                 }
@@ -1946,6 +1952,68 @@ impl RouterConfig {
             Some(provider.to_string())
         } else {
             None
+        }
+    }
+
+    /// Why an unknown `provider/model` reference failed,
+    /// stated so the operator can fix it without guessing
+    /// (wave 101 batch C): a bare model id, an undeclared
+    /// provider, and an undeclared model on a declared
+    /// provider are three different typos and used to earn
+    /// one identical "unknown model" with neither the
+    /// expected form nor the declared names to compare
+    /// against. Declared sets are bounded (first 8, then a
+    /// count) so a large config cannot mint a giant error.
+    fn unknown_model_guidance(&self, qualified: &str) -> String {
+        fn bounded(names: &[String]) -> String {
+            const MAX: usize = 8;
+            if names.len() <= MAX {
+                names.join(", ")
+            } else {
+                format!(
+                    "{}, … ({} more)",
+                    names[..MAX].join(", "),
+                    names.len() - MAX
+                )
+            }
+        }
+        let declared: Vec<String> = self
+            .providers
+            .iter()
+            .flat_map(|p| p.models.iter().map(move |m| format!("{}/{}", p.id, m.id)))
+            .collect();
+        let declared_note = if declared.is_empty() {
+            "no provider models are declared yet".to_string()
+        } else {
+            format!("declared: {}", bounded(&declared))
+        };
+        match qualified.split_once('/') {
+            None => format!("expected a `provider/model` id; {declared_note}"),
+            Some((_, "")) => format!("expected a `provider/model` id; {declared_note}"),
+            Some((provider, _)) => match self.providers.iter().find(|p| p.id == provider) {
+                None => {
+                    let providers: Vec<String> =
+                        self.providers.iter().map(|p| p.id.clone()).collect();
+                    if providers.is_empty() {
+                        format!("no provider `{provider}` is declared; {declared_note}")
+                    } else {
+                        format!(
+                            "no provider `{provider}` is declared \
+                             (declared providers: {}); members are `provider/model` ids",
+                            bounded(&providers)
+                        )
+                    }
+                }
+                Some(p) => {
+                    let models: Vec<String> = p.models.iter().map(|m| m.id.clone()).collect();
+                    format!(
+                        "provider `{provider}` declares: {} \
+                         (declare the model, or set `passthrough = true` \
+                         on the provider to accept any model name)",
+                        bounded(&models)
+                    )
+                }
+            },
         }
     }
 
@@ -6363,6 +6431,51 @@ id = "gpt-x"
             "[server]\nremote_catalog_url = \"https://example.test/feed.json\"\n[cache]\nmax_memory_mb = 1\nttl_seconds = 1\n[limits.rate_limits.\"openai/gpt-x\"]\nscope = \"RequestsPerMinute\"\nlimit = 10\nsafety_margin_pct = 100\n[strategy.retry.by_status.503]\nattempts = 10\ndelay_ms = 0\n{MINIMAL_PROVIDER}"
         );
         RouterConfig::parse_str(&ok).expect("boundary values are valid");
+    }
+
+    #[test]
+    fn unknown_combo_and_role_models_name_the_fix_wave101() {
+        // Wave 101 batch C: a combo member naming a bare
+        // model id, an undeclared provider, or an undeclared
+        // model on a declared provider all answered the same
+        // "refers to unknown model" with no expected form and
+        // no declared names to compare against — the three
+        // classic first-config typos left the operator
+        // guessing. Each now states the form and the bounded
+        // declared set it should have matched.
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "bare model id",
+                "[[combos]]\nname = \"c\"\nmodels = [\"gpt-x\"]\n",
+                &["provider/model", "openai/gpt-x"],
+            ),
+            (
+                "undeclared provider",
+                "[[combos]]\nname = \"c\"\nmodels = [\"opemai/gpt-x\"]\n",
+                &["no provider `opemai`", "openai"],
+            ),
+            (
+                "undeclared model",
+                "[[combos]]\nname = \"c\"\nmodels = [\"openai/gpt-y\"]\n",
+                &["provider `openai` declares", "gpt-x"],
+            ),
+            (
+                "role bare id",
+                "[roles.boss]\nmodel = \"gpt-x\"\n",
+                &["provider/model", "openai/gpt-x"],
+            ),
+        ];
+        for (name, extra, needles) in cases {
+            let toml = format!("{MINIMAL_PROVIDER}{extra}");
+            let err = RouterConfig::parse_str(&toml).expect_err(name);
+            let message = err.to_string();
+            for needle in *needles {
+                assert!(
+                    message.contains(needle),
+                    "{name}: expected `{needle}` in: {message}"
+                );
+            }
+        }
     }
 
     #[test]

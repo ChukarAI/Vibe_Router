@@ -109,6 +109,18 @@ fi
 version="${version#v}"
 
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
+# A mirror base URL pasted with a trailing slash (the
+# natural spelling) doubled the separator in every
+# download URL (`...//vibe-router-...tar.gz`), which
+# strict static hosts 404 (wave 101 batch C). Strip
+# trailing slashes, never the scheme's own `//`.
+while :; do
+  case "$base_url" in
+    *://) break ;;
+    */) base_url="${base_url%/}" ;;
+    *) break ;;
+  esac
+done
 archive="vibe-router-${version}-${target}.tar.gz"
 
 tmp="$(mktemp -d)"

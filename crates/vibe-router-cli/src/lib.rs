@@ -12169,6 +12169,81 @@ id = "m"
     }
 
     #[test]
+    fn first_touch_spellings_wave101() {
+        // Wave 101 batch C (first-touch audit): natural
+        // spellings a stranger reaches for must not silently
+        // misbehave — a mirror base URL with a trailing
+        // slash doubled the download separator in both
+        // installers, `DEMO_KEEP_RUNNING=true` was ignored
+        // so the demo cleaned up instead of staying up, the
+        // proof catalog count uncounted a measured 0 ms p50
+        // (unknown is null, never zero), and the README
+        // OpenAI SDK stream snippet indexed `choices[0]`
+        // into the terminal usage chunk, which carries no
+        // choices, crashing at the end of a good stream.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let install_sh = read("install.sh");
+        assert!(
+            install_sh.contains("base_url=\"${base_url%/}\""),
+            "install.sh strips a trailing slash from the base URL: {install_sh}"
+        );
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("$BaseUrl.TrimEnd('/')"),
+            "install.ps1 strips a trailing slash from the base URL: {install_ps1}"
+        );
+        let proof = read("scripts/proof.sh");
+        assert!(
+            proof.contains("m.get('latency_p50_ms') is not None"),
+            "proof counts a present 0 ms latency: {proof}"
+        );
+        let readme = read("README.md");
+        assert!(
+            readme.contains("if not chunk.choices:"),
+            "README SDK snippet guards the usage chunk"
+        );
+        assert!(
+            !readme.contains("content = chunk.choices[0].delta.content or \"\"\n    print")
+                || readme.contains("if not chunk.choices:\n        continue"),
+            "the guard precedes the indexing"
+        );
+        // The demo keep-running spellings, exercised: an
+        // invalid value is a named usage error before
+        // anything starts, and `true` passes the gate (it
+        // then fails later on the missing binary, proving
+        // the gate accepted it).
+        #[cfg(unix)]
+        {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("examples/demo/demo.sh"))
+                .arg("/nonexistent-vibe-router")
+                .env("DEMO_KEEP_RUNNING", "banana")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "invalid value refused: {stderr}");
+            assert!(
+                stderr.contains("DEMO_KEEP_RUNNING must be 1"),
+                "named error: {stderr}"
+            );
+            let out = std::process::Command::new("bash")
+                .arg(root.join("examples/demo/demo.sh"))
+                .arg("/nonexistent-vibe-router")
+                .env("DEMO_KEEP_RUNNING", "true")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("binary not found"),
+                "true passes the keep-running gate: {stderr}"
+            );
+        }
+    }
+
+    #[test]
     fn readme_quickstart_key_placeholder_is_paste_safe_wave98() {
         // Wave 98 batch C (first-touch audit): the README
         // quickstart told a stranger to run an export whose

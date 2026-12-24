@@ -2632,10 +2632,11 @@ const ONBOARD_SNIPPET = [
   "# Free path: sync Vibe Radar's catalog; call model \"free\".",
   'remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"',
   "",
-  "# Or your own provider instead: uncomment this block",
-  "# (export GROQ_API_KEY first). Exactly one path should",
-  "# be live; copied whole, both used to activate and",
-  "# validate warned when GROQ_API_KEY was unset",
+  "# Or your own provider instead: comment the",
+  "# remote_catalog_url line above, uncomment this block,",
+  "# and export GROQ_API_KEY first. Exactly one path",
+  "# should be live; copied whole, both used to activate",
+  "# and validate warned when GROQ_API_KEY was unset",
   "# (wave 100 batch C).",
   "# [[providers]]",
   '# id = "groq"',
@@ -4512,6 +4513,34 @@ async function loadUsage() {
     note.hidden = false;
     note.textContent = t("could_not_usage", { msg: ltr(e.message) });
   }
+}
+
+// Enter submits the field's own action (wave 101 batch
+// C): only the admin-key field wired Enter, so on the
+// tester/alias/proxy/combo fields — phone keyboard "go"
+// included — Enter did nothing and the button hunt was
+// the only path. The combo models field is excluded: it
+// carries a datalist, where Enter confirms a suggestion
+// mid-list and must not save a half-typed chain. A
+// disabled button (locked dashboard) stays inert.
+for (const [inputId, buttonId] of [
+  ["test-model", "btn-run-test"],
+  ["test-prompt", "btn-run-test"],
+  ["test-inference-key", "btn-run-test"],
+  ["alias-name", "alias-save"],
+  ["alias-target", "alias-save"],
+  ["proxy-url", "proxy-save"],
+  ["proxy-id", "proxy-save"],
+  ["combo-name", "combo-save"],
+  ["combo-desc", "combo-save"],
+  ["combo-sticky", "combo-save"],
+]) {
+  $(inputId)?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.isComposing) {
+      e.preventDefault();
+      $(buttonId)?.click();
+    }
+  });
 }
 
 // ---------------------------------------------------------------- INIT

@@ -6,6 +6,30 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 101 batch C first-touch**: unknown-endpoint
+  404s name the spelling plainly meant (trailing slash,
+  missing `/v1`, legacy `/v1/completions`, bare `/v1`
+  and `/health` roots) instead of leaving the base-URL
+  mistake to guesswork, routing stays exact;
+  `GET /v1/models/` names the listing instead of a model
+  named ``; a wrong-typed Anthropic `model` says it must
+  be a string, not "missing"; config validation for an
+  unknown combo/role/rate-limit model states which typo
+  it is (bare id, undeclared provider, undeclared model)
+  with the bounded declared names; both installers
+  strip a trailing slash from a mirror
+  `VIBE_ROUTER_BASE_URL` instead of doubling the
+  download separator; `DEMO_KEEP_RUNNING=true` (and
+  yes/on) keeps the demo up and an invalid value is a
+  named error instead of a silent cleanup; proof.sh
+  counts a present 0 ms latency as stated (unknown is
+  null, never zero); the README OpenAI SDK stream
+  snippet guards the terminal usage chunk's empty
+  choices; dashboard Enter submits the tester/alias/
+  proxy/combo fields (datalist field excluded), the
+  onboarding snippet says to comment the catalog line
+  when switching paths, and a no-JavaScript notice
+  replaces eternal loading skeletons.
 - **Wave 100 batch D numbers/deploy**: binary
   16,440,984 bytes (16.44 MB / 15.68 MiB, sha256
   `9f6eb12b...c172d9`), 2723 tests listed (full run

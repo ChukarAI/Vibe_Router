@@ -36,6 +36,10 @@ $Version = $Version -replace '^v', ''
 
 $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
            else { "https://github.com/$Repo/releases/download/v$Version" }
+# A mirror base URL pasted with a trailing slash doubled
+# the separator in every download URL, which strict
+# static hosts 404 (wave 101 batch C).
+$BaseUrl = $BaseUrl.TrimEnd('/')
 $Archive = "vibe-router-$Version-$Target.zip"
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("vibe-router-install-" + [guid]::NewGuid())

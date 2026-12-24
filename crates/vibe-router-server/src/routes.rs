@@ -6261,7 +6261,7 @@ pub async fn anthropic_messages(
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "missing `model` field",
+            "`model` is required and must be a string",
         );
     }
     if requested_model.len() > MAX_MODEL_NAME_BYTES {
@@ -7149,7 +7149,7 @@ pub async fn anthropic_count_tokens(
         return anthropic_error(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            "missing `model` field",
+            "`model` is required and must be a string",
         );
     }
     if requested_model.len() > MAX_MODEL_NAME_BYTES {
@@ -16209,6 +16209,14 @@ pub async fn model_retrieve(
         .find(|entry| entry["id"] == id.as_str())
     {
         Some(entry) => Json(entry.clone()).into_response(),
+        // The empty id (`GET /v1/models/`, wave 101 batch
+        // C) is not a model named ``: name the listing
+        // that answers the question the caller plainly had.
+        None if id.is_empty() => openai_error_code(
+            StatusCode::NOT_FOUND,
+            "no model id in path; GET /v1/models lists addressable models",
+            "model_not_found",
+        ),
         None => openai_error_code(
             StatusCode::NOT_FOUND,
             &format!("The model `{id}` does not exist"),
@@ -21260,6 +21268,98 @@ fn is_anthropic_path(path: &str) -> bool {
     )
 }
 
+/// The exact paths the router serves, for the 404 hint
+/// below. Parameterised routes (`/v1/models/{id}`,
+/// `/api/providers/{id}`, …) are absent: a misspelling of
+/// those still resolves or 404s on its own terms.
+const KNOWN_ENDPOINTS: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/messages",
+    "/v1/messages/count_tokens",
+    "/v1/responses",
+    "/v1/embeddings",
+    "/v1/rerank",
+    "/v1/moderations",
+    "/v1/audio/speech",
+    "/v1/audio/transcriptions",
+    "/v1/audio/translations",
+    "/v1/images/generations",
+    "/v1/images/edits",
+    "/v1/models",
+    "/v1/assignment",
+    "/health/live",
+    "/health/ready",
+    "/healthz",
+    "/readyz",
+    "/api/assignment",
+    "/api/status",
+    "/api/metrics",
+    "/api/connect",
+    "/api/providers",
+    "/api/combos",
+    "/api/aliases",
+    "/api/proxies",
+    "/api/relay/worker.js",
+    "/api/costs",
+    "/api/rates",
+    "/api/health",
+    "/api/free-tiers",
+    "/api/usage/recent",
+    "/api/usage/export",
+    "/api/usage/totals",
+    "/api/usage/daily",
+    "/api/cache/stats",
+    "/api/cache/purge",
+    "/api/alerts/test",
+];
+
+/// The endpoint a 404 path plainly meant, when it is one
+/// of the classic first-touch spellings (wave 101 batch
+/// C): a trailing slash on a real endpoint, a missing
+/// `/v1` prefix (base URL without it), an `/api` prefix
+/// too many, the legacy `/v1/completions`, or the bare
+/// `/v1` / `/health` roots. The hint only names the
+/// spelling — routing stays exact, nothing is served at
+/// the misspelling, and a genuinely unknown path earns
+/// no invented suggestion.
+fn endpoint_hint(path: &str) -> Option<String> {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed {
+        "" => return None,
+        "/v1" => return Some("/v1/models (or POST /v1/chat/completions)".to_string()),
+        "/health" => return Some("/health/live (or /health/ready)".to_string()),
+        "/v1/completions" => return Some("/v1/chat/completions".to_string()),
+        _ => {}
+    }
+    if trimmed.len() < path.len() && KNOWN_ENDPOINTS.contains(&trimmed) {
+        return Some(trimmed.to_string());
+    }
+    let missing_v1 = format!("/v1{trimmed}");
+    if KNOWN_ENDPOINTS.contains(&missing_v1.as_str()) {
+        return Some(missing_v1);
+    }
+    if let Some(rest) = trimmed.strip_prefix("/api") {
+        if KNOWN_ENDPOINTS.contains(&rest) {
+            return Some(rest.to_string());
+        }
+        let rest_v1 = format!("/v1{rest}");
+        if KNOWN_ENDPOINTS.contains(&rest_v1.as_str()) {
+            return Some(rest_v1);
+        }
+    }
+    None
+}
+
+/// The one 404 message every unknown-path surface uses:
+/// the path as sent, plus the did-you-mean hint when the
+/// spelling is a known near-miss.
+fn no_such_endpoint_message(path: &str) -> String {
+    match endpoint_hint(path) {
+        Some(hint) => format!("no such endpoint: {path} (did you mean {hint}?)"),
+        None => format!("no such endpoint: {path}"),
+    }
+}
+
 /// `GET /*path` — embedded static assets. Unknown `/v1/*` GETs
 /// land here (the wildcard wins over the fallback), so they
 /// answer with the OpenAI JSON 404 envelope instead of the asset
@@ -21284,7 +21384,7 @@ pub async fn asset(
             }
             admin_error(
                 StatusCode::NOT_FOUND,
-                &format!("no such endpoint: /{path}"),
+                &no_such_endpoint_message(&format!("/{path}")),
                 "not_found_error",
                 "not_found",
             )
@@ -21292,18 +21392,18 @@ pub async fn asset(
         Surface::OpenAi if is_anthropic_path(&format!("/{path}")) => anthropic_error(
             StatusCode::NOT_FOUND,
             "not_found_error",
-            &format!("no such endpoint: /{path}"),
+            &no_such_endpoint_message(&format!("/{path}")),
         ),
         Surface::OpenAi => openai_error_code(
             StatusCode::NOT_FOUND,
-            &format!("no such endpoint: /{path}"),
+            &no_such_endpoint_message(&format!("/{path}")),
             "not_found",
         ),
         Surface::Other => match vibe_router_ui::get(&path) {
             Some(asset) => serve_asset(asset.data, asset.mime),
             None => admin_error(
                 StatusCode::NOT_FOUND,
-                &format!("no such endpoint: /{path}"),
+                &no_such_endpoint_message(&format!("/{path}")),
                 "not_found_error",
                 "not_found",
             ),
@@ -21394,7 +21494,7 @@ async fn admin_not_found(
     }
     admin_error(
         StatusCode::NOT_FOUND,
-        &format!("no such endpoint: {}", uri.path()),
+        &no_such_endpoint_message(uri.path()),
         "not_found_error",
         "not_found",
     )
@@ -21423,7 +21523,7 @@ async fn unknown_path(
             }
             admin_error(
                 StatusCode::NOT_FOUND,
-                &format!("no such endpoint: {path}"),
+                &no_such_endpoint_message(path),
                 "not_found_error",
                 "not_found",
             )
@@ -21431,11 +21531,11 @@ async fn unknown_path(
         Surface::OpenAi if is_anthropic_path(path) => anthropic_error(
             StatusCode::NOT_FOUND,
             "not_found_error",
-            &format!("no such endpoint: {path}"),
+            &no_such_endpoint_message(path),
         ),
         Surface::OpenAi => openai_error_code(
             StatusCode::NOT_FOUND,
-            &format!("no such endpoint: {path}"),
+            &no_such_endpoint_message(path),
             "not_found",
         ),
         Surface::Other => {
@@ -21457,7 +21557,7 @@ async fn unknown_path(
             } else {
                 admin_error(
                     StatusCode::NOT_FOUND,
-                    &format!("no such endpoint: {path}"),
+                    &no_such_endpoint_message(path),
                     "not_found_error",
                     "not_found",
                 )
@@ -29616,6 +29716,68 @@ mod wave77_batch_b_tests {
             );
             let body = body_json(resp).await;
             assert_eq!(body["error"]["code"], "not_found", "{method}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_endpoint_404_hints_the_spelling_wave101() {
+        // Wave 101 batch C: the classic first-touch base-URL
+        // mistakes — a trailing slash, a missing `/v1`, the
+        // legacy completions path, the bare `/v1` root —
+        // answered a bare "no such endpoint" that left the
+        // stranger guessing which spelling the router wants.
+        // The 404 now names the endpoint it plainly meant;
+        // routing stays exact (nothing is served at the
+        // misspelling).
+        let state = open_state().await;
+        for (method, path, hint) in [
+            ("POST", "/v1/chat/completions/", "/v1/chat/completions"),
+            ("POST", "/chat/completions", "/v1/chat/completions"),
+            ("POST", "/v1/completions", "/v1/chat/completions"),
+            ("POST", "/messages", "/v1/messages"),
+            ("GET", "/v1", "/v1/models"),
+            ("GET", "/api/status/", "/api/status"),
+        ] {
+            let resp = request(state.clone(), method, path, &[], Value::Null).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("did you mean") && message.contains(hint),
+                "{method} {path}: {message}"
+            );
+        }
+        // A genuinely unknown path earns no invented hint.
+        let resp = request(state.clone(), "POST", "/v1/nope", &[], Value::Null).await;
+        let body = body_json(resp).await;
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(!message.contains("did you mean"), "{message}");
+        // The empty model id is not a model named ``: the
+        // 404 names the listing that is the remedy.
+        let resp = request(state.clone(), "GET", "/v1/models/", &[], Value::Null).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("did you mean /v1/models?"),
+            "empty id names the listing: {message}"
+        );
+        // A wrong-typed Anthropic `model` is present, not
+        // missing: the message says what it must be.
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let resp = request(
+                state.clone(),
+                "POST",
+                path,
+                &[],
+                json!({"model": 123, "max_tokens": 8,
+                       "messages": [{"role": "user", "content": "hi"}]}),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("must be a string"), "{path}: {message}");
         }
     }
 

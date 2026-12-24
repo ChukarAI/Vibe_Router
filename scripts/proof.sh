@@ -283,7 +283,11 @@ BODY="$(req GET /v1/models)"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" != 200 ]; then
   fail "models status=$STATUS"
 else
-  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[]))} models, tier {sum(1 for m in d.get('data',[]) if m.get('tier'))}, latency {sum(1 for m in d.get('data',[]) if m.get('latency_p50_ms'))}\"")"
+  # Presence, not truthiness (wave 101 batch C): a measured
+  # p50 of 0 ms (sub-millisecond local model) is a stated
+  # figure, and `if m.get(...)` silently uncounted it —
+  # unknown is null, never zero.
+  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[]))} models, tier {sum(1 for m in d.get('data',[]) if m.get('tier') is not None)}, latency {sum(1 for m in d.get('data',[]) if m.get('latency_p50_ms') is not None)}\"")"
   echo "     $COUNTS"
   N="$(printf '%s' "$BODY" | json_get "len(d.get('data',[]))")"
   [ "${N:-0}" -gt 0 ] 2>/dev/null && pass "catalog non-empty" || fail "catalog empty"

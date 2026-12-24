@@ -8,6 +8,18 @@
   <link rel="stylesheet" href="app.css">
 </head>
 <body>
+<!-- Wave 101 batch C: without JavaScript the dashboard
+     sat on its loading skeletons forever with no word
+     why. Name it, in both dashboard languages, and point
+     at the API that needs no browser. -->
+<noscript>
+  <div class="page-stale-banner badge err" style="margin: 12px;">
+    The Vibe Router dashboard needs JavaScript — enable it for this
+    page, or use the API directly (GET /v1/models, POST
+    /v1/chat/completions) and the CLI (`vibe-router status`).
+    <span dir="rtl" lang="fa">داشبورد وایب روتر به جاوااسکریپت نیاز دارد؛ آن را برای این صفحه فعال کنید یا مستقیم از API و خط فرمان استفاده کنید.</span>
+  </div>
+</noscript>
 <header>
   <div class="brand">
     <img src="logo.png" alt="Vibe Router Logo" class="logo">

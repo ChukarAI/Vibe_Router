@@ -63,6 +63,21 @@ case "${1:-}" in
         ;;
 esac
 
+# DEMO_KEEP_RUNNING: `=true` is the natural spelling a
+# stranger reaches for; it used to be silently ignored, so
+# the demo exited and cleaned up exactly when they meant
+# to inspect the dashboard (wave 101 batch C). Accept the
+# common truthy spellings, refuse anything else by name
+# before anything starts.
+case "${DEMO_KEEP_RUNNING:-}" in
+    ''|0|false|FALSE|no|NO|off|OFF) DEMO_KEEP_RUNNING="" ;;
+    1|true|TRUE|yes|YES|on|ON) DEMO_KEEP_RUNNING=1 ;;
+    *)
+        echo "error: DEMO_KEEP_RUNNING must be 1 (or true/yes/on) to keep the demo running, got '${DEMO_KEEP_RUNNING}'." >&2
+        exit 2
+        ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BIN="${1:-$REPO_ROOT/target/release/vibe-router}"
