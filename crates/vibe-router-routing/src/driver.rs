@@ -5304,7 +5304,7 @@ where
         // every sibling shares (wave 91 batch A, H2). Bare
         // or ambiguous pooled 402/5xx keeps sibling contact:
         // its other keys are untested.
-        let clear_account = matches!(status, 402 | 400 | 409 | 422 | 500..=599)
+        let clear_account = matches!(status, 402 | 400 | 408 | 409 | 422 | 500..=599)
             && vibe_router_core::is_clear_account_wording(&detail);
         let quota_dead_reopen = match &outcome {
             Outcome::Fallback(f)

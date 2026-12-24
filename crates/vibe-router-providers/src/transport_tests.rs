@@ -6238,6 +6238,76 @@ async fn content_filter_429_402_does_not_rotate_or_cool_keys_wave97() {
     }
 }
 
+/// Wave 98 batch A: content wording beside a quota or
+/// auth verdict on a 401/403 envelope is not a
+/// content-only verdict — the upstream stated the
+/// account/key fault too, and the classifier books it
+/// as such. Judging any content wording as exempt left
+/// the tried key unmarked and unrotated, so every later
+/// request re-burned an attempt on it (and pooled
+/// siblings each burned one). A clear-account 408 is
+/// the same non-rotating account verdict the 402/400/
+/// 5xx arms already mark: it marked no key at all.
+#[tokio::test]
+async fn content_plus_quota_or_auth_401_403_rotates_and_408_marks_wave98() {
+    for (status, body) in [
+        (
+            403u16,
+            r#"{"error":{"message":"blocked by the content policy; insufficient_quota: no quota left","code":"content_policy_violation"}}"#,
+        ),
+        (
+            401,
+            r#"{"error":{"message":"content filter blocked this request; invalid api key","code":"content_filter"}}"#,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "content+quota/auth {status} rotates to a healthy key: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(2).await, 2, "{status} rotates");
+        assert_eq!(
+            registry.provider("mock").unwrap().key_pool.healthy_keys(),
+            2,
+            "content+quota/auth {status} marks exactly the tried key"
+        );
+    }
+    // Clear-account 408: mark the tried key, do not
+    // rotate (the non-rotating account verdict).
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            408,
+            r#"{"error":{"message":"insufficient_quota: no quota left"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+    let resp = HttpUpstream::new(registry.clone())
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 408, .. }),
+        "clear-account 408 surfaces for failover: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(1).await, 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(mock.request_count(), 1, "clear-account 408 must not rotate");
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        2,
+        "clear-account 408 marks exactly the tried key"
+    );
+}
+
 /// Wave 90 batch A (F2): a typed in-stream content_filter
 /// before first content gates as the same 403 failover
 /// verdict a pre-stream content-filter 403 carries, with

@@ -472,11 +472,18 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
 /// 5xx included) carried it. Quota/account/billing
 /// wording in the same detail keeps its own verdict,
 /// exactly as the 400-envelope arms already judge.
+/// Wave 98 batch A: an auth/permission verdict beside
+/// the content wording is likewise not content-only —
+/// the upstream stated the credential fault too, and
+/// exempting it left the dead key unmarked and
+/// unrotated on a 401/403 envelope.
 pub fn is_content_filter_only_wording(text: &str) -> bool {
     is_content_filter_wording(text)
         && !is_quota_wording(text)
         && !is_clear_account_wording(text)
         && !is_account_billing_wording(text)
+        && !is_auth_wording(text)
+        && !is_permission_wording(text)
 }
 
 /// The longest wait an error body states in its own
@@ -1860,7 +1867,7 @@ pub fn pool_less_generic_auth_outcome(
     retry_after: Option<Duration>,
 ) -> Outcome {
     if matches!(status, 401 | 403)
-        && !is_content_filter_wording(detail)
+        && !is_content_filter_only_wording(detail)
         && matches!(outcome, Outcome::FailoverNoCooldown { .. })
     {
         Outcome::Fallback(

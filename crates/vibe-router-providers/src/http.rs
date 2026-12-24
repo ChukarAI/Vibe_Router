@@ -2252,10 +2252,26 @@ fn stated_wait_in_body(body: &serde_json::Value) -> Option<Duration> {
 fn is_key_fault(resp: &UpstreamResponse) -> bool {
     match resp {
         UpstreamResponse::Json {
-            status: 401 | 403,
+            status: status @ (401 | 403),
             body,
             ..
-        } => !is_content_filter_error(body),
+        } => {
+            // Content wording exempts only a content-only
+            // verdict (wave 98 batch A): quota/account or
+            // auth/permission wording beside it is the
+            // key/account fault the envelope states, and
+            // exempting it left the tried key unmarked
+            // and unrotated. The choice-level content
+            // verdict counts too (`is_content_filter_error`
+            // reads fields the detail may not carry).
+            let detail = error_detail(body, *status);
+            !(is_content_filter_error(body)
+                && !is_quota_wording(&detail)
+                && !is_clear_account_wording(&detail)
+                && !is_account_billing_wording(&detail)
+                && !is_auth_wording(&detail)
+                && !is_permission_wording(&detail))
+        }
         UpstreamResponse::Json {
             status: status @ (400 | 409 | 422),
             body,
@@ -2325,7 +2341,11 @@ fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
     if !matches!(
         resp,
         UpstreamResponse::Json {
-            status: 400 | 409 | 422 | 500..=599,
+            // 408 included (wave 98 batch A): the
+            // classifier books clear account wording on
+            // a 408 as the same provider-scope account
+            // verdict, but the tried key was never marked.
+            status: 400 | 408 | 409 | 422 | 500..=599,
             ..
         }
     ) {
@@ -5805,9 +5825,12 @@ impl StreamCompletion {
                 outcome
             };
             let key_action = match typed.status {
-                // A content-filter verdict retires no key
-                // (wave 90 batch A, pre-stream parity).
-                401 | 403 if is_content_filter_wording(&typed.detail) => KeyAction::None,
+                // A content-only verdict retires no key
+                // (wave 90 batch A, pre-stream parity;
+                // wave 98 batch A: quota/auth wording
+                // beside the content verdict keeps its
+                // own mark below).
+                401 | 403 if is_content_filter_only_wording(&typed.detail) => KeyAction::None,
                 // A content-only verdict on a 429/402/5xx
                 // envelope marks no key (wave 97 batch A,
                 // pre-stream parity).
@@ -5839,7 +5862,7 @@ impl StreamCompletion {
                     typed.retry_after,
                     key_cooldown_floor_for_status(402, &typed.detail),
                 ),
-                400 | 409 | 422 | 500..=599
+                400 | 408 | 409 | 422 | 500..=599
                     if is_clear_account_wording(&typed.detail)
                         || is_account_billing_wording(&typed.detail) =>
                 {

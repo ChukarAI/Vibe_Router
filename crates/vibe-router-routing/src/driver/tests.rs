@@ -1301,6 +1301,11 @@ async fn pooled_clear_account_wording_skips_sibling_wave91() {
         (422, err_body("billing_error: payment required")),
         (503, err_body("insufficient_quota")),
         (500, err_body("your free allowance has been reached")),
+        // Wave 98 batch A: a clear-account 408 is the
+        // same provider-scope account verdict; it was
+        // missing from the sibling-skip status list, so
+        // every sibling burned an attempt on it.
+        (408, err_body("insufficient_quota: no quota left")),
     ] {
         let mut chains = HashMap::new();
         chains.insert(
