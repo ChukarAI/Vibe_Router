@@ -6,6 +6,62 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 102 batch D numbers/deploy**: binary
+  16,483,224 bytes (16.48 MB / 15.72 MiB, sha256
+  `1cd87578...5569f`), 2745 tests listed (full run
+  one failing target: sandbox UDP-loopback
+  environmental in providers, rerun confirms it is
+  the sole failure), local models 61 entries (24
+  stated tier, 50 latency p50, 51 offer), Rust
+  255,484 lines (crates .rs), demo 12 beats exit 0
+  on the final binary. Local deploy runs the
+  wave-102 binary (sha256 verified, wave-101 kept
+  bak-pre-wave102): assignment 200 tier/ready/
+  `observed_success` on all roles,
+  `offline_fallback_recommended` false,
+  `catalog_replay_pending` false. Bounded
+  `daily-free` completion succeeded: exact `OK` in
+  2.51 s. External VM sync recorded in the wave-102
+  delta.
+- **Wave 102 batch C first-touch**: every 401 now
+  carries a `WWW-Authenticate: Bearer` challenge;
+  the dashboard Providers tab waits bounded for the
+  one-list permit instead of sitting on a stale 500
+  from a transient collision with the Status poll;
+  installers normalise uppercase/`./`-prefixed
+  checksum entries, trim and name a non-release
+  version before downloading, and refuse a staged
+  binary whose own `--version` disagrees with the
+  requested one (install.ps1 also forces TLS 1.2
+  and names the locked-exe remedy; static review
+  only here).
+- **Wave 102 batch B load/assignment**:
+  flight-owned storage scans are capped (60 s
+  supervisor cap in the flight cache and the daily
+  budget refresh), so one wedged fetch can no
+  longer hold evidence/budget flights forever and
+  keep the budget gate fail-closed after the store
+  recovers; the abandoned blocking thread itself
+  cannot be cancelled, stated in code. Deploy
+  scripts hardened outside the repo (watchdog
+  probes before catalog refresh, bounded fetch,
+  validated thresholds, flock-fd inheritance
+  closed; supervisor flock and pid-reuse checks).
+- **Wave 102 batch A quota/key**: static-header
+  secret spelling twins (`env:NAME` vs literal)
+  share pool and health identity, closing the
+  wave-101 deferred bypass; a typed numeric
+  verdict governs rotation/marking on any envelope
+  (503/408/500 wrapping a downstream 401/429/402/
+  529), with driver and count_tokens judging the
+  typed status; env-assignment and more field
+  credential shapes scrubbed from upstream error
+  text, including percent-encoded/JSON-escaped
+  echoes; stated-wait dialects widened (message
+  verbs, word numbers, `*_ms` body fields,
+  long-unit and ISO-8601 durations, `x-rate-limit-*`
+  headers). 402 multi-key general scope unchanged
+  (owner decision).
 - **Wave 101 batch D numbers/deploy**: binary
   16,465,592 bytes (16.47 MB / 15.70 MiB, sha256
   `e17eeb88...62338`), 2734 tests listed (full run
