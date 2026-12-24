@@ -12415,9 +12415,23 @@ async fn count_tokens_records_503_overloaded_wording_wave96() {
     // 503 without overload wording stays unrecorded
     // (it may be the count endpoint alone).
     use super::CountTokensOutcome;
-    for (body, cooling) in [
-        (err_body("overloaded_error: model overloaded"), true),
-        (err_body("service unavailable"), false),
+    // Wave 98 batch A: the same stated overload /
+    // rate-limit verdict on the other 5xx envelopes
+    // (500/502/504) recorded nothing either, so every
+    // later count re-contacted the overloaded/limited
+    // head. A generic 5xx without the stated verdict
+    // stays unrecorded, exactly as generic 503 does.
+    for (status, body, cooling) in [
+        (503u16, err_body("overloaded_error: model overloaded"), true),
+        (503, err_body("service unavailable"), false),
+        (500, err_body("overloaded_error: model overloaded"), true),
+        (
+            502,
+            err_body("rate limit exceeded, retry in 60 seconds"),
+            true,
+        ),
+        (504, err_body("too many requests"), true),
+        (500, err_body("internal error"), false),
     ] {
         let mut chains = HashMap::new();
         chains.insert("chain".to_string(), vec!["a/x".to_string()]);
@@ -12425,7 +12439,7 @@ async fn count_tokens_records_503_overloaded_wording_wave96() {
         formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
         let registry = MapRegistry::new(chains).with_formats(formats);
         let mut scripts = HashMap::new();
-        scripts.insert("x".to_string(), vec![Script::Json(503, body.clone())]);
+        scripts.insert("x".to_string(), vec![Script::Json(status, body.clone())]);
         let upstream = Arc::new(ScriptedUpstream::new(scripts));
         let health = Arc::new(vibe_router_health::HealthState::new(
             Duration::from_secs(30),
@@ -12455,15 +12469,19 @@ async fn count_tokens_records_503_overloaded_wording_wave96() {
                 .unwrap();
             assert!(
                 matches!(outcome, CountTokensOutcome::Counted { native: false, .. }),
-                "{body} round {round}: estimate, got {outcome:?}"
+                "{status} {body} round {round}: estimate, got {outcome:?}"
             );
         }
         assert_eq!(
             upstream.calls.load(Ordering::SeqCst),
             if cooling { 1 } else { 2 },
-            "{body}: second count contact"
+            "{status} {body}: second count contact"
         );
-        assert_eq!(!health.peek("a/x").is_ready(), cooling, "{body}: cooling");
+        assert_eq!(
+            !health.peek("a/x").is_ready(),
+            cooling,
+            "{status} {body}: cooling"
+        );
     }
 }
 

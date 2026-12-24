@@ -1826,11 +1826,16 @@ where
                     // Wave 96 batch A: the overloaded
                     // verdict stated on a 503 is the 529
                     // verdict in another envelope; a
-                    // generic 503 stays unrecorded.
-                    503 => {
+                    // generic 503 stays unrecorded. Wave
+                    // 98 batch A: the same stated overload
+                    // / rate-limit verdict on any other
+                    // 5xx envelope records too; a generic
+                    // 5xx stays unrecorded.
+                    500..=599 => {
                         account_wording
                             || invalid_model
                             || vibe_router_core::is_overloaded_wording(&detail)
+                            || vibe_router_core::is_rate_limit_wording(&detail)
                     }
                     _ => account_wording || invalid_model,
                 };
