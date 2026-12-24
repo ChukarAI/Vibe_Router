@@ -6,6 +6,64 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 98 batch D numbers/deploy**: binary
+  16,137,880 bytes (16.14 MB / 15.39 MiB, sha256
+  `9e679e70...621f0`), 2709 tests listed (full run
+  2707 pass, 2 fail: sandbox UDP-loopback
+  environmental plus one DNS/timing flake,
+  `unresolvable_host_maps_to_connect_error`, passing
+  in isolation), 98 waves, sampler frozen 2026-12-23
+  at 6210 one-minute samples (6121 assignment 200, 89
+  non-200 rows; current log at batch D 7913 samples,
+  7760 assignment 200, 153 non-200, mean RSS
+  17.25 MiB over assignment-200 rows, re-freeze
+  before 1 Jan), frozen RSS mean 15.59 MiB, local
+  models 62 entries (24 stated tier, 51 latency p50,
+  52 offer), Rust 251,730 lines (crates .rs), demo
+  12 beats exit 0 on the final binary, load harness
+  (demo-scale, batch B): 48 workers 61 s, 34,984
+  requests, 573.7 rps, 0 non-200, assignment p50
+  4.23 ms p95 78.77 ms (host saturated), RSS max
+  28.9 MiB; 16-worker repro 818.9 rps, 0 non-200
+  (demo registry 3 providers vs live 62 models, chat
+  tail mock/host-bound). Local deploy and external
+  VM `vibe-router1` both run the wave-98 binary
+  (sha256 verified, wave-97 kept bak-pre-wave98,
+  auth state unchanged, no public address mapping;
+  VM router was down on arrival and the deploy
+  restarted it): local assignment 200 in 6.7 ms
+  with tier/ready/`observed_success` on all roles,
+  `offline_fallback_recommended` false,
+  `catalog_replay_pending` false; the bounded local
+  `daily-free` completion did NOT answer at wave 98
+  (429 quota_exceeded after failover across dead/
+  cooling free candidates, then 503 all cooling;
+  stated honestly, not a success claim). VM
+  assignment with key 200 tier ready
+  `observed_success`, 401 without key, groq
+  completion exact `OK`.
+- **Wave 98 batch C first-touch**: README quickstart
+  key export is a quoted replaceable placeholder,
+  `providers list` AUTH cell reads none when no
+  credential is stated, secret-permission warnings
+  emit once on the operator channel (dashboard 390px
+  en/fa verified no overflow).
+- **Wave 98 batch B load/assignment**: native
+  `count_tokens` forward obeys the per-member cap
+  and falls back to the local estimate, routine
+  success/non-extending pacing no longer bump the
+  readiness generation (transition-only), filtered
+  `/v1/models` polls share the listing flight.
+- **Wave 98 batch A quota/key**: content wording
+  beside a quota/auth verdict on 401/403 rotates and
+  marks the tried key (content-only exemption),
+  clear-account 408 marks and skips siblings, secret
+  scrub covers JSON/quoted fields, non-Bearer
+  schemes, cookies and URL fragments (scrub before
+  truncate), `count_tokens` records stated
+  overload/rate verdicts on any 5xx envelope,
+  stated-wait header dialects and body fields/verbs
+  pace the cooldown.
 - **Wave 97 batch D numbers/deploy**: binary
   16,132,344 bytes (16.13 MB / 15.39 MiB, sha256
   `d3dcb9ab...79e2b`), 2698 tests listed (full run

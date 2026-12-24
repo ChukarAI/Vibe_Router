@@ -352,7 +352,7 @@ environment and is never printed.
 
 ## Key Features
 
-- **Single Lightweight Binary**: One executable, 16.13 MB (15.39 MiB; 16,132,344 bytes) stripped on x86_64 Linux as measured on the current release build (wave 97, 2026-12-24) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
+- **Single Lightweight Binary**: One executable, 16.14 MB (15.39 MiB; 16,137,880 bytes) stripped on x86_64 Linux as measured on the current release build (wave 98, 2026-12-24) (dynamically linked against glibc, not a fully static binary; size varies by platform/toolchain). No Node.js runtime, no Python, no external database dependencies.
 - **Tiny Memory Footprint**: ~15 MiB RSS typical in our live local deployment (mean 15.59 MiB across 6121 live one-minute sampler samples with `GET /v1/assignment` answering 200, spanning redeploys (89 further rows sampled a redeploy/VM-restart moment, assignment not 200; 6210 samples in total, frozen 2026-12-23); measure on your own workload, cache size dominates under load). On 1–2 GiB VPS instances, tune `cache.max_memory_mb` down (e.g. `16` or `32`) to bound the LRU cache; the `vps` runtime profile already caps it at 4 MB. `cache.max_memory_mb` and `cache.ttl_seconds` are restart-only: changing them in a hot reload warns and keeps the built values until the next restart.
 - **Hardware-Aware Adaptive Runtime**:
   - **Disk-First VPS Mode**: Keeps RSS small (under ~30 MiB with the measured ~15 MiB typical baseline) and restricts cache to 4 MB for small $5/mo VPS instances.
