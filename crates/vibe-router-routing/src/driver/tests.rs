@@ -1321,6 +1321,44 @@ async fn typed_error_fields_on_400_fail_over_wave91() {
 }
 
 #[tokio::test]
+async fn typed_numeric_on_odd_envelope_judged_as_stated_wave102() {
+    // Wave 102 batch A: a typed numeric verdict wrapped
+    // in a 503/408 envelope was judged as the envelope
+    // (503 transient cooldown, terminal 503), where the
+    // mid-stream twin books the stated code. The driver
+    // now judges the stated verdict; a 402 envelope
+    // keeps its billing verdict (owner decision).
+    for (status, body, want) in [
+        (
+            503u16,
+            serde_json::json!({"error": {"code": 401, "message": "upstream error"}}),
+            401u16,
+        ),
+        (
+            408,
+            serde_json::json!({"error": {"code": 429, "message": "upstream error"}}),
+            429,
+        ),
+        (
+            402,
+            serde_json::json!({"error": {"code": 401, "message": "upstream error"}}),
+            402,
+        ),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body)]);
+        let r = router_with(chains, scripts, quick_policy());
+        let err = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .expect_err("single dead candidate fails");
+        assert_eq!(err.status(), want, "{status} envelope judged as stated");
+    }
+}
+
+#[tokio::test]
 async fn pooled_clear_account_wording_skips_sibling_wave91() {
     // Wave 91 batch A (H2): clear account wording
     // (insufficient_quota / free allowance / billing) on

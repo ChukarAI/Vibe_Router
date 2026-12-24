@@ -1807,12 +1807,18 @@ where
         {
             if !(200..300).contains(status) {
                 let detail = extract_error_message(body, *status);
-                let effective = if matches!(*status, 400 | 409 | 422) {
+                // Typed numeric verdict on any envelope
+                // (wave 102 batch A), as the generating
+                // walk judges it; a 402 envelope keeps
+                // its billing verdict (owner decision).
+                let effective = if *status == 402 {
+                    *status
+                } else if matches!(*status, 400 | 409 | 422) {
                     vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
                         vibe_router_core::pre_stream_effective_status(*status, &detail)
                     })
                 } else {
-                    *status
+                    vibe_router_core::typed_numeric_status(body).unwrap_or(*status)
                 };
                 effective_status = Some(effective);
                 // Wave 94 batch A: a bare 402 and clear
@@ -6688,12 +6694,23 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // 400/409/422 states nothing new and stays
                 // terminal.
                 let message = extract_error_message(body, *status);
-                let effective_status = if matches!(*status, 400 | 409 | 422) {
+                // Typed numeric verdict on any envelope
+                // (wave 102 batch A): a gateway wrapping
+                // the downstream verdict in 503/408
+                // stated the same fault the mid-stream
+                // twin books from the code, but it was
+                // judged (and cooled) as the envelope.
+                // A 402 envelope keeps its billing
+                // verdict (owner decision: no rotation
+                // scope change around it).
+                let effective_status = if *status == 402 {
+                    *status
+                } else if matches!(*status, 400 | 409 | 422) {
                     vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
                         vibe_router_core::pre_stream_effective_status(*status, &message)
                     })
                 } else {
-                    *status
+                    vibe_router_core::typed_numeric_status(body).unwrap_or(*status)
                 };
                 let fields = UpstreamErrorFields::from_body(body);
                 // The classifier keeps the appended tokens;

@@ -167,13 +167,17 @@ impl ObservedLimit {
                 continue;
             }
             match name.to_ascii_lowercase().as_str() {
-                "x-ratelimit-limit-requests" | "anthropic-ratelimit-requests-limit" => {
+                "x-ratelimit-limit-requests"
+                | "x-rate-limit-limit-requests"
+                | "anthropic-ratelimit-requests-limit" => {
                     limit_requests = limit_requests.or_else(|| value.parse::<u64>().ok());
                 }
-                "x-ratelimit-limit" | "ratelimit-limit" => {
+                "x-ratelimit-limit" | "x-rate-limit-limit" | "ratelimit-limit" => {
                     limit_generic = limit_generic.or_else(|| value.parse::<u64>().ok());
                 }
-                "x-ratelimit-remaining-requests" | "anthropic-ratelimit-requests-remaining" => {
+                "x-ratelimit-remaining-requests"
+                | "x-rate-limit-remaining-requests"
+                | "anthropic-ratelimit-requests-remaining" => {
                     // Most constrained stated remaining wins
                     // (wave 96 batch A), like the token
                     // windows below: a duplicate `0` beside a
@@ -184,16 +188,19 @@ impl ObservedLimit {
                             Some(remaining_requests.map_or(parsed, |cur| cur.min(parsed)));
                     }
                 }
-                "x-ratelimit-remaining" | "ratelimit-remaining" => {
+                "x-ratelimit-remaining" | "x-rate-limit-remaining" | "ratelimit-remaining" => {
                     if let Ok(parsed) = value.parse::<u64>() {
                         remaining_generic =
                             Some(remaining_generic.map_or(parsed, |cur| cur.min(parsed)));
                     }
                 }
-                "x-ratelimit-limit-tokens" | "anthropic-ratelimit-tokens-limit" => {
+                "x-ratelimit-limit-tokens"
+                | "x-rate-limit-limit-tokens"
+                | "anthropic-ratelimit-tokens-limit" => {
                     limit_tokens = limit_tokens.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-remaining-tokens"
+                | "x-rate-limit-remaining-tokens"
                 | "anthropic-ratelimit-tokens-remaining"
                 | "anthropic-ratelimit-input-tokens-remaining"
                 | "anthropic-ratelimit-output-tokens-remaining" => {
@@ -204,14 +211,17 @@ impl ObservedLimit {
                     }
                 }
                 "x-ratelimit-reset-requests"
+                | "x-rate-limit-reset-requests"
                 | "anthropic-ratelimit-requests-reset"
-                | "x-ratelimit-reset-after" => {
+                | "x-ratelimit-reset-after"
+                | "ratelimit-reset-after" => {
                     reset_ms = reset_ms.max(parse_reset_ms(value, now_ms));
                 }
-                "x-ratelimit-reset" | "ratelimit-reset" => {
+                "x-ratelimit-reset" | "x-rate-limit-reset" | "ratelimit-reset" => {
                     reset_generic_ms = reset_generic_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset-tokens"
+                | "x-rate-limit-reset-tokens"
                 | "anthropic-ratelimit-tokens-reset"
                 | "anthropic-ratelimit-input-tokens-reset"
                 | "anthropic-ratelimit-output-tokens-reset" => {
@@ -599,6 +609,10 @@ fn parse_reset_ms(raw: &str, now_ms: u64) -> Option<u64> {
 /// `"2h1m5s"`) into milliseconds. Returns `None` unless the whole string is
 /// one or more `<number><unit>` components.
 fn parse_duration_ms(v: &str) -> Option<u64> {
+    // ISO-8601 duration shape (wave 102 batch A):
+    // `PT1M30S` states the same wait as `1m30s`.
+    let lowered = v.to_ascii_lowercase();
+    let v = lowered.strip_prefix("pt").unwrap_or(&lowered);
     let bytes = v.as_bytes();
     let mut i = 0;
     let mut total: f64 = 0.0;
@@ -625,23 +639,54 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
             return None;
         }
         let num: f64 = v[start..i].parse().ok()?;
-        // Unit part: longest match wins ("ms" before "m").
-        let (unit_ms, len) = if v[i..].starts_with("ms") {
-            (1.0, 2)
-        } else if v[i..].starts_with('s') {
-            (1000.0, 1)
-        } else if v[i..].starts_with('m') {
-            (60_000.0, 1)
-        } else if v[i..].starts_with('h') {
-            (3_600_000.0, 1)
-        } else if v[i..].starts_with('d') {
-            // The day unit the body duration parser
-            // already knows (wave 97 batch A): a daily
-            // window reset stated `1d` paced nothing.
-            (86_400_000.0, 1)
-        } else {
-            return None;
-        };
+        // Unit part: longest match wins ("ms" before
+        // "m"), long spellings beside the short ones
+        // (wave 102 batch A: `90 seconds` / `1 minute
+        // 30 seconds` stated no wait), a space may
+        // separate count from unit, and the unit must
+        // end at a token boundary. The day unit is
+        // wave 97 batch A: a daily window reset stated
+        // `1d` paced nothing.
+        let unit_rest = v[i..].trim_start_matches(' ');
+        let skipped = v[i..].len() - unit_rest.len();
+        const UNITS: &[(&str, f64)] = &[
+            ("milliseconds", 1.0),
+            ("millisecond", 1.0),
+            ("seconds", 1000.0),
+            ("second", 1000.0),
+            ("minutes", 60_000.0),
+            ("minute", 60_000.0),
+            ("hours", 3_600_000.0),
+            ("hour", 3_600_000.0),
+            ("days", 86_400_000.0),
+            ("day", 86_400_000.0),
+            ("secs", 1000.0),
+            ("sec", 1000.0),
+            ("mins", 60_000.0),
+            ("min", 60_000.0),
+            ("hrs", 3_600_000.0),
+            ("hr", 3_600_000.0),
+            ("ms", 1.0),
+            ("s", 1000.0),
+            ("m", 60_000.0),
+            ("h", 3_600_000.0),
+            ("d", 86_400_000.0),
+        ];
+        let mut matched = None;
+        for (unit, unit_ms) in UNITS {
+            if let Some(tail) = unit_rest.strip_prefix(unit) {
+                if tail
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                {
+                    continue;
+                }
+                matched = Some((*unit_ms, skipped + unit.len()));
+                break;
+            }
+        }
+        let (unit_ms, len) = matched?;
         i += len;
         total += num * unit_ms;
         components += 1;
@@ -1388,5 +1433,31 @@ mod tests {
         // Longest stated wait still wins across dialects.
         let o = parse(vec![("retry-after", "5"), ("retry-after-ms", "90000")]).unwrap();
         assert_eq!(o.retry_after_ms, Some(90_000));
+    }
+
+    #[test]
+    fn header_dialects_long_units_and_hyphenated_names_wave102() {
+        // Wave 102 batch A: the `x-rate-limit-*`
+        // hyphenated header family stated the same
+        // window the `x-ratelimit-*` family does and
+        // paced nothing, and a duration stated with
+        // long units (`90 seconds`, `1 minute 30
+        // seconds`) or the ISO-8601 `PT` shape parsed
+        // as no wait on Retry-After and reset headers
+        // alike, reopening the key inside the window.
+        let o = parse(vec![
+            ("x-rate-limit-limit", "100"),
+            ("x-rate-limit-remaining", "0"),
+            ("x-rate-limit-reset", "45"),
+        ])
+        .unwrap();
+        assert_eq!(o.limit_requests, Some(100));
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.cooldown_hint_ms(), Some(45_000));
+        for raw in ["90 seconds", "1 minute 30 seconds", "PT1M30S", "90s"] {
+            assert_eq!(parse_retry_after_ms(raw, NOW), Some(90_000), "{raw}");
+            let o = parse(vec![("x-ratelimit-reset-requests", raw)]).unwrap();
+            assert_eq!(o.reset_after_ms, Some(90_000), "{raw}");
+        }
     }
 }

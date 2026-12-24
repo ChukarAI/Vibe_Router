@@ -134,6 +134,18 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "available after ",
         "come back in ",
         "try in ",
+        // Wave 102 batch A: the header/field spelling
+        // stated in message text with a space or `=`
+        // instead of a colon, and camelCase (the text
+        // is lowercased before matching).
+        "retry-after ",
+        "retry-after=",
+        "retry_after ",
+        "retry_after=",
+        "retryafter: ",
+        "retryafter:",
+        "retryafter ",
+        "retryafter=",
     ];
     const SOFTENERS: &[&str] = &[
         "about ",
@@ -257,6 +269,31 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             // following word ("3 attempts") is not a wait,
             // and a stated unit takes the compound path.
             if component(rest).is_none() {
+                // Word-number unit (wave 102 batch A):
+                // "retry in an hour" / "try again in a
+                // minute" states the same wait with the
+                // count spelled as the article.
+                if let Some(unit_rest) =
+                    rest.strip_prefix("an ").or_else(|| rest.strip_prefix("a "))
+                {
+                    let mut units: Vec<&(&str, f64)> = UNITS.iter().collect();
+                    units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
+                    for (unit, secs) in units {
+                        if let Some(tail) = unit_rest.strip_prefix(unit) {
+                            if tail
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                            {
+                                continue;
+                            }
+                            let wait = Duration::from_secs_f64(*secs);
+                            best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 // Colon duration (wave 100 batch A):
                 // "retry in 1:30" / "1:30:00" is mm:ss /
                 // hh:mm:ss; the bare-seconds scan below
@@ -589,6 +626,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
     /// `<number><unit>` components.
     fn duration_string(raw: &str) -> Option<Duration> {
         let v = raw.trim();
+        // ISO-8601 duration shape (wave 102 batch A):
+        // `PT1M30S` states the same wait as `1m30s`.
+        let lowered = v.to_ascii_lowercase();
+        let v = lowered.strip_prefix("pt").unwrap_or(&lowered);
         let bytes = v.as_bytes();
         let mut i = 0;
         let mut total_secs = 0.0f64;
@@ -614,19 +655,52 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 return None;
             }
             let num: f64 = v[start..i].parse().ok()?;
-            let (unit_secs, len) = if v[i..].starts_with("ms") {
-                (0.001, 2)
-            } else if v[i..].starts_with('s') {
-                (1.0, 1)
-            } else if v[i..].starts_with('m') {
-                (60.0, 1)
-            } else if v[i..].starts_with('h') {
-                (3_600.0, 1)
-            } else if v[i..].starts_with('d') {
-                (86_400.0, 1)
-            } else {
-                return None;
-            };
+            // Long unit spellings beside the short ones
+            // (wave 102 batch A): `"90 seconds"` /
+            // `"1 minute 30 seconds"` stated no wait.
+            // Longest match wins, a space may separate
+            // the count from its unit, and the unit
+            // must end at a token boundary.
+            let unit_rest = v[i..].trim_start_matches(' ');
+            let skipped = v[i..].len() - unit_rest.len();
+            const UNITS: &[(&str, f64)] = &[
+                ("milliseconds", 0.001),
+                ("millisecond", 0.001),
+                ("seconds", 1.0),
+                ("second", 1.0),
+                ("minutes", 60.0),
+                ("minute", 60.0),
+                ("hours", 3_600.0),
+                ("hour", 3_600.0),
+                ("days", 86_400.0),
+                ("day", 86_400.0),
+                ("secs", 1.0),
+                ("sec", 1.0),
+                ("mins", 60.0),
+                ("min", 60.0),
+                ("hrs", 3_600.0),
+                ("hr", 3_600.0),
+                ("ms", 0.001),
+                ("s", 1.0),
+                ("m", 60.0),
+                ("h", 3_600.0),
+                ("d", 86_400.0),
+            ];
+            let mut matched = None;
+            for (unit, secs) in UNITS {
+                if let Some(tail) = unit_rest.strip_prefix(unit) {
+                    if tail
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    {
+                        continue;
+                    }
+                    matched = Some((*secs, skipped + unit.len()));
+                    break;
+                }
+            }
+            let (unit_secs, len) = matched?;
             i += len;
             total_secs += num * unit_secs;
             components += 1;
@@ -766,12 +840,29 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "wait_seconds",
             "reset_in_seconds",
             "resets_in_seconds",
+            // Wave 102 batch A: the delay spelling at
+            // top level (it only read inside Google
+            // `details[]` before).
+            "retry_delay",
+            "retryDelay",
+            "retry_delay_seconds",
+            "delay_seconds",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
             }
         }
-        for field in ["retry_after_ms", "retryAfterMs"] {
+        // Millisecond spellings beside the seconds
+        // fields they mirror (wave 102 batch A).
+        for field in [
+            "retry_after_ms",
+            "retryAfterMs",
+            "wait_ms",
+            "cooldown_ms",
+            "retry_in_ms",
+            "reset_in_ms",
+            "retry_delay_ms",
+        ] {
             if let Some(value) = container.get(field) {
                 consider(millis_value(value, now_unix_secs));
             }
@@ -788,11 +879,16 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 consider(instant_value(value, now_unix_secs));
             }
         }
-        if let Some(details) = container
-            .get("details")
-            .and_then(serde_json::Value::as_array)
+        // `details` as one object states the same
+        // RetryInfo as the array spelling (wave 102
+        // batch A).
+        let detail_objects: Vec<&serde_json::Value> = match container.get("details") {
+            Some(serde_json::Value::Array(details)) => details.iter().collect(),
+            Some(detail @ serde_json::Value::Object(_)) => vec![detail],
+            _ => Vec::new(),
+        };
         {
-            for detail in details {
+            for detail in detail_objects {
                 for field in ["retryDelay", "retry_delay"] {
                     match detail.get(field) {
                         Some(serde_json::Value::String(s)) => consider(duration_string(s)),
@@ -1268,7 +1364,12 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         let mut end = from;
         while end < text.len()
             && (bytes[end].is_ascii_alphanumeric()
-                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+                // A colon or percent inside the value is
+                // part of the credential (`abc:def`, a
+                // percent-encoded echo); stopping there
+                // scrubbed only the head and leaked the
+                // tail (wave 102 batch A).
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%'))
         {
             end += 1;
         }
@@ -1356,9 +1457,45 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "session-token",
         "x-session-token",
         "set-cookie",
+        // Wave 102 batch A: the remaining common field
+        // spellings, and env-assignment suffixes
+        // (`OPENAI_API_KEY=…` — the compound name's `_`
+        // prefix defeated the token boundary, so a
+        // custom value in a config-dump echo leaked).
+        "x_api_key",
+        "secret_key",
+        "secret-key",
+        "access_key",
+        "access-key",
+        "x-access-key",
+        "bearer_token",
+        "bearer-token",
+        "csrf_token",
+        "x-csrf-token",
+        "private-token",
+        "personal_access_token",
+        "x-signature",
+        "signature",
+        "token",
+        "secret",
+        "session",
+        "_api_key",
+        "_access_key",
+        "_private_key",
+        "_token",
+        "_secret",
+        "_password",
     ] {
         for (start, _) in lower.match_indices(name) {
-            if !boundary_before(start) {
+            // An underscore-suffix name (`_api_key`)
+            // states its credential as the tail of a
+            // compound env-style name, so a word byte
+            // before it is the compound, not a boundary
+            // failure (wave 102 batch A).
+            let compound = name.starts_with('_')
+                && start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            if !boundary_before(start) && !compound {
                 continue;
             }
             let mut value_start = start + name.len();
@@ -1509,6 +1646,17 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("client-secret", false),
         ("api-secret", false),
         ("session-token", false),
+        // Wave 102 batch A: env-assignment suffixes and
+        // the remaining field spellings in query form.
+        ("secret_key", false),
+        ("access_key", false),
+        ("x_api_key", false),
+        ("_api_key", false),
+        ("_access_key", false),
+        ("_private_key", false),
+        ("_token", false),
+        ("_secret", false),
+        ("_password", false),
         ("signature", true),
         ("password", true),
         ("key", true),
@@ -1522,6 +1670,9 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 start > 0 && matches!(bytes[start - 1], b'?' | b'&' | b';')
             } else {
                 boundary_before(start)
+                    || (name.starts_with('_')
+                        && start > 0
+                        && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
             };
             if !before_ok {
                 continue;
@@ -1608,10 +1759,42 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
 /// state nothing. Wording around the secret survives,
 /// so classifier verdicts (quota, auth) are unchanged.
 pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
-    let mut ordered: Vec<&str> = secrets
+    // The presented secret echoed percent-encoded (a
+    // signed-URL refusal) or JSON-escaped (a message
+    // embedding a JSON document) is the same credential
+    // (wave 102 batch A): scrub those spellings too,
+    // both hex cases. Variants are derived from the
+    // secret and dropped with it, never stored.
+    fn variants(secret: &str) -> Vec<String> {
+        let mut out = vec![secret.to_string()];
+        for upper in [true, false] {
+            let mut encoded = String::with_capacity(secret.len());
+            for byte in secret.bytes() {
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                    encoded.push(byte as char);
+                } else if upper {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                } else {
+                    encoded.push_str(&format!("%{byte:02x}"));
+                }
+            }
+            if encoded != secret {
+                out.push(encoded);
+            }
+        }
+        let json_escaped = secret
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('/', "\\/");
+        if json_escaped != secret {
+            out.push(json_escaped);
+        }
+        out
+    }
+    let mut ordered: Vec<String> = secrets
         .iter()
-        .map(String::as_str)
         .filter(|secret| !secret.is_empty())
+        .flat_map(|secret| variants(secret))
         .collect();
     if ordered.is_empty() {
         return text.to_string();
@@ -1619,9 +1802,9 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
     ordered.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
     ordered.dedup();
     let mut out = text.to_string();
-    for secret in ordered {
-        if out.contains(secret) {
-            out = out.replace(secret, "[redacted]");
+    for secret in &ordered {
+        if out.contains(secret.as_str()) {
+            out = out.replace(secret.as_str(), "[redacted]");
         }
     }
     out
@@ -3184,5 +3367,140 @@ mod in_stream_error_status_tests {
         }
         // A millisecond-shaped non-unit states no wait.
         assert_eq!(parse_stated_wait("retry in 5 msectors"), None);
+    }
+
+    #[test]
+    fn scrub_env_assignment_and_field_shapes_wave102() {
+        // Wave 102 batch A: credential echoes in
+        // env-assignment spelling (`OPENAI_API_KEY=…`,
+        // the config-dump shape) leaked a custom value
+        // verbatim — the `api_key` name match required a
+        // token boundary the `_` prefix defeats, and only
+        // known key prefixes were caught. The same held
+        // for the `secret_key` / `access_key` / `x_api_key`
+        // field spellings and a bare `token`/`secret`
+        // field, none of which the field list named.
+        for (input, want) in [
+            (
+                "config OPENAI_API_KEY=customsecret123 rejected",
+                "config OPENAI_API_KEY=[redacted] rejected",
+            ),
+            (
+                "export MY_SERVICE_TOKEN=customsecret123",
+                "export MY_SERVICE_TOKEN=[redacted]",
+            ),
+            (
+                "AWS_SECRET_ACCESS_KEY=customsecret123 leaked",
+                "AWS_SECRET_ACCESS_KEY=[redacted] leaked",
+            ),
+            (
+                r#"{"secret_key": "customsecret123"}"#,
+                r#"{"secret_key": "[redacted]"}"#,
+            ),
+            (
+                r#"{"access_key": "customsecret123"}"#,
+                r#"{"access_key": "[redacted]"}"#,
+            ),
+            (
+                "rejected x_api_key: customsecret123",
+                "rejected x_api_key: [redacted]",
+            ),
+            (
+                r#"{"token": "customsecret123", "quota": "exceeded"}"#,
+                r#"{"token": "[redacted]", "quota": "exceeded"}"#,
+            ),
+            ("x-signature: customsecret123", "x-signature: [redacted]"),
+            // A colon inside the credential value is part
+            // of it; scrubbing only the head left the tail.
+            (
+                "api_key: abc123secret:def456secret rejected",
+                "api_key: [redacted] rejected",
+            ),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+        // Prose naming the variables states no value.
+        for clean in [
+            "set OPENAI_API_KEY in your environment",
+            "the token field is required",
+            "secret_key must be a string",
+            "monkey=banana is not a query",
+        ] {
+            assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
+        // The presented secret echoed percent-encoded
+        // (a signed-URL refusal) is the same credential.
+        assert_eq!(
+            super::scrub_exact_secrets(
+                "rejected key abc%2Fdef%2Bghi%3D for this account",
+                &["abc/def+ghi=".to_string()],
+            ),
+            "rejected key [redacted] for this account"
+        );
+        assert_eq!(
+            super::scrub_exact_secrets(
+                "rejected key abc%2fdef%2bghi%3d for this account",
+                &["abc/def+ghi=".to_string()],
+            ),
+            "rejected key [redacted] for this account"
+        );
+    }
+
+    #[test]
+    fn stated_wait_field_and_verb_dialects_wave102() {
+        // Wave 102 batch A: the same stated wait under
+        // spellings the parsers did not know reopened
+        // the candidate inside the window — the
+        // `retry-after` verb with a space or `=` instead
+        // of a colon, camelCase `retryAfter` in message
+        // text, millisecond body fields beside the
+        // seconds fields they mirror, a top-level
+        // `retry_delay`, and duration strings with long
+        // units or the ISO-8601 `PT` shape.
+        for (input, want) in [
+            ("retry-after 90 seconds", Duration::from_secs(90)),
+            ("retry_after=90", Duration::from_secs(90)),
+            ("retryAfter: 90 seconds", Duration::from_secs(90)),
+            ("retry in an hour", Duration::from_secs(3600)),
+            ("try again in a minute", Duration::from_secs(60)),
+        ] {
+            assert_eq!(parse_stated_wait(input), Some(want), "{input}");
+        }
+        for (body, want) in [
+            (
+                json!({"error": {"message": "slow down", "retry_after_ms": 90000}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "wait_ms": 45000}}),
+                Duration::from_secs(45),
+            ),
+            (
+                json!({"error": {"message": "slow down", "cooldown_ms": 30000}}),
+                Duration::from_secs(30),
+            ),
+            (
+                json!({"error": {"message": "slow down", "retry_delay": "90s"}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "retry_delay_seconds": 90}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "retry_after": "90 seconds"}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "retry_after": "PT1M30S"}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "details": {"retryDelay": "57s"}}}),
+                Duration::from_secs(57),
+            ),
+        ] {
+            assert_eq!(super::body_stated_wait(&body), Some(want), "{body}");
+        }
     }
 }

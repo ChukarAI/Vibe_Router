@@ -2107,7 +2107,10 @@ pub(crate) fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> 
 /// names are case-insensitive and declaration order
 /// states nothing (duplicate names are rejected at
 /// validation), so a case/order-only edit is the same
-/// presentation. Values compare exactly.
+/// presentation. Values compare by resolved
+/// presentation (wave 102 batch A): `env:NAME` beside
+/// the literal it holds is the same header credential,
+/// exactly as auth keys converged in wave 101.
 fn same_headers_identity(old: &[(String, String)], new: &[(String, String)]) -> bool {
     if old.len() != new.len() {
         return false;
@@ -2117,10 +2120,17 @@ fn same_headers_identity(old: &[(String, String)], new: &[(String, String)]) -> 
             .iter()
             .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
             .collect();
-        entries.sort();
+        // Stable sort by name only: duplicate names
+        // (rejected at validation, possible code-built)
+        // keep declaration order, which is the order
+        // the transport sends them in.
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
     }
-    normalized(old) == normalized(new)
+    normalized(old)
+        .iter()
+        .zip(normalized(new).iter())
+        .all(|(a, b)| a.0 == b.0 && pool::same_header_value(a.1, b.1))
 }
 
 /// Adopt a standing registration's key pool into a new
@@ -4846,6 +4856,96 @@ mod tests {
                 &r.provider("c").unwrap().key_pool.clone()
             ),
             "different resolved key keeps its own pool"
+        );
+    }
+
+    #[test]
+    fn static_header_secret_spelling_twins_share_pool_wave102() {
+        // Wave 102 batch A (wave-101 deferred item): twin
+        // identity converged resolved auth credentials,
+        // but static-header values still compared by
+        // spelling, so the same presentation stated as
+        // `env:NAME` under one provider id and as the
+        // literal it holds under a second id (same
+        // endpoint, same auth keys) held separate pools
+        // and health identity — a retirement/cooldown
+        // recorded through one id was bypassed through
+        // the header-spelling twin, and a reload that
+        // only respelled the header forgot the marks.
+        // A different resolved header value, and an
+        // unresolvable reference beside a literal, stay
+        // different presentations.
+        std::env::set_var("VIBE_ROUTER_TEST_HEADER_TWIN_WAVE102", "hdr-twin-secret");
+        let mut p = provider("a", vec!["x"], false);
+        p.base_url = "https://api.example.test/v1/chat/completions".into();
+        p.auth.secret = "sk-a-key-1".into();
+        p.api_keys = vec!["sk-a-key-2".into()];
+        p.headers = vec![(
+            "x-api-key".into(),
+            "env:VIBE_ROUTER_TEST_HEADER_TWIN_WAVE102".into(),
+        )];
+        let mut twin = p.clone();
+        twin.id = "b".into();
+        twin.headers = vec![("X-Api-Key".into(), "hdr-twin-secret".into())];
+        twin.models = provider("b", vec!["y"], false).models;
+        let r = Registry::from_config(&cfg(vec![p.clone(), twin.clone()], vec![]));
+        let pool_a = r.provider("a").unwrap().key_pool.clone();
+        let pool_b = r.provider("b").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool_a, &pool_b),
+            "header-spelling twins share the key pool"
+        );
+        pool_a.mark_auth_fault(0);
+        assert_eq!(pool_b.healthy_keys(), 1, "retirement benches the twin");
+        assert_eq!(
+            r.canonical_health_provider_id("b"),
+            "a",
+            "header-spelling twins share health identity"
+        );
+        // A reload that only respells the header secret
+        // keeps the pool and its marks.
+        let mut respelled = p.clone();
+        respelled.headers = twin.headers.clone();
+        r.reload(&cfg(vec![respelled], vec![]));
+        assert!(
+            Arc::ptr_eq(&pool_a, &r.provider("a").unwrap().key_pool.clone()),
+            "header respelling on reload keeps the pool"
+        );
+        assert_eq!(pool_a.healthy_keys(), 1, "retirement survives respelling");
+
+        // A different resolved header value is not a twin.
+        let mut other = p.clone();
+        other.id = "c".into();
+        other.headers = vec![("x-api-key".into(), "hdr-other-secret".into())];
+        let r = Registry::from_config(&cfg(vec![p.clone(), other], vec![]));
+        assert!(
+            !Arc::ptr_eq(
+                &r.provider("a").unwrap().key_pool.clone(),
+                &r.provider("c").unwrap().key_pool.clone()
+            ),
+            "different resolved header value keeps its own pool"
+        );
+        assert_eq!(r.canonical_health_provider_id("c"), "c");
+
+        // An unresolvable reference states no value and
+        // matches no literal.
+        let mut missing = p.clone();
+        missing.id = "d".into();
+        missing.headers = vec![(
+            "x-api-key".into(),
+            "env:VIBE_ROUTER_TEST_HEADER_TWIN_MISSING_WAVE102".into(),
+        )];
+        std::env::remove_var("VIBE_ROUTER_TEST_HEADER_TWIN_MISSING_WAVE102");
+        let mut literal = p.clone();
+        literal.id = "e".into();
+        literal.headers = vec![("x-api-key".into(), "hdr-twin-secret".into())];
+        let r = Registry::from_config(&cfg(vec![missing, literal], vec![]));
+        assert!(
+            !Arc::ptr_eq(
+                &r.provider("d").unwrap().key_pool.clone(),
+                &r.provider("e").unwrap().key_pool.clone()
+            ),
+            "unresolvable header reference is no twin"
         );
     }
 

@@ -7910,3 +7910,197 @@ async fn session_signature_literal_headers_scrubbed_wave96() {
         other => panic!("expected Json, got {other:?}"),
     }
 }
+
+/// Wave 102 batch A: a typed numeric verdict (or the
+/// rate/auth wording itself) riding a non-client
+/// envelope — a gateway wrapping the downstream verdict
+/// in 503/408/500 — stated the same key fault the
+/// mid-stream twin books from the numeric code, but the
+/// rotation predicates only judged typed/wording
+/// verdicts on 400/409/422, so the dead/limited key was
+/// neither rotated past nor marked and every sibling
+/// re-burned an attempt on it. The typed verdict also
+/// wins over a contradicting envelope (429 carrying
+/// `code: 401` retires, 401 carrying `code: 429` cools
+/// hinted). A bare 402 still never rotates (owner
+/// decision), typed code or not; a generic 503 still
+/// neither rotates nor marks.
+#[tokio::test]
+async fn typed_verdict_on_odd_envelope_rotates_and_marks_wave102() {
+    // (status, body, rotates, cooldown range secs after)
+    for (status, body, rotates, min_cd, max_cd) in [
+        (
+            503u16,
+            r#"{"error":{"message":"upstream error","code":401}}"#,
+            true,
+            1500u64,
+            1800u64,
+        ),
+        (
+            408,
+            r#"{"error":{"message":"upstream error","code":429,"retry_after":120}}"#,
+            true,
+            100,
+            140,
+        ),
+        (
+            503,
+            r#"{"error":{"message":"rate limit exceeded, slow down","retry_after":120}}"#,
+            true,
+            100,
+            140,
+        ),
+        (
+            500,
+            r#"{"error":{"message":"invalid api key provided"}}"#,
+            true,
+            1500,
+            1800,
+        ),
+        // Typed verdict beats the contradicting envelope.
+        (
+            429,
+            r#"{"error":{"message":"upstream error","code":401}}"#,
+            true,
+            1500,
+            1800,
+        ),
+        (
+            401,
+            r#"{"error":{"message":"upstream error","code":429,"retry_after":120}}"#,
+            true,
+            100,
+            140,
+        ),
+        // Owner boundary: a 402 envelope never rotates,
+        // even carrying a typed auth code; the tried key
+        // still books its 402 mark.
+        (
+            402,
+            r#"{"error":{"message":"upstream error","code":401}}"#,
+            false,
+            1500,
+            1800,
+        ),
+        // A typed overload/billing verdict governs
+        // over a contradicting envelope too: 529 marks
+        // no key, 402 marks the tried key and never
+        // rotates (owner decision).
+        (
+            401,
+            r#"{"error":{"message":"upstream error","code":529}}"#,
+            false,
+            0,
+            0,
+        ),
+        (
+            503,
+            r#"{"error":{"message":"upstream error","code":402}}"#,
+            false,
+            1500,
+            1800,
+        ),
+        // A generic 503 states no key fault.
+        (
+            503,
+            r#"{"error":{"message":"service unavailable"}}"#,
+            false,
+            0,
+            0,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        if rotates {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+                "{status} {body} rotates to the healthy key: {resp:?}"
+            );
+            assert_eq!(mock.wait_for_requests(2).await, 2, "{status} {body}");
+            assert_eq!(pool.healthy_keys(), 1, "{status} {body}: tried key marked");
+        } else {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+                "{status} {body} surfaces without rotation: {resp:?}"
+            );
+            assert_eq!(mock.request_count(), 1, "{status} {body}: one request");
+        }
+        if max_cd > 0 {
+            let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+            assert!(
+                cooldown > Duration::from_secs(min_cd) && cooldown <= Duration::from_secs(max_cd),
+                "{status} {body}: cooldown {cooldown:?} outside ({min_cd}, {max_cd}]"
+            );
+        } else {
+            assert_eq!(pool.healthy_keys(), 2, "{status} {body}: no key marked");
+            assert!(pool.earliest_cooldown().is_none(), "{status} {body}");
+        }
+    }
+
+    // Side-endpoint parity: an embeddings attempt meets
+    // the same rotation machinery, so the same typed
+    // verdict rotates there too.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            503,
+            r#"{"error":{"message":"upstream error","code":401}}"#.into(),
+        ),
+        crate::mock::Reply::Json(
+            200,
+            r#"{"data":[{"embedding":[0.1,0.2],"index":0}],"model":"m1"}"#.into(),
+        ),
+    ])
+    .await;
+    let mut p = pooled_provider("mock", &mock.url(), vec!["k1", "k2"]);
+    p.models[0].capabilities = vec!["embeddings".into()];
+    let registry = registry_for(p);
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::Embeddings;
+    let resp = HttpUpstream::new(registry.clone()).execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "side endpoint rotates past the typed-dead key: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        1,
+        "side endpoint marks the tried key"
+    );
+
+    // count_tokens parity: the count contacts one key,
+    // rotates nothing, and books the typed verdict's
+    // mark on the tried key.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            503,
+            r#"{"error":{"message":"upstream error","code":401}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, r#"{"input_tokens":7}"#.into()),
+    ])
+    .await;
+    let mut p = pooled_provider("mock", &mock.url(), vec!["k1", "k2"]);
+    p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+    let registry = registry_for(p);
+    let mut request = req("mock", false, Duration::from_secs(5));
+    request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+    let resp = HttpUpstream::new(registry.clone()).execute(request).await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 503, .. }),
+        "count verdict stands, no rotation: {resp:?}"
+    );
+    assert_eq!(mock.request_count(), 1, "count contacted one key");
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        1,
+        "count marks the typed-dead key"
+    );
+}

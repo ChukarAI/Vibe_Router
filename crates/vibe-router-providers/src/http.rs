@@ -2178,22 +2178,46 @@ fn percent_decode(value: &str) -> String {
 /// same pacing fault (in-stream parity) and rotates/marks the same
 /// way; a generic 400 and a content-filter refusal do not.
 fn is_rate_limited(resp: &UpstreamResponse) -> bool {
-    match resp {
-        // A content-only verdict on a 429 envelope is a
-        // content fault, not pacing (wave 97 batch A):
-        // rotating cooled every pooled key for a refusal
-        // every key states identically.
-        UpstreamResponse::Json {
-            status: 429, body, ..
-        } => !is_content_filter_only_wording(&error_detail(body, 429)),
-        UpstreamResponse::Json {
-            status: status @ (400 | 409 | 422),
-            body,
-            ..
-        } => {
-            !is_content_filter_error(body)
-                && (typed_numeric_status(body) == Some(429)
-                    || is_rate_limit_wording(&error_detail(body, *status)))
+    let UpstreamResponse::Json { status, body, .. } = resp else {
+        return false;
+    };
+    let detail = error_detail(body, *status);
+    // A content-only verdict is a content fault, not
+    // pacing (wave 97 batch A): rotating cooled every
+    // pooled key for a refusal every key states
+    // identically, whatever envelope or typed code
+    // carries it.
+    if is_content_filter_only_wording(&detail) {
+        return false;
+    }
+    // A typed numeric verdict is the verdict the
+    // upstream stated, on any envelope (wave 102 batch
+    // A): a gateway wrapping the downstream 429 in a
+    // 503/408 stated the same pacing fault the
+    // mid-stream twin books from the code, but the
+    // tried key was neither rotated past nor marked.
+    // A typed auth verdict on a 429 envelope is the key
+    // fault below, not pacing. A 402 envelope never
+    // rotates (owner decision), typed code or not.
+    match typed_numeric_status(body) {
+        Some(429) => return *status != 402,
+        // Any other typed verdict (auth, overload,
+        // billing, a plain 5xx) governs over the
+        // envelope: it is not pacing, whatever the
+        // envelope states.
+        Some(_) => return false,
+        None => {}
+    }
+    match status {
+        429 => true,
+        // Rate wording on a client-error envelope
+        // (wave 93 batch A) or a 408/5xx envelope
+        // (wave 102 batch A: the classifier already
+        // judges it pacing there, but no key rotated
+        // or marked, so siblings re-burned the limited
+        // key).
+        400 | 408 | 409 | 422 | 500..=599 => {
+            !is_content_filter_error(body) && is_rate_limit_wording(&detail)
         }
         _ => false,
     }
@@ -2274,6 +2298,27 @@ fn stated_wait_in_body(body: &serde_json::Value) -> Option<Duration> {
 /// rotating through and retiring the whole pool on a
 /// refusal every key would state identically.
 fn is_key_fault(resp: &UpstreamResponse) -> bool {
+    // Typed numeric verdict on any envelope (wave 102
+    // batch A), mirroring `is_rate_limited`: a typed
+    // 401/403 wrapped in 503/408/404 is the dead-key
+    // verdict the mid-stream twin books from the code,
+    // and a typed 429 on an auth envelope is pacing,
+    // not a retirement. A 402 envelope never rotates
+    // (owner decision); its tried key still books the
+    // clear-account mark below.
+    if let UpstreamResponse::Json { status, body, .. } = resp {
+        match typed_numeric_status(body) {
+            Some(401 | 403) => {
+                return *status != 402
+                    && !is_content_filter_only_wording(&error_detail(body, *status));
+            }
+            // Any other typed verdict (pacing, overload,
+            // billing, a plain 5xx) governs over the
+            // envelope: no key retires for it.
+            Some(_) => return false,
+            None => {}
+        }
+    }
     match resp {
         UpstreamResponse::Json {
             status: status @ (401 | 403),
@@ -2305,16 +2350,20 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 && !is_rate_limit_wording(&detail)
                 && !is_overloaded_wording(&detail))
         }
+        // Auth/permission wording on a client-error
+        // envelope (wave 93 batch A) or a 408/5xx
+        // envelope (wave 102 batch A: a gateway
+        // wrapping the downstream auth verdict stated
+        // the dead key in words, and it was neither
+        // rotated past nor retired).
         UpstreamResponse::Json {
-            status: status @ (400 | 409 | 422),
+            status: status @ (400 | 408 | 409 | 422 | 500..=599),
             body,
             ..
         } => {
             !is_content_filter_error(body) && {
                 let detail = error_detail(body, *status);
-                matches!(typed_numeric_status(body), Some(401 | 403))
-                    || is_auth_wording(&detail)
-                    || is_permission_wording(&detail)
+                is_auth_wording(&detail) || is_permission_wording(&detail)
             }
         }
         _ => false,
@@ -2372,6 +2421,14 @@ fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
     }
     if matches!(resp, UpstreamResponse::Json { status: 402, .. }) {
         return true;
+    }
+    // A typed 402 stated on another envelope is the
+    // same billing verdict (wave 102 batch A): mark
+    // the tried key, rotate nothing.
+    if let UpstreamResponse::Json { body, .. } = resp {
+        if typed_numeric_status(body) == Some(402) {
+            return true;
+        }
     }
     if !matches!(
         resp,
@@ -3532,8 +3589,18 @@ impl UpstreamClient for HttpUpstream {
                 provider.key_pool.mark_cooldown_stated(
                     idx,
                     hint,
+                    // The floor judges the stated verdict:
+                    // a typed 402 on a 503 envelope floors
+                    // at the account scale, as a bare 402
+                    // does (wave 102 batch A).
                     key_cooldown_floor_for_status(
-                        response_status(&resp).unwrap_or(0),
+                        match &resp {
+                            UpstreamResponse::Json { status: 402, .. } => 402,
+                            UpstreamResponse::Json { status, body, .. } => {
+                                typed_numeric_status(body).unwrap_or(*status)
+                            }
+                            _ => response_status(&resp).unwrap_or(0),
+                        },
                         &response_detail(&resp),
                     ),
                     self.operator_cooldown_max(),

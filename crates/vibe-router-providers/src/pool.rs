@@ -520,6 +520,53 @@ pub(crate) fn same_credential(a: &SecretRef, b: &SecretRef) -> bool {
         }
 }
 
+/// Whether two static-header values state the same
+/// presentation (wave 102 batch A): identical spellings,
+/// or spellings resolving to the same sendable header
+/// value right now (`env:NAME` beside the literal it
+/// holds, a secret file beside its contents). Header
+/// identity compared spellings only, so the same
+/// credential header under a second provider id held a
+/// separate pool and health identity and a retirement
+/// recorded through one id was bypassed through the
+/// twin — the auth-credential twin wave 101 converged,
+/// in header clothing. An unresolvable reference states
+/// no value and matches only itself; two literals still
+/// compare exactly (a padded literal is a different
+/// stated value, as before). The resolved value is
+/// compared and dropped, never stored or logged.
+pub(crate) fn same_header_value(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    fn resolved(value: &str) -> Option<String> {
+        let raw = match vibe_router_core::parse_secret_reference(value) {
+            Some(SecretRef::Env(name)) => vibe_router_core::lookup_env_var(&name)?,
+            Some(SecretRef::File(path)) => vibe_router_core::read_secret_file(&path).ok()?,
+            Some(SecretRef::Literal(value)) => value,
+            Some(SecretRef::Empty) => return None,
+            // A literal beside a reference compares by
+            // the value the transport sends, trimmed
+            // like a resolved reference.
+            None => value.to_string(),
+        };
+        let raw = raw.trim().to_string();
+        header_presentable(&raw).then_some(raw)
+    }
+    // Only a reference-involved pair converges by
+    // resolved value; literal-vs-literal was decided
+    // by the exact check above.
+    if vibe_router_core::parse_secret_reference(a).is_none()
+        && vibe_router_core::parse_secret_reference(b).is_none()
+    {
+        return false;
+    }
+    match (resolved(a), resolved(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// Whether a static-header secret reference would resolve
 /// to a sendable header value right now (wave 90 batch B):
 /// present, non-empty after trim, and header-presentable
