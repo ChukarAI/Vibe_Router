@@ -6,6 +6,58 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 104 batch D numbers/deploy**: binary
+  16,635,448 bytes (16.64 MB / 15.87 MiB, sha256
+  `5013bf3a...83b4ea`), 2767 tests listed (full run
+  2765 pass; failures the sandbox UDP-loopback
+  environmental in providers and one stale
+  healthcheck test updated to the batch C probe
+  script, isolated pass, so 2766 pass expected),
+  local models 60 entries (23 stated tier: strong
+  7, standard 12, weak 4; 49 latency p50, 50
+  offer), Rust 257,924 lines (crates .rs), demo 12
+  beats exit 0 on the final binary. Catalog shrink
+  63 to 60 diagnosed as real Radar feed removals
+  (three OpenRouter `:free` ids dropped upstream;
+  mirror byte-identical to feed), not Router
+  filtering. Local deploy runs the wave-104 binary
+  (sha256 verified, wave-103 kept
+  bak-pre-wave104): assignment 200 in 33 ms,
+  tier/ready/`observed_success` on all roles.
+  Bounded `daily-free` answered 429
+  quota_exceeded in 2.32 s, no hang; no success
+  claimed. External VM sync recorded in the
+  wave-104 delta.
+- **Wave 104 batch C first-touch**: Docker
+  HEALTHCHECK follows the configured bind via
+  `docker-healthcheck.sh` instead of hardcoding
+  port 20128 (static/script validation only, no
+  Docker here); 401 hints name the header spelling
+  and config field per surface; installers refuse
+  non-release versions and query/fragment mirror
+  bases by name before download; demo refuses a
+  directory passed as the binary. Dashboard
+  390x844 en/fa verified, no horizontal overflow.
+- **Wave 104 batch B load/assignment**:
+  credential judging is inline for known verdicts
+  with a bounded judge-thread herd (64 to 16), so
+  assignment compute no longer feeds CPU
+  saturation (22:55 Tehran incident); payload
+  panic verdict survives generation churn;
+  catalog/evidence snapshot storage calls are
+  time-bounded behind a wedged lock. Deploy
+  scripts: supervisor respawn backoff, mirror
+  probe and refresh validation hardened.
+- **Wave 104 batch A quota/key**:
+  auth-presentation twins (Bearer vs raw
+  `Authorization: Bearer ...`) share pool and
+  health; identity fingerprint ignores
+  endpoint/auth respelling; content-only verdicts
+  on candidate envelopes no longer bench healthy
+  models; hyphen-compound credential scrub;
+  stated-wait dialect parity widened (hyphen
+  fields, `errors[]`, structured RateLimit
+  header).
 - **Wave 103 batch D numbers/deploy**: binary
   16,615,512 bytes (16.62 MB / 15.85 MiB, sha256
   `06541b14...a9daf`), 2755 tests listed (2754 pass;

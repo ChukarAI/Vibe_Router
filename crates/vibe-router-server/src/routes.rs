@@ -24697,12 +24697,20 @@ mod health_probe_tests {
     fn dockerfile_healthcheck_uses_readiness_probe() {
         let dockerfile = include_str!("../../../Dockerfile");
         assert!(dockerfile.contains("HEALTHCHECK"), "healthcheck declared");
+        // Wave 104 batch C: the probe follows the configured
+        // bind via docker-healthcheck.sh instead of a
+        // hardcoded 20128 curl in the Dockerfile.
         assert!(
-            dockerfile.contains("curl -fsS http://127.0.0.1:20128/health/ready"),
-            "healthcheck must curl the unauthenticated readiness probe"
+            dockerfile.contains("docker-healthcheck.sh"),
+            "healthcheck must run the bind-following probe script"
+        );
+        let script = include_str!("../../../docker-healthcheck.sh");
+        assert!(
+            script.contains("/health/ready"),
+            "probe script must curl the unauthenticated readiness probe"
         );
         assert!(
-            !dockerfile.contains("20128/v1/models"),
+            !dockerfile.contains("20128/v1/models") && !script.contains("/v1/models"),
             "healthcheck must not curl the keyed model listing"
         );
         assert!(
