@@ -6,6 +6,58 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 97 batch D numbers/deploy**: binary
+  16,132,344 bytes (16.13 MB / 15.39 MiB, sha256
+  `d3dcb9ab...79e2b`), 2698 tests listed (full run
+  2697 pass, 1 fail: sandbox UDP-loopback
+  environmental; first full run also caught a real
+  regression, fixed in batch D: configured RPM limits
+  now canonicalize through the exact-twin map so a
+  limit named on either twin binds), 97 waves, sampler
+  frozen 2026-12-23 at 6210 one-minute samples (6121
+  assignment 200, 89 non-200 rows; current log at
+  batch D 7783 samples, 7631 assignment 200, 152
+  non-200, mean RSS 17.11 MiB over assignment-200
+  rows, re-freeze before 1 Jan), frozen RSS mean
+  15.59 MiB, local models 62 entries (24 stated tier,
+  51 latency p50, 52 offer), Rust 250,784 lines
+  (crates .rs), zero-key demo 12 beats exit 0 on the
+  final binary. Local deploy and external VM
+  `vibe-router1` both run the wave-97 binary (sha256
+  verified, wave-96 kept bak-pre-wave97, auth state
+  unchanged, no public address mapping; VM router was
+  down on arrival and the deploy restarted it): local
+  assignment 200 in 6-10 ms with tier/ready/
+  `observed_success` on all roles,
+  `offline_fallback_recommended` false and
+  `catalog_replay_pending` false after replay, one
+  bounded `daily-free` completion exact `OK` in
+  2.49 s; VM assignment with key 200 tier ready
+  `observed_success`, 401 without key, groq
+  completion exact `OK`.
+- **Wave 97 batch C first-touch**: `count_tokens`
+  estimate signals unread body fields instead of
+  silently dropping them, dashboard badges catalog
+  replay pending instead of green ready (390px en/fa),
+  costs tables label succeeded counts and unattributed
+  rows, installer accepts CRLF checksums and names
+  archive layout errors.
+- **Wave 97 batch B load/assignment**: pre-serialized
+  assignment/models bodies, worker floor 8, dashboard
+  builds off async workers, health provider-list gate,
+  persisted evidence seed (aggregates/proven snapshot
+  seeds restart caches stale, age-capped, throttled
+  save), assignment `catalog_replay_pending` label
+  until first replay completes, watchdog
+  sustained-unresponsive restart policy in deploy
+  copy (stub-tested 12/12).
+- **Wave 97 batch A quota/key**: exact-twin health
+  identity (cooling/circuit/provider verdicts key on
+  the canonical twin id across routing, transport,
+  assignment, dashboard), content-only 429/402/5xx no
+  key rotation or cooldown, stated-wait spellings
+  (HTTP-date forms, camelCase instants, choice/detail,
+  reset verbs), Basic/header/token secret scrub.
 - **Wave 96 batch D numbers/deploy**: binary
   15,998,104 bytes (16.00 MB / 15.26 MiB, sha256
   `03c160a0...fd81a`), 2686 tests listed (full run
