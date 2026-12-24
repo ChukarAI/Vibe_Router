@@ -122,6 +122,12 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "available again in ",
         "please wait ",
         "try again later in ",
+        // Wave 98 batch A: the same window stated
+        // with these verbs.
+        "wait for ",
+        "available in ",
+        "try again within ",
+        "retry within ",
     ];
     const SOFTENERS: &[&str] = &[
         "about ",
@@ -684,6 +690,17 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retryAfter",
             "retry_after_seconds",
             "retryAfterSeconds",
+            // Wave 98 batch A: the same stated wait
+            // under these field spellings.
+            "retry_in_seconds",
+            "retryInSeconds",
+            "retry_in",
+            "retryIn",
+            "cooldown_seconds",
+            "cooldownSeconds",
+            "wait_seconds",
+            "reset_in_seconds",
+            "resets_in_seconds",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -2770,6 +2787,42 @@ mod in_stream_error_status_tests {
             ),
             "GET https://api.example/v1?access_token=[redacted]&model=m failed"
         );
+    }
+
+    #[test]
+    fn body_stated_wait_field_and_verb_spellings_wave98() {
+        // Wave 98 batch A: the same stated wait under
+        // the `retry_in` / `cooldown_seconds` /
+        // `wait_seconds` / `reset_in_seconds` field
+        // spellings, or stated as "wait for …" /
+        // "available in …" in the message, paced
+        // nothing — the candidate reopened inside the
+        // stated window and re-burned attempts.
+        use super::{body_stated_wait_at, parse_stated_wait};
+        const NOW: u64 = 1_795_780_800;
+        let secs = |body: serde_json::Value| body_stated_wait_at(&body, NOW).map(|d| d.as_secs());
+        for body in [
+            json!({"error": {"retry_in_seconds": 90}}),
+            json!({"retryInSeconds": 90}),
+            json!({"error": {"retry_in": 90}}),
+            json!({"error": {"cooldown_seconds": 90}}),
+            json!({"error": {"wait_seconds": 90}}),
+            json!({"error": {"reset_in_seconds": 90}}),
+            json!({"error": {"resets_in_seconds": 90}}),
+        ] {
+            assert_eq!(secs(body.clone()), Some(90), "{body}");
+        }
+        for text in [
+            "rate limited, wait for 2 minutes",
+            "quota exhausted, available in 2 minutes",
+            "please try again within 2 minutes",
+        ] {
+            assert_eq!(
+                parse_stated_wait(text).map(|d| d.as_secs()),
+                Some(120),
+                "{text}"
+            );
+        }
     }
 
     #[test]
