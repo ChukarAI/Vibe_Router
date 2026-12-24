@@ -295,7 +295,119 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if let Some(ms) = parse_fractional_seconds_ms(v) {
         return Some(ms);
     }
-    parse_imf_fixdate_ms(v).map(|epoch_ms| epoch_ms.saturating_sub(now_ms))
+    // RFC 9110: a recipient must parse all three
+    // HTTP-date spellings (wave 97 batch A). IMF-fixdate
+    // is the sender's form; RFC 850 and asctime still
+    // arrive from older gateways, and ignoring them
+    // stated no wait at all.
+    parse_imf_fixdate_ms(v)
+        .or_else(|| parse_rfc850_ms(v, now_ms))
+        .or_else(|| parse_asctime_ms(v))
+        .map(|epoch_ms| epoch_ms.saturating_sub(now_ms))
+}
+
+/// Month number from its English abbreviation.
+fn month_number(name: &str) -> Option<i64> {
+    match name {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+/// Epoch milliseconds for a validated civil date/time
+/// (GMT), or `None` when the day does not exist.
+fn civil_epoch_ms(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<u64> {
+    if day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let epoch_ms = (((days * 24 + hour) * 60 + minute) * 60 + second) * 1000;
+    (epoch_ms >= 0).then_some(epoch_ms as u64)
+}
+
+/// RFC 850 date (`Friday, 27-Nov-26 13:00:00 GMT`).
+/// The two-digit year reads as the most recent year
+/// with those digits that is not more than 50 years
+/// in the future (RFC 9110 recipient rule).
+fn parse_rfc850_ms(v: &str, now_ms: u64) -> Option<u64> {
+    let (weekday, rest) = v.split_once(", ")?;
+    if !matches!(
+        weekday,
+        "Monday" | "Tuesday" | "Wednesday" | "Thursday" | "Friday" | "Saturday" | "Sunday"
+    ) {
+        return None;
+    }
+    let b = rest.as_bytes();
+    // "27-Nov-26 13:00:00 GMT" is exactly 22 bytes.
+    if b.len() != 22
+        || b.get(2) != Some(&b'-')
+        || b.get(6) != Some(&b'-')
+        || b.get(9) != Some(&b' ')
+        || b.get(12) != Some(&b':')
+        || b.get(15) != Some(&b':')
+        || b.get(18) != Some(&b' ')
+        || &rest[19..22] != "GMT"
+    {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { rest.get(from..from + len)?.parse().ok() };
+    let day = num(0, 2)?;
+    let month = month_number(&rest[3..6])?;
+    let year2 = num(7, 2)?;
+    let (hour, minute, second) = (num(10, 2)?, num(13, 2)?, num(16, 2)?);
+    let mut year = 2000 + year2;
+    let epoch = civil_epoch_ms(year, month, day, hour, minute, second)?;
+    // More than 50 years ahead: the previous century.
+    if epoch > now_ms.saturating_add(50 * 366 * 86_400_000) {
+        year -= 100;
+        return civil_epoch_ms(year, month, day, hour, minute, second);
+    }
+    Some(epoch)
+}
+
+/// asctime date (`Fri Nov 27 13:00:00 2026`); the day
+/// may be space-padded, so fields split on whitespace.
+fn parse_asctime_ms(v: &str) -> Option<u64> {
+    let fields: Vec<&str> = v.split_whitespace().collect();
+    let [weekday, month, day, time, year] = fields.as_slice() else {
+        return None;
+    };
+    if !matches!(
+        *weekday,
+        "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun"
+    ) || day.len() > 2
+        || year.len() != 4
+    {
+        return None;
+    }
+    let (hour, rest) = time.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    civil_epoch_ms(
+        year.parse().ok()?,
+        month_number(month)?,
+        day.parse().ok()?,
+        hour.parse().ok()?,
+        minute.parse().ok()?,
+        second.parse().ok()?,
+    )
 }
 
 /// Fractional delay-seconds (`"0.5"`, `"1.25"`, `".5"`)
@@ -439,12 +551,16 @@ fn parse_reset_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if !n.is_finite() || n < 0.0 {
         return None;
     }
+    // Ceiling, never rounding/truncation (wave 97 batch
+    // A): a fractional epoch or delay must not reopen
+    // the key inside the stated wait, exactly as the
+    // fractional Retry-After rule already ceilings.
     if n >= 1_000_000_000_000.0 {
-        Some((n as u64).saturating_sub(now_ms))
+        Some((n.ceil() as u64).saturating_sub(now_ms))
     } else if n >= 1_000_000_000.0 {
-        Some((n as u64).saturating_mul(1000).saturating_sub(now_ms))
+        Some(((n * 1000.0).ceil() as u64).saturating_sub(now_ms))
     } else {
-        Some((n * 1000.0).round() as u64)
+        Some((n * 1000.0).ceil() as u64)
     }
 }
 
@@ -487,6 +603,11 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
             (60_000.0, 1)
         } else if v[i..].starts_with('h') {
             (3_600_000.0, 1)
+        } else if v[i..].starts_with('d') {
+            // The day unit the body duration parser
+            // already knows (wave 97 batch A): a daily
+            // window reset stated `1d` paced nothing.
+            (86_400_000.0, 1)
         } else {
             return None;
         };
@@ -501,7 +622,7 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
     if components == 0 {
         return None;
     }
-    Some(total.round() as u64)
+    Some(total.ceil() as u64)
 }
 
 /// Parse an RFC 3339 / ISO-8601 timestamp (`2026-11-27T12:01:05Z`, optional
@@ -1153,5 +1274,46 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(o.remaining_requests, Some(7));
+    }
+    #[test]
+    fn retry_after_http_date_spellings_and_reset_units_wave97() {
+        // Wave 97 batch A: RFC 9110 recipients must parse
+        // all three HTTP-date spellings; only IMF-fixdate
+        // parsed, so an RFC 850 / asctime Retry-After
+        // stated no wait and the key reopened at once.
+        // NOW is 2026-11-27T12:00:00Z; each date states
+        // 13:00:00 GMT, a one-hour wait.
+        for raw in [
+            "Fri, 27 Nov 2026 13:00:00 GMT",
+            "Friday, 27-Nov-26 13:00:00 GMT",
+            "Fri Nov 27 13:00:00 2026",
+        ] {
+            assert_eq!(parse_retry_after_ms(raw, NOW), Some(3_600_000), "{raw}");
+        }
+        assert_eq!(
+            parse_retry_after_ms("Friday, 27-Nov-26 11:00:00 GMT", NOW),
+            Some(0),
+            "past date is retry-now, not absent"
+        );
+        assert_eq!(
+            parse_retry_after_ms("Friday, 31-Feb-26 13:00:00 GMT", NOW),
+            None
+        );
+        // Reset durations: the day unit the body parser
+        // already knows, and fractional values ceiling
+        // instead of rounding/truncating under the
+        // stated wait.
+        let o = parse(vec![("x-ratelimit-reset-requests", "1d")]).unwrap();
+        assert_eq!(o.reset_after_ms, Some(MAX_OBSERVED_COOLDOWN_MS));
+        assert!(o.reset_clamped);
+        let o = parse(vec![("x-ratelimit-reset-requests", "0.0004s")]).unwrap();
+        assert_eq!(o.reset_after_ms, Some(1), "fractional reset ceils");
+        let epoch = (NOW / 1000 + 60).to_string() + ".5";
+        let o = parse(vec![("x-ratelimit-reset-requests", epoch.as_str())]).unwrap();
+        assert_eq!(
+            o.reset_after_ms,
+            Some(60_500),
+            "fractional epoch keeps its half second"
+        );
     }
 }

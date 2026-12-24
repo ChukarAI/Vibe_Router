@@ -51,15 +51,16 @@ use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
-    is_auth_wording, is_clear_account_wording, is_content_filter_error, is_content_filter_wording,
-    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
-    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
-    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
-    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable, Auth,
-    ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
-    Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
-    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    is_auth_wording, is_clear_account_wording, is_content_filter_error,
+    is_content_filter_only_wording, is_content_filter_wording, is_permission_wording,
+    is_quota_account_wording, is_quota_wording, is_rate_limit_wording, key_cooldown_floor,
+    key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable, openai_choice_error,
+    openai_choice_error_finished, openai_choice_usable, read_canonical_usage, scrub_exact_secrets,
+    scrub_upstream_error_message, token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker,
+    ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound,
+    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
@@ -840,7 +841,12 @@ impl HttpUpstream {
                     let resolved = resolve_secret(&reference).map_err(|e| {
                         transport(e.kind, format!("header `{name}`: {}", e.message))
                     })?;
-                    presented_secrets.push(resolved.clone());
+                    // Whole value plus any scheme token
+                    // (wave 97 batch A): a secret reference
+                    // resolving to `Bearer <token>` echoed
+                    // as the token alone leaked, where the
+                    // literal-header path already split it.
+                    push_presented_secret(&mut presented_secrets, &resolved);
                     builder = set_header(builder, name, &resolved)?;
                 }
                 None => {
@@ -2153,7 +2159,13 @@ fn percent_decode(value: &str) -> String {
 /// way; a generic 400 and a content-filter refusal do not.
 fn is_rate_limited(resp: &UpstreamResponse) -> bool {
     match resp {
-        UpstreamResponse::Json { status: 429, .. } => true,
+        // A content-only verdict on a 429 envelope is a
+        // content fault, not pacing (wave 97 batch A):
+        // rotating cooled every pooled key for a refusal
+        // every key states identically.
+        UpstreamResponse::Json {
+            status: 429, body, ..
+        } => !is_content_filter_only_wording(&error_detail(body, 429)),
         UpstreamResponse::Json {
             status: status @ (400 | 409 | 422),
             body,
@@ -2302,6 +2314,11 @@ fn response_stated_wait(
 /// unchanged (owner decision): exactly one request, no
 /// rotate on 402. Pooled sibling policy is unchanged.
 fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
+    // A content-only verdict marks no key on any
+    // envelope (wave 97 batch A), 402 included.
+    if is_content_filter_only_wording(&response_detail(resp)) {
+        return false;
+    }
     if matches!(resp, UpstreamResponse::Json { status: 402, .. }) {
         return true;
     }
@@ -5791,6 +5808,12 @@ impl StreamCompletion {
                 // A content-filter verdict retires no key
                 // (wave 90 batch A, pre-stream parity).
                 401 | 403 if is_content_filter_wording(&typed.detail) => KeyAction::None,
+                // A content-only verdict on a 429/402/5xx
+                // envelope marks no key (wave 97 batch A,
+                // pre-stream parity).
+                402 | 429 | 500..=599 if is_content_filter_only_wording(&typed.detail) => {
+                    KeyAction::None
+                }
                 401 | 403 if is_quota_account_wording(&typed.detail) => {
                     KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
                 }

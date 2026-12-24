@@ -115,6 +115,13 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "try again after:",
         "retry-after:",
         "retry_after:",
+        // Wave 97 batch A: reset/availability/wait
+        // phrasings stating the same window.
+        "resets in ",
+        "reset in ",
+        "available again in ",
+        "please wait ",
+        "try again later in ",
     ];
     const SOFTENERS: &[&str] = &[
         "about ",
@@ -458,6 +465,20 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
     texts.iter().any(|text| is_content_filter_wording(text))
 }
 
+/// A content-filter verdict stating no quota/account
+/// fault beside it (wave 97 batch A): the request was
+/// refused, so no key rotates/cools and no model
+/// cooldown books, whatever envelope status (429/402/
+/// 5xx included) carried it. Quota/account/billing
+/// wording in the same detail keeps its own verdict,
+/// exactly as the 400-envelope arms already judge.
+pub fn is_content_filter_only_wording(text: &str) -> bool {
+    is_content_filter_wording(text)
+        && !is_quota_wording(text)
+        && !is_clear_account_wording(text)
+        && !is_account_billing_wording(text)
+}
+
 /// The longest wait an error body states in its own
 /// fields (wave 90 batch A), capped at one day — the
 /// error layer's advertised-wait ceiling, and the clamp
@@ -651,7 +672,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         _ => {}
     }
     for container in containers {
-        for field in ["retry_after", "retryAfter"] {
+        for field in [
+            "retry_after",
+            "retryAfter",
+            "retry_after_seconds",
+            "retryAfterSeconds",
+        ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
             }
@@ -661,7 +687,14 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 consider(millis_value(value, now_unix_secs));
             }
         }
-        for field in ["reset_at", "resets_at", "retry_at"] {
+        for field in [
+            "reset_at",
+            "resets_at",
+            "retry_at",
+            "resetAt",
+            "resetsAt",
+            "retryAt",
+        ] {
             if let Some(value) = container.get(field) {
                 consider(instant_value(value, now_unix_secs));
             }
@@ -680,8 +713,25 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 }
             }
         }
-        if let Some(message) = container.get("message").and_then(serde_json::Value::as_str) {
-            consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+        // `message`, and the FastAPI-style `detail`
+        // string beside it (wave 97 batch A).
+        for field in ["message", "detail"] {
+            if let Some(message) = container.get(field).and_then(serde_json::Value::as_str) {
+                consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+            }
+        }
+    }
+    // A choice-level error states its wait the same way
+    // (wave 97 batch A; the content-filter verdict
+    // already reads choice errors).
+    if let Some(choices) = body.get("choices").and_then(serde_json::Value::as_array) {
+        for choice in choices {
+            if let Some(error) = choice.get("error") {
+                consider(body_stated_wait_at(
+                    &serde_json::json!({ "error": error }),
+                    now_unix_secs,
+                ));
+            }
         }
     }
     best
@@ -889,6 +939,15 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 if code == 502 && is_content_filter_wording(&message) {
                     return (403, retry_after);
                 }
+                // A content-only verdict on a 429/402/5xx
+                // envelope is the same 403 failover
+                // verdict (wave 97 batch A), not a pacing
+                // or billing fault.
+                if (matches!(code, 402 | 429) || code >= 500)
+                    && is_content_filter_only_wording(&message)
+                {
+                    return (403, retry_after);
+                }
                 return (code as u16, retry_after);
             }
         }
@@ -1080,38 +1139,92 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             }
         }
     }
-    // `Bearer <token>` (any case): the token span only, so
+    // `Bearer <token>` / `Basic <token>` (any case): the token span only, so
     // the scheme word the message states survives. A short
     // token is prose (`bearer token is invalid`), not a
     // credential.
     let lower = text.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("bearer") {
-        if !boundary_before(start) {
-            continue;
+    for scheme in ["bearer", "basic"] {
+        for (start, _) in lower.match_indices(scheme) {
+            if !boundary_before(start) {
+                continue;
+            }
+            let mut token_start = start + scheme.len();
+            if !bytes
+                .get(token_start)
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+            {
+                continue;
+            }
+            while bytes
+                .get(token_start)
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+            {
+                token_start += 1;
+            }
+            let mut end = token_start;
+            while end < text.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+            {
+                end += 1;
+            }
+            let token = &text[token_start..end];
+            if token.len() >= 8 && !placeholder_word(token) {
+                spans.push((token_start, end));
+            }
         }
-        let mut token_start = start + "bearer".len();
-        if !bytes
-            .get(token_start)
-            .is_some_and(|b| matches!(b, b' ' | b'\t'))
-        {
-            continue;
-        }
-        while bytes
-            .get(token_start)
-            .is_some_and(|b| matches!(b, b' ' | b'\t'))
-        {
-            token_start += 1;
-        }
-        let mut end = token_start;
-        while end < text.len()
-            && (bytes[end].is_ascii_alphanumeric()
-                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
-        {
-            end += 1;
-        }
-        let token = &text[token_start..end];
-        if token.len() >= 8 && !placeholder_word(token) {
-            spans.push((token_start, end));
+    }
+    // Credential header echoes (wave 97 batch A):
+    // `x-api-key: <value>` and friends stated the
+    // presented (or a sibling) credential verbatim; the
+    // exact-secret scrub covers the presented value,
+    // this covers the shape. A short value is prose.
+    for name in [
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "proxy-authorization",
+        "authorization",
+        "x-auth-token",
+        "auth-token",
+        "x-access-token",
+        "x-session-id",
+        "session-id",
+        "cookie",
+    ] {
+        for (start, _) in lower.match_indices(name) {
+            if !boundary_before(start) {
+                continue;
+            }
+            let mut value_start = start + name.len();
+            while bytes
+                .get(value_start)
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+            {
+                value_start += 1;
+            }
+            if bytes.get(value_start) != Some(&b':') {
+                continue;
+            }
+            value_start += 1;
+            while bytes
+                .get(value_start)
+                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+            {
+                value_start += 1;
+            }
+            let mut end = value_start;
+            while end < text.len()
+                && (bytes[end].is_ascii_alphanumeric()
+                    || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+            {
+                end += 1;
+            }
+            let value = &text[value_start..end];
+            if value.len() >= 8 && !placeholder_word(value) {
+                spans.push((value_start, end));
+            }
         }
     }
     // `api_key=` / `key=` query values. The `api_key`
@@ -1124,6 +1237,15 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("api_key", false),
         ("apikey", false),
         ("api-key", false),
+        ("access_token", false),
+        ("auth_token", false),
+        ("refresh_token", false),
+        ("id_token", false),
+        ("client_secret", false),
+        ("api_secret", false),
+        ("session_id", false),
+        ("signature", true),
+        ("password", true),
         ("key", true),
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -1637,6 +1759,16 @@ fn named_model_gone(lower: &str) -> bool {
 /// there). Any other status, and a generic 400/409/422
 /// stating none of these verdicts, is unchanged.
 pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
+    // A content-only verdict on a 429/402/5xx envelope
+    // stands for the 403 failover-without-cooldown
+    // verdict (wave 97 batch A): judged at its envelope
+    // status it cooled the model and rotated/cooled
+    // every pooled key for a refusal every key states
+    // identically. Quota/account wording beside it
+    // keeps the envelope verdict.
+    if (matches!(status, 402 | 429) || status >= 500) && is_content_filter_only_wording(detail) {
+        return 403;
+    }
     if !matches!(status, 400 | 409 | 422) || is_content_filter_wording(detail) {
         return status;
     }
@@ -2444,6 +2576,81 @@ mod in_stream_error_status_tests {
         assert_eq!(
             body_secs(json!({"error": {"retry_after": 3600}})),
             Some(3600)
+        );
+    }
+    #[test]
+    fn stated_wait_and_content_parity_spellings_wave97() {
+        // Wave 97 batch A: camelCase instant fields beside
+        // the camelCase retryAfter already read, explicit
+        // seconds fields, a choice-level error, and a
+        // FastAPI-style detail string stated no wait, so
+        // the key/model reopened inside the window.
+        use super::{body_stated_wait_at, parse_stated_wait, pre_stream_effective_status};
+        const NOW: u64 = 1_795_780_800;
+        let secs = |body: serde_json::Value| body_stated_wait_at(&body, NOW).map(|d| d.as_secs());
+        assert_eq!(secs(json!({"error": {"resetAt": NOW + 600}})), Some(600));
+        assert_eq!(secs(json!({"resetsAt": NOW + 600})), Some(600));
+        assert_eq!(secs(json!({"error": {"retryAt": NOW + 600}})), Some(600));
+        assert_eq!(
+            secs(json!({"error": {"retry_after_seconds": 90}})),
+            Some(90)
+        );
+        assert_eq!(secs(json!({"retryAfterSeconds": "45"})), Some(45));
+        assert_eq!(
+            secs(json!({"choices": [{"error": {"retry_after": 120}}]})),
+            Some(120)
+        );
+        assert_eq!(
+            secs(json!({"detail": "quota exceeded, retry in 5 minutes"})),
+            Some(300)
+        );
+        let wait = |text: &str| parse_stated_wait(text).map(|d| d.as_secs());
+        assert_eq!(wait("quota resets in 2 hours"), Some(7_200));
+        assert_eq!(wait("please wait 60 seconds"), Some(60));
+        assert_eq!(wait("available again in 5 minutes"), Some(300));
+
+        // A content-filter verdict riding a 429/402/5xx
+        // envelope is the 403 failover-without-cooldown
+        // verdict the in-stream twin states, not a pacing
+        // or billing fault that cools the model and every
+        // pooled key. Quota/account wording beside it
+        // keeps its own verdict.
+        for status in [402, 429, 500, 503] {
+            assert_eq!(
+                pre_stream_effective_status(status, "blocked by the content policy"),
+                403,
+                "{status}"
+            );
+        }
+        assert_eq!(
+            pre_stream_effective_status(429, "content policy: insufficient_quota"),
+            429
+        );
+        assert_eq!(
+            in_stream_error_status(&json!({
+                "code": 429,
+                "message": "your prompt was flagged by the content policy"
+            })),
+            (403, None)
+        );
+
+        // Credential echoes beyond Bearer/query-key: a
+        // Basic token, a credential header echo, and a
+        // token-named query value leaked verbatim.
+        let basic = format!("dXNlcjpw{}", "YXNzd29yZA==");
+        assert_eq!(
+            scrub_upstream_error_message(&format!("invalid Authorization: Basic {basic}")),
+            "invalid Authorization: Basic [redacted]"
+        );
+        assert_eq!(
+            scrub_upstream_error_message("rejected x-api-key: abc123secret456"),
+            "rejected x-api-key: [redacted]"
+        );
+        assert_eq!(
+            scrub_upstream_error_message(
+                "GET https://api.example/v1?access_token=abc123secret&model=m failed"
+            ),
+            "GET https://api.example/v1?access_token=[redacted]&model=m failed"
         );
     }
 }

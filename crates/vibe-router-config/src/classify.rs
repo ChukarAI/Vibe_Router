@@ -51,9 +51,10 @@
 use std::time::Duration;
 
 use vibe_router_core::{
-    floor_fallback_cooldown, is_auth_wording, is_content_filter_wording, is_invalid_model_wording,
-    is_overloaded_wording, is_permission_wording, is_rate_limit_wording, parse_stated_wait,
-    CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
+    floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
+    is_content_filter_wording, is_invalid_model_wording, is_overloaded_wording,
+    is_permission_wording, is_rate_limit_wording, parse_stated_wait, CooldownScope,
+    ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -237,6 +238,16 @@ impl ConfigClassifier {
                 || (status != 402 && is_provider_scope_wording(lower)))
         {
             return self.quota_verdict(status, lower, prev_level);
+        }
+        // A content-only verdict on a 402/429/5xx
+        // envelope (wave 97 batch A) is the 403
+        // failover-without-cooldown verdict: with the
+        // defaults replaced it cooled the model as a
+        // billing/pacing/provider fault. Quota/account
+        // wording above already kept its verdict; an
+        // explicit operator rule was checked earlier.
+        if (matches!(status, 402 | 429) || status >= 500) && is_content_filter_only_wording(lower) {
+            return Outcome::FailoverNoCooldown { status };
         }
         // Account-scoped 4xx keep their configured rules (401/402/403/429);
         // a bare 4xx that matched nothing is the caller's problem.

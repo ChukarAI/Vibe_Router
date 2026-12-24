@@ -6196,6 +6196,48 @@ async fn content_filter_auth_status_does_not_rotate_or_retire_keys_wave90() {
     );
 }
 
+/// Wave 97 batch A: a content-filter verdict riding a
+/// 429/402 envelope rotated through and cooled every
+/// pooled key (429) or marked the tried key at the
+/// account floor (402), where the same verdict on
+/// 401/403/400-envelope touches no key (wave 90/93).
+/// Exactly one send, every key healthy; a 429 stating
+/// quota beside the content wording keeps rotating.
+#[tokio::test]
+async fn content_filter_429_402_does_not_rotate_or_cool_keys_wave97() {
+    for status in [429u16, 402] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(
+                status,
+                r#"{"error":{"message":"blocked by the content policy","code":"content_policy_violation"}}"#
+                    .into(),
+            ),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+            "content-filter {status} surfaces for failover: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(1).await, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "content-filter {status} must not rotate"
+        );
+        assert_eq!(
+            registry.provider("mock").unwrap().key_pool.healthy_keys(),
+            3,
+            "content-filter {status} must not cool any key"
+        );
+    }
+}
+
 /// Wave 90 batch A (F2): a typed in-stream content_filter
 /// before first content gates as the same 403 failover
 /// verdict a pre-stream content-filter 403 carries, with
