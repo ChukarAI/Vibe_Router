@@ -273,7 +273,7 @@ Export the key the config references, then validate (skip the export
 if your config has no Groq provider):
 
 ```bash
-export GROQ_API_KEY=<redacted>
+export GROQ_API_KEY="<your-groq-api-key>"
 ./target/release/vibe-router config validate
 ```
 

@@ -12042,6 +12042,42 @@ id = "m"
     }
 
     #[test]
+    fn readme_quickstart_key_placeholder_is_paste_safe_wave98() {
+        // Wave 98 batch C (first-touch audit): the README
+        // quickstart told a stranger to run an export whose
+        // value was the literal text `<redacted>` unquoted.
+        // Pasted into bash that is not an assignment at all:
+        // `<` starts an input redirection from a file named
+        // `redacted`, the shell errors, the key is never
+        // set, and the following validate/serve then fail
+        // against the provider with no hint the export
+        // itself broke. Every forced guess is a bug: the
+        // placeholder must be a quoted value the operator
+        // replaces, and no shipped doc may carry the
+        // scrubber's `<redacted>` token as copy-paste text.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for name in [
+            "README.md",
+            "ARCHITECTURE.md",
+            "CONTRIBUTING.md",
+            "SECURITY.md",
+            "docs/release-1.0.0.md",
+        ] {
+            let text = std::fs::read_to_string(root.join(name))
+                .unwrap_or_else(|e| panic!("read {name}: {e}"));
+            assert!(
+                !text.contains("<redacted>"),
+                "{name} carries a literal <redacted> placeholder a stranger would paste"
+            );
+        }
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        assert!(
+            readme.contains("export GROQ_API_KEY=\"<your-groq-api-key>\""),
+            "README quickstart export is a quoted, replaceable placeholder"
+        );
+    }
+
+    #[test]
     fn config_validate_rejects_invalid_webhook_env_name_wave88() {
         // Wave 88 batch A: `webhook_secret = "env:A=B"`
         // validated exit-0 (warning only), then serve
