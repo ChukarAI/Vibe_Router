@@ -457,6 +457,8 @@ const I18N_EN = {
   ctx_default_title: "Default figure — the model's actual context window is unknown",
   ticket_n: "Ticket {n}",
   assignment_refreshed: "Assignment refreshed: {when}",
+  catalog_replay_pending_cap: "Catalog replay pending",
+  catalog_replay_pending_title: "The persisted catalog snapshot has not replayed yet, so catalog models and their tier/quality figures may still be missing — these assignments are not final",
   offline_fallback: "Offline Fallback Recommended",
   online_ready: "Online Ready",
   ready_untested_cap: "Ready (untested)",
@@ -993,6 +995,8 @@ const I18N_FA = {
   ctx_default_title: "عدد پیش‌فرض است — پنجره زمینه واقعی مدل نامعلوم است",
   ticket_n: "تیکت {n}",
   assignment_refreshed: "تخصیص تازه شد: {when}",
+  catalog_replay_pending_cap: "بازپخش کاتالوگ در انتظار است",
+  catalog_replay_pending_title: "اسنپ‌شات ذخیره‌شده کاتالوگ هنوز بازپخش نشده است، پس مدل‌های کاتالوگ و ارقام سطح/کیفیت آن‌ها ممکن است هنوز نباشند — این تخصیص‌ها نهایی نیستند",
   offline_fallback: "جایگزین آفلاین پیشنهاد می‌شود",
   online_ready: "آنلاین و آماده",
   ready_untested_cap: "آماده (تست‌نشده)",
@@ -2822,9 +2826,19 @@ async function loadAssignment() {
     if (data.offline_fallback_recommended) {
       offlineBadge.textContent = t("offline_fallback");
       offlineBadge.className = "badge err";
+      offlineBadge.title = "";
+    } else if (data.catalog_replay_pending) {
+      // Wave 97 batch C: until the first catalog replay
+      // completes, tier/quality nulls are not
+      // stated-unknown and catalog roles may still be
+      // missing — never badge this window green/ready.
+      offlineBadge.textContent = t("catalog_replay_pending_cap");
+      offlineBadge.className = "badge warn";
+      offlineBadge.title = t("catalog_replay_pending_title");
     } else if (allReady && anyProven) {
       offlineBadge.textContent = t("online_ready");
       offlineBadge.className = "badge ok";
+      offlineBadge.title = "";
     } else if (allReady) {
       offlineBadge.textContent = t("ready_untested_cap");
       offlineBadge.className = "badge warn";

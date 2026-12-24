@@ -1519,4 +1519,33 @@ mod tests {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
     }
+
+    #[test]
+    fn catalog_replay_pending_badge_wave97() {
+        // Wave 97 batch C: batch B labelled assignment
+        // payloads `catalog_replay_pending` until the
+        // first catalog replay completes, but the
+        // dashboard ignored the field — a first poll in
+        // that window could badge green "Online Ready"
+        // over config-only roles with tier/quality
+        // nulls that are not stated-unknown. The badge
+        // must name the pending replay (warn, never
+        // green) in both languages; the offline-fallback
+        // verdict still outranks it.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        for needle in [
+            "data.catalog_replay_pending",
+            "catalog_replay_pending_cap",
+            "catalog_replay_pending_title",
+        ] {
+            assert!(js.contains(needle), "app.js must contain `{needle}`");
+        }
+        let offline_at = js.find("if (data.offline_fallback_recommended)").unwrap();
+        let pending_at = js.find("data.catalog_replay_pending").unwrap();
+        let ready_at = js.find("t(\"online_ready\")").unwrap();
+        assert!(
+            offline_at < pending_at && pending_at < ready_at,
+            "pending badge sits between offline verdict and ready claims"
+        );
+    }
 }
