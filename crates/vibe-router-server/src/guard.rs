@@ -187,19 +187,24 @@ pub(crate) fn admin_auth_failure(
         // (never the presented key). The CSRF rejection below
         // is not an auth failure and is not counted.
         state.note_failed_auth("admin");
-        return Some(
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "error": {
-                        "message": "Missing or invalid API key",
-                        "type": "authentication_error",
-                        "code": "invalid_api_key",
-                    }
-                })),
-            )
-                .into_response(),
+        let mut resp = (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "message": "Missing or invalid API key",
+                    "type": "authentication_error",
+                    "code": "invalid_api_key",
+                }
+            })),
+        )
+            .into_response();
+        // RFC 7235 §3.1 challenge on every 401 (wave 102
+        // batch C, see error::into_response).
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer realm=\"vibe-router\""),
         );
+        return Some(resp);
     }
 
     // CSRF: a state-mutating request must be a deliberate JSON call (or carry

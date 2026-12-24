@@ -168,11 +168,20 @@ pub(crate) fn admin_error(
     err_type: &str,
     code: &str,
 ) -> Response {
-    (
+    let mut resp = (
         status,
         Json(json!({"error": {"message": message, "type": err_type, "code": code}})),
     )
-        .into_response()
+        .into_response();
+    // RFC 7235 §3.1 challenge on every 401 (wave 102
+    // batch C, see error::into_response).
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"vibe-router\""),
+        );
+    }
+    resp
 }
 
 /// Wave 76 batch B: a GET endpoint that takes no query
@@ -275,11 +284,20 @@ fn reject_unknown_query_anthropic(uri: &Uri) -> Option<Response> {
 /// Anthropic-shaped error body: Claude Code parses `error.type` /
 /// `error.message`, not the OpenAI envelope.
 fn anthropic_error(status: StatusCode, err_type: &str, message: &str) -> Response {
-    (
+    let mut resp = (
         status,
         Json(json!({"type": "error", "error": {"type": err_type, "message": message}})),
     )
-        .into_response()
+        .into_response();
+    // RFC 7235 §3.1 challenge on every 401 (wave 102
+    // batch C, see error::into_response).
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"vibe-router\""),
+        );
+    }
+    resp
 }
 
 /// Anthropic error `type` for a router error, coherent with its
@@ -17121,11 +17139,19 @@ pub async fn api_providers(
             // health does; an unbounded spawn_blocking
             // list wedged the providers flight cold (or
             // stale forever) behind a queued scan.
-            let permit = compute_state.try_provider_list_permit().ok_or_else(|| {
-                crate::state::AdminPayloadError::Persistence(
-                    "provider list already in flight".to_string(),
-                )
-            })?;
+            // Wave 102 batch C: wait bounded for the
+            // permit instead of failing fast — this page
+            // is single-flight coalesced, and a tab opened
+            // while the Status poll's health rollup held
+            // the permit sat on a stale 500 until reopened.
+            let permit = compute_state
+                .provider_list_permit_bounded()
+                .await
+                .ok_or_else(|| {
+                    crate::state::AdminPayloadError::Persistence(
+                        "provider list already in flight".to_string(),
+                    )
+                })?;
             let stored = tokio::time::timeout(
                 crate::state::STORAGE_READ_TIMEOUT,
                 store_list_providers_gated(&compute_state, Some(permit)),
@@ -24260,6 +24286,44 @@ mod storage_error_tests {
         assert!(
             state.try_provider_list_permit().is_some(),
             "permit frees for the next poll"
+        );
+    }
+
+    /// Wave 102 batch C: opening the dashboard Providers
+    /// tab while the Status poll's health rollup held the
+    /// one-list permit answered 500 `provider list
+    /// already in flight`, and the tab sat on that stale
+    /// error until reopened (seen live at 390px). Health
+    /// degrades serving-only by design, but the explicit
+    /// providers page is single-flight coalesced already,
+    /// so it waits a bounded moment for the permit
+    /// instead of failing on a transient collision.
+    #[tokio::test]
+    async fn api_providers_waits_for_list_permit_wave102() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let permit = state
+            .try_provider_list_permit()
+            .expect("health rollup takes the permit first");
+        let waiter = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                api_providers(State(state), OriginalUri(Uri::from_static("/"))).await
+            })
+        };
+        // The collision is transient: the holder finishes
+        // and frees the permit while the page waits.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        drop(permit);
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(10), waiter)
+            .await
+            .expect("providers answers once the permit frees")
+            .expect("waiter task");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "transient permit collision is not a 500"
         );
     }
 

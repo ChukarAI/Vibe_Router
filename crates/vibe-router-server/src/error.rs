@@ -17,6 +17,16 @@ use vibe_router_core::RouterError;
 pub fn into_response(err: &RouterError) -> Response {
     let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = (status, Json(err.to_json())).into_response();
+    // RFC 7235 §3.1: a 401 must carry the challenge.
+    // Wave 102 batch C: every surface answered 401 with
+    // no `WWW-Authenticate`, so a generic HTTP client
+    // could not tell which scheme the key rides in.
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer realm=\"vibe-router\""),
+        );
+    }
     if let Some(secs) = err.retry_after_secs() {
         if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
             resp.headers_mut()
@@ -104,6 +114,34 @@ mod tests {
             let resp = into_response(&err);
             assert_eq!(resp.status().as_u16(), want, "http status for {err:?}");
         }
+    }
+
+    /// Wave 102 batch C: a 401 must carry
+    /// `WWW-Authenticate` (RFC 7235 §3.1 requires the
+    /// challenge on every 401). The live first-touch
+    /// probe showed 401s on every surface with no
+    /// challenge header, so a generic HTTP client could
+    /// not tell which scheme the key rides in.
+    #[test]
+    fn unauthorized_carries_www_authenticate_wave102() {
+        let resp = into_response(&RouterError::Unauthorized("x".into()));
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let challenge = resp
+            .headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .expect("401 carries WWW-Authenticate")
+            .to_str()
+            .unwrap();
+        assert!(challenge.starts_with("Bearer"), "{challenge}");
+        // No challenge on non-401 errors: it would invite
+        // a credential retry the status does not ask for.
+        let resp = into_response(&RouterError::BadRequest("x".into()));
+        assert!(
+            resp.headers()
+                .get(axum::http::header::WWW_AUTHENTICATE)
+                .is_none(),
+            "400 carries no challenge"
+        );
     }
 
     #[test]

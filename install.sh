@@ -107,6 +107,24 @@ if [ -z "$version" ]; then
     || fail "could not parse latest version from '$latest_url'"
 fi
 version="${version#v}"
+# A version pasted with surrounding spaces (or any
+# other stray character) used to reach curl verbatim,
+# and the malformed-URL failure then blamed unpublished
+# release assets (wave 102 batch C). Trim the paste,
+# then refuse anything that is not a release version
+# by name, before any download.
+version="$(printf '%s' "$version" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+version="${version#v}"
+case "$version" in
+  [0-9]*.[0-9]*.[0-9]*)
+    case "$version" in
+      *[!0-9A-Za-z.+-]*)
+        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+    esac
+    ;;
+  *)
+    fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+esac
 
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
 # A mirror base URL pasted with a trailing slash (the
@@ -139,8 +157,12 @@ curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
 # mirror-hosted checksums.txt with CRLF endings (the
 # documented VIBE_ROUTER_BASE_URL override) otherwise
 # reads as "no checksum entry" for a valid archive
-# (wave 97 batch C).
-expected="$(awk -v f="$archive" '{sub(/\r$/, "", $2)} $2 == f || $2 == "*" f {print $1}' "${tmp}/checksums.txt")"
+# (wave 97 batch C). Wave 102 batch C: the same mirror
+# simulation showed uppercase hex refused as a
+# mismatch (install.ps1 already lowercases) and a
+# `./`-prefixed filename read as no entry; normalise
+# both, the digest comparison stays exact.
+expected="$(awk -v f="$archive" '{sub(/\r$/, "", $2); sub(/^\.\//, "", $2); sub(/^\*/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
 [ -n "$expected" ] || fail "no checksum entry for ${archive} in checksums.txt"
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "${tmp}/${archive}" | awk '{print $1}')"
@@ -166,8 +188,18 @@ tar -xzf "${tmp}/${archive}" -C "$tmp"
 # failure here installs nothing and names the remedy; an
 # existing install is left untouched.
 chmod 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" 2>/dev/null || true
-if ! "${tmp}/vibe-router-${version}-${target}/vibe-router" --version >/dev/null 2>&1; then
-  fail "the downloaded binary does not run on this system (platform floor: glibc >= 2.39 on Linux, macOS 15 or newer on macOS). Nothing was installed; build from source or use the Docker image instead (see README Install)"
+staged_version="$("${tmp}/vibe-router-${version}-${target}/vibe-router" --version 2>/dev/null)" \
+  || fail "the downloaded binary does not run on this system (platform floor: glibc >= 2.39 on Linux, macOS 15 or newer on macOS). Nothing was installed; build from source or use the Docker image instead (see README Install)"
+# The archive name and checksum come from the same
+# source, so neither proves the binary inside is the
+# version asked for: a stale mirror serving an older
+# binary in a correctly named archive installed it
+# silently under the requested name (wave 102 batch
+# C). The binary's own --version must agree.
+staged_version="${staged_version##* }"
+staged_version="${staged_version#v}"
+if [ "$staged_version" != "$version" ]; then
+  fail "the downloaded binary reports version '$staged_version', which does not match the requested version '$version'. Nothing was installed; the release or mirror is serving the wrong archive"
 fi
 mkdir -p "$INSTALL_DIR" \
   || fail "could not create install directory ${INSTALL_DIR} (permission?); set VIBE_ROUTER_INSTALL_DIR to a writable directory"

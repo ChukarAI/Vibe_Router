@@ -9,6 +9,16 @@
 #   VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
 $ErrorActionPreference = "Stop"
 
+# Windows PowerShell 5.1 can default to TLS 1.0/1.1,
+# which GitHub refuses; the download then failed with
+# a generic web error the script blamed on unpublished
+# assets (wave 102 batch C). Ask for TLS 1.2 up front;
+# newer hosts already negotiate it and ignore this.
+try {
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch { }
+
 $Repo = "ChukarAI/Vibe_Router"
 $InstallDir = if ($env:VIBE_ROUTER_INSTALL_DIR) { $env:VIBE_ROUTER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
@@ -32,7 +42,15 @@ if (-not $Version) {
     }
     $Version = $Matches[1]
 }
-$Version = $Version -replace '^v', ''
+# Trim a pasted version and refuse anything that is
+# not a release version by name, before any download:
+# surrounding spaces used to reach the URL and the
+# failure blamed unpublished assets (wave 102 batch C,
+# install.sh parity).
+$Version = $Version.Trim() -replace '^v', ''
+if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$') {
+    throw "install: VIBE_ROUTER_VERSION '$Version' is not a release version (expected e.g. 1.0.0)"
+}
 
 $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
            else { "https://github.com/$Repo/releases/download/v$Version" }
@@ -61,7 +79,11 @@ try {
     $expected = $null
     foreach ($line in Get-Content (Join-Path $Tmp "checksums.txt")) {
         $parts = $line -split '\s+'
-        if ($parts.Count -ge 2 -and ($parts[1] -eq $Archive -or $parts[1] -eq "*$Archive")) {
+        # A mirror checksums.txt may spell the filename
+        # `./name` or `*name` (wave 102 batch C,
+        # install.sh parity); normalise before matching.
+        $entry = if ($parts.Count -ge 2) { $parts[1] -replace '^\./', '' -replace '^\*', '' } else { $null }
+        if ($entry -eq $Archive) {
             $expected = $parts[0].ToLower()
         }
     }
@@ -83,16 +105,32 @@ try {
     if (-not (Test-Path $Staged)) {
         throw "install: unexpected archive layout: $Archive does not contain vibe-router-$Version-$Target\vibe-router.exe. Nothing was installed; any existing install is untouched."
     }
-    & $Staged --version | Out-Null
+    $stagedVersionOutput = & $Staged --version
     if ($LASTEXITCODE -ne 0) {
         throw "install: the downloaded binary does not run on this system (only x86_64/AMD64 Windows is published). Nothing was installed; any existing install is untouched. Build from source instead (see README Install)."
+    }
+    # The archive name and checksum come from the same
+    # source, so neither proves the binary inside is
+    # the version asked for (wave 102 batch C,
+    # install.sh parity): its own --version must agree.
+    $stagedVersion = ("$stagedVersionOutput" -split '\s+')[-1] -replace '^v', ''
+    if ($stagedVersion -ne $Version) {
+        throw "install: the downloaded binary reports version '$stagedVersion', which does not match the requested version '$Version'. Nothing was installed; any existing install is untouched. The release or mirror is serving the wrong archive."
     }
     try {
         New-Item -ItemType Directory -Force $InstallDir | Out-Null
     } catch {
         throw "install: could not create install directory $InstallDir (permission?); set VIBE_ROUTER_INSTALL_DIR to a writable directory. ($($_.Exception.Message))"
     }
-    Copy-Item $Staged (Join-Path $InstallDir "vibe-router.exe") -Force
+    try {
+        Copy-Item $Staged (Join-Path $InstallDir "vibe-router.exe") -Force
+    } catch {
+        # Upgrading over a running router: Windows locks
+        # the running exe, and the raw Copy-Item error
+        # named neither the cause nor the remedy (wave
+        # 102 batch C). Nothing was installed.
+        throw "install: could not replace $InstallDir\vibe-router.exe - is it running? Stop the running Vibe Router and re-run the installer. ($($_.Exception.Message))"
+    }
 
     Write-Host "Installed: $InstallDir\vibe-router.exe"
     & (Join-Path $InstallDir "vibe-router.exe") --version

@@ -11743,8 +11743,12 @@ id = "m"
             install_sh.contains("getconf GNU_LIBC_VERSION") || install_sh.contains("ldd --version"),
             "glibc preflight: {install_sh}"
         );
+        // Wave 102 batch C: the test-run captures
+        // --version and compares it with the requested
+        // version, so the spelling is no longer
+        // >/dev/null; the ordering contract is unchanged.
         let staged = install_sh
-            .find("--version >/dev/null")
+            .find("--version 2>/dev/null")
             .expect("staged binary test-run");
         let installed = install_sh.find("install -m 0755").expect("install step");
         assert!(
@@ -12241,6 +12245,54 @@ id = "m"
                 "true passes the keep-running gate: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn first_touch_installer_parity_wave102() {
+        // Wave 102 batch C (first-touch audit, local
+        // mirror simulation): install.sh refused a valid
+        // archive whose checksums.txt entry carried
+        // uppercase hex (install.ps1 lowercases, sh did
+        // not) and one whose filename carried a `./`
+        // prefix; a version pasted with surrounding
+        // spaces reached curl and the failure blamed
+        // unpublished release assets; and a staged binary
+        // whose own --version disagreed with the requested
+        // version installed silently under the requested
+        // name. Both installers now normalise the checksum
+        // entry, trim and validate the version before any
+        // download, and refuse a staged version mismatch.
+        // install.ps1 additionally forces TLS 1.2 (Windows
+        // PowerShell 5.1 defaults can predate it, and
+        // GitHub requires it) and names the remedy when
+        // the destination exe is running and locked.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let install_sh = read("install.sh");
+        for needle in [
+            "tolower($1)",
+            "sub(/^\\.\\//, \"\", $2)",
+            "is not a release version (expected e.g. 1.0.0)",
+            "does not match the requested version",
+        ] {
+            assert!(install_sh.contains(needle), "install.sh: {needle}");
+        }
+        let install_ps1 = read("install.ps1");
+        for needle in [
+            "SecurityProtocol",
+            "Tls12",
+            "is not a release version (expected e.g. 1.0.0)",
+            "does not match the requested version",
+            "is it running?",
+        ] {
+            assert!(install_ps1.contains(needle), "install.ps1: {needle}");
+        }
+        assert!(
+            install_ps1.contains("-replace '^\\./', ''"),
+            "install.ps1 strips a ./ checksum prefix: {install_ps1}"
+        );
     }
 
     #[test]

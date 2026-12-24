@@ -5380,6 +5380,27 @@ impl AppState {
         self.provider_list_gate.clone().try_acquire_owned().ok()
     }
 
+    /// Bounded wait for the stored-provider list permit
+    /// (wave 102 batch C): the explicit
+    /// `GET /api/providers` page is single-flight
+    /// coalesced, so waiting briefly for a transient
+    /// holder (the health rollup behind the Status poll)
+    /// queues no extra scans — it only stops a dashboard
+    /// tab opened during that poll from sitting on a
+    /// stale `already in flight` 500 until reopened. A
+    /// wedged holder still fails the wait at the bound.
+    pub(crate) async fn provider_list_permit_bounded(
+        &self,
+    ) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout(
+            STORAGE_READ_TIMEOUT,
+            self.provider_list_gate.clone().acquire_owned(),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+    }
+
     pub(crate) fn try_usage_scan_permit(
         &self,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
