@@ -1384,6 +1384,28 @@ function renderKeyUI() {
     const change = $("api-key-change");
     if (change) change.hidden = keyState === "changing";
   }
+  syncComboEditorLock();
+}
+
+// Locked dashboard (wave 100 batch C): the combo editor
+// stayed live while locked, inviting edits that could
+// only 401. Disable its inputs/save while locked; the
+// tester keeps its own inference-key path.
+function syncComboEditorLock() {
+  const locked = keyState === "locked";
+  for (const id of [
+    "combo-name",
+    "combo-desc",
+    "combo-models",
+    "combo-strategy",
+    "combo-save",
+  ]) {
+    const node = $(id);
+    if (node) node.disabled = locked;
+  }
+  if (!locked && typeof syncComboStrategyControls === "function") {
+    syncComboStrategyControls();
+  }
 }
 
 function initKeyUI() {
@@ -2610,12 +2632,16 @@ const ONBOARD_SNIPPET = [
   "# Free path: sync Vibe Radar's catalog; call model \"free\".",
   'remote_catalog_url = "https://raw.githubusercontent.com/ChukarAI/Vibe_Radar/main/docs/catalog.json"',
   "",
-  "# Or your own provider (export GROQ_API_KEY first):",
-  "[[providers]]",
-  'id = "groq"',
-  'base_url = "https://api.groq.com/openai/v1/chat/completions"',
-  'auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }',
-  'models = [{ id = "llama-3.3-70b-versatile" }]',
+  "# Or your own provider instead: uncomment this block",
+  "# (export GROQ_API_KEY first). Exactly one path should",
+  "# be live; copied whole, both used to activate and",
+  "# validate warned when GROQ_API_KEY was unset",
+  "# (wave 100 batch C).",
+  "# [[providers]]",
+  '# id = "groq"',
+  '# base_url = "https://api.groq.com/openai/v1/chat/completions"',
+  '# auth = { scheme = "Bearer", secret = "env:GROQ_API_KEY" }',
+  '# models = [{ id = "llama-3.3-70b-versatile" }]',
 ].join("\n");
 
 function renderOnboarding() {
@@ -3076,6 +3102,19 @@ async function loadCombos() {
           );
         }
       }
+      // Stated offer badge (wave 100 batch C): same
+      // offerLine as models/roles; a one-time-credit
+      // member labels the combo here too.
+      const comboOffer = offerLine(c.offer);
+      if (comboOffer) {
+        div.appendChild(
+          badge(
+            comboOffer,
+            c.offer && c.offer.type === "free_tier" ? "ok" : "warn",
+            c.offer && c.offer.note ? ltr(c.offer.note) : undefined
+          )
+        );
+      }
       div.appendChild(el("span", "chain", c.models.join(" → ")));
 
       const actions = el("span", "actions");
@@ -3138,7 +3177,10 @@ async function loadCombos() {
   } catch (e) {
     if (!isCurrentPageLoad("combos", gen)) return;
     console.error("Failed to load combos:", e);
-    $("combos-count").textContent = t("unavailable_stale");
+    // Never-loaded locked data is locked, not stale
+    // (wave 100 batch C).
+    $("combos-count").textContent =
+      keyState === "locked" ? t("locked") : t("unavailable_stale");
     $("combo-list").replaceChildren();
     const note = $("combo-note");
     note.hidden = false;

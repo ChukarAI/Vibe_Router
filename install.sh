@@ -13,6 +13,11 @@ set -eu
 
 REPO="ChukarAI/Vibe_Router"
 
+# curl is the download tool; without it the first use
+# died with a bare "curl: not found" (wave 100 batch C).
+command -v curl >/dev/null 2>&1 \
+  || { echo "install: curl is required but not found; install curl, or build from source instead (see README Install)" >&2; exit 1; }
+
 fail() { echo "install: $*" >&2; exit 1; }
 
 # Cleanup + signal contract (wave 92 batch C): the old
@@ -152,7 +157,8 @@ chmod 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" 2>/dev/null || 
 if ! "${tmp}/vibe-router-${version}-${target}/vibe-router" --version >/dev/null 2>&1; then
   fail "the downloaded binary does not run on this system (platform floor: glibc >= 2.39 on Linux, macOS 15 or newer on macOS). Nothing was installed; build from source or use the Docker image instead (see README Install)"
 fi
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" \
+  || fail "could not create install directory ${INSTALL_DIR} (permission?); set VIBE_ROUTER_INSTALL_DIR to a writable directory"
 # Atomic install (wave 92 batch C): stage the verified
 # binary in a temp file inside the install directory
 # (same filesystem) and rename it over the destination,
@@ -170,12 +176,17 @@ staged=""
 
 echo "Installed: ${INSTALL_DIR}/vibe-router"
 "${INSTALL_DIR}/vibe-router" --version
+# Next line must paste-run (wave 100 batch C): a path
+# with spaces unquoted splits into a broken command,
+# and the dashboard port is the serve default, not a
+# promise when a config sets another port.
+quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
 case ":$PATH:" in
   *":${INSTALL_DIR}:"*)
-    echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
+    echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
     ;;
   *)
     echo "Note: ${INSTALL_DIR} is not on your PATH — add it, or run the binary by full path."
-    echo "Next: ${INSTALL_DIR}/vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
+    echo "Next: '${quoted_dir}/vibe-router' serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
     ;;
 esac

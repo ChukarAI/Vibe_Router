@@ -19,7 +19,13 @@
 # non-loopback container bind is refused.
 # See the open-auth warning in README.md.
 
-FROM rust:1-slim AS build
+# Wave 100 batch C: pin build and runtime to the same
+# Debian suite. `rust:1-slim` floats to the newest
+# suite (trixie, glibc 2.41) while the runtime was
+# bookworm (glibc 2.36): the binary could require a
+# newer glibc than the runtime image ships and die at
+# exec. Both bookworm now; bump both together.
+FROM rust:1-slim-bookworm AS build
 WORKDIR /src
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gcc libc6-dev pkg-config \

@@ -381,6 +381,39 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_wave100_onboarding_locked_combo_offer() {
+        // Wave 100 batch C: (1) onboarding snippet had
+        // both catalog and Groq paths live when copied
+        // whole; Groq block is commented with uncomment
+        // instruction. (2) Locked dashboard called
+        // never-loaded combos "stale" and left combo
+        // editor live; locked state disables editor.
+        // (3) Combo rows carry stated-offer badge.
+        let js = String::from_utf8_lossy(&get("app.js").unwrap().data).into_owned();
+        assert!(
+            js.contains("# [[providers]]") && js.contains("uncomment"),
+            "groq onboarding block commented"
+        );
+        assert!(
+            js.contains("syncComboEditorLock") && js.contains("combo-save"),
+            "locked combo editor sync present"
+        );
+        assert!(
+            js.contains("offerLine(c.offer)"),
+            "combo offer badge present"
+        );
+        let combos = js
+            .split("async function loadCombos()")
+            .nth(1)
+            .expect("loadCombos present");
+        let combos = &combos[..combos.len().min(9000)];
+        assert!(
+            combos.contains("keyState === \"locked\""),
+            "locked combos labelled locked, not stale"
+        );
+    }
+
+    #[test]
     fn dashboard_wave85_tester_copy_loaders_prompt() {
         // Wave 85 batch B dashboard contracts (no JS runner
         // in this repo; string contracts like the rest):

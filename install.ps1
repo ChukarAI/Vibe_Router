@@ -83,16 +83,23 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "install: the downloaded binary does not run on this system (only x86_64/AMD64 Windows is published). Nothing was installed; any existing install is untouched. Build from source instead (see README Install)."
     }
-    New-Item -ItemType Directory -Force $InstallDir | Out-Null
+    try {
+        New-Item -ItemType Directory -Force $InstallDir | Out-Null
+    } catch {
+        throw "install: could not create install directory $InstallDir (permission?); set VIBE_ROUTER_INSTALL_DIR to a writable directory. ($($_.Exception.Message))"
+    }
     Copy-Item $Staged (Join-Path $InstallDir "vibe-router.exe") -Force
 
     Write-Host "Installed: $InstallDir\vibe-router.exe"
     & (Join-Path $InstallDir "vibe-router.exe") --version
     if (($env:PATH -split ';') -notcontains $InstallDir) {
         Write-Host "Note: $InstallDir is not on your PATH - add it, or run the binary by full path."
-        Write-Host "Next: $InstallDir\vibe-router.exe serve   (dashboard at http://127.0.0.1:20128/)"
+        # Quoted call-operator form (wave 100 batch C):
+        # an unquoted path with spaces does not run in
+        # PowerShell. Port is the serve default.
+        Write-Host "Next: & \"$InstallDir\vibe-router.exe\" serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
     } else {
-        Write-Host "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
+        Write-Host "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
     }
 } finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue

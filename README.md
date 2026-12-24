@@ -79,8 +79,11 @@ up the mock upstreams and the demo database.
 > "latest", get a 404, and say so) — building from source
 > (Quick Start, below) or the Docker image (built from a clone)
 > is the way in today. The release pipeline, installers, and
-> checksums are already in the repo and dry-run tested, so
-> publishing is a single tag push; this section flips to leading
+> checksums are already in the repo and rehearsed locally
+> (single-target archive, checksum, and installer simulation);
+> the GitHub five-target `workflow_dispatch` dry run is still
+> on the release checklist and must be green before the tag.
+> Publishing is then a single tag push; this section flips to leading
 > with the one-liner once 1.0.0 exists.
 
 **Docker (works today, needs a clone):**

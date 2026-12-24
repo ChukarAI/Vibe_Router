@@ -4922,8 +4922,8 @@ fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
         .list()
         .iter()
         .filter(|m| m.owned_by == "combo")
-        .filter_map(|m| registry.combo(&m.id))
-        .map(|c| {
+        .filter_map(|m| registry.combo(&m.id).map(|c| (m, c)))
+        .map(|(m, c)| {
             let is_auto = auto.contains(&c.name) && !registry.is_file_combo(&c.name);
             let mut value = serde_json::json!({
                 "name": c.name,
@@ -4933,6 +4933,17 @@ fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
                 "auto": is_auto,
                 "origin": if is_auto { "auto" } else { "file" },
                 "shadowed_file": false,
+                // Stated offer worst-case over members
+                // (wave 100 batch C), mirroring
+                // GET /api/combos; null when none stated.
+                "offer": match &m.stated_offer {
+                    Some(offer) => serde_json::json!({
+                        "type": offer.kind.as_str(),
+                        "grant_tokens_total": offer.grant_tokens_total,
+                        "note": offer.note,
+                    }),
+                    None => serde_json::Value::Null,
+                },
             });
             // Additive, mirroring GET /api/combos: present
             // only for a round-robin combo.
@@ -4943,6 +4954,24 @@ fn config_combo_entries(cfg: &AppConfig) -> Vec<serde_json::Value> {
             value
         })
         .collect()
+}
+
+/// Stated-offer label shared by the models and combos
+/// tables (wave 100 batch C): one-time credit labelled
+/// as such, size only where stated, never recurring
+/// free; absent/null offer is the dash.
+fn offer_label(offer: &serde_json::Value) -> String {
+    match offer["type"].as_str() {
+        Some("one_time_credit") => match offer["grant_tokens_total"].as_u64() {
+            Some(grant) => format!("one-time credit ({grant} tokens)"),
+            None => "one-time credit (grant size not stated)".to_string(),
+        },
+        Some("free_tier") => "free tier".to_string(),
+        Some("card_or_deposit") => "card/deposit".to_string(),
+        Some("unknown") => "offer unknown".to_string(),
+        Some(other) => sanitize_terminal(other),
+        None => "—".to_string(),
+    }
 }
 
 fn render_models_table(entries: &[serde_json::Value]) -> String {
@@ -4980,17 +5009,7 @@ fn render_models_table(entries: &[serde_json::Value]) -> String {
         // Stated offer (wave 95 batch C): a one-time
         // credit grant is labelled as such, size only
         // where stated, never as recurring free.
-        let offer = match m["offer"]["type"].as_str() {
-            Some("one_time_credit") => match m["offer"]["grant_tokens_total"].as_u64() {
-                Some(grant) => format!("one-time credit ({grant} tokens)"),
-                None => "one-time credit (grant size not stated)".to_string(),
-            },
-            Some("free_tier") => "free tier".to_string(),
-            Some("card_or_deposit") => "card/deposit".to_string(),
-            Some("unknown") => "offer unknown".to_string(),
-            Some(other) => sanitize_terminal(other),
-            None => "—".to_string(),
-        };
+        let offer = offer_label(&m["offer"]);
         out.push_str(&format!(
             "{:<38} {:<14} {:<22} {:<6} {:<12} {:<10} {}\n",
             truncate_chars(&id, 38),
@@ -5008,10 +5027,10 @@ fn render_models_table(entries: &[serde_json::Value]) -> String {
 fn render_combos_table(entries: &[serde_json::Value]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<24} {:<9} {:<6} {:<10} {:<16} {}\n",
-        "COMBO", "ORIGIN", "AUTO", "SHADOWED", "STRATEGY", "CHAIN"
+        "{:<24} {:<9} {:<6} {:<10} {:<16} {:<42} {}\n",
+        "COMBO", "ORIGIN", "AUTO", "SHADOWED", "STRATEGY", "OFFER", "CHAIN"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(104)));
+    out.push_str(&format!("{}\n", "-".repeat(147)));
     if entries.is_empty() {
         out.push_str("(none)\n");
         return out;
@@ -5055,12 +5074,13 @@ fn render_combos_table(entries: &[serde_json::Value]) -> String {
             .map(|d| format!(" ({})", sanitize_terminal(d)))
             .unwrap_or_default();
         out.push_str(&format!(
-            "{:<24} {:<9} {:<6} {:<10} {:<16} {}{}\n",
+            "{:<24} {:<9} {:<6} {:<10} {:<16} {:<42} {}{}\n",
             truncate_chars(&name, 24),
             origin,
             auto,
             shadowed,
             truncate_chars(&strategy, 16),
+            truncate_chars(&offer_label(&c["offer"]), 42),
             chain,
             desc
         ));
@@ -6999,6 +7019,35 @@ fn update_install_command(os: &str) -> &'static str {
     }
 }
 
+/// The `update --check` verdict line (wave 100 batch
+/// C): equal/older latest is "no newer release", never
+/// "up to date" — the tag comparison cannot prove the
+/// latest release carries installer assets (the old
+/// v0.1.0 publishes none), so the old wording claimed
+/// more than was checked.
+fn update_verdict(current: &str, latest: &str, os: &str) -> String {
+    match (parse_version_triple(current), parse_version_triple(latest)) {
+        (Some(cur), Some(new)) if new > cur => format!(
+            "vibe-router {current}: version {latest} is available.\n\
+             Update: {}\n",
+            update_install_command(os)
+        ),
+        (Some(cur), Some(new)) if new < cur => format!(
+            "vibe-router {current}: this build is newer than the latest \
+             published release ({latest}); nothing to update.\n"
+        ),
+        (Some(_), Some(_)) => format!(
+            "vibe-router {current}: no newer release (latest published \
+             release {latest}).\n"
+        ),
+        _ => format!(
+            "vibe-router {current}: latest release tag '{}' is not a plain version; \
+             cannot compare.\n",
+            sanitize_terminal(latest)
+        ),
+    }
+}
+
 /// `update --check`: ask GitHub for the latest release tag and compare
 /// with this binary's version. Read-only by design — it prints the
 /// install command instead of replacing the running binary.
@@ -7010,42 +7059,37 @@ fn cmd_update_check() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let latest_tag: Option<String> = runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(15))
-            .user_agent(concat!("vibe-router/", env!("CARGO_PKG_VERSION")))
-            .build()?;
-        let resp = client.get(&url).send().await?;
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok::<Option<String>, anyhow::Error>(None);
-        }
-        let resp = resp.error_for_status()?;
-        let body: serde_json::Value = read_response_json_capped(resp)
-            .await
-            .map_err(|e| anyhow::anyhow!(e))?;
-        latest_tag_from_body(&body).map(Some)
-    })?;
+    let latest_tag: Option<String> = runtime
+        .block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(15))
+                .user_agent(concat!("vibe-router/", env!("CARGO_PKG_VERSION")))
+                .build()?;
+            let resp = client.get(&url).send().await?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok::<Option<String>, anyhow::Error>(None);
+            }
+            let resp = resp.error_for_status()?;
+            let body: serde_json::Value = read_response_json_capped(resp)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            latest_tag_from_body(&body).map(Some)
+        })
+        .map_err(|e| {
+            // Named remedy, not a raw reqwest error
+            // (wave 100 batch C).
+            anyhow::anyhow!(
+                "could not check for updates ({e}); check the network \
+                 connection, or see https://github.com/ChukarAI/Vibe_Router/releases"
+            )
+        })?;
     match latest_tag {
         None => emit(&format!(
             "vibe-router {current}: no published release found yet.\n"
         )),
         Some(tag) => {
             let latest = tag.strip_prefix('v').unwrap_or(&tag);
-            match (parse_version_triple(current), parse_version_triple(latest)) {
-                (Some(cur), Some(new)) if new > cur => emit(&format!(
-                    "vibe-router {current}: version {latest} is available.\n\
-                     Update: {}\n",
-                    update_install_command(std::env::consts::OS)
-                )),
-                (Some(_), Some(_)) => emit(&format!(
-                    "vibe-router {current}: up to date (latest release {latest}).\n"
-                )),
-                _ => emit(&format!(
-                    "vibe-router {current}: latest release tag '{}' is not a plain version; \
-                     cannot compare.\n",
-                    sanitize_terminal(&tag)
-                )),
-            }
+            emit(&update_verdict(current, latest, std::env::consts::OS))
         }
     }
 }
@@ -10196,6 +10240,24 @@ id = "m"
     }
 
     #[test]
+    fn update_verdict_honest_wave100() {
+        // Wave 100 batch C: against the asset-less old
+        // v0.1.0, "up to date" claimed more than the tag
+        // comparison proves. Equal/older latest is "no
+        // newer release", never an up-to-date verdict.
+        let equal = update_verdict("0.1.0", "0.1.0", "linux");
+        assert!(equal.contains("no newer release"), "{equal}");
+        assert!(!equal.contains("up to date"), "{equal}");
+        let older = update_verdict("1.0.0", "0.1.0", "linux");
+        assert!(older.contains("newer than the latest"), "{older}");
+        let newer = update_verdict("0.1.0", "1.0.0", "linux");
+        assert!(newer.contains("version 1.0.0 is available"), "{newer}");
+        assert!(newer.contains("install.sh"), "{newer}");
+        let odd = update_verdict("0.1.0", "nightly", "linux");
+        assert!(odd.contains("cannot compare"), "{odd}");
+    }
+
+    #[test]
     fn config_validate_warnings_mirror_serve() {
         // Wave 77 batch C: warning-only states validate
         // printed nothing for. Each warning names the state,
@@ -12587,12 +12649,22 @@ models = ["deepseek/deepseek-chat"]
             }),
             serde_json::json!({
                 "name": "ladder", "origin": "runtime", "auto": false,
-                "shadowed_file": false, "models": ["a/x"]
+                "shadowed_file": false, "models": ["a/x"],
+                "offer": {"type": "one_time_credit",
+                          "grant_tokens_total": null, "note": null}
             }),
         ]);
         assert!(out.contains("STRATEGY"), "{out}");
         assert!(out.contains("round_robin x2"), "{out}");
         assert!(out.contains("fallback"), "{out}");
+        // Wave 100 batch C: combo surfaces carry the same
+        // stated-offer label as models (one-time credit
+        // never drops silently on the combo table).
+        assert!(out.contains("OFFER"), "{out}");
+        assert!(
+            out.contains("one-time credit (grant size not stated)"),
+            "{out}"
+        );
     }
 
     #[test]

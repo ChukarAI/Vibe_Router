@@ -16495,7 +16495,12 @@ fn api_status_sync(state: Arc<AppState>, totals: vibe_router_storage::Totals) ->
     for info in registry.list() {
         if info.owned_by == "combo" {
             if let Some(c) = registry.combo(&info.id) {
-                combos.push(combo_json(&registry, &c, &auto_combos));
+                combos.push(combo_json(
+                    &registry,
+                    &c,
+                    &auto_combos,
+                    info.stated_offer.as_ref(),
+                ));
             }
         }
     }
@@ -18057,6 +18062,7 @@ fn combo_json(
     registry: &vibe_router_providers::Registry,
     combo: &vibe_router_core::Combo,
     auto_combos: &std::collections::HashSet<String>,
+    stated_offer: Option<&vibe_router_core::StatedOffer>,
 ) -> Value {
     let is_runtime = registry.runtime_combo_names().contains(&combo.name);
     let is_file = registry.is_file_combo(&combo.name);
@@ -18081,6 +18087,13 @@ fn combo_json(
             "file"
         },
         "shadowed_file": is_runtime && is_file,
+        // Stated offer, worst-case aggregated over
+        // members (wave 100 batch C): same additive
+        // shape as /v1/models, null when no member
+        // stated one. A one-time-credit member labels
+        // the combo one-time credit here too, not only
+        // on the models surface.
+        "offer": offer_json(stated_offer),
     });
     // Additive: present only for a round-robin combo, so
     // fallback rows (and generated chains, always fallback)
@@ -18137,7 +18150,12 @@ fn api_combos_sync(state: &Arc<AppState>) -> Value {
         let Some(combo) = registry.combo(&info.id) else {
             continue;
         };
-        out.push(combo_json(&registry, &combo, &auto_combos));
+        out.push(combo_json(
+            &registry,
+            &combo,
+            &auto_combos,
+            info.stated_offer.as_ref(),
+        ));
     }
     Value::Array(out)
 }
@@ -25273,6 +25291,13 @@ mod batch3_tests {
         assert_eq!(chain["origin"], "runtime");
         assert_eq!(chain["shadowed_file"], true);
         assert_eq!(chain["from_file"], false);
+        // Wave 100 batch C: /api/combos states the combo
+        // offer (null when no member stated one), same
+        // additive shape as /v1/models.
+        assert!(
+            chain.get("offer").is_some_and(|offer| offer.is_null()),
+            "combo states offer:null: {chain}"
+        );
     }
 
     #[tokio::test]
