@@ -895,6 +895,15 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         })
         .collect();
     containers.extend(detail_containers);
+    // An `errors[]` entry states its wait the same way
+    // (wave 104 batch A), at either level.
+    let error_entries: Vec<&serde_json::Value> = containers
+        .iter()
+        .filter_map(|container| container.get("errors").and_then(|v| v.as_array()))
+        .flat_map(|entries| entries.iter())
+        .filter(|entry| entry.is_object())
+        .collect();
+    containers.extend(error_entries);
     for container in containers {
         for field in [
             "retry_after",
@@ -926,6 +935,11 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "reset_after_seconds",
             "reset_after",
             "backoff_seconds",
+            // Wave 104 batch A: the header spelling
+            // stated as a body field.
+            "retry-after",
+            "x-retry-after",
+            "retry-after-seconds",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -943,6 +957,11 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry_delay_ms",
             "delay_ms",
             "backoff_ms",
+            // Wave 104 batch A: header-spelling and
+            // reset-after millisecond fields.
+            "retry-after-ms",
+            "x-retry-after-ms",
+            "reset_after_ms",
         ] {
             if let Some(value) = container.get(field) {
                 consider(millis_value(value, now_unix_secs));
@@ -1174,7 +1193,16 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // Typed context/invalid-model vocabulary
                 // under a 400 stays 400 below via the detail
                 // text, exactly as pre-stream.
-                if matches!(code, 400 | 409 | 422) {
+                // Wave 104 batch A: candidate-fault
+                // numeric codes carry the same typed
+                // verdicts as 400/409/422 (pre-stream
+                // parity); judged at the envelope they
+                // cooled the model as a dead catalog
+                // entry instead of pacing/retiring.
+                if matches!(
+                    code,
+                    400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+                ) {
                     if vocabulary.contains("quota")
                         || vocabulary.contains("rate_limit")
                         || vocabulary.contains("resource_exhausted")
@@ -1209,10 +1237,29 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // envelope is the same 403 failover
                 // verdict (wave 97 batch A), not a pacing
                 // or billing fault.
-                if (matches!(code, 402 | 429) || code >= 500)
+                if (matches!(code, 402 | 404 | 408 | 410 | 429) || code >= 500)
                     && is_content_filter_only_wording(&message)
                 {
                     return (403, retry_after);
+                }
+                // Wave 104 batch A: message-only rate/auth
+                // verdicts on a numeric candidate code,
+                // as pre-stream judges the detail text.
+                if matches!(code, 404 | 405 | 410 | 413 | 415 | 421 | 424 | 426 | 451)
+                    && !is_content_filter_wording(&message)
+                {
+                    if is_rate_limit_wording(&message) {
+                        return (429, retry_after);
+                    }
+                    if is_overloaded_wording(&message) {
+                        return (529, retry_after);
+                    }
+                    if is_auth_wording(&message) {
+                        return (401, retry_after);
+                    }
+                    if is_permission_wording(&message) {
+                        return (403, retry_after);
+                    }
                 }
                 return (code as u16, retry_after);
             }
@@ -1610,6 +1657,27 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "ocp-apim-subscription-key",
         "x-rapidapi-key",
         "x-authorization",
+        // Wave 104 batch A: hyphen compounds
+        // (`anthropic-api-key`, `openai-auth-token`)
+        // state the credential as the tail of a
+        // compound name, exactly as the underscore
+        // compounds above; the hyphen defeated the
+        // token boundary and the value leaked.
+        "-api-key",
+        "-auth-token",
+        "-access-token",
+        "-refresh-token",
+        "-id-token",
+        "-api-secret",
+        "-client-secret",
+        "-private-key",
+        "-access-key",
+        "-secret-key",
+        "-session-id",
+        "-authorization",
+        "-secret",
+        "-token",
+        "-password",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -1617,9 +1685,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             // compound env-style name, so a word byte
             // before it is the compound, not a boundary
             // failure (wave 102 batch A).
-            let compound = name.starts_with('_')
+            let compound = name.starts_with(['_', '-'])
                 && start > 0
-                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                && (bytes[start - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[start - 1], b'_' | b'-'));
             if !boundary_before(start) && !compound {
                 continue;
             }
@@ -1703,10 +1772,13 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 continue;
             }
             let mut end = token_end(value_start);
-            // Authorization scheme: the credential is the
-            // token after a known scheme word, not the
-            // scheme itself.
-            if matches!(name, "authorization" | "proxy-authorization") {
+            // Scheme word: the credential is the token
+            // after a known scheme word, not the scheme
+            // itself. Wave 104 batch A: any credential
+            // field may state it (`x-authorization: Token
+            // ...`, `auth-key: ApiKey ...` leaked the
+            // credential after the scheme word).
+            {
                 let scheme = &lower[value_start..end];
                 if matches!(
                     scheme,
@@ -1796,6 +1868,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("signature", true),
         ("password", true),
         ("key", true),
+        // Wave 104 batch A: signed-URL query spellings.
+        ("token", true),
+        ("secret", true),
+        ("auth", true),
     ] {
         for (start, _) in lower.match_indices(name) {
             let value_start = start + name.len();
@@ -2374,7 +2450,14 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
     // every pooled key for a refusal every key states
     // identically. Quota/account wording beside it
     // keeps the envelope verdict.
-    if (matches!(status, 402 | 429) || status >= 500) && is_content_filter_only_wording(detail) {
+    if (matches!(status, 402 | 404 | 408 | 410 | 429) || status >= 500)
+        && is_content_filter_only_wording(detail)
+    {
+        // Wave 104 batch A: a content-only verdict on a
+        // dead-candidate/timeout envelope is the same
+        // request-scoped refusal; judged at the envelope
+        // it booked a model cooldown and benched a
+        // healthy model for other requests.
         return 403;
     }
     // Wave 103 batch A: the same wording verdict on a
@@ -3829,5 +3912,134 @@ mod in_stream_error_status_tests {
         ] {
             assert_eq!(super::body_stated_wait(&body), Some(want), "{body}");
         }
+    }
+
+    #[test]
+    fn scrub_hyphen_compound_and_scheme_field_shapes_wave104() {
+        // Wave 104 batch A: hyphen-compound credential
+        // names (`anthropic-api-key`, `openai-auth-token`)
+        // defeated the token boundary exactly as the
+        // underscore compounds did before wave 102, a
+        // scheme word after a non-Authorization credential
+        // field (`x-authorization: Token ...`) left the
+        // credential after it standing, and signed-URL
+        // query spellings (`?token=`, `?secret=`) leaked
+        // where `?key=` already scrubbed.
+        for (input, want) in [
+            (
+                "anthropic-api-key: customsecret123",
+                "anthropic-api-key: [redacted]",
+            ),
+            (
+                "openai-auth-token: customsecret123",
+                "openai-auth-token: [redacted]",
+            ),
+            (
+                "x-authorization: Token customsecret123",
+                "x-authorization: Token [redacted]",
+            ),
+            (
+                "auth-key: ApiKey customsecret123",
+                "auth-key: ApiKey [redacted]",
+            ),
+            (
+                "see https://api.example.test/v1?token=customsecret123&model=x",
+                "see https://api.example.test/v1?token=[redacted]&model=x",
+            ),
+            (
+                "see https://api.example.test/v1?secret=customsecret123",
+                "see https://api.example.test/v1?secret=[redacted]",
+            ),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+        for clean in [
+            "the anthropic-api-key header is required",
+            "token=abc is too short a name to judge",
+        ] {
+            assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
+    }
+
+    #[test]
+    fn stated_wait_hyphen_fields_and_errors_array_wave104() {
+        // Wave 104 batch A: the header spelling stated as
+        // a body field (`retry-after`, `x-retry-after-ms`)
+        // and a wait stated inside an `errors[]` entry
+        // paced nothing, reopening the candidate inside
+        // the stated window.
+        for (body, want) in [
+            (
+                json!({"error": {"message": "slow down", "retry-after": 90}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "x-retry-after-ms": 45000}}),
+                Duration::from_secs(45),
+            ),
+            (
+                json!({"error": {"message": "slow down", "reset_after_ms": 120000}}),
+                Duration::from_secs(120),
+            ),
+            (
+                json!({"errors": [{"message": "slow down", "retry_after": 300}]}),
+                Duration::from_secs(300),
+            ),
+            (
+                json!({"error": {"errors": [{"message": "retry in 60 seconds"}]}}),
+                Duration::from_secs(60),
+            ),
+        ] {
+            assert_eq!(super::body_stated_wait(&body), Some(want), "{body}");
+        }
+    }
+
+    #[test]
+    fn content_and_wording_verdicts_on_candidate_envelopes_wave104() {
+        // Wave 104 batch A: a content-only verdict on a
+        // 404/408/410 envelope kept the envelope status,
+        // so the classifier booked a dead-candidate model
+        // cooldown for a request-scoped refusal; and an
+        // in-stream numeric candidate code (404) carrying
+        // typed/message rate or auth verdicts kept 404,
+        // cooling the model instead of pacing/retiring
+        // the key as the pre-stream twin does.
+        for status in [404u16, 408, 410] {
+            assert_eq!(
+                super::pre_stream_effective_status(status, "content_filter: prompt was blocked"),
+                403,
+                "{status}: content-only is failover without cooldown"
+            );
+        }
+        assert_eq!(
+            super::in_stream_error_status(
+                &json!({"code": 404, "message": "content_filter: prompt was blocked"})
+            )
+            .0,
+            403
+        );
+        assert_eq!(
+            super::in_stream_error_status(
+                &json!({"code": 404, "type": "rate_limit_error", "message": "slow down"})
+            )
+            .0,
+            429
+        );
+        assert_eq!(
+            super::in_stream_error_status(
+                &json!({"code": 410, "message": "invalid api key provided"})
+            )
+            .0,
+            401
+        );
+        // Generic candidate faults keep their envelope.
+        assert_eq!(
+            super::pre_stream_effective_status(404, "model not found"),
+            404
+        );
+        assert_eq!(
+            super::in_stream_error_status(&json!({"code": 404, "message": "model not found"})).0,
+            404
+        );
     }
 }

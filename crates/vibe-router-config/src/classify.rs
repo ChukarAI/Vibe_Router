@@ -272,7 +272,13 @@ impl ConfigClassifier {
         // billing/pacing/provider fault. Quota/account
         // wording above already kept its verdict; an
         // explicit operator rule was checked earlier.
-        if (matches!(status, 402 | 429) || status >= 500) && is_content_filter_only_wording(lower) {
+        // Wave 104 batch A: dead-candidate/timeout
+        // envelopes join the content-only set; judged at
+        // the envelope they booked a model cooldown for
+        // a request-scoped refusal.
+        if (matches!(status, 402 | 404 | 408 | 410 | 429) || status >= 500)
+            && is_content_filter_only_wording(lower)
+        {
             return Outcome::FailoverNoCooldown { status };
         }
         // Account-scoped 4xx keep their configured rules (401/402/403/429);
@@ -2109,5 +2115,28 @@ mod tests {
             .scope,
             vibe_router_core::CooldownScope::Model
         );
+    }
+
+    #[test]
+    fn content_only_on_dead_candidate_envelopes_wave104() {
+        // Wave 104 batch A: a content-only verdict on a
+        // 404/408/410 envelope booked the dead-candidate
+        // (or transient) model cooldown for a
+        // request-scoped refusal, benching a healthy
+        // model; the same verdict on 402/429/5xx already
+        // failed over without cooling.
+        let c = classifier(vec![]);
+        for status in [404u16, 408, 410] {
+            assert_eq!(
+                c.classify(status, "content_filter: prompt was blocked", 0),
+                Outcome::FailoverNoCooldown { status },
+                "{status}: content-only fails over without cooling"
+            );
+        }
+        // Generic dead-catalog wording keeps its verdict.
+        assert!(matches!(
+            c.classify(404, "model not found", 0),
+            Outcome::Fallback(_)
+        ));
     }
 }

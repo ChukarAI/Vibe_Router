@@ -983,13 +983,31 @@ impl Registry {
             let p = &data.providers[id];
             field(&mut out, "provider");
             field(&mut out, id);
-            field(&mut out, &p.transport.base_url);
+            // Wave 104 batch A: the endpoint enters in the
+            // normalized spelling pool/health identity
+            // already judges (bare `/v1` for the full
+            // endpoint, scheme/host case, default port,
+            // trailing slash), so a cosmetic respelling
+            // does not purge the cache for an identity
+            // that routes identically.
+            field(
+                &mut out,
+                &normalized_base_url(&p.transport.base_url, p.transport.format),
+            );
             field(&mut out, p.transport.format.as_str());
             // Credential shape (see fn docs): scheme, header
             // names, and header-value digests, never a value.
+            // Wave 104 batch A: the Authorization header
+            // under the Bearer scheme is the bearer
+            // presentation, stated identically.
             match &p.auth {
                 vibe_router_core::Auth::None => field(&mut out, "auth:none"),
                 vibe_router_core::Auth::Bearer { .. } => field(&mut out, "auth:bearer"),
+                vibe_router_core::Auth::Header {
+                    name,
+                    scheme: vibe_router_core::HeaderScheme::Bearer,
+                    ..
+                } if name.eq_ignore_ascii_case("authorization") => field(&mut out, "auth:bearer"),
                 vibe_router_core::Auth::Header { name, scheme, .. } => {
                     field(&mut out, "auth:header");
                     field(&mut out, &name.to_ascii_lowercase());
@@ -2344,8 +2362,26 @@ fn same_auth_identity(old: &vibe_router_core::Auth, new: &vibe_router_core::Auth
                 .zip(&b.keys)
                 .all(|(x, y)| pool::same_credential(x, y))
     }
+    // Wave 104 batch A: bearer auth and the
+    // `Authorization` header under the Bearer scheme
+    // present byte-identical wire bytes; code-built
+    // registrations that never passed build-time
+    // canonicalization still state one identity.
+    fn bearer_presentation(auth: &vibe_router_core::Auth) -> Option<&vibe_router_core::KeyPool> {
+        match auth {
+            Auth::Bearer { key_pool } => Some(key_pool),
+            Auth::Header {
+                name,
+                scheme: vibe_router_core::HeaderScheme::Bearer,
+                key_pool,
+            } if name.eq_ignore_ascii_case("authorization") => Some(key_pool),
+            _ => None,
+        }
+    }
+    if let (Some(a), Some(b)) = (bearer_presentation(old), bearer_presentation(new)) {
+        return same_pool(a, b);
+    }
     match (old, new) {
-        (Auth::Bearer { key_pool: a }, Auth::Bearer { key_pool: b }) => same_pool(a, b),
         (
             Auth::Header {
                 name: a_name,
@@ -2374,8 +2410,74 @@ fn auth_cooldown_of(p: &ProviderConfig) -> Duration {
         .unwrap_or(pool::DEFAULT_AUTH_COOLDOWN)
 }
 
+/// Canonical auth presentation (wave 104 batch A): a
+/// custom header whose raw literal keys each state the
+/// `Bearer ` scheme word sends byte-identical wire
+/// bytes to the Bearer-scheme presentation of the
+/// stripped keys — and, for the `Authorization` header,
+/// to bearer auth itself. Canonicalizing at build lets
+/// pool/health identity (which compares presentation
+/// and slot credentials) judge the twins one identity
+/// instead of two, so a retirement recorded through one
+/// spelling benches the other. Only literal keys
+/// canonicalize: an env/file reference's value is not
+/// frozen into the pool, so a reference stating the
+/// scheme word stays its own presentation (safe
+/// direction, flagged). A raw key without the scheme
+/// word is a different presented value and is untouched.
+fn canonical_auth(auth: vibe_router_core::Auth) -> vibe_router_core::Auth {
+    use vibe_router_core::{Auth, HeaderScheme, SecretRef};
+    let Auth::Header {
+        name,
+        scheme,
+        key_pool,
+    } = auth
+    else {
+        return auth;
+    };
+    let key_pool = match scheme {
+        HeaderScheme::Bearer => key_pool,
+        HeaderScheme::Raw => {
+            let stripped: Option<Vec<SecretRef>> = key_pool
+                .keys
+                .iter()
+                .map(|key| match key {
+                    SecretRef::Literal(value) => value
+                        .trim()
+                        .strip_prefix("Bearer ")
+                        .map(str::trim)
+                        .filter(|rest| !rest.is_empty())
+                        .map(|rest| SecretRef::Literal(rest.to_string())),
+                    _ => None,
+                })
+                .collect();
+            match stripped {
+                Some(keys) if !keys.is_empty() => {
+                    vibe_router_core::KeyPool::new(keys, key_pool.strategy)
+                }
+                _ => {
+                    return Auth::Header {
+                        name,
+                        scheme,
+                        key_pool,
+                    }
+                }
+            }
+        }
+    };
+    if name.eq_ignore_ascii_case("authorization") {
+        Auth::Bearer { key_pool }
+    } else {
+        Auth::Header {
+            name,
+            scheme: HeaderScheme::Bearer,
+            key_pool,
+        }
+    }
+}
+
 pub fn build_provider(p: &ProviderConfig) -> ConfigProvider {
-    let auth = p.auth();
+    let auth = canonical_auth(p.auth());
     let key_pool = match auth.key_pool() {
         Some(kp) => ProviderKeyPool::new(kp.keys.clone(), kp.strategy)
             .with_auth_cooldown(auth_cooldown_of(p)),
@@ -5036,6 +5138,118 @@ mod tests {
             &r.provider("c").unwrap().key_pool.clone()
         ));
         assert_eq!(r.canonical_health_provider_id("c"), "c");
+    }
+
+    #[test]
+    fn auth_presentation_twins_share_pool_and_health_wave104() {
+        // Wave 104 batch A: the same credential presented
+        // as bearer auth (`Authorization: Bearer <key>`)
+        // and as a custom `Authorization` header whose raw
+        // literal value states the same `Bearer <key>` is
+        // byte-identical on the wire, but pool/health
+        // identity compared the auth shape, so the twins
+        // held separate pools and a retirement through one
+        // id was bypassed through the other. A raw custom
+        // header without the scheme word, and a different
+        // header name, stay distinct identities.
+        let mut a = provider("a", vec!["x"], false);
+        a.base_url = "https://api.example.test/v1/chat/completions".into();
+        a.auth.secret = "sk-a-key-1".into();
+        a.api_keys = vec!["sk-a-key-2".into()];
+        let mut b = a.clone();
+        b.id = "b".into();
+        b.auth.scheme = vibe_router_config::AuthScheme::Custom {
+            header_name: "authorization".into(),
+        };
+        b.auth.secret = "Bearer sk-a-key-1".into();
+        b.api_keys = vec!["Bearer sk-a-key-2".into()];
+        let mut c = a.clone();
+        c.id = "c".into();
+        c.auth.scheme = vibe_router_config::AuthScheme::Custom {
+            header_name: "Authorization".into(),
+        };
+        c.auth.secret = "sk-a-key-1".into();
+        c.api_keys = vec!["sk-a-key-2".into()];
+        let r = Registry::from_config(&cfg(vec![a.clone(), b, c], vec![]));
+        let pool_a = r.provider("a").unwrap().key_pool.clone();
+        let pool_b = r.provider("b").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool_a, &pool_b),
+            "bearer and Authorization-header twins share the pool"
+        );
+        assert_eq!(r.canonical_health_provider_id("b"), "a");
+        pool_a.mark_auth_fault(0);
+        assert_eq!(pool_b.healthy_keys(), 1, "retirement benches the twin");
+        assert!(
+            !Arc::ptr_eq(&pool_a, &r.provider("c").unwrap().key_pool.clone()),
+            "raw Authorization without the scheme word is a different presentation"
+        );
+        assert_eq!(r.canonical_health_provider_id("c"), "c");
+
+        // Reload respelling the auth shape keeps the
+        // standing pool and its marks.
+        let r = Registry::from_config(&cfg(vec![a.clone()], vec![]));
+        let pool = r.provider("a").unwrap().key_pool.clone();
+        pool.mark_auth_fault(0);
+        let mut respelled = a.clone();
+        respelled.auth.scheme = vibe_router_config::AuthScheme::Custom {
+            header_name: "Authorization".into(),
+        };
+        respelled.auth.secret = "Bearer sk-a-key-1".into();
+        respelled.api_keys = vec!["Bearer sk-a-key-2".into()];
+        r.reload(&cfg(vec![respelled], vec![]));
+        assert!(Arc::ptr_eq(
+            &pool,
+            &r.provider("a").unwrap().key_pool.clone()
+        ));
+        assert_eq!(pool.healthy_keys(), 1);
+    }
+
+    #[test]
+    fn identity_fingerprint_ignores_endpoint_and_auth_respelling_wave104() {
+        // Wave 104 batch A: the identity fingerprint
+        // stated the base URL and auth shape verbatim, so
+        // a cosmetic respelling (bare `/v1` for the full
+        // endpoint, host case, trailing slash, bearer auth
+        // for the identical Authorization-header
+        // presentation) purged the prompt cache for an
+        // identity pool/health already judge unchanged. A
+        // real endpoint move still purges.
+        let fingerprint = |mutate: &dyn Fn(&mut ProviderConfig)| {
+            let mut p = provider("a", vec!["m"], false);
+            p.base_url = "https://api.example.test/v1/chat/completions".into();
+            p.auth.secret = "sk-a-key-1".into();
+            mutate(&mut p);
+            Registry::from_config(&cfg(vec![p], vec![])).identity_fingerprint()
+        };
+        let base = fingerprint(&|_| {});
+        assert_eq!(
+            base,
+            fingerprint(&|p| p.base_url = "https://api.example.test/v1".into()),
+            "bare /v1 is the same effective endpoint"
+        );
+        assert_eq!(
+            base,
+            fingerprint(&|p| {
+                p.base_url = "HTTPS://API.EXAMPLE.TEST:443/v1/chat/completions/".into()
+            }),
+            "scheme/host case, default port, trailing slash state nothing"
+        );
+        assert_eq!(
+            base,
+            fingerprint(&|p| {
+                p.auth.scheme = vibe_router_config::AuthScheme::Custom {
+                    header_name: "Authorization".into(),
+                };
+                p.auth.secret = "Bearer sk-a-key-1".into();
+            }),
+            "the Authorization-header twin is the same presentation"
+        );
+        assert_ne!(
+            base,
+            fingerprint(&|p| p.base_url = "https://api.other.test/v1/chat/completions".into()),
+            "a real endpoint move still purges"
+        );
     }
 
     #[test]

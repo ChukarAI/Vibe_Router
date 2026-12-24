@@ -169,7 +169,10 @@ impl ObservedLimit {
             match name.to_ascii_lowercase().as_str() {
                 "x-ratelimit-limit-requests"
                 | "x-rate-limit-limit-requests"
-                | "anthropic-ratelimit-requests-limit" => {
+                | "anthropic-ratelimit-requests-limit"
+                // Wave 104 batch A: window-first order.
+                | "x-ratelimit-requests-limit"
+                | "x-rate-limit-requests-limit" => {
                     limit_requests = limit_requests.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-limit" | "x-rate-limit-limit" | "ratelimit-limit" => {
@@ -177,7 +180,9 @@ impl ObservedLimit {
                 }
                 "x-ratelimit-remaining-requests"
                 | "x-rate-limit-remaining-requests"
-                | "anthropic-ratelimit-requests-remaining" => {
+                | "anthropic-ratelimit-requests-remaining"
+                | "x-ratelimit-requests-remaining"
+                | "x-rate-limit-requests-remaining" => {
                     // Most constrained stated remaining wins
                     // (wave 96 batch A), like the token
                     // windows below: a duplicate `0` beside a
@@ -196,14 +201,18 @@ impl ObservedLimit {
                 }
                 "x-ratelimit-limit-tokens"
                 | "x-rate-limit-limit-tokens"
-                | "anthropic-ratelimit-tokens-limit" => {
+                | "anthropic-ratelimit-tokens-limit"
+                | "x-ratelimit-tokens-limit"
+                | "x-rate-limit-tokens-limit" => {
                     limit_tokens = limit_tokens.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-remaining-tokens"
                 | "x-rate-limit-remaining-tokens"
                 | "anthropic-ratelimit-tokens-remaining"
                 | "anthropic-ratelimit-input-tokens-remaining"
-                | "anthropic-ratelimit-output-tokens-remaining" => {
+                | "anthropic-ratelimit-output-tokens-remaining"
+                | "x-ratelimit-tokens-remaining"
+                | "x-rate-limit-tokens-remaining" => {
                     // Most constrained stated token window.
                     if let Ok(parsed) = value.parse::<u64>() {
                         remaining_tokens =
@@ -213,6 +222,8 @@ impl ObservedLimit {
                 "x-ratelimit-reset-requests"
                 | "x-rate-limit-reset-requests"
                 | "anthropic-ratelimit-requests-reset"
+                | "x-ratelimit-requests-reset"
+                | "x-rate-limit-requests-reset"
                 | "x-ratelimit-reset-after"
                 | "ratelimit-reset-after"
                 // Wave 103 batch A: hyphenated twin.
@@ -225,13 +236,16 @@ impl ObservedLimit {
                 "x-ratelimit-reset-tokens"
                 | "x-rate-limit-reset-tokens"
                 | "anthropic-ratelimit-tokens-reset"
+                | "x-ratelimit-tokens-reset"
+                | "x-rate-limit-tokens-reset"
                 | "anthropic-ratelimit-input-tokens-reset"
                 | "anthropic-ratelimit-output-tokens-reset" => {
                     reset_tokens_ms = reset_tokens_ms.max(parse_reset_ms(value, now_ms));
                 }
                 // Wave 103 batch A: the `x-` prefixed
                 // spellings state the same wait.
-                "retry-after" | "x-retry-after" => {
+                "retry-after" | "x-retry-after" | "retry-after-seconds"
+                | "x-retry-after-seconds" => {
                     retry_ms = retry_ms.max(parse_retry_after_ms(value, now_ms));
                 }
                 // Millisecond spelling (wave 98 batch A):
@@ -247,7 +261,12 @@ impl ObservedLimit {
                 // most constrained remaining and the
                 // longest reset win, as everywhere here.
                 "ratelimit" => {
-                    for pair in value.split(',') {
+                    // Wave 104 batch A: the structured
+                    // draft spelling states the same
+                    // window as parameters
+                    // (`"default";r=0;t=45`: r=remaining,
+                    // t=reset seconds).
+                    for pair in value.split([';', ',']) {
                         let Some((key, raw)) = pair.split_once('=') else {
                             continue;
                         };
@@ -257,14 +276,14 @@ impl ObservedLimit {
                                 limit_generic =
                                     limit_generic.or_else(|| raw.parse::<u64>().ok());
                             }
-                            "remaining" => {
+                            "remaining" | "r" => {
                                 if let Ok(parsed) = raw.parse::<u64>() {
                                     remaining_generic = Some(
                                         remaining_generic.map_or(parsed, |cur| cur.min(parsed)),
                                     );
                                 }
                             }
-                            "reset" => {
+                            "reset" | "t" => {
                                 reset_generic_ms =
                                     reset_generic_ms.max(parse_reset_ms(raw, now_ms));
                             }
@@ -1547,5 +1566,32 @@ mod tests {
                 "{raw} states a wait past a day"
             );
         }
+    }
+
+    #[test]
+    fn ratelimit_draft_and_retry_after_seconds_headers_wave104() {
+        // Wave 104 batch A: the structured `RateLimit`
+        // draft spelling (`"default";r=0;t=45`), the
+        // `retry-after-seconds` header, and the
+        // requests/tokens-first header order
+        // (`x-ratelimit-requests-remaining`) stated the
+        // same window and paced nothing.
+        let o = parse(vec![("ratelimit", "\"default\";r=0;t=45")]).unwrap();
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.cooldown_hint_ms(), Some(45_000));
+        let o = parse(vec![("retry-after-seconds", "90")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(90_000));
+        let o = parse(vec![
+            ("x-ratelimit-requests-limit", "100"),
+            ("x-ratelimit-requests-remaining", "0"),
+            ("x-ratelimit-requests-reset", "45"),
+            ("x-ratelimit-tokens-remaining", "0"),
+            ("x-ratelimit-tokens-reset", "60"),
+        ])
+        .unwrap();
+        assert_eq!(o.limit_requests, Some(100));
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.remaining_tokens, Some(0));
+        assert_eq!(o.cooldown_hint_ms(), Some(60_000));
     }
 }
