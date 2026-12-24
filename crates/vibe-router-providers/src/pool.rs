@@ -300,6 +300,37 @@ fn file_secret_resolvable_with(
     file_secret_resolvable_bounded(path, header, SECRET_VERDICT_WAIT, read)
 }
 
+/// Non-parking [`file_secret_resolvable_with`] (wave 101
+/// batch B): fresh/stale verdicts answer exactly as the
+/// bounded form, but a cold verdict claims the background
+/// refresh and answers unresolvable immediately instead
+/// of condvar-parking the caller for
+/// [`SECRET_VERDICT_WAIT`]. The member-cap alternative
+/// check and the count_tokens head walk run on tokio
+/// workers per request; a cold file-secret tail parked
+/// one worker up to 2s per distinct provider, serially,
+/// so a herd after a restart (or a runtime provider add)
+/// could park every worker on secret files and stall
+/// health/assignment behind them. Unknown is not proven
+/// servable, so the caller treats the candidate as no
+/// proven alternative (primary stays uncapped, count
+/// estimates or skips) while the refresh lands for the
+/// next request.
+fn file_secret_resolvable_nonblocking_with(
+    path: &str,
+    header: bool,
+    read: impl FnOnce() -> Option<String> + Send + 'static,
+) -> bool {
+    file_secret_resolvable_bounded(path, header, Duration::ZERO, read)
+}
+
+fn file_secret_resolvable_nonblocking(path: &str, header: bool) -> bool {
+    let owned = path.to_string();
+    file_secret_resolvable_nonblocking_with(path, header, move || {
+        vibe_router_core::read_secret_file(&owned).ok()
+    })
+}
+
 /// [`file_secret_resolvable_with`] with the cold wait
 /// injected, so the bound is testable without waiting
 /// out the production bound.
@@ -370,6 +401,14 @@ fn file_secret_resolvable_bounded(
                         cache.retain(|_, entry| entry.refreshing);
                     }
                     if cache.len() >= SECRET_VERDICT_CACHE_CAP {
+                        if cold_wait.is_zero() {
+                            // Non-parking form (wave 101
+                            // batch B): no slot to claim
+                            // and no inline read on the
+                            // caller's worker; unknown
+                            // answers unresolvable.
+                            return false;
+                        }
                         // Every slot is a live claim:
                         // read uncached rather than grow
                         // past the cap or wait on a path
@@ -419,6 +458,19 @@ fn header_presentable(value: &str) -> bool {
 /// before open (wave 80 batch C), so the probe never
 /// blocks.
 pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
+    secret_resolvable_impl(secret, false)
+}
+
+/// Non-parking [`secret_resolvable`] (wave 101 batch B):
+/// a cold file verdict answers unresolvable while its
+/// background refresh lands, never condvar-parking a
+/// tokio worker. Env/literal verdicts are instant and
+/// identical.
+pub(crate) fn secret_resolvable_nonblocking(secret: &SecretRef) -> bool {
+    secret_resolvable_impl(secret, true)
+}
+
+fn secret_resolvable_impl(secret: &SecretRef, nonblocking: bool) -> bool {
     match secret {
         // The safe lookup: an invalid name (`env:A=B` in a
         // stored/code-built pool) is unresolvable, never a
@@ -426,6 +478,7 @@ pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
         // (wave 88 batch A).
         SecretRef::Env(name) => vibe_router_core::lookup_env_var(name)
             .is_some_and(|v| vibe_router_config::presentable_server_key(&v)),
+        SecretRef::File(path) if nonblocking => file_secret_resolvable_nonblocking(path, false),
         SecretRef::File(path) => file_secret_resolvable(path, false),
         SecretRef::Literal(value) => vibe_router_config::presentable_server_key(value),
         SecretRef::Empty => false,
@@ -475,10 +528,22 @@ pub(crate) fn same_credential(a: &SecretRef, b: &SecretRef) -> bool {
 /// `build_request`'s resolve-then-set-header verdict
 /// without returning or logging the value.
 pub(crate) fn header_secret_resolvable(secret: &SecretRef) -> bool {
+    header_secret_resolvable_impl(secret, false)
+}
+
+/// Non-parking [`header_secret_resolvable`] (wave 101
+/// batch B), same cold-verdict rule as
+/// [`secret_resolvable_nonblocking`].
+pub(crate) fn header_secret_resolvable_nonblocking(secret: &SecretRef) -> bool {
+    header_secret_resolvable_impl(secret, true)
+}
+
+fn header_secret_resolvable_impl(secret: &SecretRef, nonblocking: bool) -> bool {
     match secret {
         SecretRef::Env(name) => {
             vibe_router_core::lookup_env_var(name).is_some_and(|v| header_presentable(&v))
         }
+        SecretRef::File(path) if nonblocking => file_secret_resolvable_nonblocking(path, true),
         SecretRef::File(path) => file_secret_resolvable(path, true),
         SecretRef::Literal(value) => header_presentable(value),
         SecretRef::Empty => false,
@@ -1177,6 +1242,18 @@ impl ProviderKeyPool {
     /// unresolvable). Secret resolution runs after the
     /// lock drops, like `healthy_keys`.
     pub fn servability(&self) -> CredentialServability {
+        self.servability_impl(false)
+    }
+
+    /// Non-parking [`Self::servability`] (wave 101 batch
+    /// B): cold file verdicts answer unresolvable while
+    /// their refresh lands, so a per-request caller on a
+    /// tokio worker never condvar-parks on secret files.
+    pub fn servability_nonblocking(&self) -> CredentialServability {
+        self.servability_impl(true)
+    }
+
+    fn servability_impl(&self, nonblocking: bool) -> CredentialServability {
         let now = Instant::now();
         let slots: Vec<(SecretRef, Option<Instant>)> = self
             .slots
@@ -1186,7 +1263,12 @@ impl ProviderKeyPool {
             .collect();
         let mut earliest: Option<Duration> = None;
         for (secret, blocked_until) in &slots {
-            if !secret_resolvable(secret) {
+            let resolvable = if nonblocking {
+                secret_resolvable_nonblocking(secret)
+            } else {
+                secret_resolvable(secret)
+            };
+            if !resolvable {
                 continue;
             }
             match blocked_until {
@@ -1993,6 +2075,55 @@ mod tests {
         release_tx.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !file_secret_resolvable_with(&path, false, || {
+            panic!("landed verdict must not re-read")
+        }) {
+            assert!(Instant::now() < deadline, "cold refresh lands");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn file_secret_cold_verdict_nonblocking_never_parks_wave101() {
+        // Wave 101 batch B: the member-cap alternative
+        // check and count_tokens head walk run on tokio
+        // workers; the bounded cold wait parked one
+        // worker up to 2s per distinct cold file-secret
+        // provider, serially. The non-parking form
+        // answers unresolvable immediately (unknown is
+        // not proven servable) while the claimed refresh
+        // lands for the next caller.
+        let path = format!(
+            "/nonexistent/wave101-cold-{}-{}.key",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let started = Instant::now();
+        let cold = file_secret_resolvable_nonblocking_with(&path, false, move || {
+            let _ = release_rx.recv();
+            Some("sk-cold-ok".to_string())
+        });
+        assert!(!cold, "cold unknown answers unresolvable");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "non-parking cold verdict must not wait on the read: {:?}",
+            started.elapsed()
+        );
+        // A second cold caller also answers immediately,
+        // without claiming a second read.
+        let started = Instant::now();
+        assert!(!file_secret_resolvable_nonblocking_with(
+            &path,
+            false,
+            || panic!("in-flight refresh must not be duplicated")
+        ));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !file_secret_resolvable_nonblocking_with(&path, false, || {
             panic!("landed verdict must not re-read")
         }) {
             assert!(Instant::now() < deadline, "cold refresh lands");

@@ -135,9 +135,31 @@ impl ConfigProvider {
     /// back to it. May read secret files — callers
     /// judging many models cache per provider per call.
     pub fn credential_servability(&self) -> CredentialServability {
+        self.credential_servability_impl(false)
+    }
+
+    /// Non-parking [`Self::credential_servability`]
+    /// (wave 101 batch B): cold file-secret verdicts
+    /// answer `Unavailable` while their background
+    /// refresh lands instead of parking the caller.
+    /// For per-request checks on tokio workers (the
+    /// member-cap alternative check, the count_tokens
+    /// head walk), where unknown must not arm a cap or
+    /// hold a worker; readiness surfaces keep the
+    /// bounded-wait form for the true verdict.
+    pub fn credential_servability_nonblocking(&self) -> CredentialServability {
+        self.credential_servability_impl(true)
+    }
+
+    fn credential_servability_impl(&self, nonblocking: bool) -> CredentialServability {
         for (_name, value) in &self.transport.headers {
             if let Some(reference) = vibe_router_core::parse_secret_reference(value) {
-                if !pool::header_secret_resolvable(&reference) {
+                let resolvable = if nonblocking {
+                    pool::header_secret_resolvable_nonblocking(&reference)
+                } else {
+                    pool::header_secret_resolvable(&reference)
+                };
+                if !resolvable {
                     return CredentialServability::Unavailable;
                 }
             }
@@ -147,12 +169,20 @@ impl ConfigProvider {
             vibe_router_core::Auth::Bearer { key_pool }
             | vibe_router_core::Auth::Header { key_pool, .. } => {
                 if self.key_pool.is_empty() {
-                    match key_pool.first() {
-                        Some(secret) if pool::secret_resolvable(secret) => {
-                            CredentialServability::Servable
+                    let resolvable = key_pool.first().is_some_and(|secret| {
+                        if nonblocking {
+                            pool::secret_resolvable_nonblocking(secret)
+                        } else {
+                            pool::secret_resolvable(secret)
                         }
-                        _ => CredentialServability::Unavailable,
+                    });
+                    if resolvable {
+                        CredentialServability::Servable
+                    } else {
+                        CredentialServability::Unavailable
                     }
+                } else if nonblocking {
+                    self.key_pool.servability_nonblocking()
                 } else {
                     self.key_pool.servability()
                 }
@@ -2912,6 +2942,15 @@ impl ModelRegistry for Registry {
         // the format gate already refuses to forward to it.
         self.provider(provider_id).is_none_or(|provider| {
             provider.credential_servability() == CredentialServability::Servable
+        })
+    }
+
+    fn credential_servable_nonblocking(&self, candidate: &Candidate) -> bool {
+        let Some((provider_id, _)) = candidate.model.split_once('/') else {
+            return false;
+        };
+        self.provider(provider_id).is_none_or(|provider| {
+            provider.credential_servability_nonblocking() == CredentialServability::Servable
         })
     }
 }

@@ -1604,7 +1604,12 @@ where
         // route). All blocked estimates locally with zero
         // contact. Peeks book nothing, as before.
         // Credential verdicts cache per provider for this
-        // call (secret resolution may read files).
+        // call. Non-parking form (wave 101 batch B): a
+        // cold file-secret verdict used to condvar-park
+        // this tokio worker up to 2s per distinct
+        // provider; now it answers not-proven-servable
+        // (skip/estimate this once) while the background
+        // refresh lands for the next count.
         let mut credential_cache: std::collections::HashMap<String, bool> =
             std::collections::HashMap::new();
         let head_model = eligible[0].model.clone();
@@ -1615,7 +1620,7 @@ where
             let provider_id = cand.model.split('/').next().unwrap_or(&cand.model);
             *credential_cache
                 .entry(provider_id.to_string())
-                .or_insert_with(|| self.registry.credential_servable(cand))
+                .or_insert_with(|| self.registry.credential_servable_nonblocking(cand))
         });
         let Some(selected) = selected else {
             return Ok(CountTokensOutcome::Counted {
@@ -3671,13 +3676,24 @@ where
                             // arming the member cap for it
                             // cut a serving primary to fail
                             // over to a candidate that cannot
-                            // authenticate.
+                            // authenticate. Non-parking
+                            // verdict (wave 101 batch B): a
+                            // cold file-secret tail parked
+                            // this worker up to 2s per
+                            // distinct provider before the
+                            // attempt even started; unknown
+                            // is not a proven alternative,
+                            // so the primary stays uncapped
+                            // this once and the refresh
+                            // lands for the next request.
                             && {
                                 let provider_id =
                                     c.model.split('/').next().unwrap_or(&c.model);
                                 *credential_cache
                                     .entry(provider_id.to_string())
-                                    .or_insert_with(|| self.registry.credential_servable(c))
+                                    .or_insert_with(|| {
+                                        self.registry.credential_servable_nonblocking(c)
+                                    })
                             }
                             && match self.registry.candidate_format(c) {
                                 Some(format) => {

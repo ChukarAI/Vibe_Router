@@ -231,6 +231,20 @@ pub trait ModelRegistry: Send + Sync {
         true
     }
 
+    /// Non-parking [`Self::credential_servable`] (wave
+    /// 101 batch B): never waits on secret-file IO. A
+    /// cold file verdict answers `false` (not proven
+    /// servable) while its background refresh lands.
+    /// Per-request checks on async workers (member-cap
+    /// alternative, count_tokens head) use this form so
+    /// a cold secret filesystem cannot park workers;
+    /// readiness surfaces keep the bounded-wait form.
+    /// Default delegates: registries whose verdict is
+    /// instant state the same answer either way.
+    fn credential_servable_nonblocking(&self, candidate: &Candidate) -> bool {
+        self.credential_servable(candidate)
+    }
+
     fn provider_of(&self, candidate: &Candidate) -> Option<String> {
         let (provider, _) = candidate.model.split_once('/')?;
         Some(provider.to_string())

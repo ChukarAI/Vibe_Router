@@ -186,12 +186,32 @@ pub async fn api_metrics(
     // snapshots, formatting) ran per scrape on a tokio
     // worker. Sequential scrapes still render fresh -
     // counters never stale past the flight.
+    // Wave 101 batch B: the synchronous render segment
+    // itself still ran on the claiming tokio worker
+    // (registry list + sort, health snapshot for every
+    // concrete model before the cardinality cap,
+    // circuit snapshots, formatting) — a large catalog
+    // registry made one scrape stall a worker, and
+    // sequential scrapes repeated it. Like the other
+    // admin surfaces, the recorded counters fetch first
+    // (TTL-cached single-flight, bounded) and the whole
+    // synchronous segment runs on a dedicated thread,
+    // never a worker and never queued behind storage
+    // scans on the shared blocking pool.
     let compute_state = state.clone();
     let result = state
         .admin_payload(crate::state::AdminSurface::Metrics, move || async move {
-            Ok(Arc::new(crate::state::SerializedPayload::from_body(
-                axum::body::Bytes::from(render(&compute_state).await),
-            )))
+            let costs = compute_state.costs_cached().await;
+            crate::state::run_on_dedicated_thread("api-metrics", move || {
+                Arc::new(crate::state::SerializedPayload::from_body(
+                    axum::body::Bytes::from(render_sync(&compute_state, costs)),
+                ))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api metrics build failed: {e}");
+                crate::state::AdminPayloadError::Build("metrics build failed".to_string())
+            })
         })
         .await;
     match result {
@@ -213,7 +233,22 @@ pub async fn api_metrics(
     }
 }
 
-async fn render(state: &Arc<AppState>) -> String {
+/// The synchronous exposition render (wave 101 batch
+/// B), run on a dedicated thread by [`api_metrics`]
+/// with the recorded counters already fetched. Process
+/// counters/gauges read here, after the fetch, so they
+/// stay as fresh as the flight allows; the recorded
+/// families keep their stated TTL lag.
+fn render_sync(
+    state: &Arc<AppState>,
+    costs: Result<
+        (
+            vibe_router_storage::CostBreakdown,
+            vibe_router_storage::UsageMetricsSummary,
+        ),
+        String,
+    >,
+) -> String {
     let mut enc = Encoder::default();
 
     // ------------------------------------------------ process counters
@@ -726,7 +761,7 @@ async fn render(state: &Arc<AppState>) -> String {
     // dashboard costs view uses. On storage failure the recorded
     // families are omitted and availability reads 0; everything
     // above still renders.
-    match state.costs_cached().await {
+    match costs {
         Ok((breakdown, summary)) => {
             enc.gauge(
                 "vibe_router_usage_metrics_available",
@@ -903,6 +938,42 @@ mod tests {
             "# HELP vibe_router_test_total back\\\\slash and\\nnewline\n\
              # TYPE vibe_router_test_total counter\n\
              vibe_router_test_total{model=\"p/\\\"quoted\\\"\\\\back\\nline\u{fffd}return\u{fffd}ctl\"} 7\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_metrics_renders_recorded_and_process_families_wave101() {
+        // Wave 101 batch B: the synchronous render moved
+        // to a dedicated thread with the recorded
+        // counters fetched first; the exposition must
+        // still carry process families, registry gauges,
+        // and the recorded_* availability verdict.
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let resp = api_metrics(
+            State(state),
+            OriginalUri("/api/metrics".parse().expect("uri")),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8(bytes.to_vec()).expect("utf8 exposition");
+        assert!(body.contains("vibe_router_build_info"), "{body}");
+        assert!(body.contains("vibe_router_models{"), "{body}");
+        assert!(
+            body.contains("vibe_router_usage_metrics_available 1"),
+            "{body}"
+        );
+        assert!(
+            body.contains("vibe_router_recorded_requests_total{"),
+            "{body}"
         );
     }
 

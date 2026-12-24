@@ -65,6 +65,10 @@ pub struct MapRegistry {
     /// Providers whose credential cannot serve (wave 90
     /// batch B: whole pool cooling / unresolvable).
     credential_blocked_providers: Vec<String>,
+    /// Providers whose bounded credential verdict parks
+    /// (wave 101 batch B: cold file-secret verdict);
+    /// the non-parking verdict answers false at once.
+    credential_parking_providers: Vec<String>,
 }
 
 impl MapRegistry {
@@ -87,6 +91,7 @@ impl MapRegistry {
             pool_empty_providers: Vec::new(),
             require_unmetered_models: Vec::new(),
             credential_blocked_providers: Vec::new(),
+            credential_parking_providers: Vec::new(),
         }
     }
 
@@ -107,6 +112,11 @@ impl MapRegistry {
 
     pub fn with_credential_blocked_providers(mut self, providers: Vec<String>) -> Self {
         self.credential_blocked_providers = providers;
+        self
+    }
+
+    pub fn with_credential_parking_providers(mut self, providers: Vec<String>) -> Self {
+        self.credential_parking_providers = providers;
         self
     }
 
@@ -263,10 +273,37 @@ impl ModelRegistry for MapRegistry {
             .split('/')
             .next()
             .unwrap_or(&candidate.model);
+        if self
+            .credential_parking_providers
+            .iter()
+            .any(|p| p == provider)
+        {
+            // The bounded cold wait, compressed: a caller
+            // that still uses this form on the request
+            // path parks measurably.
+            std::thread::sleep(Duration::from_secs(2));
+            return true;
+        }
         !self
             .credential_blocked_providers
             .iter()
             .any(|p| p == provider)
+    }
+
+    fn credential_servable_nonblocking(&self, candidate: &Candidate) -> bool {
+        let provider = candidate
+            .model
+            .split('/')
+            .next()
+            .unwrap_or(&candidate.model);
+        !self
+            .credential_parking_providers
+            .iter()
+            .any(|p| p == provider)
+            && !self
+                .credential_blocked_providers
+                .iter()
+                .any(|p| p == provider)
     }
 
     fn candidate_format(&self, candidate: &Candidate) -> Option<vibe_router_core::WireFormat> {
@@ -1960,6 +1997,39 @@ async fn member_cap_not_armed_by_credential_dead_alternative_wave92() {
     let (routed, e) = explained(&r, chain_body()).await;
     assert_eq!(routed.expect("slow primary serves uncapped").provider, "a");
     assert!(!e.attempts[0].member_budget_exhausted);
+}
+
+#[tokio::test]
+async fn member_cap_alternative_check_never_parks_on_cold_credential_wave101() {
+    // Wave 101 batch B: the alternative check used the
+    // bounded credential verdict, so a cold file-secret
+    // tail condvar-parked the tokio worker up to 2s per
+    // distinct provider before the primary attempt even
+    // started (serially across the tail; a herd could
+    // park every worker). The non-parking verdict reads
+    // unknown as no proven alternative: the slow primary
+    // serves uncapped, promptly, and the refresh lands
+    // for the next request.
+    let registry = Arc::new(
+        MapRegistry::new(slow_primary_chains())
+            .with_credential_parking_providers(vec!["b".to_string()]),
+    );
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        Arc::new(ScriptedUpstream::new(slow_primary_scripts())),
+        member_cap_policy(),
+    );
+    let started = std::time::Instant::now();
+    let (routed, e) = explained(&r, chain_body()).await;
+    assert_eq!(routed.expect("slow primary serves uncapped").provider, "a");
+    assert!(!e.attempts[0].member_budget_exhausted);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "alternative check must not park on a cold credential verdict: {:?}",
+        started.elapsed()
+    );
 }
 
 /// Config-classifier mirror for generic auth (wave 92
