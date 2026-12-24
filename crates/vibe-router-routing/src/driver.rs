@@ -1559,7 +1559,14 @@ where
         // batch A; `anthropic-version` mirrors, wave 89
         // batch A): none of them shapes the estimate, and
         // `openai-beta` is dropped on a native count too
-        // (never an OpenAI-format forward).
+        // (never an OpenAI-format forward). Wave 97 batch
+        // C: body fields the estimate never reads join
+        // them — an unknown top-level field or an
+        // Anthropic-only known field vanished silently
+        // here while the same body on `/v1/messages`
+        // refuses this candidate by name, so the count
+        // described a request that can never be sent.
+        let body_dropped = count_estimate_dropped_fields(&body);
         let mut estimate_dropped: Vec<String> = Vec::new();
         if anthropic_beta.is_some() {
             estimate_dropped.push("anthropic-beta".to_string());
@@ -1570,6 +1577,8 @@ where
         if openai_beta.is_some() {
             estimate_dropped.push("openai-beta".to_string());
         }
+        estimate_dropped.extend(body_dropped.iter().cloned());
+        let estimate_dropped = cap_count_dropped_fields(estimate_dropped, false);
         if eligible.is_empty() {
             // No eligible candidate: estimate locally without
             // sending the prompt anywhere. The count still
@@ -1861,6 +1870,19 @@ where
                 }
             }
         }
+        // A native attempt that falls back to the local
+        // estimate drops the same unread body fields a
+        // direct estimate drops (wave 97 batch C); the
+        // native success below forwarded them verbatim,
+        // so only the fallback merges them.
+        let fallback_dropped = cap_count_dropped_fields(
+            native_dropped
+                .iter()
+                .cloned()
+                .chain(body_dropped.iter().cloned())
+                .collect(),
+            false,
+        );
         match response {
             UpstreamResponse::Json {
                 status, body: resp, ..
@@ -1874,7 +1896,7 @@ where
                     }),
                     // A 2xx without a count is not a count:
                     // estimate rather than fabricate a zero.
-                    None => Ok(estimate(&selected, native_dropped)),
+                    None => Ok(estimate(&selected, fallback_dropped)),
                 }
             }
             UpstreamResponse::Json {
@@ -1891,7 +1913,7 @@ where
             // advisory count falls back to the local
             // estimate (documented); only the asymmetric
             // failure verdicts above were recorded.
-            _ => Ok(estimate(&selected, native_dropped)),
+            _ => Ok(estimate(&selected, fallback_dropped)),
         }
     }
 
@@ -5793,6 +5815,153 @@ fn strip_vibe_markers(value: &mut serde_json::Value) {
         }
         _ => {}
     }
+}
+
+/// Sort, deduplicate, and cap a count dropped-fields
+/// list, reserving the last slot for the `+more`
+/// sentinel when entries were omitted — the translator's
+/// dropped-fields discipline, restated here because the
+/// routing crate cannot depend on the translate crate
+/// (downward deps).
+fn cap_count_dropped_fields(mut dropped: Vec<String>, omitted: bool) -> Vec<String> {
+    let omitted = omitted || dropped.iter().any(|name| name == "+more");
+    dropped.retain(|name| name != "+more");
+    dropped.sort();
+    dropped.dedup();
+    if omitted || dropped.len() > 16 {
+        dropped.truncate(15);
+        dropped.push("+more".to_string());
+    }
+    dropped
+}
+
+/// Body fields a local count estimate did not read that
+/// a generating `/v1/messages` request would bag or
+/// require an Anthropic-format candidate for (wave 97
+/// batch C): unknown top-level fields, the Anthropic-
+/// only known fields (`service_tier` beyond the `auto`
+/// no-op, `container`, `mcp_servers`,
+/// `context_management`), a non-standard `thinking`
+/// shape, and an unmapped `output_config`. Mirrors the
+/// Anthropic translator's bag/require rules; the
+/// estimate reads only `system`/`messages`/`tools`, and
+/// the inert generating fields (cap, sampling, stream)
+/// stay unsignalled exactly as wave 94 left them.
+/// Names only, sanitized and capped like every
+/// dropped-fields list; null and empty containers carry
+/// no feature to degrade.
+fn count_estimate_dropped_fields(body: &serde_json::Value) -> Vec<String> {
+    const KNOWN_FIELDS: &[&str] = &[
+        "model",
+        "messages",
+        "system",
+        "stream",
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_tokens",
+        "max_completion_tokens",
+        "stop_sequences",
+        "metadata",
+        "service_tier",
+        "container",
+        "mcp_servers",
+        "context_management",
+        "thinking",
+        "output_config",
+        "tools",
+        "tool_choice",
+    ];
+    fn signalable(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    }
+    fn present(value: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+        value.filter(|v| !v.is_null())
+    }
+    let Some(obj) = body.as_object() else {
+        return Vec::new();
+    };
+    let mut dropped: Vec<String> = Vec::new();
+    let mut omitted = false;
+    for (field, value) in obj {
+        let empty_container = value.as_array().is_some_and(|items| items.is_empty())
+            || value.as_object().is_some_and(|map| map.is_empty());
+        if !KNOWN_FIELDS.contains(&field.as_str())
+            && !field.starts_with("_vibe_")
+            && !value.is_null()
+            && !empty_container
+        {
+            if signalable(field) {
+                dropped.push(field.clone());
+            } else {
+                omitted = true;
+            }
+        }
+    }
+    if let Some(tier) = present(body.get("service_tier")) {
+        if tier.as_str() != Some("auto") {
+            dropped.push("service_tier".to_string());
+        }
+    }
+    for field in ["container", "mcp_servers", "context_management"] {
+        if let Some(value) = present(body.get(field)) {
+            if !value.as_array().is_some_and(|items| items.is_empty()) {
+                dropped.push(field.to_string());
+            }
+        }
+    }
+    if let Some(thinking) = present(body.get("thinking")) {
+        let standard_type = matches!(
+            thinking.get("type").and_then(serde_json::Value::as_str),
+            Some("enabled" | "disabled" | "adaptive")
+        );
+        let extra_key = thinking.as_object().is_some_and(|map| {
+            map.iter().any(|(key, value)| {
+                !matches!(key.as_str(), "type" | "budget_tokens") && !value.is_null()
+            })
+        });
+        if !standard_type || extra_key {
+            dropped.push("thinking".to_string());
+        }
+    }
+    if let Some(output_config) = present(body.get("output_config")) {
+        let mut unmapped = output_config.as_object().is_some_and(|map| {
+            map.iter().any(|(key, value)| {
+                !matches!(key.as_str(), "effort" | "format") && !value.is_null()
+            })
+        });
+        if let Some(format) = present(output_config.get("format")) {
+            let extra_format_key = format.as_object().is_some_and(|map| {
+                map.iter().any(|(key, value)| {
+                    !matches!(key.as_str(), "type" | "schema") && !value.is_null()
+                })
+            });
+            let mapped = !extra_format_key
+                && format.get("type").and_then(serde_json::Value::as_str) == Some("json_schema")
+                && format
+                    .get("schema")
+                    .is_some_and(serde_json::Value::is_object);
+            if !mapped {
+                unmapped = true;
+            }
+        }
+        if let Some(effort) = present(output_config.get("effort")) {
+            if !matches!(
+                effort.as_str(),
+                Some("minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+            ) {
+                unmapped = true;
+            }
+        }
+        if unmapped {
+            dropped.push("output_config".to_string());
+        }
+    }
+    cap_count_dropped_fields(dropped, omitted)
 }
 
 /// Local count_tokens estimate over the Anthropic body's

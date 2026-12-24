@@ -11587,6 +11587,105 @@ async fn count_tokens_native_forward_strips_nested_vibe_markers_wave87() {
 }
 
 #[tokio::test]
+async fn count_tokens_estimate_signals_unread_body_fields_wave97() {
+    // Wave 97 batch C: the local estimate reads only
+    // system/messages/tools, so an unknown top-level
+    // field (or an Anthropic-only known field) vanished
+    // with no signal — while the same body on
+    // /v1/messages refuses this candidate by name. The
+    // estimate now names every body field it did not
+    // read that a generating request would bag or
+    // require an Anthropic candidate for; inert
+    // generating fields (wave 94) stay unsignalled.
+    use super::CountTokensOutcome;
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    // No format stated: not Anthropic, so the count
+    // estimates locally and contacts nobody.
+    let registry = Arc::new(MapRegistry::new(chains));
+    let upstream = Arc::new(ScriptedUpstream::new(HashMap::new()));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        quick_policy(),
+    );
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "chain",
+                "messages": [{"role": "user", "content": "hello"}],
+                "max_tokens": 512,
+                "temperature": 0.5,
+                "tool_choice": {"type": "auto"},
+                "frobnicate_xyz": 1,
+                "cache_control": {"type": "ephemeral"},
+                "service_tier": "standard_only",
+                "container": {"id": "c1"},
+                "thinking": {"type": "between_tools"},
+                "output_config": {"effort": "high", "vendor_knob": true},
+                "empty_unknown": {},
+                "null_unknown": null
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted {
+            native,
+            dropped_fields,
+            ..
+        } => {
+            assert!(!native);
+            assert_eq!(
+                dropped_fields,
+                [
+                    "cache_control",
+                    "container",
+                    "frobnicate_xyz",
+                    "output_config",
+                    "service_tier",
+                    "thinking"
+                ]
+            );
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(upstream.seen_bodies.lock().len(), 0);
+    // Standard mapped forms stay unsignalled: a plain
+    // count shape drops nothing.
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "chain",
+                "messages": [{"role": "user", "content": "hello"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "output_config": {"effort": "high"},
+                "service_tier": "auto"
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    match outcome {
+        CountTokensOutcome::Counted { dropped_fields, .. } => {
+            assert!(dropped_fields.is_empty(), "{dropped_fields:?}");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn single_account_402_sibling_not_contacted_wave90() {
     // Wave 90 batch A (F3): a single-account provider
     // (pool-less, or a one-key pool — resolve stamps both
