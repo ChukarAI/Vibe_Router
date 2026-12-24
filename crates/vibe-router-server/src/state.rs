@@ -4885,6 +4885,37 @@ impl AppState {
         });
     }
 
+    /// Startup dashboard-cache warm (wave 99 batch B):
+    /// spawn the totals + costs flights at serve start
+    /// beside the evidence warm, so the first dashboard
+    /// load after a restart joins the owned scans (or
+    /// reads their landed snapshots) instead of
+    /// claiming them cold - status waits totals, and
+    /// the totals/costs twins degraded to a persistence
+    /// error at the waiter bound while the claimer
+    /// waited up to the storage bound on a large store.
+    /// Fire-and-forget like the evidence warm: failures
+    /// arm the usual error backoff and the first poll
+    /// reads exactly what a cold failure always gave.
+    /// The scans serialize behind the single SQLite
+    /// connection with the evidence pair; that is the
+    /// stated trade for a warm first load. Must be
+    /// called from within the tokio runtime
+    /// (`serve_many` does).
+    pub fn warm_dashboard_caches(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let (totals, costs) = tokio::join!(state.totals_cached(), state.costs_cached());
+            if let Err(e) = totals {
+                tracing::warn!("startup dashboard warm: totals unavailable: {e}");
+            }
+            if let Err(e) = costs {
+                tracing::warn!("startup dashboard warm: costs unavailable: {e}");
+            }
+            tracing::debug!("startup dashboard warm complete");
+        });
+    }
+
     /// Bump the assignment TTL generation after a change
     /// the payload inputs already know about (admin
     /// publish, catalog/discovery identity change,
@@ -8379,6 +8410,39 @@ mod tests {
         }
         assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
         assert_eq!(stub.proven_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn startup_warm_starts_dashboard_caches_wave99() {
+        // Wave 99 batch B (cold start): evidence warmed
+        // at boot, but totals/costs stayed cold - the
+        // first dashboard load after a restart claimed
+        // both scans itself (status waits totals; the
+        // totals/costs twins degraded to a persistence
+        // error at the waiter bound while the claimer
+        // waited up to 10s on a large store). Serve
+        // start now warms both flights beside evidence,
+        // so the first poll joins or reads the landed
+        // snapshot instead of starting cold.
+        let mut cfg = AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        assert!(state.totals_cache.shared.inner.lock().snapshot.is_none());
+        assert!(state.costs_cache.shared.inner.lock().snapshot.is_none());
+        state.warm_dashboard_caches();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if state.totals_cache.shared.inner.lock().snapshot.is_some()
+                && state.costs_cache.shared.inner.lock().snapshot.is_some()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "warmed snapshots land");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.totals_cached().await.unwrap().requests, 0);
+        assert!(state.costs_cached().await.is_ok());
     }
 
     #[tokio::test]

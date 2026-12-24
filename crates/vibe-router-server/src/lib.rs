@@ -167,8 +167,12 @@ pub async fn serve_many(
     // boot (wave 93 batch B): the aggregates + proven
     // scans start now instead of on the first poll after
     // a restart, which then paid the cold bound with no
-    // snapshot to serve stale.
+    // snapshot to serve stale. The dashboard totals/
+    // costs flights warm beside them (wave 99 batch B)
+    // so the first dashboard load joins owned scans
+    // instead of claiming them cold.
     state.warm_model_evidence();
+    state.warm_dashboard_caches();
     let app = routes::router(state.clone());
 
     // Readiness flips to `503 draining` the moment the
