@@ -432,6 +432,23 @@ pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
     }
 }
 
+/// The credential value a secret reference resolves to
+/// right now, trimmed and presentable, mirroring the
+/// transport's `resolve_secret` verdict (wave 99 batch
+/// A). Used only to judge resolved-duplicate twins at
+/// mark time; the value is compared and dropped, never
+/// stored or logged.
+fn resolved_secret_value(secret: &SecretRef) -> Option<String> {
+    let value = match secret {
+        SecretRef::Env(name) => vibe_router_core::lookup_env_var(name)?,
+        SecretRef::File(path) => vibe_router_core::read_secret_file(path).ok()?,
+        SecretRef::Literal(value) => value.clone(),
+        SecretRef::Empty => return None,
+    };
+    let value = value.trim().to_string();
+    vibe_router_config::presentable_server_key(&value).then_some(value)
+}
+
 /// Whether a static-header secret reference would resolve
 /// to a sendable header value right now (wave 90 batch B):
 /// present, non-empty after trim, and header-presentable
@@ -792,20 +809,68 @@ impl ProviderKeyPool {
         self.slots.lock().get(idx).map(|s| s.in_flight).unwrap_or(0)
     }
 
+    /// Slots resolving to the same credential value as
+    /// `idx` right now, `idx` included (wave 99 batch A):
+    /// duplicate resolved credentials (`env:A`/`env:B`
+    /// holding one value, a literal beside its env/file
+    /// twin) are one credential in several slots, and a
+    /// mark on the tried slot alone left its twin
+    /// selectable, so rotation re-sent the dead value.
+    /// Resolution mirrors the transport (trimmed,
+    /// presentable) and runs outside the slots lock —
+    /// a `file:` read is filesystem IO. Marks are
+    /// failure/pacing-path only, never routine traffic,
+    /// so no secret value is cached here (that stays
+    /// deferred); an unresolvable tried value twins
+    /// with nothing, and a value that later diverges
+    /// keeps only the mark it earned while identical.
+    fn twin_indices(&self, idx: usize) -> Vec<usize> {
+        let refs: Vec<SecretRef> = self
+            .slots
+            .lock()
+            .iter()
+            .map(|slot| slot.secret_ref.clone())
+            .collect();
+        if refs.len() <= 1 || idx >= refs.len() {
+            return vec![idx];
+        }
+        let Some(value) = resolved_secret_value(&refs[idx]) else {
+            return vec![idx];
+        };
+        let twins: Vec<usize> = refs
+            .iter()
+            .enumerate()
+            .filter(|(_, secret)| resolved_secret_value(secret).as_deref() == Some(&value))
+            .map(|(i, _)| i)
+            .collect();
+        if twins.contains(&idx) {
+            twins
+        } else {
+            vec![idx]
+        }
+    }
+
     /// Mark a key in cooldown with exponential backoff on repeated HTTP 429s.
     /// The write is max(existing, new): a short 429 backoff never
     /// shrinks a longer auth retirement recorded concurrently,
     /// and vice versa.
     pub fn mark_cooldown(&self, idx: usize, duration: Option<Duration>) {
+        let twins = self.twin_indices(idx);
         let mut slots = self.slots.lock();
-        if let Some(slot) = slots.get_mut(idx) {
+        if let Some(slot) = slots.get(idx) {
             let base = duration.unwrap_or(self.default_cooldown);
-            slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
-            let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
+            let consecutive = slot.consecutive_429s.saturating_add(1);
+            let shift = (consecutive.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
             let exp_dur = base.saturating_mul(factor).min(Duration::from_secs(900));
-            extend_cooldown(slot, Instant::now() + exp_dur);
-            slot.total_429s += 1;
+            let until = Instant::now() + exp_dur;
+            for twin in twins {
+                if let Some(slot) = slots.get_mut(twin) {
+                    slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
+                    extend_cooldown(slot, until);
+                    slot.total_429s += 1;
+                }
+            }
         }
         drop(slots);
         // After the mutation (wave 95 batch B): a bump
@@ -869,18 +934,25 @@ impl ProviderKeyPool {
         floor: Duration,
         cap: Duration,
     ) {
+        let twins = self.twin_indices(idx);
         let mut slots = self.slots.lock();
-        if let Some(slot) = slots.get_mut(idx) {
+        if let Some(slot) = slots.get(idx) {
             let base = match hint {
                 Some(h) if h > self.default_cooldown => h,
                 _ => self.default_cooldown,
             };
-            slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
-            let shift = (slot.consecutive_429s.saturating_sub(1)).min(6);
+            let consecutive = slot.consecutive_429s.saturating_add(1);
+            let shift = (consecutive.saturating_sub(1)).min(6);
             let factor = 1u32 << shift;
             let exp_dur = base.saturating_mul(factor).max(floor).min(cap);
-            extend_cooldown(slot, Instant::now() + exp_dur);
-            slot.total_429s += 1;
+            let until = Instant::now() + exp_dur;
+            for twin in twins {
+                if let Some(slot) = slots.get_mut(twin) {
+                    slot.consecutive_429s = slot.consecutive_429s.saturating_add(1);
+                    extend_cooldown(slot, until);
+                    slot.total_429s += 1;
+                }
+            }
         }
         drop(slots);
         bump_key_pool_generation();
@@ -904,12 +976,15 @@ impl ProviderKeyPool {
             return;
         }
         let until = Instant::now() + duration;
+        let twins = self.twin_indices(idx);
         let mut slots = self.slots.lock();
         let mut extended = false;
-        if let Some(slot) = slots.get_mut(idx) {
-            if slot.pacing_until.is_none_or(|t| t < until) {
-                slot.pacing_until = Some(until);
-                extended = true;
+        for twin in twins {
+            if let Some(slot) = slots.get_mut(twin) {
+                if slot.pacing_until.is_none_or(|t| t < until) {
+                    slot.pacing_until = Some(until);
+                    extended = true;
+                }
             }
         }
         drop(slots);
@@ -996,9 +1071,13 @@ impl ProviderKeyPool {
         let auth_cooldown = (*self.auth_cooldown.lock())
             .max(stated_wait.unwrap_or(Duration::ZERO))
             .min(operator_max.unwrap_or(Duration::MAX));
+        let twins = self.twin_indices(idx);
+        let until = Instant::now() + auth_cooldown;
         let mut slots = self.slots.lock();
-        if let Some(slot) = slots.get_mut(idx) {
-            extend_cooldown(slot, Instant::now() + auth_cooldown);
+        for twin in twins {
+            if let Some(slot) = slots.get_mut(twin) {
+                extend_cooldown(slot, until);
+            }
         }
         drop(slots);
         bump_key_pool_generation();
@@ -1155,6 +1234,54 @@ mod tests {
             }
             other => panic!("expected cooling, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolved_duplicate_credential_twins_share_key_marks_wave99() {
+        // Wave 99 batch A: duplicate resolved credentials
+        // (`env:A` and `env:B` holding one value, a literal
+        // beside its env twin) were separate pool slots,
+        // so a mark on the tried slot left its twin
+        // selectable and rotation re-sent the same dead
+        // credential. Marks apply to every slot resolving
+        // to the tried value; a distinct value is untouched.
+        std::env::set_var("VIBE_ROUTER_TEST_TWIN_A_WAVE99", "sk-twin");
+        std::env::set_var("VIBE_ROUTER_TEST_TWIN_B_WAVE99", " sk-twin ");
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::Env("VIBE_ROUTER_TEST_TWIN_A_WAVE99".into()),
+                SecretRef::Env("VIBE_ROUTER_TEST_TWIN_B_WAVE99".into()),
+                SecretRef::Literal("sk-twin".into()),
+                SecretRef::Literal("sk-distinct".into()),
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        pool.mark_auth_fault(0);
+        assert_eq!(
+            pool.healthy_keys(),
+            1,
+            "only the distinct key stays healthy"
+        );
+        let (idx, _) = pool.select_healthy_except(&[]).unwrap();
+        assert_eq!(idx, 3, "selection skips every resolved twin");
+        pool.release_in_flight(idx);
+        // A 429 mark on the distinct key does not reach
+        // back to the twins, and proactive pacing twins
+        // share the window.
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::Literal("sk-twin".into()),
+                SecretRef::Env("VIBE_ROUTER_TEST_TWIN_A_WAVE99".into()),
+                SecretRef::Literal("sk-distinct".into()),
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        pool.mark_proactive_cooldown(0, Duration::from_secs(600), None);
+        assert_eq!(pool.healthy_keys(), 1, "pacing twins share the window");
+        pool.mark_cooldown_hinted(2, None, None);
+        assert_eq!(pool.healthy_keys(), 0, "distinct key cools on its own mark");
+        std::env::remove_var("VIBE_ROUTER_TEST_TWIN_A_WAVE99");
+        std::env::remove_var("VIBE_ROUTER_TEST_TWIN_B_WAVE99");
     }
 
     #[test]

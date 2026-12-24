@@ -7057,6 +7057,64 @@ async fn count_tokens_marks_tried_key_on_key_verdict_wave99() {
     }
 }
 
+/// Wave 99 batch A: rotation past a dead key re-sent
+/// the same credential when a second pool slot resolved
+/// to it (`env:A`/`env:B` holding one value): the auth
+/// mark landed on the tried slot only. The twin shares
+/// the mark, so rotation goes straight to the distinct
+/// key and the dead credential is contacted once.
+#[tokio::test]
+async fn rotation_skips_resolved_duplicate_credential_wave99() {
+    std::env::set_var("VIBE_ROUTER_TEST_TWIN_A_WAVE99", "sk-twin");
+    std::env::set_var("VIBE_ROUTER_TEST_TWIN_B_WAVE99", "sk-twin");
+    let mut mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            401,
+            r#"{"error":{"message":"invalid api key"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(
+            200,
+            r#"{"id":"c1","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}"#
+                .into(),
+        ),
+    ])
+    .await;
+    let p = pooled_provider(
+        "mock",
+        &mock.url(),
+        // Twin slots bracket the distinct key so
+        // round-robin rotation lands on the twin next.
+        vec![
+            "env:VIBE_ROUTER_TEST_TWIN_A_WAVE99",
+            "sk-distinct",
+            "env:VIBE_ROUTER_TEST_TWIN_B_WAVE99",
+        ],
+    );
+    let registry = registry_for(p);
+    let upstream = HttpUpstream::new(registry.clone());
+    let resp = upstream
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(
+        matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+        "distinct key serves: {resp:?}"
+    );
+    assert_eq!(mock.wait_for_requests(2).await, 2);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        mock.request_count(),
+        2,
+        "dead credential contacted once, twin never re-sent"
+    );
+    let second = mock.request_text(1).await.to_ascii_lowercase();
+    assert!(
+        second.contains("bearer sk-distinct"),
+        "rotation reached the distinct key: {second}"
+    );
+    std::env::remove_var("VIBE_ROUTER_TEST_TWIN_A_WAVE99");
+    std::env::remove_var("VIBE_ROUTER_TEST_TWIN_B_WAVE99");
+}
+
 /// Wave 94 batch C: a native count forward carried the
 /// generating-only fields (`max_tokens`, `stream`,
 /// sampling) verbatim to the Anthropic count endpoint,
