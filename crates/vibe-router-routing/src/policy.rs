@@ -18,9 +18,10 @@ pub struct Policy {
     /// wall-clock bound is `request_budget`; whichever hits
     /// first ends failover with the best failure so far.
     pub max_attempts: u32,
-    /// Opt-in per-candidate wall-clock cap
-    /// (`strategy.max_member_elapsed_ms`). `None` = disabled,
-    /// today's behaviour. When set, one candidate's attempt
+    /// Per-candidate wall-clock cap
+    /// (`strategy.max_member_elapsed_ms`, default 30s
+    /// since wave 96 batch A; config `0` disables).
+    /// `None` = disabled. When set, one candidate's attempt
     /// (sends + same-candidate retry sleeps) is bounded by
     /// `min(request deadline, attempt start + cap)` — but
     /// only while an untried candidate remains behind it:
@@ -146,7 +147,7 @@ impl Default for Policy {
         Self {
             request_budget: Duration::from_secs(180),
             max_attempts: 16,
-            max_member_elapsed: None,
+            max_member_elapsed: Some(Duration::from_secs(30)),
             max_member_attempts: None,
             connect_timeout: Duration::from_secs(60),
             first_chunk_timeout: Duration::from_secs(200),
@@ -163,5 +164,26 @@ impl Default for Policy {
             allow_client_model_lists: false,
             allow_client_deadline: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_caps_hung_member_wave96() {
+        // Wave 96 batch A (live daily-free hang): with no
+        // per-member cap a hung candidate ate the full
+        // 60s connect timeout (200s first-chunk streaming,
+        // budget-capped at 180s) before failover, so two
+        // hung members outlived the client's 120s. The
+        // default policy caps a member at 30s while an
+        // alternative remains; the sole/last member stays
+        // uncapped in the driver.
+        assert_eq!(
+            Policy::default().max_member_elapsed,
+            Some(Duration::from_secs(30))
+        );
     }
 }

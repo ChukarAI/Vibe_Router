@@ -1336,19 +1336,14 @@ impl RouterConfig {
                 s.max_attempts
             )));
         }
-        // Per-member budget opt-ins (wave 50 batch B): a
-        // zero elapsed cap would fail every non-last member
-        // before contact, and a per-member send cap of 0
-        // forbids the first send — both are typos for
-        // "omit the field". A member cap above the global
-        // cap can never bind, so it reads as protection it
-        // does not provide; reject it rather than silently
-        // carrying a dead bound.
-        if s.max_member_elapsed_ms == Some(0) {
-            return Err(ConfigError::invalid(
-                "strategy.max_member_elapsed_ms must be > 0 when set (omit it to disable the cap)",
-            ));
-        }
+        // Per-member send cap (wave 50 batch B): a cap of
+        // 0 forbids the first send — a typo for "omit the
+        // field". A member cap above the global cap can
+        // never bind, so it reads as protection it does
+        // not provide; reject it rather than silently
+        // carrying a dead bound. (The elapsed cap's 0 is
+        // the explicit disable since wave 96 batch A made
+        // it default-on.)
         if let Some(member_attempts) = s.max_member_attempts {
             if member_attempts == 0 || member_attempts > s.max_attempts {
                 return Err(ConfigError::invalid(format!(
@@ -3536,7 +3531,7 @@ pub struct StrategyConfig {
     /// raise the cap explicitly for a longer chain.
     #[serde(default = "default_max_attempts")]
     pub max_attempts: u32,
-    /// Opt-in per-candidate wall-clock cap (ms): one combo
+    /// Per-candidate wall-clock cap (ms): one combo
     /// member's attempt — sends plus same-candidate retry
     /// sleeps — may spend at most this long before the walk
     /// fails over, bounded by
@@ -3549,10 +3544,16 @@ pub struct StrategyConfig {
     /// contacted send for that alternative: its retries /
     /// key rotation cannot spend the last send and strand
     /// the failover, at the cost of its final retry.
-    /// Absent (the default) = no per-member cap,
-    /// today's behaviour. `0` is a config error (omit to
-    /// disable).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Default 30000 (wave 96 batch A, live daily-free
+    /// hang): absent used to mean no cap, so a hung
+    /// member ate the full 60s connect timeout (200s
+    /// first-chunk streaming, budget-capped) before
+    /// failover and two hung members outlived the
+    /// client's 120s. `0` disables the cap explicitly.
+    #[serde(
+        default = "default_max_member_elapsed_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub max_member_elapsed_ms: Option<u64>,
     /// Opt-in per-candidate contacted-send cap: total sends
     /// to one member, first send included, same-candidate
@@ -3810,6 +3811,9 @@ fn default_request_budget_ms() -> u64 {
 fn default_max_attempts() -> u32 {
     16
 }
+fn default_max_member_elapsed_ms() -> Option<u64> {
+    Some(30_000)
+}
 fn default_connect_timeout_ms() -> u64 {
     60_000
 }
@@ -3829,7 +3833,7 @@ impl Default for StrategyConfig {
             retry: RetryConfig::default(),
             request_budget_ms: default_request_budget_ms(),
             max_attempts: default_max_attempts(),
-            max_member_elapsed_ms: None,
+            max_member_elapsed_ms: default_max_member_elapsed_ms(),
             max_member_attempts: None,
             connect_timeout_ms: default_connect_timeout_ms(),
             first_chunk_timeout_ms: default_first_chunk_timeout_ms(),
@@ -4876,11 +4880,18 @@ id = "gpt-plain:free"
 
     #[test]
     fn member_budget_opt_ins_default_absent_parse_and_validate() {
-        // Wave 50 batch B: per-member elapsed/send caps
-        // are opt-in; absent is today's behaviour.
+        // Wave 96 batch A (live daily-free hang): the
+        // per-member elapsed cap defaults ON at 30s so a
+        // hung candidate fails over instead of eating
+        // the 60s connect timeout per member until the
+        // client gives up; explicit 0 disables it. The
+        // send cap stays opt-in.
         let cfg = RouterConfig::parse_str(MINIMAL_PROVIDER).expect("valid config");
-        assert_eq!(cfg.strategy.max_member_elapsed_ms, None);
+        assert_eq!(cfg.strategy.max_member_elapsed_ms, Some(30_000));
         assert_eq!(cfg.strategy.max_member_attempts, None);
+        let toml = format!("[strategy]\nmax_member_elapsed_ms = 0\n{MINIMAL_PROVIDER}");
+        let cfg = RouterConfig::parse_str(&toml).expect("0 disables the member cap");
+        assert_eq!(cfg.strategy.max_member_elapsed_ms, Some(0));
         let toml = format!(
             "[strategy]\nmax_member_elapsed_ms = 30000\nmax_member_attempts = 2\n{MINIMAL_PROVIDER}"
         );
@@ -4893,10 +4904,6 @@ id = "gpt-plain:free"
             format!("[strategy]\nmax_attempts = 3\nmax_member_attempts = 3\n{MINIMAL_PROVIDER}");
         RouterConfig::parse_str(&toml).expect("member cap == global cap parses");
         for (bad, needle) in [
-            (
-                "[strategy]\nmax_member_elapsed_ms = 0\n",
-                "max_member_elapsed_ms must be > 0",
-            ),
             (
                 "[strategy]\nmax_member_attempts = 0\n",
                 "max_member_attempts",

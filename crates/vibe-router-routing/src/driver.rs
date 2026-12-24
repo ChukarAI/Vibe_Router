@@ -1810,6 +1810,15 @@ where
                 let record = match effective {
                     401 | 403 => selected.provider_pool_empty || account_wording,
                     402 | 404 | 408 | 410 | 429 | 529 => true,
+                    // Wave 96 batch A: the overloaded
+                    // verdict stated on a 503 is the 529
+                    // verdict in another envelope; a
+                    // generic 503 stays unrecorded.
+                    503 => {
+                        account_wording
+                            || invalid_model
+                            || vibe_router_core::is_overloaded_wording(&detail)
+                    }
                     _ => account_wording || invalid_model,
                 };
                 if record {

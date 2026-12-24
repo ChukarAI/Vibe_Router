@@ -1907,7 +1907,17 @@ impl HealthState {
             }
             Outcome::TimedOut => {
                 let (transient, max_cooldown) = self.cooldown_bounds.get();
-                extend_cooldown(e, instant_plus(now, capped(transient, max_cooldown)), now);
+                // Wave 96 batch A (live daily-free hang):
+                // the cooldown floors at how long the
+                // attempt actually hung. A 60s connect
+                // timeout cooling only the 30s transient
+                // reopened before the discovering walk
+                // finished, so the next request re-hung on
+                // the same head. Capped by the operator
+                // max like every cooldown.
+                let hung = started.map_or(Duration::ZERO, |s| now.saturating_duration_since(s));
+                let cooldown = capped(transient.max(hung), max_cooldown);
+                extend_cooldown(e, instant_plus(now, cooldown), now);
                 if !fresher_error {
                     e.last_error = Some(LastError {
                         status: 504,
@@ -3389,6 +3399,45 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(80));
         assert!(h.reserve("p/m").is_ready());
+    }
+
+    #[test]
+    fn timed_out_cooldown_floors_at_hang_duration_wave96() {
+        // Wave 96 batch A (live daily-free hang): a
+        // candidate that hung the full 60s connect
+        // timeout cooled only the 30s transient, so it
+        // reopened before the walk that discovered it
+        // even finished and the next request re-hung on
+        // the same head. The timeout cooldown floors at
+        // how long the attempt actually hung, capped by
+        // the operator max.
+        let h = HealthState::new(Duration::from_secs(30), Duration::from_secs(600));
+        let Some(started) = Instant::now().checked_sub(Duration::from_secs(90)) else {
+            return;
+        };
+        h.record_since("p/hung", Outcome::TimedOut, Some(started));
+        let snap = h.snapshot();
+        let entry = snap.iter().find(|s| s.model == "p/hung").unwrap();
+        let remaining = entry
+            .cooling_until
+            .expect("cooling")
+            .duration_since(Instant::now());
+        assert!(
+            remaining > Duration::from_secs(60) && remaining <= Duration::from_secs(91),
+            "hang-duration floor applies: {remaining:?}"
+        );
+        // A fast timeout keeps the plain transient.
+        h.record_since("p/fast", Outcome::TimedOut, Some(Instant::now()));
+        let snap = h.snapshot();
+        let entry = snap.iter().find(|s| s.model == "p/fast").unwrap();
+        let remaining = entry
+            .cooling_until
+            .expect("cooling")
+            .duration_since(Instant::now());
+        assert!(
+            remaining <= Duration::from_secs(30) && remaining > Duration::from_secs(29),
+            "transient stands for a fast timeout: {remaining:?}"
+        );
     }
 
     #[test]

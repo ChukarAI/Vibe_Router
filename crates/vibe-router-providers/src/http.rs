@@ -2000,6 +2000,28 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
 /// so `x-api-key`/`proxy-authorization` count and a
 /// `monkey` header does not.
 fn credential_named_header(name: &str) -> bool {
+    // Wave 96 batch A: session/signature/hmac/jwt/passwd/
+    // bearer segments and separator-less compounds
+    // (`accesstoken`, `sessionid`) state a credential
+    // exactly as `x-api-key` does; their literal values
+    // were presented but never exact-scrubbed.
+    let normalized: String = name
+        .chars()
+        .filter(|c| *c != '-' && *c != '_')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "accesstoken"
+            | "authtoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "sessionid"
+            | "privatekey"
+            | "clientsecret"
+    ) {
+        return true;
+    }
     name.split(['-', '_']).any(|segment| {
         matches!(
             segment.to_ascii_lowercase().as_str(),
@@ -2008,11 +2030,17 @@ fn credential_named_header(name: &str) -> bool {
                 | "token"
                 | "secret"
                 | "password"
+                | "passwd"
                 | "credential"
                 | "credentials"
                 | "cookie"
                 | "key"
                 | "apikey"
+                | "session"
+                | "signature"
+                | "hmac"
+                | "jwt"
+                | "bearer"
         )
     })
 }

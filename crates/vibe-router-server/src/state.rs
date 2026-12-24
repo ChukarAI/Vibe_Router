@@ -4838,9 +4838,13 @@ fn policy_from_config(cfg: &AppConfig) -> Policy {
     Policy {
         request_budget: Duration::from_millis(cfg.strategy.request_budget_ms),
         max_attempts: cfg.strategy.max_attempts,
+        // Config 0 is the explicit disable (wave 96
+        // batch A); absent already defaults to 30s in
+        // the schema.
         max_member_elapsed: cfg
             .strategy
             .max_member_elapsed_ms
+            .filter(|ms| *ms > 0)
             .map(Duration::from_millis),
         max_member_attempts: cfg.strategy.max_member_attempts,
         connect_timeout: Duration::from_millis(cfg.strategy.connect_timeout_ms),

@@ -401,7 +401,15 @@ impl Registry {
         // indices/cooldowns no longer refer to the same keys
         // presented the same way to the same endpoint.
         let previous = self.inner.read().file_providers.clone();
-        let mut file_providers = HashMap::new();
+        // Exact twins already registered at runtime
+        // (wave 96 batch A): a file provider stating the
+        // same endpoint, presentation, and keys as a
+        // runtime registration shares its pool, so a mark
+        // recorded through either id benches the key for
+        // both.
+        let runtime_twins: Vec<Arc<ConfigProvider>> =
+            self.runtime_providers.read().values().cloned().collect();
+        let mut entries: Vec<ConfigProvider> = Vec::new();
         for p in &cfg.providers {
             let mut provider = build_provider(p);
             if let Some(old) = previous.get(&provider.id) {
@@ -410,6 +418,28 @@ impl Registry {
                     provider.key_pool.set_auth_cooldown(auth_cooldown_of(p));
                 }
             }
+            // Exact twin of an earlier file provider or a
+            // runtime registration (wave 96 batch A):
+            // converge on the standing pool, absorbing
+            // this build's marks (a preserved pool's
+            // retirements included) instead of selecting
+            // the same dead key through the second id.
+            if !entries
+                .iter()
+                .any(|earlier| adopt_twin_pool(&mut provider, earlier))
+            {
+                let _ = runtime_twins.iter().any(|existing| {
+                    if existing.id == provider.id {
+                        adopt_same_id_pool(&mut provider, existing)
+                    } else {
+                        adopt_twin_pool(&mut provider, existing)
+                    }
+                });
+            }
+            entries.push(provider);
+        }
+        let mut file_providers = HashMap::new();
+        for provider in entries {
             file_providers.insert(provider.id.clone(), Arc::new(provider));
         }
         let file_combos: HashMap<String, Combo> = cfg
@@ -722,11 +752,29 @@ impl Registry {
     /// Add or replace a runtime provider. If a file provider owns
     /// the same id, the runtime registration is stored but shadowed
     /// (the file provider serves) until the file provider goes away.
-    pub fn set_runtime_provider(&self, provider: ConfigProvider) {
+    pub fn set_runtime_provider(&self, mut provider: ConfigProvider) {
         let id = provider.id.clone();
-        self.runtime_providers
-            .write()
-            .insert(id, Arc::new(provider));
+        {
+            // Pool identity survives a runtime replacement
+            // exactly as a file reload (wave 96 batch A):
+            // an admin save that changes no identity field
+            // used to rebuild a fresh pool and forget auth
+            // retirements/429 cooldowns. An exact twin of
+            // a standing registration shares its pool.
+            // Lock order inner -> runtime_providers, as in
+            // `set_runtime_provider_if`.
+            let data = self.inner.read();
+            let mut runtime = self.runtime_providers.write();
+            adopt_standing_pool(
+                &mut provider,
+                runtime.get(&id).map(|p| p.as_ref()),
+                runtime
+                    .values()
+                    .map(|p| p.as_ref())
+                    .chain(data.file_providers.values().map(|p| p.as_ref())),
+            );
+            runtime.insert(id, Arc::new(provider));
+        }
         self.remerge();
     }
 
@@ -743,7 +791,7 @@ impl Registry {
     /// drop the guards before writing the merged view).
     pub fn set_runtime_provider_if(
         &self,
-        provider: ConfigProvider,
+        mut provider: ConfigProvider,
         condition: impl FnOnce(Option<&ConfigProvider>, bool, bool) -> bool,
     ) -> bool {
         let id = provider.id.clone();
@@ -759,6 +807,17 @@ impl Registry {
             ) {
                 return false;
             }
+            // Same pool-identity adoption as
+            // `set_runtime_provider` (wave 96 batch A),
+            // under the locks that install it.
+            adopt_standing_pool(
+                &mut provider,
+                runtime.get(&id).map(|p| p.as_ref()),
+                runtime
+                    .values()
+                    .map(|p| p.as_ref())
+                    .chain(data.file_providers.values().map(|p| p.as_ref())),
+            );
             runtime.insert(id, Arc::new(provider));
         }
         self.remerge();
@@ -1969,8 +2028,104 @@ pub(crate) fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> 
     // still compares exactly: a real change is fresh.
     normalized_base_url(&old.transport.base_url) == normalized_base_url(&new.transport.base_url)
         && old.transport.format == new.transport.format
-        && old.transport.headers == new.transport.headers
+        && same_headers_identity(&old.transport.headers, &new.transport.headers)
         && same_auth_identity(&old.auth, &new.auth)
+}
+
+/// Static-header identity (wave 96 batch A): header
+/// names are case-insensitive and declaration order
+/// states nothing (duplicate names are rejected at
+/// validation), so a case/order-only edit is the same
+/// presentation. Values compare exactly.
+fn same_headers_identity(old: &[(String, String)], new: &[(String, String)]) -> bool {
+    if old.len() != new.len() {
+        return false;
+    }
+    fn normalized(headers: &[(String, String)]) -> Vec<(String, &str)> {
+        let mut entries: Vec<(String, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
+            .collect();
+        entries.sort();
+        entries
+    }
+    normalized(old) == normalized(new)
+}
+
+/// Adopt a standing registration's key pool into a new
+/// build of the same provider id (wave 96 batch A):
+/// identity unchanged keeps the pool and its marks, with
+/// the new build's auth cooldown applied exactly as a
+/// file reload applies it. Returns whether it adopted.
+fn adopt_same_id_pool(provider: &mut ConfigProvider, existing: &ConfigProvider) -> bool {
+    if !same_pool_identity(existing, provider) {
+        return false;
+    }
+    if Arc::ptr_eq(&existing.key_pool, &provider.key_pool) {
+        return true;
+    }
+    let auth_cooldown = provider.key_pool.auth_cooldown();
+    provider.key_pool = existing.key_pool.clone();
+    provider.key_pool.set_auth_cooldown(auth_cooldown);
+    true
+}
+
+/// Adopt an exact twin's key pool (wave 96 batch A):
+/// same endpoint, same presentation, same keys under a
+/// different provider id is the same credential state,
+/// so the twin converges on the standing pool and this
+/// build's marks absorb into it. Empty pools never
+/// share (a keyless twin states no credential state),
+/// twins stating different auth cooldowns keep
+/// separate pools rather than one id's retirement
+/// window silently governing the other, and a pool
+/// that gained a dynamically added key no longer
+/// states the twin identity, so it is never converged
+/// away.
+fn adopt_twin_pool(provider: &mut ConfigProvider, existing: &ConfigProvider) -> bool {
+    if existing.id == provider.id
+        || provider.key_pool.is_empty()
+        || existing.key_pool.is_empty()
+        || provider.key_pool.auth_cooldown() != existing.key_pool.auth_cooldown()
+        || !provider.key_pool.same_slots(&existing.key_pool)
+        || !same_pool_identity(existing, provider)
+    {
+        return false;
+    }
+    if !Arc::ptr_eq(&existing.key_pool, &provider.key_pool) {
+        existing.key_pool.absorb_state(&provider.key_pool);
+        provider.key_pool = existing.key_pool.clone();
+    }
+    true
+}
+
+/// Pool adoption for a runtime registration (wave 96
+/// batch A): the same-id standing registration first
+/// (identity unchanged keeps its pool), else an exact
+/// twin among the standing registrations.
+fn adopt_standing_pool<'a>(
+    provider: &mut ConfigProvider,
+    same_id: Option<&ConfigProvider>,
+    standing: impl Iterator<Item = &'a ConfigProvider>,
+) {
+    if let Some(existing) = same_id {
+        if adopt_same_id_pool(provider, existing) {
+            return;
+        }
+    }
+    for existing in standing {
+        // A same-id standing registration in the other
+        // layer (a runtime shadow of a file provider, or
+        // the reverse) is the same identity, not a twin.
+        let adopted = if existing.id == provider.id {
+            adopt_same_id_pool(provider, existing)
+        } else {
+            adopt_twin_pool(provider, existing)
+        };
+        if adopted {
+            return;
+        }
+    }
 }
 
 /// Base URL with cosmetic spelling normalized for pool
@@ -4398,6 +4553,99 @@ mod tests {
             back.mark_auth_fault(0);
             assert_eq!(back.healthy_keys(), 1);
         }
+    }
+
+    #[test]
+    fn runtime_replacement_and_exact_twin_share_pool_wave96() {
+        // Wave 96 batch A: file reload and discovery
+        // carried the live pool over an unchanged identity,
+        // but an admin runtime-provider save rebuilt a
+        // fresh pool, so a display-name-only edit forgot
+        // auth retirements/429 cooldowns and dead keys
+        // were retried. An exact twin (same endpoint, same
+        // presentation, same keys under a second provider
+        // id) likewise held a separate pool, so a 402/429
+        // mark on one twin left the other twin selecting
+        // the same dead key. Static header name case and
+        // order are cosmetic identity too (HTTP header
+        // names are case-insensitive; duplicates are
+        // rejected at validation, so order states nothing).
+        let mut p = provider("a", vec!["x"], false);
+        p.base_url = "https://api.example.test/v1/chat/completions".into();
+        p.auth.secret = "sk-a-key-1".into();
+        p.api_keys = vec!["sk-a-key-2".into()];
+        p.headers = vec![
+            ("x-tenant".into(), "acme".into()),
+            ("x-region".into(), "eu".into()),
+        ];
+
+        // Runtime replacement, identity unchanged.
+        let r = Registry::from_config(&cfg(vec![], vec![]));
+        r.set_runtime_provider(build_provider(&p));
+        let pool = r.provider("a").unwrap().key_pool.clone();
+        pool.mark_auth_fault(0);
+        assert_eq!(pool.healthy_keys(), 1);
+        let mut renamed = p.clone();
+        renamed.display_name = Some("A renamed".into());
+        renamed.headers = vec![
+            ("X-Region".into(), "eu".into()),
+            ("X-Tenant".into(), "acme".into()),
+        ];
+        r.set_runtime_provider(build_provider(&renamed));
+        let after = r.provider("a").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool, &after),
+            "runtime save with unchanged identity keeps the pool"
+        );
+        assert_eq!(after.healthy_keys(), 1, "retirement survives the save");
+        // The conditional install path preserves it too.
+        assert!(r.set_runtime_provider_if(build_provider(&p), |_, _, _| true));
+        assert!(Arc::ptr_eq(
+            &pool,
+            &r.provider("a").unwrap().key_pool.clone()
+        ));
+        // A real identity change still gets a fresh pool.
+        let mut moved = p.clone();
+        moved.base_url = "https://api.other.test/v1/chat/completions".into();
+        r.set_runtime_provider(build_provider(&moved));
+        let fresh = r.provider("a").unwrap().key_pool.clone();
+        assert!(!Arc::ptr_eq(&pool, &fresh), "moved endpoint is fresh");
+        assert_eq!(fresh.healthy_keys(), 2);
+
+        // Exact twins in the file share one pool: a mark
+        // recorded through one id benches the same key
+        // under the other id.
+        let mut twin = p.clone();
+        twin.id = "b".into();
+        twin.models = provider("b", vec!["y"], false).models;
+        let r = Registry::from_config(&cfg(vec![p.clone(), twin.clone()], vec![]));
+        let pool_a = r.provider("a").unwrap().key_pool.clone();
+        let pool_b = r.provider("b").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool_a, &pool_b),
+            "exact twins share the key pool"
+        );
+        pool_a.mark_cooldown_stated(0, None, Duration::from_secs(600), None);
+        assert_eq!(pool_b.healthy_keys(), 1, "402-style mark benches the twin");
+        // Reload keeps the shared pool and its marks.
+        r.reload(&cfg(vec![p.clone(), twin], vec![]));
+        assert!(Arc::ptr_eq(
+            &pool_a,
+            &r.provider("b").unwrap().key_pool.clone()
+        ));
+        assert_eq!(pool_a.healthy_keys(), 1);
+
+        // A twin added by reload inherits the standing
+        // pool's marks instead of starting fresh beside it.
+        let r = Registry::from_config(&cfg(vec![p.clone()], vec![]));
+        let pool = r.provider("a").unwrap().key_pool.clone();
+        pool.mark_auth_fault(0);
+        let mut twin = p.clone();
+        twin.id = "b".into();
+        r.reload(&cfg(vec![p, twin], vec![]));
+        let pool_b = r.provider("b").unwrap().key_pool.clone();
+        assert!(Arc::ptr_eq(&pool, &pool_b), "added twin joins the pool");
+        assert_eq!(pool_b.healthy_keys(), 1, "standing retirement inherited");
     }
 
     #[test]

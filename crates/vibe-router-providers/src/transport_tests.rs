@@ -7542,3 +7542,40 @@ async fn duplicate_retry_after_longest_wins_wave95() {
         other => panic!("expected Json 429, got {other:?}"),
     }
 }
+
+/// Wave 96 batch A: literal values under credential
+/// header names outside the old segment list
+/// (`x-session-id`, `x-signature`, a separator-less
+/// `accesstoken`) were presented but never exact-scrubbed,
+/// so an upstream echoing one relayed it verbatim.
+/// Fake fixtures only.
+#[tokio::test]
+async fn session_signature_literal_headers_scrubbed_wave96() {
+    let session_secret = "sess-fixture-96a";
+    let signature_secret = "sig-fixture-96b";
+    let access_secret = "access-fixture-96c";
+    let body = format!(
+        r#"{{"error":{{"message":"echo {session_secret} {signature_secret} {access_secret} quota"}}}}"#
+    );
+    let mock = MockUpstream::json(401, "Unauthorized", &body).await;
+    let mut p = provider("mock", &mock.url(), "");
+    p.headers = vec![
+        ("x-session-id".into(), session_secret.into()),
+        ("x-signature".into(), signature_secret.into()),
+        ("accesstoken".into(), access_secret.into()),
+        ("x-test".into(), "visible".into()),
+    ];
+    let resp = HttpUpstream::new(registry_for(p))
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    match resp {
+        UpstreamResponse::Json { body, .. } => {
+            let text = body.to_string();
+            for secret in [session_secret, signature_secret, access_secret] {
+                assert!(!text.contains(secret), "echoed secret leaked: {text}");
+            }
+            assert!(text.contains("quota"), "wording survives: {text}");
+        }
+        other => panic!("expected Json, got {other:?}"),
+    }
+}

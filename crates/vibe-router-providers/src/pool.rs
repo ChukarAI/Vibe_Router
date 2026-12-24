@@ -552,6 +552,86 @@ impl ProviderKeyPool {
         self.default_cooldown
     }
 
+    /// The configured auth-fault cooldown (wave 96 batch
+    /// A): twin sharing judges it, because a shared pool
+    /// carries one retirement window for both ids.
+    pub fn auth_cooldown(&self) -> Duration {
+        *self.auth_cooldown.lock()
+    }
+
+    /// Whether both pools hold exactly the same slots in
+    /// the same order (wave 96 batch A): a pool that
+    /// gained a dynamically added key is no longer the
+    /// exact twin its config states, and converging it
+    /// onto the other pool would drop that key.
+    pub fn same_slots(&self, other: &Self) -> bool {
+        // Snapshot each pool under its own lock, never
+        // both at once: concurrent twin adoptions in
+        // opposite directions must not deadlock on lock
+        // order.
+        let refs = |pool: &Self| -> Vec<SecretRef> {
+            pool.slots
+                .lock()
+                .iter()
+                .map(|slot| slot.secret_ref.clone())
+                .collect()
+        };
+        refs(self) == refs(other)
+    }
+
+    /// Merge another pool's per-slot state into this one
+    /// (wave 96 batch A): exact twins (same endpoint,
+    /// same keys in the same order) that held separate
+    /// pools converge on one shared pool without losing
+    /// either side's marks. Cooldown/pacing take the
+    /// later reopen, backoff and lifetime counters the
+    /// larger value. In-flight counts do not merge: the
+    /// guards that own them release into the pool they
+    /// selected from, so copying the count here would
+    /// leak it. Slot counts must match (identity
+    /// guarantees it); a mismatch merges nothing.
+    pub fn absorb_state(&self, other: &Self) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let other_slots = other.slots.lock().clone();
+        let mut slots = self.slots.lock();
+        if slots.len() != other_slots.len()
+            || slots
+                .iter()
+                .zip(&other_slots)
+                .any(|(slot, other_slot)| slot.secret_ref != other_slot.secret_ref)
+        {
+            return;
+        }
+        let mut changed = false;
+        for (slot, other_slot) in slots.iter_mut().zip(&other_slots) {
+            if let Some(until) = other_slot.cooldown_until {
+                if slot.cooldown_until.is_none_or(|t| t < until) {
+                    slot.cooldown_until = Some(until);
+                    slot.cooldown_recorded_at = other_slot.cooldown_recorded_at;
+                    changed = true;
+                }
+            }
+            if let Some(until) = other_slot.pacing_until {
+                if slot.pacing_until.is_none_or(|t| t < until) {
+                    slot.pacing_until = Some(until);
+                    changed = true;
+                }
+            }
+            if other_slot.consecutive_429s > slot.consecutive_429s {
+                slot.consecutive_429s = other_slot.consecutive_429s;
+                changed = true;
+            }
+            slot.total_calls = slot.total_calls.max(other_slot.total_calls);
+            slot.total_429s = slot.total_429s.max(other_slot.total_429s);
+        }
+        drop(slots);
+        if changed {
+            bump_key_pool_generation();
+        }
+    }
+
     pub fn empty() -> Self {
         Self::new(Vec::new(), KeySelectionStrategy::RoundRobin)
     }

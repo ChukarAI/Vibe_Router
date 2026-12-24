@@ -225,6 +225,42 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                 }
             }
             let mut rest = rest.trim_start_matches([' ', '\t', ':']);
+            // Bare delay-seconds (wave 96 batch A):
+            // "retry after 60" / "retry-after: 60" is the
+            // Retry-After spelling with the unit implied.
+            // Only a number ending the clause counts — a
+            // following word ("3 attempts") is not a wait,
+            // and a stated unit takes the compound path.
+            if component(rest).is_none() {
+                // Digits with internal separators only: a
+                // trailing comma/dot is clause punctuation
+                // ("retry in 60, please", "in 45.").
+                let bytes = rest.as_bytes();
+                let mut digits = 0;
+                while digits < bytes.len()
+                    && (bytes[digits].is_ascii_digit()
+                        || ((bytes[digits] == b',' || bytes[digits] == b'.')
+                            && bytes
+                                .get(digits + 1)
+                                .is_some_and(|next| next.is_ascii_digit())))
+                {
+                    digits += 1;
+                }
+                if digits > 0 {
+                    let tail = &rest[digits..];
+                    let clause_end = tail.is_empty()
+                        || tail.starts_with(['.', ',', ';', ':', ')', ']', '}', '"', '\'']);
+                    if clause_end {
+                        if let Ok(value) = rest[..digits].replace(',', "").parse::<f64>() {
+                            if value.is_finite() && value > 0.0 {
+                                let wait = Duration::from_secs_f64(value.min(7.0 * 86_400.0));
+                                best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             // Compound: sum consecutive components joined
             // by spaces, a comma, or "and". A tail that is
             // not another component ends the wait ("1 hour
@@ -2144,6 +2180,16 @@ mod in_stream_error_status_tests {
         ] {
             assert_eq!(secs(text), None, "{text}");
         }
+        // Wave 96 batch A: a bare number after a retry
+        // verb is the Retry-After delay-seconds spelling
+        // ("retry after 60", "retry-after: 60"); it used
+        // to state no wait, so the key reopened inside
+        // the stated window. A bare number followed by a
+        // word still states nothing ("3 attempts" above).
+        assert_eq!(secs("quota exceeded, retry after 60"), Some(60));
+        assert_eq!(secs("retry-after: 90"), Some(90));
+        assert_eq!(secs("try again in 45."), Some(45));
+        assert_eq!(secs("retry in 60, please"), Some(60));
     }
 
     #[test]

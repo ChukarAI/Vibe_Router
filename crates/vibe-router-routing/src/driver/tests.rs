@@ -12303,6 +12303,67 @@ async fn count_tokens_records_pooled_quota_overload_invalid_model_wave95() {
 }
 
 #[tokio::test]
+async fn count_tokens_records_503_overloaded_wording_wave96() {
+    // Wave 96 batch A: a bare 529 records its overload
+    // verdict (wave 95), but the same overloaded verdict
+    // stated on a 503 recorded nothing, so every later
+    // count re-contacted the overloaded head. A generic
+    // 503 without overload wording stays unrecorded
+    // (it may be the count endpoint alone).
+    use super::CountTokensOutcome;
+    for (body, cooling) in [
+        (err_body("overloaded_error: model overloaded"), true),
+        (err_body("service unavailable"), false),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        let registry = MapRegistry::new(chains).with_formats(formats);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(503, body.clone())]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        for round in 0..2 {
+            let outcome = r
+                .count_tokens(
+                    serde_json::json!({
+                        "model": "chain",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    }),
+                    None,
+                    vibe_router_core::DataPolicyRequirement::default(),
+                    true,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, CountTokensOutcome::Counted { native: false, .. }),
+                "{body} round {round}: estimate, got {outcome:?}"
+            );
+        }
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            if cooling { 1 } else { 2 },
+            "{body}: second count contact"
+        );
+        assert_eq!(!health.peek("a/x").is_ready(), cooling, "{body}: cooling");
+    }
+}
+
+#[tokio::test]
 async fn member_cap_not_armed_by_metered_free_only_tail_wave93() {
     // Wave 93 batch A finding 9: has_alternative judged
     // the tail's free state only for the daily-budget

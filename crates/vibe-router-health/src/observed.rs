@@ -141,7 +141,7 @@ impl ObservedLimit {
         now_ms: u64,
     ) -> Option<Self> {
         let mut limit_requests = None;
-        let mut remaining_requests = None;
+        let mut remaining_requests: Option<u64> = None;
         let mut limit_tokens = None;
         let mut remaining_tokens: Option<u64> = None;
         // Reset / retry-after values are parsed eagerly; a
@@ -159,7 +159,7 @@ impl ObservedLimit {
         // Dialect-specific slots first, generic fallbacks second: iterate
         // once, filling the most specific empty slot for each quantity.
         let mut limit_generic = None;
-        let mut remaining_generic = None;
+        let mut remaining_generic: Option<u64> = None;
 
         for (name, value) in headers {
             let value = value.trim();
@@ -174,10 +174,21 @@ impl ObservedLimit {
                     limit_generic = limit_generic.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-remaining-requests" | "anthropic-ratelimit-requests-remaining" => {
-                    remaining_requests = remaining_requests.or_else(|| value.parse::<u64>().ok());
+                    // Most constrained stated remaining wins
+                    // (wave 96 batch A), like the token
+                    // windows below: a duplicate `0` beside a
+                    // stale positive is an exhausted window,
+                    // and first-wins read it as window left.
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        remaining_requests =
+                            Some(remaining_requests.map_or(parsed, |cur| cur.min(parsed)));
+                    }
                 }
                 "x-ratelimit-remaining" => {
-                    remaining_generic = remaining_generic.or_else(|| value.parse::<u64>().ok());
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        remaining_generic =
+                            Some(remaining_generic.map_or(parsed, |cur| cur.min(parsed)));
+                    }
                 }
                 "x-ratelimit-limit-tokens" | "anthropic-ratelimit-tokens-limit" => {
                     limit_tokens = limit_tokens.or_else(|| value.parse::<u64>().ok());
@@ -212,7 +223,14 @@ impl ObservedLimit {
         }
 
         let limit_requests = limit_requests.or(limit_generic);
-        let remaining_requests = remaining_requests.or(remaining_generic);
+        // Specific and generic remaining are the same
+        // quantity stated twice: the most constrained
+        // wins (wave 96 batch A), never specific-shadows-
+        // generic.
+        let remaining_requests = match (remaining_requests, remaining_generic) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         // Longest stated wait wins across the specific and
         // generic reset pair too (wave 95 batch A): a
         // specific reset that already passed parses to 0
@@ -1091,5 +1109,49 @@ mod tests {
         // valid one.
         let o = parse(vec![("retry-after", "soon"), ("retry-after", "45")]).unwrap();
         assert_eq!(o.retry_after_ms, Some(45_000));
+    }
+
+    #[test]
+    fn duplicate_remaining_requests_most_constrained_wins_wave96() {
+        // Wave 96 batch A: duplicate stated waits took
+        // the longest (wave 95) and token remaining took
+        // the minimum, but request remaining took the
+        // first parseable value, so a duplicate/generic
+        // `remaining: 0` beside a stale positive read as
+        // window left and proactive pacing never fired.
+        // The most constrained stated remaining wins,
+        // specific and generic alike; garbage does not
+        // poison a valid value.
+        for headers in [
+            vec![
+                ("x-ratelimit-remaining-requests", "499"),
+                ("x-ratelimit-remaining-requests", "0"),
+            ],
+            vec![
+                ("x-ratelimit-remaining-requests", "0"),
+                ("x-ratelimit-remaining-requests", "499"),
+            ],
+            vec![
+                ("x-ratelimit-remaining-requests", "499"),
+                ("x-ratelimit-remaining", "0"),
+            ],
+            vec![
+                ("anthropic-ratelimit-requests-remaining", "12"),
+                ("x-ratelimit-remaining", "3"),
+            ],
+        ] {
+            let o = parse(headers.clone()).unwrap();
+            assert_eq!(
+                o.remaining_requests,
+                Some(if headers[0].1 == "12" { 3 } else { 0 }),
+                "{headers:?}"
+            );
+        }
+        let o = parse(vec![
+            ("x-ratelimit-remaining-requests", "soon"),
+            ("x-ratelimit-remaining-requests", "7"),
+        ])
+        .unwrap();
+        assert_eq!(o.remaining_requests, Some(7));
     }
 }
