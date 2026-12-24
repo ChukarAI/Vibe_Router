@@ -6,6 +6,46 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 103 batch D numbers/deploy**: binary
+  16,615,512 bytes (16.62 MB / 15.85 MiB, sha256
+  `06541b14...a9daf`), 2755 tests listed (2754 pass;
+  sole failure the sandbox UDP-loopback
+  environmental in providers), local models 61
+  entries (24 stated tier, 50 latency p50, 51
+  offer), Rust 256,712 lines (crates .rs), demo 12
+  beats exit 0 on the final binary. Local deploy
+  runs the wave-103 binary (sha256 verified,
+  wave-102 kept bak-pre-wave103): assignment 200
+  tier/ready/`observed_success` on all roles,
+  `offline_fallback_recommended` false,
+  `catalog_replay_pending` false. Bounded
+  `daily-free` completion succeeded: exact `OK` in
+  2.37 s. External VM sync recorded in the wave-103
+  delta.
+- **Wave 103 batch C first-touch**: example config
+  and README name only live, evidence-backed model
+  ids (dead ids replaced; replacements not
+  live-probed); 404 hints cover doubled-slash and
+  singular endpoint spellings; install.sh refuses
+  empty-component versions. Flagged, not changed:
+  Docker HEALTHCHECK hardcodes port 20128 (static
+  observation); install.ps1/Docker unverified on
+  this machine.
+- **Wave 103 batch B load/assignment**: abandoned
+  storage-scan threads are pile-bounded so wedged
+  scans cannot accumulate without limit;
+  healthy-keys judging never parks workers. Deploy
+  scripts hardened outside the repo (watchdog and
+  supervisor treat an activating unit correctly,
+  SIGKILL recovery, atomic catalog mirror).
+- **Wave 103 batch A quota/key**: candidate-fault
+  wording on odd envelopes now rotates/marks by
+  its verdict; in-stream message verdicts judged;
+  endpoint-spelling twins share pool and health;
+  compound credential shapes scrubbed; stated-wait
+  dialect parity widened. Flagged: an
+  auth-presentation twin; identity-fingerprint
+  spelling deferred.
 - **Wave 102 batch D numbers/deploy**: binary
   16,483,224 bytes (16.48 MB / 15.72 MiB, sha256
   `1cd87578...5569f`), 2745 tests listed (full run
