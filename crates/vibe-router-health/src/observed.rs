@@ -170,7 +170,7 @@ impl ObservedLimit {
                 "x-ratelimit-limit-requests" | "anthropic-ratelimit-requests-limit" => {
                     limit_requests = limit_requests.or_else(|| value.parse::<u64>().ok());
                 }
-                "x-ratelimit-limit" => {
+                "x-ratelimit-limit" | "ratelimit-limit" => {
                     limit_generic = limit_generic.or_else(|| value.parse::<u64>().ok());
                 }
                 "x-ratelimit-remaining-requests" | "anthropic-ratelimit-requests-remaining" => {
@@ -184,7 +184,7 @@ impl ObservedLimit {
                             Some(remaining_requests.map_or(parsed, |cur| cur.min(parsed)));
                     }
                 }
-                "x-ratelimit-remaining" => {
+                "x-ratelimit-remaining" | "ratelimit-remaining" => {
                     if let Ok(parsed) = value.parse::<u64>() {
                         remaining_generic =
                             Some(remaining_generic.map_or(parsed, |cur| cur.min(parsed)));
@@ -203,10 +203,12 @@ impl ObservedLimit {
                             Some(remaining_tokens.map_or(parsed, |cur| cur.min(parsed)));
                     }
                 }
-                "x-ratelimit-reset-requests" | "anthropic-ratelimit-requests-reset" => {
+                "x-ratelimit-reset-requests"
+                | "anthropic-ratelimit-requests-reset"
+                | "x-ratelimit-reset-after" => {
                     reset_ms = reset_ms.max(parse_reset_ms(value, now_ms));
                 }
-                "x-ratelimit-reset" => {
+                "x-ratelimit-reset" | "ratelimit-reset" => {
                     reset_generic_ms = reset_generic_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset-tokens"
@@ -217,6 +219,12 @@ impl ObservedLimit {
                 }
                 "retry-after" => {
                     retry_ms = retry_ms.max(parse_retry_after_ms(value, now_ms));
+                }
+                // Millisecond spelling (wave 98 batch A):
+                // the same stated wait, longest wins
+                // across both spellings.
+                "retry-after-ms" => {
+                    retry_ms = retry_ms.max(parse_retry_after_ms_value(value));
                 }
                 _ => {}
             }
@@ -295,6 +303,13 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if let Some(ms) = parse_fractional_seconds_ms(v) {
         return Some(ms);
     }
+    // Duration-suffixed spelling (`60s`, `1m30s`,
+    // `500ms` — wave 98 batch A): gateways reuse the
+    // reset-header duration shape on Retry-After, and
+    // ignoring it stated no wait at all.
+    if let Some(ms) = parse_duration_ms(v) {
+        return Some(ms);
+    }
     // RFC 9110: a recipient must parse all three
     // HTTP-date spellings (wave 97 batch A). IMF-fixdate
     // is the sender's form; RFC 850 and asctime still
@@ -304,6 +319,13 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
         .or_else(|| parse_rfc850_ms(v, now_ms))
         .or_else(|| parse_asctime_ms(v))
         .map(|epoch_ms| epoch_ms.saturating_sub(now_ms))
+}
+
+/// A `retry-after-ms` value: milliseconds, fractional
+/// ceiled so the wait never under-runs.
+pub fn parse_retry_after_ms_value(raw: &str) -> Option<u64> {
+    let n: f64 = raw.trim().parse().ok()?;
+    (n.is_finite() && n >= 0.0).then(|| n.ceil() as u64)
 }
 
 /// Month number from its English abbreviation.
@@ -541,6 +563,15 @@ fn parse_reset_ms(raw: &str, now_ms: u64) -> Option<u64> {
         if let Some(epoch_ms) = parse_rfc3339_ms(v) {
             return Some(epoch_ms.saturating_sub(now_ms));
         }
+    }
+    // HTTP-date reset (wave 98 batch A): Retry-After
+    // dates parsed, the same date on a reset header
+    // stated no wait.
+    if let Some(epoch_ms) = parse_imf_fixdate_ms(v)
+        .or_else(|| parse_rfc850_ms(v, now_ms))
+        .or_else(|| parse_asctime_ms(v))
+    {
+        return Some(epoch_ms.saturating_sub(now_ms));
     }
     if let Some(ms) = parse_duration_ms(v) {
         return Some(ms);
@@ -1315,5 +1346,47 @@ mod tests {
             Some(60_500),
             "fractional epoch keeps its half second"
         );
+    }
+
+    #[test]
+    fn stated_wait_header_dialects_wave98() {
+        // Wave 98 batch A: stated waits in the other
+        // header dialects paced nothing — a duration-
+        // suffixed Retry-After (`60s`, the reset-header
+        // spelling gateways reuse), an HTTP-date reset
+        // (Retry-After dates parse, reset dates did
+        // not), the IETF `RateLimit-*` names, Discord's
+        // `x-ratelimit-reset-after`, and `retry-after-ms`
+        // were all ignored, so the key reopened inside
+        // the stated window.
+        assert_eq!(parse_retry_after_ms("60s", NOW), Some(60_000));
+        assert_eq!(parse_retry_after_ms("1m30s", NOW), Some(90_000));
+        assert_eq!(parse_retry_after_ms("500ms", NOW), Some(500));
+        let o = parse(vec![(
+            "x-ratelimit-reset-requests",
+            "Fri, 27 Nov 2026 12:01:05 GMT",
+        )])
+        .unwrap();
+        assert_eq!(o.reset_after_ms, Some(65_000), "HTTP-date reset");
+        let o = parse(vec![
+            ("ratelimit-limit", "100"),
+            ("ratelimit-remaining", "0"),
+            ("ratelimit-reset", "45"),
+        ])
+        .unwrap();
+        assert_eq!(o.limit_requests, Some(100));
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.cooldown_hint_ms(), Some(45_000));
+        let o = parse(vec![
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset-after", "12.5"),
+        ])
+        .unwrap();
+        assert_eq!(o.cooldown_hint_ms(), Some(12_500));
+        let o = parse(vec![("retry-after-ms", "2500")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(2_500));
+        // Longest stated wait still wins across dialects.
+        let o = parse(vec![("retry-after", "5"), ("retry-after-ms", "90000")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(90_000));
     }
 }

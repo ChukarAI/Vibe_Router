@@ -63,7 +63,8 @@ use vibe_router_core::{
     UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
-    parse_retry_after_ms, HealthState, ObservedLimit, MAX_OBSERVED_COOLDOWN_MS,
+    parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
+    MAX_OBSERVED_COOLDOWN_MS,
 };
 use vibe_router_translate::{chunk_is_pure_trailing_usage, NdjsonDecoder, SseDecoder};
 
@@ -409,6 +410,16 @@ impl HttpUpstream {
         for value in headers.get_all(reqwest::header::RETRY_AFTER) {
             if let Ok(raw) = value.to_str() {
                 if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
+                    header_wait = header_wait.max(Some(Duration::from_millis(ms)));
+                }
+            }
+        }
+        // The millisecond spelling states the same wait
+        // unclamped (wave 98 batch A): the observed hint
+        // alone would cap it at the cooldown ceiling.
+        for value in headers.get_all("retry-after-ms") {
+            if let Ok(raw) = value.to_str() {
+                if let Some(ms) = parse_retry_after_ms_value(raw) {
                     header_wait = header_wait.max(Some(Duration::from_millis(ms)));
                 }
             }
