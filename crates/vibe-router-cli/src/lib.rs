@@ -1169,6 +1169,17 @@ fn render_banner(lines: &[String]) -> String {
     out
 }
 
+/// Tokio worker count for `serve` (wave 97 batch B):
+/// one per core, floored at 8 so a small/loaded host
+/// always has a worker free to answer health/assignment
+/// while inference ingress prep (synchronous CPU)
+/// occupies the others. Unknown parallelism reads as
+/// the floor. Extra workers park; they cost stack
+/// reserve, not CPU.
+fn worker_thread_count(parallelism: Option<usize>) -> usize {
+    parallelism.unwrap_or(8).max(8)
+}
+
 /// Delay before the next remote-catalog sync attempt: the full
 /// interval after a success; after failures, a short backoff
 /// (30s doubling, capped at the interval) so a mirror that was
@@ -2007,13 +2018,19 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     // core, which on a small/loaded host left too few
     // workers to answer health/models while inference and
     // storage waits occupied them (load 14.5, health
-    // timed out). Floor of 4 workers, and a bounded
-    // blocking pool (tokio's 512 default lets spawn_blocking
-    // scans pile up threads behind the SQLite mutex).
-    let worker_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .max(4);
+    // timed out). Floor of 8 workers (wave 97 batch B,
+    // raised from 4: live 2026-12-24 05:25 Tehran
+    // assignment timed out under load ~10 while the unit
+    // stayed active; inference ingress prep is
+    // synchronous CPU on the worker, so with every worker
+    // inside a prep segment a probe task queues for the
+    // whole segment — extra mostly-parked workers let
+    // the OS schedule a probe thread instead), and a
+    // bounded blocking pool (tokio's 512 default lets
+    // spawn_blocking scans pile up threads behind the
+    // SQLite mutex).
+    let worker_threads =
+        worker_thread_count(std::thread::available_parallelism().map(|n| n.get()).ok());
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .max_blocking_threads(64)
@@ -9617,6 +9634,21 @@ id = "m"
         let widths: std::collections::HashSet<usize> =
             banner.lines().map(|l| l.chars().count()).collect();
         assert_eq!(widths.len(), 1, "every banner line same width:\n{banner}");
+    }
+
+    #[test]
+    fn worker_thread_floor_keeps_a_probe_worker_free_wave97() {
+        // Wave 97 batch B (live 2026-12-24 05:25 Tehran:
+        // assignment timeout under load ~10, unit active):
+        // the floor of 4 left every worker inside a
+        // synchronous inference-prep segment, queueing
+        // probe tasks for whole segments. Floor is 8;
+        // larger hosts keep one worker per core.
+        assert_eq!(worker_thread_count(None), 8);
+        assert_eq!(worker_thread_count(Some(1)), 8);
+        assert_eq!(worker_thread_count(Some(4)), 8);
+        assert_eq!(worker_thread_count(Some(8)), 8);
+        assert_eq!(worker_thread_count(Some(32)), 32);
     }
 
     #[test]

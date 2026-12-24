@@ -114,8 +114,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::Json;
+use axum::response::Response;
 use serde_json::json;
 use vibe_router_core::{
     DataPolicyRequirement, ModelInfo, ModelRegistry, PriceCeiling, QualityTier, Resolution,
@@ -1279,7 +1278,17 @@ pub async fn get_assignment(
             move || async move { compute_assignment_payload(state).await }
         })
         .await;
-    (StatusCode::OK, Json((*payload).clone())).into_response()
+    // Pre-serialized body (wave 97 batch B): a poll herd
+    // answers refcounted bytes instead of deep-cloning
+    // and re-serializing the payload on a tokio worker
+    // per poll under CPU saturation.
+    let mut resp = Response::new(axum::body::Body::from(payload.body.clone()));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    resp
 }
 
 /// One assignment payload computation (the flight's
@@ -1293,7 +1302,7 @@ pub async fn get_assignment(
 /// never queues behind storage scans on the shared
 /// blocking pool (timers, health, and inference keep
 /// moving).
-async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Value> {
+async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<crate::state::AssignmentPayload> {
     let started = std::time::Instant::now();
     // Credential providers from the standing registry /
     // roles, judged on a dedicated thread beside the
@@ -1430,7 +1439,7 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
         crate::state::run_on_dedicated_thread("assignment-compute", move || {
             let models_list = sync_state.registry.list();
             let model_count = models_list.len();
-            let payload = assignment_payload_sync(
+            let payload = crate::state::AssignmentPayload::new(assignment_payload_sync(
                 &sync_state,
                 roles_cfg,
                 models_list,
@@ -1441,7 +1450,7 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
                     verdicts: credential_verdicts,
                     deadline: credential_deadline,
                 },
-            );
+            ));
             (payload, model_count)
         })
         .await

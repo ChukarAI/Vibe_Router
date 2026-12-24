@@ -380,6 +380,16 @@ pub struct AppState {
     /// permit rides inside the blocking task; a second
     /// caller fails fast degraded instead of queueing.
     usage_scan_gate: Arc<tokio::sync::Semaphore>,
+    /// One-scan gate for the stored-provider list behind
+    /// `GET /api/health` (wave 97 batch B): the rollup's
+    /// `spawn_blocking` list queued unbounded behind the
+    /// SQLite connection mutex, one parked blocking task
+    /// per dashboard poll while a scan held it. One list
+    /// runs at a time; a poll that cannot take the permit
+    /// degrades to serving-only providers immediately
+    /// (the existing storage-error degradation), and the
+    /// permit rides inside the blocking task.
+    provider_list_gate: Arc<tokio::sync::Semaphore>,
     /// One-scan gate across daily-series keys (wave 93
     /// batch B): each `(days, today)` key single-flights
     /// its own scan, but a herd polling distinct day
@@ -1663,8 +1673,74 @@ pub(crate) const PAYLOAD_FLIGHT_WAIT_BOUND: Duration = COLD_EVIDENCE_BOUND;
 /// must not answer past it).
 type AssignmentGeneration = (u64, u64, u64, bool);
 
+/// One landed assignment payload with its wire body
+/// pre-serialized (wave 97 batch B): every poll used to
+/// deep-clone the payload `Value` and re-serialize it on
+/// a tokio worker, so a poll herd under CPU saturation
+/// multiplied exactly the CPU it was polling about
+/// (live 2026-12-24 05:25 Tehran assignment timeout
+/// under load ~10). The body serializes once, on the
+/// compute's dedicated thread; a poll answers a
+/// refcounted `Bytes` clone.
+#[derive(Debug)]
+pub(crate) struct AssignmentPayload {
+    pub value: serde_json::Value,
+    pub body: axum::body::Bytes,
+}
+
+impl AssignmentPayload {
+    pub(crate) fn new(value: serde_json::Value) -> Self {
+        let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            value,
+            body: axum::body::Bytes::from(body),
+        }
+    }
+}
+
+/// One landed unfiltered models listing with its wire
+/// body pre-serialized (wave 97 batch B, same herd
+/// reasoning as [`AssignmentPayload`]: the listing is
+/// tens of KiB and every poll deep-cloned the entry
+/// vector and re-serialized it on a worker). `entries`
+/// stays for retrieve/pagination, which read without
+/// cloning the whole list.
+#[derive(Debug)]
+pub(crate) struct ModelsListing {
+    pub entries: Arc<Vec<serde_json::Value>>,
+    pub body: axum::body::Bytes,
+}
+
+impl ModelsListing {
+    pub(crate) fn new(entries: Vec<serde_json::Value>) -> Self {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "object": "list",
+            "data": entries,
+        }))
+        .unwrap_or_else(|_| b"{\"object\":\"list\",\"data\":[]}".to_vec());
+        Self {
+            entries: Arc::new(entries),
+            body: axum::body::Bytes::from(body),
+        }
+    }
+}
+
+impl std::ops::Deref for AssignmentPayload {
+    type Target = serde_json::Value;
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl std::ops::Deref for ModelsListing {
+    type Target = [serde_json::Value];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
 /// The assignment payload flight.
-type AssignmentFlight = PayloadFlight<Arc<serde_json::Value>>;
+type AssignmentFlight = PayloadFlight<Arc<AssignmentPayload>>;
 /// The unfiltered models-listing flight (wave 96
 /// batch B): the listing build (augment screening,
 /// combo/alias aggregation, JSON assembly) used to
@@ -1674,7 +1750,7 @@ type AssignmentFlight = PayloadFlight<Arc<serde_json::Value>>;
 /// stale-served under the same discipline as a
 /// listing (it is an in-memory snapshot read; a real
 /// failure re-surfaces on the next compute).
-type ModelsFlight = PayloadFlight<Result<Arc<Vec<serde_json::Value>>, String>>;
+type ModelsFlight = PayloadFlight<Result<Arc<ModelsListing>, String>>;
 
 struct PayloadFlight<T> {
     shared: Arc<PayloadFlightShared<T>>,
@@ -3436,6 +3512,7 @@ impl AppState {
             totals_cache: FlightCache::new(),
             daily_caches: Mutex::new(DailyCaches::new()),
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
+            provider_list_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             daily_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             assignment_flight: AssignmentFlight::new(),
             models_flight: ModelsFlight::new(),
@@ -4455,9 +4532,9 @@ impl AppState {
     pub(crate) async fn assignment_payload<Fut>(
         &self,
         compute: impl FnOnce() -> Fut + Send + 'static,
-    ) -> Arc<serde_json::Value>
+    ) -> Arc<AssignmentPayload>
     where
-        Fut: std::future::Future<Output = Arc<serde_json::Value>> + Send + 'static,
+        Fut: std::future::Future<Output = Arc<AssignmentPayload>> + Send + 'static,
     {
         self.assignment_flight
             .get_or_compute_with_generation(self.payload_generation_reader(), compute)
@@ -4478,11 +4555,9 @@ impl AppState {
     pub(crate) async fn models_listing<Fut>(
         &self,
         compute: impl FnOnce() -> Fut + Send + 'static,
-    ) -> Result<Arc<Vec<serde_json::Value>>, String>
+    ) -> Result<Arc<ModelsListing>, String>
     where
-        Fut: std::future::Future<Output = Result<Arc<Vec<serde_json::Value>>, String>>
-            + Send
-            + 'static,
+        Fut: std::future::Future<Output = Result<Arc<ModelsListing>, String>> + Send + 'static,
     {
         self.models_flight
             .get_or_compute_with_generation(self.payload_generation_reader(), compute)
@@ -4672,6 +4747,14 @@ impl AppState {
     /// (see `usage_scan_gate`), or fail fast degraded: a
     /// second scan queued behind an abandoned one is
     /// obsolete work piling on the connection mutex.
+    /// Take the one-scan permit for the stored-provider
+    /// list behind `GET /api/health` (see
+    /// `provider_list_gate`), or `None` to degrade to
+    /// serving-only providers for this poll.
+    pub(crate) fn try_provider_list_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.provider_list_gate.clone().try_acquire_owned().ok()
+    }
+
     pub(crate) fn try_usage_scan_permit(
         &self,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
@@ -7866,7 +7949,7 @@ mod tests {
         // computation; sequential polls inside the TTL
         // serve the landed payload, past it recompute
         // (wave 94 batch B).
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let released = Arc::new(AtomicBool::new(false));
         let mut handles = Vec::new();
@@ -7933,7 +8016,7 @@ mod tests {
         // the last payload (its refreshed_at states its
         // age) while the flight lands for the next poll;
         // no duplicate computation starts.
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let compute = |computes: Arc<AtomicUsize>| {
             move || {
@@ -8003,7 +8086,7 @@ mod tests {
         // detached supervisor, like FlightCache: a dropped
         // claimer changes nothing, waiters share the one
         // computation.
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let released = Arc::new(AtomicBool::new(false));
         let slow_compute = |computes: Arc<AtomicUsize>, released: Arc<AtomicBool>| {
@@ -8057,7 +8140,7 @@ mod tests {
         // (its FnOnce compute is consumed; looping would
         // re-claim with no compute), and a waiter
         // re-claims with its own compute and answers.
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let entered = Arc::new(AtomicBool::new(false));
         let claimer = {
             let flight = flight.clone();
@@ -8134,7 +8217,9 @@ mod tests {
                             while !released.load(Ordering::Relaxed) {
                                 tokio::time::sleep(Duration::from_millis(5)).await;
                             }
-                            Ok(Arc::new(vec![serde_json::json!({ "n": n })]))
+                            Ok(Arc::new(ModelsListing::new(vec![
+                                serde_json::json!({ "n": n }),
+                            ])))
                         }
                     })
                     .await
@@ -8144,7 +8229,7 @@ mod tests {
         released.store(true, Ordering::Relaxed);
         for handle in handles {
             let data = handle.await.expect("poll task").expect("listing builds");
-            assert_eq!(data[0]["n"], 1);
+            assert_eq!(data.entries[0]["n"], 1);
         }
         assert_eq!(builds.load(Ordering::Relaxed), 1, "one build for the herd");
         // Sequential poll inside the TTL: landed listing.
@@ -8154,12 +8239,17 @@ mod tests {
                 let builds = builds2.clone();
                 async move {
                     let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
-                    Ok(Arc::new(vec![serde_json::json!({ "n": n })]))
+                    Ok(Arc::new(ModelsListing::new(vec![
+                        serde_json::json!({ "n": n }),
+                    ])))
                 }
             })
             .await
             .expect("listing builds");
-        assert_eq!(again[0]["n"], 1, "inside the TTL the landed listing serves");
+        assert_eq!(
+            again.entries[0]["n"], 1,
+            "inside the TTL the landed listing serves"
+        );
         assert_eq!(builds.load(Ordering::Relaxed), 1);
         // Generation move invalidates inside the TTL.
         state.bump_assignment_generation();
@@ -8169,12 +8259,14 @@ mod tests {
                 let builds = builds3.clone();
                 async move {
                     let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
-                    Ok(Arc::new(vec![serde_json::json!({ "n": n })]))
+                    Ok(Arc::new(ModelsListing::new(vec![
+                        serde_json::json!({ "n": n }),
+                    ])))
                 }
             })
             .await
             .expect("listing builds");
-        assert_eq!(fresh[0]["n"], 2, "generation change rebuilds");
+        assert_eq!(fresh.entries[0]["n"], 2, "generation change rebuilds");
         assert_eq!(builds.load(Ordering::Relaxed), 2);
     }
 
@@ -8187,7 +8279,7 @@ mod tests {
         // polling about. The last payload now serves for
         // a short stated TTL (400ms) under the same
         // single-flight; past it the next poll recomputes.
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let health_gen = Arc::new(AtomicU64::new(7));
         let generation =
@@ -8246,7 +8338,7 @@ mod tests {
         // in-flight payload computed from before it. The
         // waiter must loop and recompute under its own
         // generation; the claimer keeps its payload.
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let released = Arc::new(AtomicBool::new(false));
         let claimer = {
@@ -8320,7 +8412,7 @@ mod tests {
         // the claimed value (the over-budget leg can
         // flip back). The next poll recomputes; that
         // landing, generation steady, caches normally.
-        let flight = Arc::new(AssignmentFlight::new());
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
         let computes = Arc::new(AtomicUsize::new(0));
         let over_budget = Arc::new(AtomicBool::new(false));
         let generation =
@@ -8388,17 +8480,23 @@ mod tests {
                 let computes = computes.clone();
                 async move {
                     let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
-                    Arc::new(serde_json::json!({ "n": n }))
+                    Arc::new(AssignmentPayload::new(serde_json::json!({ "n": n })))
                 }
             }
         };
         let first = state.assignment_payload(compute(computes.clone())).await;
-        assert_eq!(first["n"], 1);
+        assert_eq!(first.value["n"], 1);
+        // Pre-serialized body is the same payload (wave 97
+        // batch B): polls answer these bytes verbatim.
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&first.body).unwrap(),
+            first.value
+        );
         // Identity-preserving pass: TTL still serves.
         let before = state.registry.identity_fingerprint();
         state.purge_cache_on_identity_change(&before);
         let second = state.assignment_payload(compute(computes.clone())).await;
-        assert_eq!(second["n"], 1, "no identity change, TTL serves");
+        assert_eq!(second.value["n"], 1, "no identity change, TTL serves");
         // Catalog landing registers a provider: identity
         // moves, the landed payload must not answer.
         let before = state.registry.identity_fingerprint();
@@ -8441,7 +8539,7 @@ mod tests {
         state.purge_cache_on_identity_change(&before);
         let third = state.assignment_payload(compute(computes.clone())).await;
         assert_eq!(
-            third["n"], 2,
+            third.value["n"], 2,
             "catalog identity change invalidates the assignment TTL cache"
         );
         assert_eq!(computes.load(Ordering::Relaxed), 2);
