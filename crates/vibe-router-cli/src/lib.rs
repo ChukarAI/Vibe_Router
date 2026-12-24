@@ -1996,12 +1996,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
     // accounts could read or modify the keys. Warning
     // only, same
     // wording as `config validate`.
-    for warning in
-        secret_permission_warnings(&cfg, args.config.exists().then_some(args.config.as_path()))
-    {
-        tracing::warn!("{warning}");
-        warn_line(&format!("warning: {warning}"));
-    }
+    emit_secret_permission_warnings(&secret_permission_warnings(
+        &cfg,
+        args.config.exists().then_some(args.config.as_path()),
+    ));
 
     let bind_addr = cfg.bind_addr();
     let bind_host = cfg.server.host.clone();
@@ -2534,10 +2532,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                                     &fresh,
                                                     Some(Path::new(&path)),
                                                 );
-                                                for warning in &warnings {
-                                                    tracing::warn!("{warning}");
-                                                    warn_line(&format!("warning: {warning}"));
-                                                }
+                                                emit_secret_permission_warnings(&warnings);
                                                 // The secret-mode poll
                                                 // below judges the new
                                                 // config's references
@@ -2583,12 +2578,10 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                 &secret_refs,
                                 Some(Path::new(&path)),
                             );
-                            for warning in
-                                new_secret_warnings(&mut warned_secret_warnings, current)
-                            {
-                                tracing::warn!("{warning}");
-                                warn_line(&format!("warning: {warning}"));
-                            }
+                            emit_secret_permission_warnings(&new_secret_warnings(
+                                &mut warned_secret_warnings,
+                                current,
+                            ));
                         },
                     )
                     .await;
@@ -3573,6 +3566,20 @@ fn exposed_secret_file_mode(_path: &Path) -> Option<u32> {
 /// files and stays silent).
 fn secret_permission_warnings(cfg: &AppConfig, config_path: Option<&Path>) -> Vec<String> {
     secret_permission_warnings_for_refs(&file_secret_refs(cfg), config_path)
+}
+
+/// Emit secret-permission warnings on the operator-facing
+/// stderr channel, in the same `warning: ...` wording
+/// `config validate` prints. One channel only: the
+/// tracing subscriber also writes stderr, so emitting on
+/// both printed every warning twice on a default first
+/// run (wave 98 batch C). `warn_line` also cannot be
+/// silenced by a `RUST_LOG` filter, which a security
+/// warning must not be.
+fn emit_secret_permission_warnings(warnings: &[String]) {
+    for warning in warnings {
+        warn_line(&format!("warning: {warning}"));
+    }
 }
 
 /// [`secret_permission_warnings`] over pre-collected
@@ -10411,6 +10418,43 @@ id = "m"
         );
         assert!(validate_secrets(&cfg_pooled, &none, true).is_err());
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn secret_permission_warnings_emit_once_wave98() {
+        // Wave 98 batch C (first-touch audit): startup,
+        // hot-reload, and the secret-mode poll each emitted
+        // every secret-permission warning twice on the same
+        // stderr, once as a tracing WARN line and once as
+        // the plain `warning: ...` line, so a stranger's
+        // first `serve` showed each warning duplicated.
+        // The three sites share one emitter; it must use
+        // the single operator-facing channel (the wording
+        // `config validate` prints, unsilenceable by a
+        // RUST_LOG filter), never both. The serve/reload
+        // paths have no in-process stderr harness, so this
+        // pins the wiring by source, like the wave 86
+        // reload-warning check.
+        let src = include_str!("lib.rs");
+        let emitter = src
+            .split("fn emit_secret_permission_warnings")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("emitter exists");
+        assert!(
+            emitter.contains("warn_line"),
+            "emitter uses the operator-facing channel: {emitter}"
+        );
+        assert!(
+            !emitter.contains("tracing::warn"),
+            "emitter must not also log through tracing (duplicate stderr line): {emitter}"
+        );
+        assert_eq!(
+            src.matches(concat!("emit_secret_permission_warnings", "(&"))
+                .count(),
+            3,
+            "startup, reload, and secret-mode poll all emit through the one helper"
+        );
     }
 
     #[cfg(unix)]
