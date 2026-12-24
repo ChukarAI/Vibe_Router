@@ -7224,6 +7224,71 @@ async fn count_tokens_data_collection_deny_never_forwards_to_training() {
 }
 
 #[tokio::test]
+async fn count_tokens_native_forward_obeys_member_cap_wave98() {
+    use super::CountTokensOutcome;
+    // Wave 98 batch B: the native count forward was the one
+    // upstream send outside the per-member cap — its
+    // deadline was the whole request budget (180s default,
+    // 60s connect), so a hung Anthropic head held an
+    // advisory count for the budget while the local
+    // estimate alternative sat ready. The cap must cut
+    // the forward and fall back to the estimate, exactly
+    // as it hastens failover to a real alternative.
+    let mut chains = HashMap::new();
+    chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+    let mut formats = HashMap::new();
+    formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+    let registry = Arc::new(MapRegistry::new(chains).with_formats(formats));
+    let mut scripts = HashMap::new();
+    scripts.insert(
+        "x".to_string(),
+        vec![Script::DelayedJson(
+            Duration::from_secs(2),
+            200,
+            serde_json::json!({"input_tokens": 42}),
+        )],
+    );
+    let upstream = Arc::new(ScriptedUpstream::new(scripts));
+    let r = Router::new(
+        registry,
+        Arc::new(NoopHealth),
+        Arc::new(TestClassifier),
+        upstream.clone(),
+        Policy {
+            max_member_elapsed: Some(Duration::from_millis(50)),
+            ..quick_policy()
+        },
+    );
+    let started = std::time::Instant::now();
+    let outcome = r
+        .count_tokens(
+            serde_json::json!({
+                "model": "chain",
+                "messages": [{"role": "user", "content": "hello"}],
+            }),
+            None,
+            vibe_router_core::DataPolicyRequirement::default(),
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "member cap must cut the native count forward, took {:?}",
+        started.elapsed()
+    );
+    match outcome {
+        CountTokensOutcome::Counted { native, .. } => {
+            assert!(!native, "cut native count estimates locally");
+        }
+        other => panic!("expected counted, got {other:?}"),
+    }
+    assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn data_policy_gate_applies_to_direct_and_side_requests() {
     use vibe_router_core::{Capability, Retention, UpstreamOperation};
     // Direct provider/model: undeclared provider under a

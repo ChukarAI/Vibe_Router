@@ -1692,9 +1692,22 @@ where
         // at the deadline falls back to the local estimate
         // like any other native-count failure (the count
         // is advisory; it never terminally exhausts).
+        // Per-member cap (wave 98 batch B): this forward
+        // was the one upstream send outside
+        // `max_member_elapsed` (default 30s), so a hung
+        // Anthropic head held the count for the whole
+        // request budget / connect timeout while the
+        // local estimate alternative sat ready. The
+        // estimate is always an alternative here, so the
+        // cap always binds when set; `0`/absent in config
+        // already resolved to `None` (explicit disable).
         let budget = deadline.map_or(self.policy.request_budget, |d| {
             std::time::Duration::from_millis(d.effective_ms())
         });
+        let budget = match self.policy.max_member_elapsed {
+            Some(cap) => budget.min(cap),
+            None => budget,
+        };
         let deadline = instant_plus(Instant::now(), budget);
         let count_started = Instant::now();
         let response = self

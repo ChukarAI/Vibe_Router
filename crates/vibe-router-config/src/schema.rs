@@ -3540,7 +3540,11 @@ pub struct StrategyConfig {
     /// behind the member; the sole/last member is uncapped,
     /// so the cap hastens failover to a real alternative
     /// and never converts a would-be serve into a terminal
-    /// timeout. A capped member also reserves one
+    /// timeout. The native `count_tokens` forward is the
+    /// one always-capped send (wave 98 batch B): its
+    /// alternative is the local estimate, so a hung head
+    /// is cut at the cap and the count estimates instead
+    /// of holding for the whole request budget. A capped member also reserves one
     /// contacted send for that alternative: its retries /
     /// key rotation cannot spend the last send and strand
     /// the failover, at the cost of its final retry.
