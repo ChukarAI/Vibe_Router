@@ -128,6 +128,12 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "available in ",
         "try again within ",
         "retry within ",
+        // Wave 99 batch A: the same window stated
+        // with these verbs.
+        "wait ",
+        "available after ",
+        "come back in ",
+        "try in ",
     ];
     const SOFTENERS: &[&str] = &[
         "about ",
@@ -684,6 +690,17 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         }
         _ => {}
     }
+    // A FastAPI-style `detail` object states the wait
+    // in its own fields/message (wave 99 batch A); the
+    // string spelling already reads below.
+    let detail_containers: Vec<&serde_json::Value> = containers
+        .iter()
+        .filter_map(|container| match container.get("detail") {
+            Some(detail @ serde_json::Value::Object(_)) => Some(detail),
+            _ => None,
+        })
+        .collect();
+    containers.extend(detail_containers);
     for container in containers {
         for field in [
             "retry_after",
@@ -2457,6 +2474,13 @@ mod in_stream_error_status_tests {
         assert_eq!(secs("retry-after: 90"), Some(90));
         assert_eq!(secs("try again in 45."), Some(45));
         assert_eq!(secs("retry in 60, please"), Some(60));
+        // Wave 99 batch A: the same window stated with
+        // these verbs stated no wait, so the key/model
+        // reopened inside it.
+        assert_eq!(secs("rate limited, wait 60 seconds"), Some(60));
+        assert_eq!(secs("quota exceeded, available after 5 minutes"), Some(300));
+        assert_eq!(secs("come back in 2 hours"), Some(7_200));
+        assert_eq!(secs("please try in 30 seconds"), Some(30));
     }
 
     #[test]
@@ -2549,6 +2573,18 @@ mod in_stream_error_status_tests {
             (
                 json!({"error": {"retry_after": "soon", "retry_after_ms": 30_000, "reset_at": NOW + 600}}),
                 600.0,
+            ),
+            // Wave 99 batch A: a FastAPI-style detail
+            // object states the wait in its own fields /
+            // message, at either level.
+            (json!({"detail": {"retry_after": 900}}), 900.0),
+            (
+                json!({"detail": {"message": "quota, retry in 5 minutes"}}),
+                300.0,
+            ),
+            (
+                json!({"error": {"detail": {"retry_after_ms": 45_000}}}),
+                45.0,
             ),
             // Absurd durations clamp at one day.
             (json!({"error": {"retry_after": 1e300}}), 86_400.0),
