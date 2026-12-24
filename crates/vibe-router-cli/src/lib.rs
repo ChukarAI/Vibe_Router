@@ -222,7 +222,9 @@ pub struct TuiArgs {
 pub enum AliasCommands {
     /// Set or update a virtual model alias
     Set {
+        /// Alias name clients will send as the model
         alias: String,
+        /// Combo, provider/model, or alias it resolves to
         target: String,
         #[command(flatten)]
         args: CommonArgs,
@@ -235,6 +237,7 @@ pub enum AliasCommands {
 pub enum ProxyCommands {
     /// Add a proxy endpoint with tier tag
     Add {
+        /// Proxy endpoint URL (e.g. http://127.0.0.1:7890)
         url: String,
         /// Tier tag: cf-worker, datacenter, residential, direct
         /// (default cf-worker for a new proxy; an existing proxy
@@ -308,6 +311,8 @@ pub enum KeyCommands {
         /// Provider id (e.g. `groq`)
         provider_id: String,
         /// The API key, or a reference like `env:GROQ_KEY_2`
+        /// (prefer the reference: a literal key on the command
+        /// line is visible in `ps` and shell history)
         api_key: String,
         #[command(flatten)]
         args: CommonArgs,
@@ -315,6 +320,7 @@ pub enum KeyCommands {
 
     /// List a provider's configured keys (masked)
     List {
+        /// Provider id (e.g. `groq`)
         provider_id: String,
         #[command(flatten)]
         args: CommonArgs,
@@ -13891,6 +13897,41 @@ models = ["deepseek/deepseek-chat"]
             assert!(!out.contains("admin-secret"), "{tool:?}: {out}");
             assert!(out.contains("<your-configured-api-key>"), "{tool:?}: {out}");
         }
+    }
+
+    #[test]
+    fn positional_help_describes_every_argument() {
+        // Wave 99 batch C: `alias set`, `proxy add`, and
+        // `providers keys list` printed blank argument
+        // descriptions, and `providers keys add` never warned
+        // that a literal key on argv is visible in `ps` and
+        // shell history (the env: reference is the safe form).
+        use clap::CommandFactory as _;
+        let mut cmd = Cli::command();
+        let help = |cmd: &mut clap::Command, path: &[&str]| -> String {
+            let mut cur = cmd;
+            for name in path {
+                cur = cur
+                    .find_subcommand_mut(name)
+                    .unwrap_or_else(|| panic!("subcommand {name}"));
+            }
+            cur.render_help().to_string()
+        };
+        let alias = help(&mut cmd, &["alias", "set"]);
+        assert!(alias.contains("Alias name clients will send"), "{alias}");
+        assert!(
+            alias.contains("Combo, provider/model, or alias it resolves to"),
+            "{alias}"
+        );
+        let proxy = help(&mut cmd, &["proxy", "add"]);
+        assert!(proxy.contains("Proxy endpoint URL"), "{proxy}");
+        let keys_list = help(&mut cmd, &["providers", "keys", "list"]);
+        assert!(
+            keys_list.contains("Provider id (e.g. `groq`)"),
+            "{keys_list}"
+        );
+        let keys_add = help(&mut cmd, &["providers", "keys", "add"]);
+        assert!(keys_add.contains("shell history"), "{keys_add}");
     }
 
     #[test]
