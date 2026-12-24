@@ -2154,6 +2154,11 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         // readiness on that is an owner decision, and the
         // probe docs say green is not inference-ready.
         if let Some(url) = cfg.server.remote_catalog_url.clone() {
+            // Label assignment payloads catalog-pending
+            // until the first replay attempt completes
+            // (wave 97 batch B): tier/quality nulls in
+            // that window are not stated-unknown.
+            state.set_catalog_replay_pending(true);
             let cat_state = state.clone();
             let interval = cfg.server.remote_catalog_interval_secs.max(30);
             background_tasks.push(tokio::spawn(async move {
@@ -2194,6 +2199,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                                     replay_catalog_snapshot(&cat_state, &url, &mut tracked)
                                         .await;
                                 replayed = true;
+                                cat_state.set_catalog_replay_pending(false);
                             }
                             // No redirects: a 3xx from the feed
                             // host must not bounce the sync to an

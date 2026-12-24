@@ -427,6 +427,16 @@ pub struct AppState {
     /// aggregates/proven caches stale instead of paying
     /// the cold scan bound on the first poll.
     last_evidence_save_unix: AtomicU64,
+    /// A remote-catalog snapshot replay is still pending
+    /// (wave 97 batch B): set by the CLI when a catalog
+    /// feed is configured, cleared when the first replay
+    /// attempt completes. Assignment labels it
+    /// (`catalog_replay_pending`) so a first poll after
+    /// restart whose tier/quality are still null reads
+    /// as catalog-pending, not as stated-unknown.
+    /// Readiness semantics are unchanged (gating the
+    /// probe on catalog replay stays an owner decision).
+    catalog_replay_pending: AtomicBool,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -3602,6 +3612,7 @@ impl AppState {
             models_flight: ModelsFlight::new(),
             assignment_generation: Arc::new(AtomicU64::new(0)),
             last_evidence_save_unix: AtomicU64::new(0),
+            catalog_replay_pending: AtomicBool::new(false),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -4730,6 +4741,21 @@ impl AppState {
     /// a bump first let a payload claimed in between
     /// compute the old state and cache it under the new
     /// generation.
+    /// Whether the first remote-catalog snapshot replay
+    /// is still pending (wave 97 batch B).
+    pub fn catalog_replay_pending(&self) -> bool {
+        self.catalog_replay_pending.load(Ordering::Relaxed)
+    }
+
+    /// Set/clear the catalog-replay-pending label. A
+    /// change bumps the assignment generation so a
+    /// TTL-cached payload never keeps the stale label.
+    pub fn set_catalog_replay_pending(&self, pending: bool) {
+        if self.catalog_replay_pending.swap(pending, Ordering::Relaxed) != pending {
+            self.bump_assignment_generation();
+        }
+    }
+
     pub(crate) fn bump_assignment_generation(&self) {
         self.assignment_generation.fetch_add(1, Ordering::Relaxed);
     }

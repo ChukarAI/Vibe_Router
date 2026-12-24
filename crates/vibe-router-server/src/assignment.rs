@@ -2043,7 +2043,15 @@ fn assignment_payload_sync(
             "chat": chat_obj
         },
         "refreshed_at": refreshed_at,
-        "offline_fallback_recommended": offline_fallback
+        "offline_fallback_recommended": offline_fallback,
+        // Honest degraded labelling (wave 97 batch B):
+        // true only while the first remote-catalog
+        // snapshot replay after startup is still
+        // pending, when tier/quality may read null
+        // because catalog metadata has not landed yet —
+        // not because nothing stated them. Additive;
+        // status/readiness semantics unchanged.
+        "catalog_replay_pending": state.catalog_replay_pending()
     });
 
     payload
@@ -3239,6 +3247,25 @@ mod tests {
         assert_eq!(v["roles"]["boss"]["context_window"], 424242, "{v}");
         assert_eq!(v["roles"]["boss"]["context_window_defaulted"], false);
         assert_eq!(v["roles"]["debug"]["context_window"], 111111, "{v}");
+    }
+
+    #[tokio::test]
+    async fn catalog_replay_pending_labelled_wave97() {
+        // Wave 97 batch B (deferred catalog readiness
+        // gate, labelling form): while the first catalog
+        // replay is pending the payload says so, so null
+        // tier/quality in that window does not read as
+        // stated-unknown; clearing it flips the label on
+        // the next poll (generation bump beats the TTL).
+        let state = readiness_state().await;
+        let v = assignment_json(&state).await;
+        assert_eq!(v["catalog_replay_pending"], false, "{v}");
+        state.set_catalog_replay_pending(true);
+        let v = assignment_json(&state).await;
+        assert_eq!(v["catalog_replay_pending"], true, "{v}");
+        state.set_catalog_replay_pending(false);
+        let v = assignment_json(&state).await;
+        assert_eq!(v["catalog_replay_pending"], false, "{v}");
     }
 
     #[tokio::test]
