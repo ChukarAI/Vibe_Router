@@ -95,7 +95,11 @@
 //! payload serves sequential polls for a short stated
 //! TTL (400ms, wave 94 batch B) unless readiness moved
 //! since it was claimed, its synchronous segment runs
-//! on the blocking pool, credential verdicts judge in
+//! on a dedicated thread (wave 96 batch B: the shared
+//! blocking pool queues behind storage scans), the
+//! flight owns the computation and a slow compute
+//! answers the last payload stale past a 2s wait bound,
+//! credential verdicts judge in
 //! parallel under one payload deadline (the
 //! missing-provider second pass spends only the
 //! remaining budget) with expired
@@ -559,6 +563,28 @@ fn credential_provider_ids(model_ids: &[String], state: &AppState) -> Vec<String
         }
     }
     providers
+}
+
+/// Credential judging order for one payload (wave 96
+/// batch B): configured role models first, then the
+/// listed models in list order, deduplicated. Judging
+/// runs in batches under one deadline and providers
+/// past it read `Unavailable` for the payload, so list
+/// order alone let a large catalog's tail push the
+/// role routes' own providers past the deadline under
+/// load — the roles flipped unavailable while their
+/// routes served. Role verdicts now judge in the first
+/// batch; the deadline expiry lands on catalog tail
+/// providers, whose snapshots degrade for one payload.
+fn prioritized_credential_model_ids(role_names: &[String], listed_ids: Vec<String>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ordered = Vec::with_capacity(role_names.len() + listed_ids.len());
+    for id in role_names.iter().cloned().chain(listed_ids) {
+        if seen.insert(id.clone()) {
+            ordered.push(id);
+        }
+    }
+    ordered
 }
 
 /// Prefetch credential verdicts for `provider_ids` into
@@ -1239,51 +1265,69 @@ pub async fn get_assignment(
     // (400ms) unless health moved since it was claimed
     // (wave 94 batch B; see `AssignmentFlight`).
     let payload = state
-        .assignment_payload(|| {
+        .assignment_payload({
             let state = state.clone();
-            async move { compute_assignment_payload(state).await }
+            move || async move { compute_assignment_payload(state).await }
         })
         .await;
     (StatusCode::OK, Json((*payload).clone())).into_response()
 }
 
-/// One assignment payload computation (the single-flight
-/// claimer's work, wave 93 batch B): evidence pair and
-/// credential verdicts fetch in parallel under their
-/// shared bounds, the registry re-lists after the waits
-/// so catalog metadata landing mid-wait is reflected,
-/// and the synchronous segment runs on the blocking
-/// pool with owned inputs so it never parks a tokio
-/// worker (timers, health, and inference keep moving).
+/// One assignment payload computation (the flight's
+/// work, wave 93 batch B; flight-owns-work wave 96
+/// batch B): evidence pair and credential verdicts
+/// fetch in parallel under their shared bounds, the
+/// registry re-lists after the waits so catalog
+/// metadata landing mid-wait is reflected, and the
+/// synchronous segment runs on a dedicated thread with
+/// owned inputs so it never parks a tokio worker and
+/// never queues behind storage scans on the shared
+/// blocking pool (timers, health, and inference keep
+/// moving).
 async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Value> {
     let started = std::time::Instant::now();
     // Credential providers from the standing registry /
-    // roles, judged on the blocking pool beside the
-    // evidence wait: a cold secret filesystem overlaps
-    // the cold evidence bound instead of stacking behind
-    // it. Providers a catalog landing adds mid-wait are
+    // roles, judged on a dedicated thread beside the
+    // evidence wait (wave 96 batch B: the shared
+    // blocking pool queues behind storage scans, and
+    // the deadline only starts once the task starts):
+    // a cold secret filesystem overlaps the cold
+    // evidence bound instead of stacking behind it.
+    // Providers a catalog landing adds mid-wait are
     // judged in a second bounded pass in the sync
-    // segment (missing-only).
+    // segment (missing-only). Role models judge first
+    // (see `prioritized_credential_model_ids`).
     // One credential deadline for the whole payload
     // (wave 94 batch B): the first pass and the
-    // missing-provider second pass share it.
+    // missing-provider second pass share it, and the
+    // await below is bounded by it (wave 96 batch B) —
+    // a verdict pass that has not landed by the
+    // deadline reads missing, and the sync segment's
+    // missing pass spends the zero remaining budget
+    // reading those providers Unavailable for this
+    // payload, instead of the join waiting unbounded.
     let credential_deadline = started + CREDENTIAL_JUDGE_DEADLINE;
     let roles_initial = state.roles.read().clone();
     let credential_state = state.clone();
-    let credential_task = tokio::task::spawn_blocking(move || {
-        let model_ids = if all_roles_configured(&roles_initial) {
-            configured_role_model_names(&roles_initial)
-        } else {
-            credential_state
-                .registry
-                .list()
-                .into_iter()
-                .map(|m| m.id)
-                .collect()
-        };
-        let providers = credential_provider_ids(&model_ids, &credential_state);
-        prefetch_credentials(&credential_state, providers, credential_deadline)
-    });
+    let credential_task =
+        crate::state::run_on_dedicated_thread("assignment-credentials", move || {
+            let role_names = configured_role_model_names(&roles_initial);
+            let model_ids = if all_roles_configured(&roles_initial) {
+                role_names
+            } else {
+                prioritized_credential_model_ids(
+                    &role_names,
+                    credential_state
+                        .registry
+                        .list()
+                        .into_iter()
+                        .map(|m| m.id)
+                        .collect(),
+                )
+            };
+            let providers = credential_provider_ids(&model_ids, &credential_state);
+            prefetch_credentials(&credential_state, providers, credential_deadline)
+        });
     // Measured aggregates feed the ranked picks AND the
     // readiness basis (wave 78 batch E): a configured
     // role whose route succeeded before a restart must
@@ -1302,11 +1346,18 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
     // its flight lands the snapshot for the next poll;
     // a standing snapshot serves stale immediately.
     let evidence_started = std::time::Instant::now();
+    let credential_wait = credential_deadline.saturating_duration_since(std::time::Instant::now());
     let (evidence, credential_verdicts) = tokio::join!(state.model_evidence_cached(), async {
-        match credential_task.await {
-            Ok(verdicts) => verdicts,
-            Err(e) => {
+        match tokio::time::timeout(credential_wait, credential_task).await {
+            Ok(Ok(verdicts)) => verdicts,
+            Ok(Err(e)) => {
                 tracing::warn!("assignment credential prefetch failed: {e}");
+                HashMap::new()
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "assignment credential prefetch missed its deadline;                      missing providers read unavailable for this payload"
+                );
                 HashMap::new()
             }
         }
@@ -1357,28 +1408,35 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<serde_json::Val
     // left tier/quality null in that payload even though
     // the metadata had arrived by answer time. Roles
     // re-read with it, one generation for the payload.
+    // The list itself builds inside the dedicated
+    // thread (wave 96 batch B): registry list clones
+    // and combo-aggregates every entry, synchronous CPU
+    // that used to run on the async worker before the
+    // blocking-pool hop.
     let roles_cfg = state.roles.read().clone();
-    let models_list = state.registry.list();
-    let model_count = models_list.len();
     let all_configured = all_roles_configured(&roles_cfg);
     let compute_started = std::time::Instant::now();
     let sync_state = state.clone();
-    let payload = tokio::task::spawn_blocking(move || {
-        assignment_payload_sync(
-            &sync_state,
-            roles_cfg,
-            models_list,
-            aggregates,
-            proven_history,
-            evidence_available,
-            CredentialPrefetch {
-                verdicts: credential_verdicts,
-                deadline: credential_deadline,
-            },
-        )
-    })
-    .await
-    .expect("assignment compute task");
+    let (payload, model_count) =
+        crate::state::run_on_dedicated_thread("assignment-compute", move || {
+            let models_list = sync_state.registry.list();
+            let model_count = models_list.len();
+            let payload = assignment_payload_sync(
+                &sync_state,
+                roles_cfg,
+                models_list,
+                aggregates,
+                proven_history,
+                evidence_available,
+                CredentialPrefetch {
+                    verdicts: credential_verdicts,
+                    deadline: credential_deadline,
+                },
+            );
+            (payload, model_count)
+        })
+        .await
+        .expect("assignment compute task");
     let compute_ms = compute_started.elapsed().as_millis() as u64;
     let total_ms = started.elapsed().as_millis() as u64;
     // Phase timing (wave 93 batch B): one bounded line
@@ -1570,12 +1628,17 @@ fn assignment_payload_sync(
     // (catalog landed mid-wait) judge in one bounded
     // parallel pass — neither multiplies per member or
     // per provider inside the snapshot scan.
+    // Role models first (wave 96 batch B): the
+    // missing-provider credential pass below judges in
+    // this order under the remaining deadline budget,
+    // so role verdicts land before catalog tail ones.
     let snapshot_model_ids: Vec<String> = if all_configured {
         configured_role_model_names(&roles_cfg)
     } else {
-        let mut ids: Vec<String> = models_list.iter().map(|m| m.id.clone()).collect();
-        ids.extend(configured_role_model_names(&roles_cfg));
-        ids
+        prioritized_credential_model_ids(
+            &configured_role_model_names(&roles_cfg),
+            models_list.iter().map(|m| m.id.clone()).collect(),
+        )
     };
     let mut credential_verdicts = credential_verdicts;
     let missing_providers: Vec<String> = credential_provider_ids(&snapshot_model_ids, state)
@@ -4753,6 +4816,29 @@ mod tests {
         assert_eq!(verdicts["p0"], CredentialServability::Servable);
     }
 
+    #[test]
+    fn credential_judging_role_models_first_wave96() {
+        // Wave 96 batch B: credential verdicts judge in
+        // batches under one deadline and providers past
+        // it read Unavailable for the payload. List order
+        // alone let a large catalog push the role
+        // routes' providers past the deadline under
+        // load, flipping roles unavailable while their
+        // routes served. Role models judge first,
+        // deduplicated, list order preserved behind them.
+        let roles = vec!["groq/chat".to_string(), "gemini/boss".to_string()];
+        let listed: Vec<String> = (0..80)
+            .map(|i| format!("tail{i}/m"))
+            .chain(["gemini/boss".to_string(), "groq/chat".to_string()])
+            .collect();
+        let ordered = prioritized_credential_model_ids(&roles, listed);
+        assert_eq!(ordered[0], "groq/chat");
+        assert_eq!(ordered[1], "gemini/boss");
+        assert_eq!(ordered[2], "tail0/m");
+        assert_eq!(ordered.len(), 82, "duplicates collapse");
+        assert_eq!(ordered.iter().filter(|id| *id == "gemini/boss").count(), 1);
+    }
+
     #[tokio::test]
     async fn credential_second_pass_spends_remaining_budget_wave94() {
         // Wave 94 batch B: the missing-provider second
@@ -4856,6 +4942,56 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
+    }
+
+    #[test]
+    fn assignment_answers_with_blocking_pool_saturated_wave96() {
+        // Wave 96 batch B (live 2026-12-24 03:02 Tehran:
+        // assignment 17.989s, models 11.418s): the
+        // credential prefetch and the synchronous payload
+        // segment ran on the shared blocking pool
+        // (max_blocking_threads=64 in production), whose
+        // threads park behind the single SQLite connection
+        // mutex on storage scans. A saturated pool queued
+        // both segments unbounded — the 2s credential
+        // deadline only starts once the task starts, and
+        // the join! awaited it without a bound. The
+        // single-flight compute now runs its segments on
+        // dedicated threads (at most one compute at a
+        // time), so a wedged pool degrades evidence at
+        // the cold bound and the payload still answers.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let state = readiness_state().await;
+            // Park the pool's only blocking thread.
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let parked = barrier.clone();
+            let _park = tokio::task::spawn_blocking(move || {
+                parked.wait();
+            });
+            // Let the parked task claim the thread before
+            // the poll queues its own blocking work.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let started = std::time::Instant::now();
+            let answered =
+                tokio::time::timeout(std::time::Duration::from_secs(6), assignment_json(&state))
+                    .await;
+            let wall = started.elapsed();
+            // Release before asserting so the runtime can
+            // shut down either way.
+            barrier.wait();
+            let v = answered.expect("assignment answers despite a saturated blocking pool");
+            assert!(
+                wall < std::time::Duration::from_secs(4),
+                "cold bound plus compute, not pool queue time: {wall:?}"
+            );
+            assert_eq!(v["roles"]["boss"]["model"], "p/m", "{v}");
+        });
     }
 
     #[tokio::test]

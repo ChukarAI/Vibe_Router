@@ -395,6 +395,12 @@ pub struct AppState {
     /// polls share one computation instead of each
     /// re-running the synchronous snapshot/ranking scan.
     assignment_flight: AssignmentFlight,
+    /// In-flight unfiltered models-listing build (wave
+    /// 96 batch B; see [`ModelsFlight`]): concurrent
+    /// listing/retrieve polls share one build instead of
+    /// each re-running augment screening, aggregation,
+    /// and JSON assembly on a tokio worker.
+    models_flight: ModelsFlight,
     /// Assignment-cache invalidation generation (wave 94
     /// batch B): bumped after aggregates are invalidated,
     /// a config swap publishes, an admin publish lands,
@@ -1609,66 +1615,119 @@ impl<T, K> Drop for FlightGuard<T, K> {
 /// all are bounded by the stated staleness.
 pub(crate) const ASSIGNMENT_PAYLOAD_TTL: Duration = Duration::from_millis(400);
 
-/// Single-flight assignment payload computation (wave
-/// 93 batch B, TTL wave 94 batch B). Assignment polls
-/// arrive in herds (orchestrator + dashboard +
-/// keepalive), and each one used to re-run the whole
-/// synchronous segment — credential verdicts, per-member
-/// health evidence, augment screening, snapshot-all
-/// ranking — on a tokio worker, multiplying CPU exactly
-/// when the box was already loaded. Concurrent polls
-/// share one computation: the claimer computes (its
-/// synchronous segment on the blocking pool, see the
-/// assignment handler), waiters park on a watch channel
-/// and answer the same payload. The landed payload then
-/// serves sequential polls for
-/// [`ASSIGNMENT_PAYLOAD_TTL`] unless the health
-/// generation moved since it landed. A claimer that
-/// panics or disconnects clears the flight and one
-/// waiter re-claims; the last payload is untouched.
-/// Readiness generations an assignment payload was
-/// claimed under: (health, key-pool, state,
-/// over-budget) — wave 94 batch B TTL invalidation
-/// token, budget leg wave 95 batch B (crossing the
-/// daily cap re-ranks to free-only picks, so a payload
-/// claimed under the cap must not answer past it).
+/// How long a payload-flight waiter waits for the
+/// in-flight computation before answering the last
+/// landed payload stale (wave 96 batch B): the same 2s
+/// as the cold-evidence bound, so a slow compute under
+/// host load (live 2026-12-24 03:02 Tehran: assignment
+/// 17.989s, models 11.418s) cannot hold every poll for
+/// its whole run while a usable payload stands. The
+/// stale payload's own timestamps state its age; the
+/// flight lands for the next poll. With no landed
+/// payload (cold start) there is no honest stale
+/// answer, so the waiter waits for the flight, whose
+/// segments are individually bounded.
+pub(crate) const PAYLOAD_FLIGHT_WAIT_BOUND: Duration = COLD_EVIDENCE_BOUND;
+
+/// Single-flight payload computation (assignment wave
+/// 93 batch B, TTL wave 94 batch B; models listing and
+/// flight-owns-work wave 96 batch B). Assignment and
+/// models polls arrive in herds (orchestrator +
+/// dashboard + keepalive), and each one used to re-run
+/// the whole synchronous segment — credential verdicts,
+/// per-member health evidence, augment screening,
+/// snapshot-all ranking / listing build — multiplying
+/// CPU exactly when the box was already loaded.
+/// Concurrent polls share one computation; the landed
+/// payload then serves sequential polls for the TTL
+/// unless a readiness generation moved since it was
+/// claimed.
+///
+/// Flight-owns-work (wave 96 batch B, like
+/// [`FlightCache`]): the computation runs in a detached
+/// supervisor task owned by the flight, not by the
+/// claimer. A claimer disconnect (client timeout under
+/// load) used to clear the flight and the next poll
+/// re-claimed and recomputed the whole payload. Now a
+/// dropped claimer changes nothing; waiters share the
+/// one computation, bounded by
+/// [`PAYLOAD_FLIGHT_WAIT_BOUND`] when a landed payload
+/// stands to answer stale. A computation that panics
+/// clears the flight and one waiter re-claims; the
+/// last payload is untouched.
+/// Readiness generations a payload was claimed under:
+/// (health, key-pool, state, over-budget) — wave 94
+/// batch B TTL invalidation token, budget leg wave 95
+/// batch B (crossing the daily cap re-ranks to
+/// free-only picks, so a payload claimed under the cap
+/// must not answer past it).
 type AssignmentGeneration = (u64, u64, u64, bool);
 
-/// Landing channel for one assignment flight.
-type AssignmentPayloadReceiver = tokio::sync::watch::Receiver<Option<Arc<serde_json::Value>>>;
+/// The assignment payload flight.
+type AssignmentFlight = PayloadFlight<Arc<serde_json::Value>>;
+/// The unfiltered models-listing flight (wave 96
+/// batch B): the listing build (augment screening,
+/// combo/alias aggregation, JSON assembly) used to
+/// re-run per poll on a tokio worker with no
+/// single-flight at all. The error arm is the rates
+/// persistence failure message, cached and
+/// stale-served under the same discipline as a
+/// listing (it is an in-memory snapshot read; a real
+/// failure re-surfaces on the next compute).
+type ModelsFlight = PayloadFlight<Result<Arc<Vec<serde_json::Value>>, String>>;
 
-struct AssignmentFlight {
-    inner: Mutex<AssignmentFlightInner>,
+struct PayloadFlight<T> {
+    shared: Arc<PayloadFlightShared<T>>,
+    ttl: Duration,
+    wait_bound: Duration,
 }
 
-struct AssignmentFlightInner {
+struct PayloadFlightShared<T> {
+    inner: Mutex<PayloadFlightInner<T>>,
+}
+
+struct PayloadFlightInner<T> {
     /// In-flight computation: id, the generation it was
     /// claimed under (wave 95 batch B — a waiter under a
     /// newer generation must not accept its payload),
     /// and the landing channel.
-    flight: Option<(u64, AssignmentGeneration, AssignmentPayloadReceiver)>,
+    flight: Option<(
+        u64,
+        AssignmentGeneration,
+        tokio::sync::watch::Receiver<Option<T>>,
+    )>,
     next_id: u64,
     /// Last landed payload, when it landed, and the
     /// generation it was claimed under (wave 94
-    /// batch B TTL serving).
-    last: Option<(Instant, AssignmentGeneration, Arc<serde_json::Value>)>,
+    /// batch B TTL serving; wave 96 batch B bounded
+    /// stale answer past the wait bound).
+    last: Option<(Instant, AssignmentGeneration, T)>,
 }
 
-impl AssignmentFlight {
+impl<T> PayloadFlight<T> {
     fn new() -> Self {
+        Self::with_ttl_wait_bound(ASSIGNMENT_PAYLOAD_TTL, PAYLOAD_FLIGHT_WAIT_BOUND)
+    }
+
+    fn with_ttl_wait_bound(ttl: Duration, wait_bound: Duration) -> Self {
         Self {
-            inner: Mutex::new(AssignmentFlightInner {
-                flight: None,
-                next_id: 0,
-                last: None,
+            shared: Arc::new(PayloadFlightShared {
+                inner: Mutex::new(PayloadFlightInner {
+                    flight: None,
+                    next_id: 0,
+                    last: None,
+                }),
             }),
+            ttl,
+            wait_bound,
         }
     }
 
     #[cfg(test)]
-    async fn get_or_compute<Fut>(&self, compute: impl FnOnce() -> Fut) -> Arc<serde_json::Value>
+    async fn get_or_compute<Fut>(&self, compute: impl FnOnce() -> Fut + Send + 'static) -> T
     where
-        Fut: std::future::Future<Output = Arc<serde_json::Value>>,
+        T: Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
     {
         self.get_or_compute_with_generation(|| (0, 0, 0, false), compute)
             .await
@@ -1703,133 +1762,279 @@ impl AssignmentFlight {
     /// landing channel, never a busy spin.
     async fn get_or_compute_with_generation<Fut>(
         &self,
-        generation: impl Fn() -> AssignmentGeneration,
-        compute: impl FnOnce() -> Fut,
-    ) -> Arc<serde_json::Value>
+        generation: impl Fn() -> AssignmentGeneration + Send + Sync + 'static,
+        compute: impl FnOnce() -> Fut + Send + 'static,
+    ) -> T
     where
-        Fut: std::future::Future<Output = Arc<serde_json::Value>>,
+        T: Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = T> + Send + 'static,
     {
+        let generation: Arc<dyn Fn() -> AssignmentGeneration + Send + Sync> = Arc::new(generation);
         let mut compute = Some(compute);
         let mut waiter_loops = 0u32;
+        // One wait bound per poll across loop passes
+        // (wave 96 batch B): a generation loop must not
+        // stack a second bound behind the first while a
+        // landed payload stands to answer stale.
+        let wait_deadline = Instant::now() + self.wait_bound;
         loop {
             let generation_now = generation();
-            enum Role {
-                Cached(Arc<serde_json::Value>),
+            enum Role<T> {
+                Cached(T),
                 Claimer(
                     u64,
-                    AssignmentGeneration,
-                    tokio::sync::watch::Sender<Option<Arc<serde_json::Value>>>,
+                    tokio::sync::watch::Sender<Option<T>>,
+                    tokio::sync::watch::Receiver<Option<T>>,
+                    Option<T>,
                 ),
-                Waiter(AssignmentGeneration, AssignmentPayloadReceiver),
+                Waiter(
+                    AssignmentGeneration,
+                    tokio::sync::watch::Receiver<Option<T>>,
+                    Option<T>,
+                ),
             }
             let role = {
-                let mut inner = self.inner.lock();
+                let mut inner = self.shared.inner.lock();
                 let cached = match &inner.last {
                     Some((landed, claimed_generation, payload))
-                        if *claimed_generation == generation_now
-                            && landed.elapsed() < ASSIGNMENT_PAYLOAD_TTL =>
+                        if *claimed_generation == generation_now && landed.elapsed() < self.ttl =>
                     {
                         Some(payload.clone())
                     }
                     _ => None,
                 };
+                // The landed payload, whatever its age or
+                // generation: the bounded stale answer
+                // past the wait bound (wave 96 batch B).
+                let stale = inner.last.as_ref().map(|(_, _, payload)| payload.clone());
                 match cached {
                     Some(payload) => Role::Cached(payload),
                     None => match &inner.flight {
                         Some((_, claimed_generation, receiver)) => {
-                            Role::Waiter(*claimed_generation, receiver.clone())
+                            Role::Waiter(*claimed_generation, receiver.clone(), stale)
                         }
                         None => {
                             inner.next_id = inner.next_id.wrapping_add(1);
                             let id = inner.next_id;
                             let (sender, receiver) = tokio::sync::watch::channel(None);
-                            inner.flight = Some((id, generation_now, receiver));
-                            Role::Claimer(id, generation_now, sender)
+                            inner.flight = Some((id, generation_now, receiver.clone()));
+                            Role::Claimer(id, sender, receiver, stale)
                         }
                     },
                 }
             };
-            match role {
+            let (claimed_generation, mut receiver, stale, claimed_this_pass) = match role {
                 Role::Cached(payload) => return payload,
-                Role::Waiter(claimed_generation, mut receiver) => {
-                    match receiver.wait_for(|value| value.is_some()).await {
-                        Ok(value) => {
-                            // Compare against the generation
-                            // at this waiter's arrival, not a
-                            // landing re-read: a change that
-                            // lands while waiting postdates
-                            // arrival (the claimer answers
-                            // under the same staleness, and
-                            // the payload is not TTL-cached),
-                            // while churn during a long cold
-                            // compute must not send the whole
-                            // herd through a second cold wait.
-                            // After one loop the flight was
-                            // claimed at or after arrival, so
-                            // its payload stands regardless.
-                            if claimed_generation == generation_now || waiter_loops >= 1 {
-                                return value.as_ref().expect("wait_for matched Some").clone();
-                            }
-                            // The flight was claimed before a
-                            // change this waiter already knows
-                            // about: loop, re-read the
-                            // generation, and claim/wait under
-                            // the new one.
-                            waiter_loops += 1;
-                            continue;
-                        }
-                        // Claimer died without a payload
-                        // (panic/disconnect): loop and one
-                        // waiter re-claims.
-                        Err(_) => continue,
-                    }
+                Role::Waiter(claimed_generation, receiver, stale) => {
+                    (claimed_generation, receiver, stale, false)
                 }
-                Role::Claimer(id, claimed_generation, sender) => {
-                    struct FlightGuard<'a> {
-                        flight: &'a AssignmentFlight,
-                        id: u64,
-                        armed: bool,
-                    }
-                    impl Drop for FlightGuard<'_> {
-                        fn drop(&mut self) {
-                            if self.armed {
-                                let mut inner = self.flight.inner.lock();
-                                if matches!(&inner.flight, Some((id, _, _)) if *id == self.id) {
+                Role::Claimer(id, sender, receiver, stale) => {
+                    // Flight-owns-work (wave 96 batch B):
+                    // the supervisor owns the compute, so
+                    // this claimer disconnecting cannot
+                    // clear the flight or duplicate the
+                    // work. The claimer then waits like
+                    // any waiter, bounded stale answer
+                    // included.
+                    let compute = compute.take().expect("claimer holds the compute");
+                    let shared = self.shared.clone();
+                    let generation = generation.clone();
+                    tokio::spawn(async move {
+                        struct FlightGuard<T> {
+                            shared: Arc<PayloadFlightShared<T>>,
+                            id: u64,
+                            armed: bool,
+                        }
+                        impl<T> Drop for FlightGuard<T> {
+                            fn drop(&mut self) {
+                                if self.armed {
+                                    let mut inner = self.shared.inner.lock();
+                                    if matches!(&inner.flight, Some((id, _, _)) if *id == self.id) {
+                                        inner.flight = None;
+                                    }
+                                }
+                            }
+                        }
+                        let mut guard = FlightGuard {
+                            shared: shared.clone(),
+                            id,
+                            armed: true,
+                        };
+                        // The compute itself spawns too, so
+                        // a panicking compute clears the
+                        // flight (waiters re-claim) instead
+                        // of wedging it.
+                        match tokio::spawn(compute()).await {
+                            Ok(payload) => {
+                                // Publish before clearing:
+                                // waiters hold receiver
+                                // clones and read the payload
+                                // even after the flight slot
+                                // clears.
+                                let _ = sender.send(Some(payload.clone()));
+                                let mut inner = shared.inner.lock();
+                                if matches!(&inner.flight, Some((flight_id, _, _)) if *flight_id == id)
+                                {
+                                    inner.flight = None;
+                                }
+                                // TTL-cache only if the
+                                // generation stands where it
+                                // was claimed: a change
+                                // mid-compute means this
+                                // payload may predate it, and
+                                // the next poll must
+                                // recompute.
+                                if generation() == generation_now {
+                                    inner.last = Some((Instant::now(), generation_now, payload));
+                                }
+                            }
+                            Err(_) => {
+                                // Panic: clear the flight
+                                // slot BEFORE the sender
+                                // drops below, or a waiter
+                                // looping on the closed
+                                // channel finds the dead
+                                // flight still occupying the
+                                // slot and spins on it
+                                // instead of re-claiming.
+                                let mut inner = shared.inner.lock();
+                                if matches!(&inner.flight, Some((flight_id, _, _)) if *flight_id == id)
+                                {
                                     inner.flight = None;
                                 }
                             }
                         }
-                    }
-                    let mut guard = FlightGuard {
-                        flight: self,
-                        id,
-                        armed: true,
-                    };
-                    let compute = compute.take().expect("claimer holds the compute");
-                    let payload = compute().await;
-                    // Publish before clearing: waiters hold
-                    // receiver clones and read the payload
-                    // even after the flight slot clears.
-                    let _ = sender.send(Some(payload.clone()));
-                    {
-                        let mut inner = self.inner.lock();
-                        if matches!(&inner.flight, Some((flight_id, _, _)) if *flight_id == id) {
-                            inner.flight = None;
-                        }
-                        // TTL-cache only if the generation
-                        // stands where it was claimed: a
-                        // change mid-compute means this
-                        // payload may predate it, and the
-                        // next poll must recompute.
-                        if generation() == claimed_generation {
-                            inner.last =
-                                Some((Instant::now(), claimed_generation, payload.clone()));
+                        // On panic the sender drops with
+                        // the supervisor: waiters see the
+                        // closed channel and re-claim.
+                        guard.armed = false;
+                    });
+                    (generation_now, receiver, stale, true)
+                }
+            };
+            // Wait for the landing, bounded when a landed
+            // payload stands to answer stale (wave 96
+            // batch B). Cold (no stale) waits for the
+            // flight: there is no honest payload to
+            // answer instead.
+            let landed = {
+                let wait = receiver.wait_for(|value| value.is_some());
+                match &stale {
+                    Some(stale_payload) => {
+                        let remaining = wait_deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(remaining, wait).await {
+                            Ok(result) => result,
+                            Err(_) => return stale_payload.clone(),
                         }
                     }
-                    guard.armed = false;
-                    return payload;
+                    None => wait.await,
+                }
+            };
+            match landed {
+                Ok(value) => {
+                    // Compare against the generation at
+                    // this waiter's arrival, not a landing
+                    // re-read: a change that lands while
+                    // waiting postdates arrival (the
+                    // claimer answers under the same
+                    // staleness, and the payload is not
+                    // TTL-cached), while churn during a
+                    // long cold compute must not send the
+                    // whole herd through a second cold
+                    // wait. After one loop the flight was
+                    // claimed at or after arrival, so its
+                    // payload stands regardless.
+                    if claimed_generation == generation_now || waiter_loops >= 1 {
+                        return value.as_ref().expect("wait_for matched Some").clone();
+                    }
+                    // The flight was claimed before a
+                    // change this waiter already knows
+                    // about: loop, re-read the generation,
+                    // and claim/wait under the new one —
+                    // unless the wait bound already
+                    // passed and a landed payload stands,
+                    // which answers stale instead of
+                    // stacking a second wait (wave 96
+                    // batch B load trade, stated).
+                    if let Some(stale_payload) = &stale {
+                        if Instant::now() >= wait_deadline {
+                            return stale_payload.clone();
+                        }
+                    }
+                    waiter_loops += 1;
+                    continue;
+                }
+                // Compute died without a payload (panic):
+                // a waiter loops and re-claims with its
+                // own compute, unless the bound passed
+                // over a standing stale payload. The
+                // claimer whose compute panicked has no
+                // compute left to re-claim with: it
+                // answers the standing stale payload, or
+                // re-panics exactly as the pre-flight-
+                // owns-work claimer did, while waiters
+                // re-claim behind it.
+                Err(_) => {
+                    if claimed_this_pass {
+                        if let Some(stale_payload) = &stale {
+                            return stale_payload.clone();
+                        }
+                        panic!("payload compute panicked");
+                    }
+                    if let Some(stale_payload) = &stale {
+                        if Instant::now() >= wait_deadline {
+                            return stale_payload.clone();
+                        }
+                    }
+                    continue;
                 }
             }
+        }
+    }
+}
+
+/// Run one synchronous segment on a dedicated thread
+/// (wave 96 batch B), answering through a oneshot.
+/// The thread spawns on first poll of this future, so
+/// a caller wanting the segment beside another wait
+/// must poll it concurrently (join/timeout), not
+/// merely construct it.
+///
+/// The assignment/models payload segments used to run
+/// on the shared blocking pool
+/// (`max_blocking_threads=64` in production), whose
+/// threads park behind the single SQLite connection
+/// mutex on storage scans: a saturated pool queued the
+/// segment unbounded, so the credential deadline (which
+/// only starts once its task starts) and the payload
+/// answer both waited pool queue time — live
+/// 2026-12-24 03:02 Tehran, assignment 17.989s and
+/// models 11.418s under host load. The payload flights
+/// single-flight their computations, so a dedicated
+/// thread per segment is bounded by construction (one
+/// assignment compute, one models build, plus the
+/// filtered-listing builds a client explicitly asked
+/// for) and can never queue behind storage scans. A
+/// thread-spawn failure or a panicking segment answers
+/// `Err` naming the segment, never a wedged oneshot;
+/// callers degrade or re-claim on it.
+pub(crate) async fn run_on_dedicated_thread<T, F>(name: &'static str, body: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let _ = tx.send(body());
+        });
+    match spawned {
+        Ok(_) => rx.await.map_err(|_| format!("{name} thread panicked")),
+        Err(e) => {
+            // The body was consumed by the failed spawn;
+            // there is nothing left to run inline.
+            Err(format!("{name} thread spawn failed: {e}"))
         }
     }
 }
@@ -3233,6 +3438,7 @@ impl AppState {
             usage_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             daily_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             assignment_flight: AssignmentFlight::new(),
+            models_flight: ModelsFlight::new(),
             assignment_generation: Arc::new(AtomicU64::new(0)),
         };
         // Stated prices must price usage from the first request:
@@ -4035,7 +4241,15 @@ impl AppState {
             return;
         }
         let state = self.clone();
-        tokio::spawn(async move {
+        // Blocking pool, not a tokio worker (wave 96
+        // batch B): the conversion + registry remerge
+        // (auto-combo regeneration) is synchronous CPU
+        // that used to run on whichever worker the
+        // spawned task landed on, competing with
+        // assignment/models/health under load. Queue
+        // delay here is harmless — ordering bookkeeping,
+        // slot already claimed.
+        tokio::task::spawn_blocking(move || {
             state.feed_measured_stats_claimed(&aggregates);
         });
     }
@@ -4240,27 +4454,60 @@ impl AppState {
     /// (wave 95 batch B) on every flight pass.
     pub(crate) async fn assignment_payload<Fut>(
         &self,
-        compute: impl FnOnce() -> Fut,
+        compute: impl FnOnce() -> Fut + Send + 'static,
     ) -> Arc<serde_json::Value>
     where
-        Fut: std::future::Future<Output = Arc<serde_json::Value>>,
+        Fut: std::future::Future<Output = Arc<serde_json::Value>> + Send + 'static,
     {
+        self.assignment_flight
+            .get_or_compute_with_generation(self.payload_generation_reader(), compute)
+            .await
+    }
+
+    /// Unfiltered models listing through the
+    /// single-flight (wave 96 batch B; see
+    /// [`ModelsFlight`]): concurrent listing/retrieve
+    /// polls share one build, the landed listing serves
+    /// sequential polls for the payload TTL unless a
+    /// readiness generation moved, and a slow build
+    /// past the wait bound answers the last listing
+    /// stale instead of holding every poll. Filtered
+    /// listings bypass this (their build differs) but
+    /// still run their synchronous segment off the
+    /// async workers.
+    pub(crate) async fn models_listing<Fut>(
+        &self,
+        compute: impl FnOnce() -> Fut + Send + 'static,
+    ) -> Result<Arc<Vec<serde_json::Value>>, String>
+    where
+        Fut: std::future::Future<Output = Result<Arc<Vec<serde_json::Value>>, String>>
+            + Send
+            + 'static,
+    {
+        self.models_flight
+            .get_or_compute_with_generation(self.payload_generation_reader(), compute)
+            .await
+    }
+
+    /// The readiness-generation token reader shared by
+    /// the assignment and models payload flights:
+    /// health, key-pool, state, and the daily-budget
+    /// verdict, re-read on every flight pass and at
+    /// landing.
+    fn payload_generation_reader(
+        &self,
+    ) -> impl Fn() -> AssignmentGeneration + Send + Sync + 'static {
         let health = self.health.clone();
         let budget = self.budget.clone();
         let assignment_generation = self.assignment_generation.clone();
-        self.assignment_flight
-            .get_or_compute_with_generation(
-                move || {
-                    (
-                        health.generation(),
-                        vibe_router_providers::key_pool_generation(),
-                        assignment_generation.load(Ordering::Relaxed),
-                        budget.over_budget(),
-                    )
-                },
-                compute,
+        move || {
+            (
+                health.generation(),
+                vibe_router_providers::key_pool_generation(),
+                assignment_generation.load(Ordering::Relaxed),
+                budget.over_budget(),
             )
-            .await
+        }
     }
 
     /// Cost breakdown + usage metrics, TTL-cached and
@@ -7651,22 +7898,284 @@ mod tests {
             "herd answers the same payload"
         );
         let again = flight
-            .get_or_compute(|| async {
-                computes.fetch_add(1, Ordering::Relaxed);
-                Arc::new(serde_json::json!({"n": 2}))
+            .get_or_compute({
+                let computes = computes.clone();
+                move || async move {
+                    computes.fetch_add(1, Ordering::Relaxed);
+                    Arc::new(serde_json::json!({"n": 2}))
+                }
             })
             .await;
         assert_eq!(again["n"], 1, "inside the TTL the landed payload serves");
         assert_eq!(computes.load(Ordering::Relaxed), 1);
         tokio::time::sleep(ASSIGNMENT_PAYLOAD_TTL + Duration::from_millis(50)).await;
         let recomputed = flight
-            .get_or_compute(|| async {
-                computes.fetch_add(1, Ordering::Relaxed);
-                Arc::new(serde_json::json!({"n": 2}))
+            .get_or_compute({
+                let computes = computes.clone();
+                move || async move {
+                    computes.fetch_add(1, Ordering::Relaxed);
+                    Arc::new(serde_json::json!({"n": 2}))
+                }
             })
             .await;
         assert_eq!(recomputed["n"], 2);
         assert_eq!(computes.load(Ordering::Relaxed), 2, "past-TTL recompute");
+    }
+
+    #[tokio::test]
+    async fn assignment_flight_slow_compute_answers_stale_bounded_wave96() {
+        // Wave 96 batch B (live 2026-12-24 03:02 Tehran:
+        // assignment 17.989s): the flight waiter (and the
+        // claimer) waited on the computation unbounded, so
+        // one slow compute under host load held every poll
+        // for its whole run even though a landed payload
+        // stood. Past the wait bound a poll now answers
+        // the last payload (its refreshed_at states its
+        // age) while the flight lands for the next poll;
+        // no duplicate computation starts.
+        let flight = Arc::new(AssignmentFlight::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let compute = |computes: Arc<AtomicUsize>| {
+            move || {
+                let computes = computes.clone();
+                async move {
+                    let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                    Arc::new(serde_json::json!({ "n": n }))
+                }
+            }
+        };
+        let first = flight.get_or_compute(compute(computes.clone())).await;
+        assert_eq!(first["n"], 1);
+        // Past the TTL the next poll recomputes; make that
+        // computation hang until released.
+        tokio::time::sleep(ASSIGNMENT_PAYLOAD_TTL + Duration::from_millis(50)).await;
+        let released = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            let released = released.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute(move || {
+                        let computes = computes.clone();
+                        let released = released.clone();
+                        async move {
+                            let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                            while !released.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Arc::new(serde_json::json!({ "n": n }))
+                        }
+                    })
+                    .await
+            })
+        };
+        let started = Instant::now();
+        let answered = tokio::time::timeout(Duration::from_secs(6), poller).await;
+        let wall = started.elapsed();
+        // Release before asserting so a failure cannot
+        // wedge the flight for the rest of the suite.
+        released.store(true, Ordering::Relaxed);
+        let answered = answered
+            .expect("slow compute must not hold the poll unbounded")
+            .expect("poll task");
+        assert_eq!(answered["n"], 1, "past the bound the last payload answers");
+        assert!(
+            wall < Duration::from_secs(4),
+            "bounded stale answer, not the compute's whole run: {wall:?}"
+        );
+        // The flight lands; the next poll reads the fresh
+        // payload without a second computation.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next = flight.get_or_compute(compute(computes.clone())).await;
+        assert_eq!(next["n"], 2, "landed flight serves the next poll");
+        assert_eq!(computes.load(Ordering::Relaxed), 2, "no duplicate compute");
+    }
+
+    #[tokio::test]
+    async fn assignment_flight_claimer_disconnect_owns_work_wave96() {
+        // Wave 96 batch B: the claimer owned the compute,
+        // so a claimer disconnect (client timeout under
+        // load) cleared the flight and the next poll
+        // re-claimed and recomputed the whole payload —
+        // herd recomputation exactly when the box is
+        // loaded. The flight now owns the work in a
+        // detached supervisor, like FlightCache: a dropped
+        // claimer changes nothing, waiters share the one
+        // computation.
+        let flight = Arc::new(AssignmentFlight::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let slow_compute = |computes: Arc<AtomicUsize>, released: Arc<AtomicBool>| {
+            move || {
+                let computes = computes.clone();
+                let released = released.clone();
+                async move {
+                    let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Arc::new(serde_json::json!({ "n": n }))
+                }
+            }
+        };
+        let claimer = {
+            let flight = flight.clone();
+            let compute = slow_compute(computes.clone(), released.clone());
+            tokio::spawn(async move { flight.get_or_compute(compute).await })
+        };
+        // Let the claimer claim and enter the compute,
+        // then drop it (client disconnect).
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(computes.load(Ordering::Relaxed), 1);
+        claimer.abort();
+        let _ = claimer.await;
+        let waiter = {
+            let flight = flight.clone();
+            let compute = slow_compute(computes.clone(), released.clone());
+            tokio::spawn(async move { flight.get_or_compute(compute).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        released.store(true, Ordering::Relaxed);
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter completes")
+            .expect("waiter task");
+        assert_eq!(waited["n"], 1, "waiter shares the flight-owned compute");
+        assert_eq!(
+            computes.load(Ordering::Relaxed),
+            1,
+            "claimer disconnect must not duplicate the computation"
+        );
+    }
+
+    #[tokio::test]
+    async fn assignment_flight_compute_panic_waiter_reclaims_wave96() {
+        // Wave 96 batch B flight-owns-work: a panicking
+        // compute must clear the flight (never wedge it),
+        // the claimer whose compute panicked re-panics
+        // (its FnOnce compute is consumed; looping would
+        // re-claim with no compute), and a waiter
+        // re-claims with its own compute and answers.
+        let flight = Arc::new(AssignmentFlight::new());
+        let entered = Arc::new(AtomicBool::new(false));
+        let claimer = {
+            let flight = flight.clone();
+            let entered = entered.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute(move || {
+                        let entered = entered.clone();
+                        async move {
+                            entered.store(true, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            panic!("compute boom");
+                        }
+                    })
+                    .await
+            })
+        };
+        // Wait until the claimer owns the flight and is
+        // inside the compute, so the waiter cannot claim
+        // first under load.
+        for _ in 0..400 {
+            if entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered.load(Ordering::Relaxed), "claimer entered compute");
+        let waiter = {
+            let flight = flight.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute(|| async { Arc::new(serde_json::json!({ "n": 2 })) })
+                    .await
+            })
+        };
+        let claimed = tokio::time::timeout(Duration::from_secs(5), claimer)
+            .await
+            .expect("claimer finishes");
+        assert!(claimed.is_err(), "panicking claimer re-panics");
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter finishes")
+            .expect("waiter task");
+        assert_eq!(waited["n"], 2, "waiter re-claims after the panic");
+    }
+
+    #[tokio::test]
+    async fn models_listing_herd_shares_one_build_wave96() {
+        // Wave 96 batch B: the unfiltered models listing
+        // had no single-flight at all — every poll (bare
+        // listing, pagination-only, retrieve) re-ran the
+        // whole build on a tokio worker, multiplying CPU
+        // under load (live models 11.418s). Concurrent
+        // polls now share one build through the payload
+        // flight, sequential polls inside the TTL serve
+        // the landed listing, and a readiness-generation
+        // change invalidates inside the TTL.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let builds = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let state = state.clone();
+            let builds = builds.clone();
+            let released = released.clone();
+            handles.push(tokio::spawn(async move {
+                state
+                    .models_listing(move || {
+                        let builds = builds.clone();
+                        let released = released.clone();
+                        async move {
+                            let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+                            while !released.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Ok(Arc::new(vec![serde_json::json!({ "n": n })]))
+                        }
+                    })
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        released.store(true, Ordering::Relaxed);
+        for handle in handles {
+            let data = handle.await.expect("poll task").expect("listing builds");
+            assert_eq!(data[0]["n"], 1);
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "one build for the herd");
+        // Sequential poll inside the TTL: landed listing.
+        let builds2 = builds.clone();
+        let again = state
+            .models_listing(move || {
+                let builds = builds2.clone();
+                async move {
+                    let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(Arc::new(vec![serde_json::json!({ "n": n })]))
+                }
+            })
+            .await
+            .expect("listing builds");
+        assert_eq!(again[0]["n"], 1, "inside the TTL the landed listing serves");
+        assert_eq!(builds.load(Ordering::Relaxed), 1);
+        // Generation move invalidates inside the TTL.
+        state.bump_assignment_generation();
+        let builds3 = builds.clone();
+        let fresh = state
+            .models_listing(move || {
+                let builds = builds3.clone();
+                async move {
+                    let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(Arc::new(vec![serde_json::json!({ "n": n })]))
+                }
+            })
+            .await
+            .expect("listing builds");
+        assert_eq!(fresh[0]["n"], 2, "generation change rebuilds");
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
     }
 
     #[tokio::test]

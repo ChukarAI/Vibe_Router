@@ -14899,7 +14899,7 @@ fn tokio_stream_from_receiver(
 /// boolean, a signed/decimal/non-numeric number, an unknown
 /// capability — is a loud 400 naming the parameter, never a
 /// silently ignored filter returning the full list.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct ModelFilters {
     capabilities: Vec<vibe_router_core::Capability>,
     min_context: Option<u64>,
@@ -15106,6 +15106,23 @@ impl ModelFilters {
     /// `last_id` beside the unchanged `{object, data}`).
     fn paginated(&self) -> bool {
         self.limit.is_some() || self.after_id.is_some() || self.before_id.is_some()
+    }
+
+    /// Whether the listing build itself is unfiltered
+    /// (wave 96 batch B): pagination parameters window
+    /// the built listing afterwards and do not change
+    /// the build, so a pagination-only request shares
+    /// the unfiltered single-flight build exactly like
+    /// the bare listing and retrieve do.
+    fn listing_unfiltered(&self) -> bool {
+        self.capabilities.is_empty()
+            && self.min_context.is_none()
+            && self.max_price_micros.is_none()
+            && self.max_prompt_price_micros.is_none()
+            && self.max_completion_price_micros.is_none()
+            && self.free.is_none()
+            && self.tools.is_none()
+            && self.vision.is_none()
     }
 
     /// Apply `limit`/`after_id`/`before_id` to the
@@ -15597,12 +15614,56 @@ pub async fn models(
 /// stated latency block, and rate-limit state. `filters`
 /// is the listing's query filter set; retrieve passes the
 /// empty filter and picks its entry out of the full list.
+///
+/// Wave 96 batch B (live 2026-12-24 03:02 Tehran:
+/// models 11.418s beside assignment 17.989s): the
+/// unfiltered build (the poll-herd shape: bare listing,
+/// pagination-only, retrieve) now single-flights like
+/// assignment — concurrent polls share one build, the
+/// landed listing serves sequential polls for the
+/// payload TTL unless a readiness generation moved,
+/// and a slow build past the wait bound answers the
+/// last listing stale. Filtered builds differ per
+/// filter set and bypass the flight. Either way the
+/// synchronous build segment runs on a dedicated
+/// thread, never on a tokio worker and never queued
+/// behind storage scans on the shared blocking pool.
 async fn models_data(
     state: &Arc<AppState>,
     filters: &ModelFilters,
 ) -> Result<Vec<Value>, Box<Response>> {
-    let registry = router_registry(state);
+    if filters.listing_unfiltered() {
+        let compute_state = state.clone();
+        return match state
+            .models_listing(move || async move {
+                compute_models_data(compute_state, ModelFilters::default())
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+        {
+            Ok(data) => Ok((*data).clone()),
+            Err(e) => Err(Box::new(openai_persistence_error(&e))),
+        };
+    }
+    compute_models_data(state.clone(), filters.clone())
+        .await
+        .map_err(|e| Box::new(openai_persistence_error(&e)))
+}
 
+/// One models-listing build (see [`models_data`]): the
+/// evidence pair fetches under the shared cold bound,
+/// then the synchronous segment (registry list,
+/// augmentation screening, persisted-rate fold,
+/// combo/alias aggregation, filter, health snapshot,
+/// JSON assembly) runs on a dedicated thread with
+/// owned inputs (wave 96 batch B). The error arm is
+/// the persisted-rates storage failure message; the
+/// caller shapes it as the persistence 500.
+async fn compute_models_data(
+    state: Arc<AppState>,
+    filters: ModelFilters,
+) -> Result<Vec<Value>, String> {
     // TTL-cached + single-flight (45s): the 24h aggregate scan
     // is O(rows in window) and /v1/models is polled by clients.
     // Fetched before rates/filters so bounded observed/role
@@ -15641,15 +15702,6 @@ async fn models_data(
             Arc::new(std::collections::HashSet::new())
         }
     };
-    let mut list = registry.list();
-    augment_advertised_models(
-        &mut list,
-        state,
-        &aggregates,
-        &proven_history,
-        &configured_role_model_names(&state.roles.read().clone()),
-    );
-
     // Explicitly persisted rates are the operator's current stated price
     // and win over a catalog/config declaration. Embedded default rates
     // are excluded by `get_rates`: they estimate cost, they do not state
@@ -15657,10 +15709,54 @@ async fn models_data(
     // A storage failure is a 500, not an empty rate table: serving
     // the list with persisted prices silently dropped would
     // misstate what every model costs.
-    let rates = match state.backend.get_rates().await {
-        Ok(rates) => rates,
-        Err(e) => return Err(Box::new(openai_persistence_error(&e.to_string()))),
-    };
+    let rates = state.backend.get_rates().await.map_err(|e| e.to_string())?;
+    // Offer the measured aggregates to the registry for
+    // auto-combo member ordering and combo latency
+    // ordering (throttled inside; ordering only, never
+    // a routing gate). Deferred off the request path.
+    if aggregates_available {
+        state.feed_measured_stats_deferred(aggregates.clone());
+    }
+    // Synchronous build segment on a dedicated thread
+    // (wave 96 batch B): registry list + augmentation
+    // guardrail screening (up to 512 observed names),
+    // rate fold, combo/alias aggregation, health
+    // snapshot, and JSON assembly used to run per poll
+    // on a tokio worker, multiplying CPU under load.
+    let sync_state = state.clone();
+    crate::state::run_on_dedicated_thread("models-listing", move || {
+        models_listing_sync(sync_state, filters, aggregates, proven_history, rates)
+    })
+    .await
+    .map_err(|e| {
+        tracing::warn!("models listing build failed: {e}");
+        e
+    })
+}
+
+/// The synchronous models-listing segment (wave 96
+/// batch B), run on a dedicated thread by
+/// [`compute_models_data`] with owned inputs: registry
+/// list, augmentation screening, persisted-rate fold,
+/// combo/alias aggregation, filter, health snapshot,
+/// JSON assembly. Never on a tokio worker, never
+/// queued behind storage scans.
+fn models_listing_sync(
+    state: Arc<AppState>,
+    filters: ModelFilters,
+    aggregates: Arc<HashMap<String, vibe_router_storage::ModelUsageAggregate>>,
+    proven_history: Arc<std::collections::HashSet<String>>,
+    rates: HashMap<String, vibe_router_storage::Rates>,
+) -> Vec<Value> {
+    let registry = router_registry(&state);
+    let mut list = registry.list();
+    augment_advertised_models(
+        &mut list,
+        &state,
+        &aggregates,
+        &proven_history,
+        &configured_role_model_names(&state.roles.read().clone()),
+    );
     for info in list
         .iter_mut()
         .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
@@ -15817,13 +15913,6 @@ async fn models_data(
     // above); the default empty filter keeps every entry.
     list.retain(|info| filters.matches(info));
 
-    // Offer the measured aggregates to the registry for auto-combo
-    // member ordering and combo latency ordering (throttled
-    // inside; ordering only, never a routing gate). Deferred:
-    // the remerge is O(models) CPU off the request path.
-    if aggregates_available {
-        state.feed_measured_stats_deferred(aggregates.clone());
-    }
     // Only the listed models' health (plus alias targets,
     // whose state aliases advertise): cloning every
     // tracked entry per listing paid for client-minted
@@ -15998,7 +16087,7 @@ async fn models_data(
             entry
         })
         .collect();
-    Ok(data)
+    data
 }
 
 /// `GET /v1/models/{id}` — OpenAI models.retrieve. Ids
