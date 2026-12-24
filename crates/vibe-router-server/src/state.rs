@@ -1302,7 +1302,11 @@ impl DailyCaches {
 /// waiter (wave 90 incident batch D), shared by the
 /// aggregates/costs/totals/daily reads. One claimer
 /// fetches; concurrent callers wait on the flight for at
-/// most [`STORAGE_WAITER_BOUND`] and then degrade — stale
+/// most [`STORAGE_WAITER_BOUND`] and then degrade — and
+/// the claimer itself caps at the same bound when a
+/// stale snapshot stands (wave 99 batch B), so no poll
+/// in the herd waits longer than its twins for a scan
+/// it can degrade from — stale
 /// snapshot when one stands under the same key, else a
 /// named in-flight error — never an unbounded queue and
 /// never a serial re-fetch. A completed flight wakes
@@ -1622,7 +1626,23 @@ where
                 return Ok(stale);
             }
         }
-        match tokio::time::timeout(timeout, result_rx).await {
+        // Claimer bound (wave 99 batch B): with a stale
+        // snapshot standing, the claimer caps at the
+        // waiter bound like every waiter behind it -
+        // the arbitrary first poll past the TTL used to
+        // wait its full caller bound (10s for
+        // costs/totals/daily) for a scan its twins
+        // degraded from in 2s, hanging that dashboard
+        // load while a usable snapshot stood. The flight
+        // keeps owning the scan and lands fresh for the
+        // next poll. Cold (no stale) keeps the caller
+        // bound: no honest degrade exists.
+        let claimer_bound = if stale.is_some() {
+            timeout.min(waiter_bound)
+        } else {
+            timeout
+        };
+        match tokio::time::timeout(claimer_bound, result_rx).await {
             Ok(Ok(served)) => served,
             // Supervisor died without a verdict (runtime
             // shutdown): stale if it stands, else named.
@@ -9399,6 +9419,76 @@ mod tests {
             "detached completion lands fresh for the waiter"
         );
         assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn flight_claimer_serves_stale_at_waiter_bound_wave99() {
+        // Wave 99 batch B: with a stale snapshot standing
+        // (costs/totals/daily past their TTL), waiters
+        // degraded to stale at the 2s waiter bound but
+        // the claimer - an arbitrary first dashboard
+        // poll - waited its full 10s caller bound for
+        // the same scan, hanging that poll (and the
+        // status load riding it) while every twin behind
+        // it answered stale in 2s. The claimer now caps
+        // at the waiter bound when stale stands; the
+        // flight still owns the scan and lands fresh for
+        // the next poll. Cold (no stale) keeps the
+        // caller bound: there is no honest answer to
+        // degrade to.
+        let cache = Arc::new(FlightCache::<u64, ()>::new());
+        let stale_at = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("monotonic clock");
+        cache.shared.inner.lock().snapshot = Some((stale_at, (), 7, false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let fetch = {
+            let calls = calls.clone();
+            let released = released.clone();
+            move || {
+                let calls = calls.clone();
+                let released = released.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(9)
+                }
+            }
+        };
+        let claimer = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.get_or_fetch(
+                (),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                "timed out".to_string(),
+                false,
+                fetch.clone(),
+            ),
+        )
+        .await
+        .expect("claimer answers at the waiter bound, not its 30s caller bound")
+        .expect("claimer serves stale");
+        assert_eq!(claimer, 7);
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "one scan for the flight");
+        released.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fresh = cache
+            .get_or_fetch(
+                (),
+                Duration::from_secs(10),
+                Duration::from_secs(30),
+                "timed out".to_string(),
+                false,
+                fetch,
+            )
+            .await
+            .expect("landed snapshot serves");
+        assert_eq!(fresh, 9, "detached completion landed fresh");
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "no duplicate scan");
     }
 
     #[tokio::test]
