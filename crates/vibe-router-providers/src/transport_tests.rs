@@ -6308,6 +6308,91 @@ async fn content_plus_quota_or_auth_401_403_rotates_and_408_marks_wave98() {
     );
 }
 
+/// Wave 101 batch A: overload wording on a 401/403
+/// envelope is the pacing verdict a 529 states, not a
+/// dead credential. It rotated like a key fault but
+/// retired every tried key for the 30-minute auth
+/// cooldown (and fired the auth-failure transition),
+/// where the same wording on 429 cools hinted for the
+/// default window. Content wording beside it (wave 100:
+/// no longer content-only) takes the same pacing mark;
+/// auth wording beside it still retires.
+#[tokio::test]
+async fn overload_on_auth_status_cools_hinted_not_auth_retired_wave101() {
+    for body in [
+        r#"{"error":{"message":"server overloaded, try again later","type":"overloaded_error"}}"#,
+        r#"{"error":{"message":"blocked by the content policy; server overloaded, try again","code":"content_policy_violation"}}"#,
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(403, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "overload 403 rotates to a healthy key: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(2).await, 2, "overload 403 rotates");
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(pool.healthy_keys(), 2, "exactly the tried key cools");
+        let reopen = pool.earliest_cooldown().expect("tried key cooling");
+        assert!(
+            reopen <= Duration::from_secs(61),
+            "pacing cooldown, not the 1800s auth retirement: {reopen:?}"
+        );
+    }
+    // Mid-stream parity: a typed numeric 403 stating
+    // overload after first content books the same
+    // pacing mark, not an auth retirement.
+    use vibe_router_health::HealthState;
+    let health = Arc::new(HealthState::new(
+        Duration::from_secs(30),
+        Duration::from_secs(30 * 60),
+    ));
+    let mock = MockUpstream::sse(vec![
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+        "data: {\"error\":{\"message\":\"server overloaded, try again later\",\"code\":403}}\n\n"
+            .into(),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+    let resp = upstream
+        .execute(req("mock", true, Duration::from_secs(5)))
+        .await;
+    let UpstreamResponse::Stream { mut events, .. } = resp else {
+        panic!("expected Stream, got {resp:?}");
+    };
+    loop {
+        match events.recv().await {
+            Some(StreamEvent::Chunk(_)) => {}
+            Some(StreamEvent::Done) => break,
+            other => panic!("expected Done after error chunk, got {other:?}"),
+        }
+    }
+    for _ in 0..200 {
+        if health
+            .snapshot()
+            .iter()
+            .any(|m| m.model == "mock/m1" && m.last_error.is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pool = &registry.provider("mock").unwrap().key_pool;
+    assert_eq!(pool.healthy_keys(), 1, "mid-stream overload cools one key");
+    let reopen = pool.earliest_cooldown().expect("serving key cooling");
+    assert!(
+        reopen <= Duration::from_secs(61),
+        "mid-stream pacing cooldown, not auth retirement: {reopen:?}"
+    );
+}
+
 /// Wave 90 batch A (F2): a typed in-stream content_filter
 /// before first content gates as the same 403 failover
 /// verdict a pre-stream content-filter 403 carries, with

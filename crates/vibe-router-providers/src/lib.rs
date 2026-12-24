@@ -2267,12 +2267,24 @@ fn normalized_base_url(raw: &str) -> String {
 }
 
 /// Auth identity with header-name case normalized (HTTP
-/// header names are case-insensitive); scheme, keys, and
-/// strategy compare exactly.
+/// header names are case-insensitive); scheme and
+/// strategy compare exactly, keys by resolved
+/// credential (wave 101 batch A).
 fn same_auth_identity(old: &vibe_router_core::Auth, new: &vibe_router_core::Auth) -> bool {
     use vibe_router_core::Auth;
+    // Keys compare by resolved credential, not
+    // reference spelling (wave 101 batch A): `env:NAME`
+    // beside the literal it holds is the same account.
+    fn same_pool(a: &vibe_router_core::KeyPool, b: &vibe_router_core::KeyPool) -> bool {
+        a.strategy == b.strategy
+            && a.keys.len() == b.keys.len()
+            && a.keys
+                .iter()
+                .zip(&b.keys)
+                .all(|(x, y)| pool::same_credential(x, y))
+    }
     match (old, new) {
-        (Auth::Bearer { key_pool: a }, Auth::Bearer { key_pool: b }) => a == b,
+        (Auth::Bearer { key_pool: a }, Auth::Bearer { key_pool: b }) => same_pool(a, b),
         (
             Auth::Header {
                 name: a_name,
@@ -2284,7 +2296,7 @@ fn same_auth_identity(old: &vibe_router_core::Auth, new: &vibe_router_core::Auth
                 scheme: b_scheme,
                 key_pool: b,
             },
-        ) => a_name.eq_ignore_ascii_case(b_name) && a_scheme == b_scheme && a == b,
+        ) => a_name.eq_ignore_ascii_case(b_name) && a_scheme == b_scheme && same_pool(a, b),
         (Auth::None, Auth::None) => true,
         _ => false,
     }
@@ -4744,6 +4756,58 @@ mod tests {
         let pool_b = r.provider("b").unwrap().key_pool.clone();
         assert!(Arc::ptr_eq(&pool, &pool_b), "added twin joins the pool");
         assert_eq!(pool_b.healthy_keys(), 1, "standing retirement inherited");
+    }
+
+    #[test]
+    fn resolved_duplicate_spelling_twins_share_pool_wave101() {
+        // Wave 101 batch A: twin identity compared the
+        // secret *reference spelling*, so the same
+        // credential stated as `env:NAME` under one
+        // provider id and as the literal value under a
+        // second id (same endpoint, same presentation)
+        // held separate pools and health identity — a
+        // retirement recorded through one id left the
+        // other selecting the same dead key. Within one
+        // pool, resolved duplicates were already twins
+        // (wave 99); across providers they were not. A
+        // different resolved value stays a different
+        // account.
+        std::env::set_var("VIBE_ROUTER_TEST_TWIN_KEY_WAVE101", "sk-twin-key-1");
+        let mut p = provider("a", vec!["x"], false);
+        p.base_url = "https://api.example.test/v1/chat/completions".into();
+        p.auth.secret = "env:VIBE_ROUTER_TEST_TWIN_KEY_WAVE101".into();
+        p.api_keys = vec!["sk-a-key-2".into()];
+        let mut twin = p.clone();
+        twin.id = "b".into();
+        twin.auth.secret = "sk-twin-key-1".into();
+        twin.models = provider("b", vec!["y"], false).models;
+        let r = Registry::from_config(&cfg(vec![p.clone(), twin], vec![]));
+        let pool_a = r.provider("a").unwrap().key_pool.clone();
+        let pool_b = r.provider("b").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool_a, &pool_b),
+            "resolved-duplicate twins share the key pool"
+        );
+        pool_a.mark_auth_fault(0);
+        assert_eq!(pool_b.healthy_keys(), 1, "retirement benches the twin");
+        assert_eq!(
+            r.canonical_health_provider_id("b"),
+            "a",
+            "resolved-duplicate twins share health identity"
+        );
+
+        // A different resolved value is not a twin.
+        let mut other = p.clone();
+        other.id = "c".into();
+        other.auth.secret = "sk-different-key".into();
+        let r = Registry::from_config(&cfg(vec![p, other], vec![]));
+        assert!(
+            !Arc::ptr_eq(
+                &r.provider("a").unwrap().key_pool.clone(),
+                &r.provider("c").unwrap().key_pool.clone()
+            ),
+            "different resolved key keeps its own pool"
+        );
     }
 
     #[test]

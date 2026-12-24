@@ -436,9 +436,10 @@ pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
 /// right now, trimmed and presentable, mirroring the
 /// transport's `resolve_secret` verdict (wave 99 batch
 /// A). Used only to judge resolved-duplicate twins at
-/// mark time; the value is compared and dropped, never
-/// stored or logged.
-fn resolved_secret_value(secret: &SecretRef) -> Option<String> {
+/// mark time and in pool identity (wave 101 batch A);
+/// the value is compared and dropped, never stored or
+/// logged.
+pub(crate) fn resolved_secret_value(secret: &SecretRef) -> Option<String> {
     let value = match secret {
         SecretRef::Env(name) => vibe_router_core::lookup_env_var(name)?,
         SecretRef::File(path) => vibe_router_core::read_secret_file(path).ok()?,
@@ -447,6 +448,23 @@ fn resolved_secret_value(secret: &SecretRef) -> Option<String> {
     };
     let value = value.trim().to_string();
     vibe_router_config::presentable_server_key(&value).then_some(value)
+}
+
+/// Whether two secret references state the same
+/// credential (wave 101 batch A): identical references,
+/// or references resolving to the same presentable
+/// value right now (`env:NAME` beside the literal it
+/// holds, a secret file beside its contents). Twin
+/// identity compared spellings only, so the same dead
+/// key under a second provider id kept a separate pool
+/// and health identity. An unresolvable reference
+/// states no value and matches only itself.
+pub(crate) fn same_credential(a: &SecretRef, b: &SecretRef) -> bool {
+    a == b
+        || match (resolved_secret_value(a), resolved_secret_value(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => false,
+        }
 }
 
 /// Whether a static-header secret reference would resolve
@@ -593,7 +611,8 @@ impl ProviderKeyPool {
                 .map(|slot| slot.secret_ref.clone())
                 .collect()
         };
-        refs(self) == refs(other)
+        let (mine, theirs) = (refs(self), refs(other));
+        mine.len() == theirs.len() && mine.iter().zip(&theirs).all(|(a, b)| same_credential(a, b))
     }
 
     /// Merge another pool's per-slot state into this one
@@ -614,10 +633,9 @@ impl ProviderKeyPool {
         let other_slots = other.slots.lock().clone();
         let mut slots = self.slots.lock();
         if slots.len() != other_slots.len()
-            || slots
-                .iter()
-                .zip(&other_slots)
-                .any(|(slot, other_slot)| slot.secret_ref != other_slot.secret_ref)
+            || slots.iter().zip(&other_slots).any(|(slot, other_slot)| {
+                !same_credential(&slot.secret_ref, &other_slot.secret_ref)
+            })
         {
             return;
         }

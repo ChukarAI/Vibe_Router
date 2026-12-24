@@ -143,25 +143,31 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "~",
         "in ",
     ];
-    const UNITS: &[(&str, u64)] = &[
-        ("seconds", 1),
-        ("second", 1),
-        ("secs", 1),
-        ("sec", 1),
-        ("minutes", 60),
-        ("minute", 60),
-        ("mins", 60),
-        ("min", 60),
-        ("hours", 3_600),
-        ("hour", 3_600),
-        ("hrs", 3_600),
-        ("hr", 3_600),
-        ("days", 86_400),
-        ("day", 86_400),
-        ("s", 1),
-        ("m", 60),
-        ("h", 3_600),
-        ("d", 86_400),
+    // Wave 101 batch A: millisecond spellings too
+    // ("retry in 90000ms" stated no wait at all, where
+    // the body-field duration parser already knew `ms`).
+    const UNITS: &[(&str, f64)] = &[
+        ("milliseconds", 0.001),
+        ("millisecond", 0.001),
+        ("seconds", 1.0),
+        ("second", 1.0),
+        ("secs", 1.0),
+        ("sec", 1.0),
+        ("minutes", 60.0),
+        ("minute", 60.0),
+        ("mins", 60.0),
+        ("min", 60.0),
+        ("hours", 3_600.0),
+        ("hour", 3_600.0),
+        ("hrs", 3_600.0),
+        ("hr", 3_600.0),
+        ("days", 86_400.0),
+        ("day", 86_400.0),
+        ("ms", 0.001),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3_600.0),
+        ("d", 86_400.0),
     ];
     /// One `<number><unit>` component at the head of
     /// `rest`: `(seconds, tail)`. The number may carry
@@ -203,7 +209,7 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             return None;
         }
         let unit_rest = rest[i..].trim_start_matches([' ', '\t']);
-        let mut units: Vec<&(&str, u64)> = UNITS.iter().collect();
+        let mut units: Vec<&(&str, f64)> = UNITS.iter().collect();
         units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
         for (unit, secs) in units {
             let Some(tail) = unit_rest.strip_prefix(unit) else {
@@ -219,7 +225,7 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             {
                 continue;
             }
-            return Some((value * *secs as f64, tail));
+            return Some((value * secs, tail));
         }
         None
     }
@@ -1337,6 +1343,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "password",
         "passwd",
         "cookie",
+        // Wave 101 batch A: the hyphenated header
+        // spellings of the names above, and `Set-Cookie`
+        // (the bare `cookie` match inside it failed the
+        // token boundary on the hyphen).
+        "access-token",
+        "refresh-token",
+        "id-token",
+        "client-secret",
+        "api-secret",
+        "private-key",
+        "session-token",
+        "x-session-token",
+        "set-cookie",
     ] {
         for (start, _) in lower.match_indices(name) {
             if !boundary_before(start) {
@@ -1370,7 +1389,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             {
                 value_start += 1;
             }
-            if name == "cookie" {
+            if matches!(name, "cookie" | "set-cookie") {
                 // Every pair value in the cookie string:
                 // `session=…; theme=…` — the first pair
                 // alone was scrubbed before, the rest
@@ -1483,6 +1502,13 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("apisecret", false),
         ("session_id", false),
         ("sessionid", false),
+        // Wave 101 batch A: hyphenated query spellings.
+        ("access-token", false),
+        ("refresh-token", false),
+        ("id-token", false),
+        ("client-secret", false),
+        ("api-secret", false),
+        ("session-token", false),
         ("signature", true),
         ("password", true),
         ("key", true),
@@ -2382,7 +2408,10 @@ pub fn in_stream_error_detail(error: &serde_json::Value, status: u16) -> String 
 
 #[cfg(test)]
 mod in_stream_error_status_tests {
-    use super::{in_stream_error_detail, in_stream_error_status, scrub_upstream_error_message};
+    use super::{
+        in_stream_error_detail, in_stream_error_status, parse_stated_wait,
+        scrub_upstream_error_message,
+    };
     use serde_json::json;
     use std::time::Duration;
 
@@ -3078,5 +3107,82 @@ mod in_stream_error_status_tests {
         ] {
             assert_eq!(scrub_upstream_error_message(input), want, "{input}");
         }
+    }
+
+    #[test]
+    fn hyphenated_credential_names_and_set_cookie_scrub_wave101() {
+        // Wave 101 batch A: the field scrubber knew the
+        // underscore/camelCase spellings but not the
+        // hyphenated header spellings of the same names,
+        // and `Set-Cookie` never matched `cookie` (the
+        // hyphen before it failed the token boundary), so
+        // a sibling credential echoed in those shapes
+        // leaked verbatim.
+        for (input, want) in [
+            (
+                "rejected refresh-token: abc123secret456",
+                "rejected refresh-token: [redacted]",
+            ),
+            (
+                "rejected access-token: abc123secret456",
+                "rejected access-token: [redacted]",
+            ),
+            (
+                "rejected id-token: abc123secret456",
+                "rejected id-token: [redacted]",
+            ),
+            (
+                "rejected client-secret: abc123secret456",
+                "rejected client-secret: [redacted]",
+            ),
+            (
+                "rejected api-secret: abc123secret456",
+                "rejected api-secret: [redacted]",
+            ),
+            (
+                "rejected private-key: abc123secret456",
+                "rejected private-key: [redacted]",
+            ),
+            (
+                "rejected session-token: abc123secret456",
+                "rejected session-token: [redacted]",
+            ),
+            (
+                "rejected Set-Cookie: session=abc123secret; theme=darksecretvalue",
+                "rejected Set-Cookie: session=[redacted]; theme=[redacted]",
+            ),
+            (
+                "GET https://api.example/v1?refresh-token=abc123secret456&x=1",
+                "GET https://api.example/v1?refresh-token=[redacted]&x=1",
+            ),
+            (
+                "GET https://api.example/v1?access-token=abc123secret456&x=1",
+                "GET https://api.example/v1?access-token=[redacted]&x=1",
+            ),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn stated_wait_millisecond_units_wave101() {
+        // Wave 101 batch A: a wait stated in milliseconds
+        // ("retry in 90000ms") parsed as no wait at all —
+        // the unit table had no ms/millisecond spelling,
+        // and the bare-seconds scan rejected the tail —
+        // so the candidate reopened inside the stated
+        // window. The body-field duration parser already
+        // knew `ms`; the message parser did not.
+        for (input, want) in [
+            ("retry in 90000ms", Duration::from_secs(90)),
+            ("retry in 90000 milliseconds", Duration::from_secs(90)),
+            ("try again in 1500 millisecond", Duration::from_millis(1500)),
+            ("retry after 1m 30000ms", Duration::from_secs(90)),
+            ("retry in 2 minutes 30000ms", Duration::from_secs(150)),
+        ] {
+            assert_eq!(parse_stated_wait(input), Some(want), "{input}");
+        }
+        // A millisecond-shaped non-unit states no wait.
+        assert_eq!(parse_stated_wait("retry in 5 msectors"), None);
     }
 }

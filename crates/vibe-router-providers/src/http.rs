@@ -52,15 +52,15 @@ use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
     is_auth_wording, is_clear_account_wording, is_content_filter_error,
-    is_content_filter_only_wording, is_content_filter_wording, is_permission_wording,
-    is_quota_account_wording, is_quota_wording, is_rate_limit_wording, key_cooldown_floor,
-    key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable, openai_choice_error,
-    openai_choice_error_finished, openai_choice_usable, read_canonical_usage, scrub_exact_secrets,
-    scrub_upstream_error_message, token_field_unreadable, typed_numeric_status, Auth,
-    ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
-    Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
-    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    is_content_filter_only_wording, is_content_filter_wording, is_overloaded_wording,
+    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
+    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
+    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
+    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable,
+    typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
+    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
+    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -2285,8 +2285,15 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
             // auth/permission wording beside it is the
             // key/account fault the envelope states, and
             // exempting it left the tried key unmarked
-            // and unrotated. The choice-level content
-            // verdict counts too (`is_content_filter_error`
+            // and unrotated. Explicit pacing wording
+            // beside it is likewise not content-only
+            // (wave 100 batch A; wave 101 batch A: this
+            // exemption still judged it content-only, so
+            // a content+overload 403 neither rotated nor
+            // marked while the classifier cooled the
+            // model and the mid-stream twin marked the
+            // key). The choice-level content verdict
+            // counts too (`is_content_filter_error`
             // reads fields the detail may not carry).
             let detail = error_detail(body, *status);
             !(is_content_filter_error(body)
@@ -2294,7 +2301,9 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 && !is_clear_account_wording(&detail)
                 && !is_account_billing_wording(&detail)
                 && !is_auth_wording(&detail)
-                && !is_permission_wording(&detail))
+                && !is_permission_wording(&detail)
+                && !is_rate_limit_wording(&detail)
+                && !is_overloaded_wording(&detail))
         }
         UpstreamResponse::Json {
             status: status @ (400 | 409 | 422),
@@ -3461,6 +3470,18 @@ impl UpstreamClient for HttpUpstream {
                 let hint = response_stated_wait(&resp, observed.as_ref());
                 let detail = response_detail(&resp);
                 let quota = is_quota_account_wording(&detail);
+                // Overload wording on an auth envelope
+                // (wave 101 batch A) is the pacing verdict
+                // a 529 states, not a dead credential: it
+                // retired every tried key for the auth
+                // cooldown where the same wording on 429
+                // cools hinted. Auth/permission wording
+                // beside it still retires; quota wording
+                // above keeps its stated mark.
+                let pacing = !quota
+                    && is_overloaded_wording(&detail)
+                    && !is_auth_wording(&detail)
+                    && !is_permission_wording(&detail);
                 if quota {
                     provider.key_pool.mark_cooldown_stated(
                         idx,
@@ -3468,6 +3489,10 @@ impl UpstreamClient for HttpUpstream {
                         key_cooldown_floor(&detail),
                         self.operator_cooldown_max(),
                     );
+                } else if pacing {
+                    provider
+                        .key_pool
+                        .mark_cooldown_hinted(idx, hint, self.operator_cooldown_max());
                 } else {
                     provider.key_pool.mark_auth_fault_floored(
                         idx,
@@ -3475,7 +3500,7 @@ impl UpstreamClient for HttpUpstream {
                         self.operator_cooldown_max(),
                     );
                 }
-                self.emit_after_mark(&provider, response_status(&resp), !quota);
+                self.emit_after_mark(&provider, response_status(&resp), !quota && !pacing);
                 tracing::warn!(
                     provider = %provider.id,
                     key_index = idx,
@@ -5877,6 +5902,16 @@ impl StreamCompletion {
                 }
                 401 | 403 if is_quota_account_wording(&typed.detail) => {
                     KeyAction::Stated(typed.retry_after, key_cooldown_floor(&typed.detail))
+                }
+                // Overload on an auth envelope (wave 101
+                // batch A, pre-stream parity): the pacing
+                // mark, not an auth retirement.
+                401 | 403
+                    if is_overloaded_wording(&typed.detail)
+                        && !is_auth_wording(&typed.detail)
+                        && !is_permission_wording(&typed.detail) =>
+                {
+                    KeyAction::Hinted(typed.retry_after)
                 }
                 401 | 403 => KeyAction::Auth(typed.retry_after),
                 // Quota/free-allowance wording honours the
