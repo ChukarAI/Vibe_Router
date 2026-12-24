@@ -287,6 +287,7 @@ const I18N_EN = {
   th_failed: "Failed",
   th_total_tokens: "Total Tokens",
   untagged_label: "(untagged)",
+  unattributed_label: "(unattributed)",
   tags_label: "Tags",
   tag_overlap_note: "Tags are client-stated labels, not identities. A multi-tag request counts its full cost under each tag, so tag lines overlap and sum past the total: not a partition. A cost with unpriced rows is a floor.",
   tag_retention_note: "Retention-folded history exists: tag figures cover retained raw rows only and understate all-history attribution.",
@@ -825,6 +826,7 @@ const I18N_FA = {
   th_failed: "ناموفق",
   th_total_tokens: "کل توکن",
   untagged_label: "(بدون برچسب)",
+  unattributed_label: "(بدون انتساب)",
   tags_label: "برچسب‌ها",
   tag_overlap_note: "برچسب‌ها را خود کلاینت اعلام می‌کند و هویت نیستند. هزینه یک درخواست چندبرچسبی به‌طور کامل زیر هر برچسب شمرده می‌شود، پس ردیف‌های برچسب هم‌پوشانی دارند و جمعشان از مجموع بیشتر است؛ این جدول تقسیم مجموع نیست. هزینه‌ای که ردیف بدون قیمت دارد، کف است.",
   tag_retention_note: "تاریخچه فشرده‌شده نگهداری وجود دارد؛ ارقام برچسب فقط ردیف‌های خام نگه‌داشته‌شده را پوشش می‌دهند و نسبت‌دهی کل تاریخچه را کمتر از واقع نشان می‌دهند.",
@@ -3525,7 +3527,10 @@ async function loadCosts() {
       tbody.replaceChildren();
       for (const [name, line] of Object.entries(entries || {})) {
         const tr = el("tr");
-        tr.appendChild(td("mono font-bold", name));
+        // Rows booked before a provider/model served
+        // carry an empty key: label it, never blank
+        // (wave 97 batch C).
+        tr.appendChild(td("mono font-bold", name || t("unattributed_label")));
         tr.appendChild(td("", fmtTokens(line.requests)));
         tr.appendChild(td("", fmtTokens(line.prompt_tokens)));
         tr.appendChild(td("", fmtTokens(line.cache_read_input_tokens)));

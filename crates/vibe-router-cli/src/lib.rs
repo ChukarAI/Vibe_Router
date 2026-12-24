@@ -6311,6 +6311,41 @@ fn costs_metrics_json(metrics: &vibe_router_storage::UsageMetricsSummary) -> ser
     })
 }
 
+/// By-provider section of the costs report. The
+/// breakdown's `requests` counts only 2xx rows, so the
+/// column is SUCCEEDED — the dashboard's "Successful
+/// requests" label — never REQUESTS beside a total
+/// line that counts every request; and rows booked
+/// before a provider served (validation/auth failures)
+/// carry an empty provider, labelled "(unattributed)",
+/// never a blank row (wave 97 batch C).
+fn fmt_costs_by_provider(breakdown: &vibe_router_storage::CostBreakdown) -> String {
+    if breakdown.by_provider.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n{:<20} {:<10} {:<14} {:<12}\n",
+        "PROVIDER", "SUCCEEDED", "TOKENS", "COST (USD)"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(60)));
+    for (provider, line) in &breakdown.by_provider {
+        let label = if provider.is_empty() {
+            "(unattributed)".to_string()
+        } else {
+            sanitize_terminal(provider)
+        };
+        out.push_str(&format!(
+            "{} {:<10} {:<14} {}\n",
+            pad_display(&truncate_chars(&label, 20), 20),
+            line.requests,
+            line.prompt_tokens + line.completion_tokens,
+            fmt_cost_floor(line.cost_micros, line.unpriced_rows)
+        ));
+    }
+    out
+}
+
 /// By-tag section of the costs report (wave 74 batch B):
 /// client-stated labels over retained raw rows. Empty
 /// when no tag exists; otherwise the untagged bucket and
@@ -6418,23 +6453,7 @@ fn cmd_costs(args: CommonArgs) -> Result<()> {
     }
 
     out.push_str(&fmt_costs_by_tag(&breakdown.by_tag));
-
-    if !breakdown.by_provider.is_empty() {
-        out.push_str(&format!(
-            "\n{:<20} {:<10} {:<14} {:<12}\n",
-            "PROVIDER", "REQUESTS", "TOKENS", "COST (USD)"
-        ));
-        out.push_str(&format!("{}\n", "-".repeat(60)));
-        for (provider, line) in &breakdown.by_provider {
-            out.push_str(&format!(
-                "{} {:<10} {:<14} {}\n",
-                pad_display(&truncate_chars(&sanitize_terminal(provider), 20), 20),
-                line.requests,
-                line.prompt_tokens + line.completion_tokens,
-                fmt_cost_floor(line.cost_micros, line.unpriced_rows)
-            ));
-        }
-    }
+    out.push_str(&fmt_costs_by_provider(&breakdown));
     emit(&out)
 }
 
@@ -13054,6 +13073,47 @@ models = ["deepseek/deepseek-chat"]
         assert!(out.contains("not a partition"), "{out}");
         assert!(out.contains("\u{2265} $1.0000"), "floor marker: {out}");
         assert!(out.contains("retained raw"), "{out}");
+    }
+
+    #[test]
+    fn costs_by_provider_labels_succeeded_and_unattributed_wave97() {
+        // Wave 97 batch C: a stranger's first failed
+        // requests book under an empty provider, and the
+        // breakdown's `requests` counts only 2xx rows —
+        // the CLI table rendered a blank provider row
+        // under a REQUESTS header, beside a total line
+        // counting every request. The dashboard already
+        // labels the column "Successful requests"; the
+        // CLI now matches, and the empty provider reads
+        // "(unattributed)", never blank.
+        let mut breakdown = vibe_router_storage::CostBreakdown::default();
+        breakdown.by_provider.insert(
+            String::new(),
+            vibe_router_storage::CostLine {
+                key: String::new(),
+                requests: 0,
+                ..Default::default()
+            },
+        );
+        breakdown.by_provider.insert(
+            "mock-backup".into(),
+            vibe_router_storage::CostLine {
+                key: "mock-backup".into(),
+                requests: 42,
+                prompt_tokens: 504,
+                completion_tokens: 378,
+                ..Default::default()
+            },
+        );
+        let out = fmt_costs_by_provider(&breakdown);
+        assert!(out.contains("SUCCEEDED"), "{out}");
+        assert!(!out.contains("REQUESTS"), "{out}");
+        assert!(out.contains("(unattributed)"), "{out}");
+        assert!(out.contains("mock-backup"), "{out}");
+        assert_eq!(
+            fmt_costs_by_provider(&vibe_router_storage::CostBreakdown::default()),
+            ""
+        );
     }
 
     #[test]

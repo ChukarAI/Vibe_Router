@@ -1537,6 +1537,9 @@ mod tests {
             "data.catalog_replay_pending",
             "catalog_replay_pending_cap",
             "catalog_replay_pending_title",
+            // Empty provider/model cost rows label
+            // "(unattributed)", never blank.
+            "name || t(\"unattributed_label\")",
         ] {
             assert!(js.contains(needle), "app.js must contain `{needle}`");
         }
