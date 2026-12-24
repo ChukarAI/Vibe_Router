@@ -17104,9 +17104,24 @@ pub async fn api_providers(
             // disabled ones are not in the registry at all (they must not
             // route or be advertised), so the list merges both sources or
             // a disabled provider would be invisible and un-re-enableable.
-            let stored = store_list_providers(&compute_state)
-                .await
-                .map_err(crate::state::AdminPayloadError::Persistence)?;
+            // Wave 100 batch B: bound the list like
+            // health does; an unbounded spawn_blocking
+            // list wedged the providers flight cold (or
+            // stale forever) behind a queued scan.
+            let permit = compute_state.try_provider_list_permit().ok_or_else(|| {
+                crate::state::AdminPayloadError::Persistence(
+                    "provider list already in flight".to_string(),
+                )
+            })?;
+            let stored = tokio::time::timeout(
+                crate::state::STORAGE_READ_TIMEOUT,
+                store_list_providers_gated(&compute_state, Some(permit)),
+            )
+            .await
+            .map_err(|_| {
+                crate::state::AdminPayloadError::Persistence("provider list timed out".to_string())
+            })?
+            .map_err(crate::state::AdminPayloadError::Persistence)?;
             crate::state::run_on_dedicated_thread("api-providers", move || {
                 Arc::new(crate::state::SerializedPayload::new(api_providers_sync(
                     &compute_state,

@@ -1593,7 +1593,19 @@ where
                                     stale.clone(),
                                     stale_seeded,
                                 ));
-                                inner.error = None;
+                                // Wave 100 batch B: a seeded
+                                // snapshot never satisfies the
+                                // fresh TTL, so re-stamping it
+                                // alone armed no backoff and
+                                // every sequential poll rescanned
+                                // a failing store. Arm the error
+                                // backoff beside the seed; SWR
+                                // callers still answer the seed.
+                                inner.error = if stale_seeded {
+                                    Some((Instant::now(), key.clone(), e.clone()))
+                                } else {
+                                    None
+                                };
                             }
                             None => {
                                 // No snapshot: arm the error
@@ -1959,6 +1971,24 @@ impl AdminSurface {
 /// sharing (zero TTL, see [`SerializedPayload`]).
 type AdminFlight = PayloadFlight<Result<Arc<SerializedPayload>, AdminPayloadError>>;
 
+/// Whether a landed payload may answer stale past
+/// the flight wait bound (wave 100 batch B): a landed
+/// error is not a payload, and answering it hid a
+/// slow successful rebuild behind the old failure.
+trait StaleUsable {
+    fn stale_usable(&self) -> bool;
+}
+impl<T> StaleUsable for Arc<T> {
+    fn stale_usable(&self) -> bool {
+        true
+    }
+}
+impl<T, E> StaleUsable for Result<T, E> {
+    fn stale_usable(&self) -> bool {
+        self.is_ok()
+    }
+}
+
 struct PayloadFlight<T> {
     shared: Arc<PayloadFlightShared<T>>,
     ttl: Duration,
@@ -1985,6 +2015,10 @@ struct PayloadFlightInner<T> {
     /// batch B TTL serving; wave 96 batch B bounded
     /// stale answer past the wait bound).
     last: Option<(Instant, AssignmentGeneration, T)>,
+    /// Recent compute panics under one generation
+    /// (wave 100 batch B): deterministic panic made
+    /// every waiter re-claim serially.
+    panic_verdict: Option<(Instant, AssignmentGeneration, u32)>,
 }
 
 impl<T> PayloadFlight<T> {
@@ -1999,6 +2033,7 @@ impl<T> PayloadFlight<T> {
                     flight: None,
                     next_id: 0,
                     last: None,
+                    panic_verdict: None,
                 }),
             }),
             ttl,
@@ -2009,7 +2044,7 @@ impl<T> PayloadFlight<T> {
     #[cfg(test)]
     async fn get_or_compute<Fut>(&self, compute: impl FnOnce() -> Fut + Send + 'static) -> T
     where
-        T: Clone + Send + Sync + 'static,
+        T: Clone + Send + Sync + StaleUsable + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
         self.get_or_compute_with_generation(|| (0, 0, 0, false), compute)
@@ -2049,7 +2084,7 @@ impl<T> PayloadFlight<T> {
         compute: impl FnOnce() -> Fut + Send + 'static,
     ) -> T
     where
-        T: Clone + Send + Sync + 'static,
+        T: Clone + Send + Sync + StaleUsable + 'static,
         Fut: std::future::Future<Output = T> + Send + 'static,
     {
         let generation: Arc<dyn Fn() -> AssignmentGeneration + Send + Sync> = Arc::new(generation);
@@ -2089,7 +2124,11 @@ impl<T> PayloadFlight<T> {
                 // The landed payload, whatever its age or
                 // generation: the bounded stale answer
                 // past the wait bound (wave 96 batch B).
-                let stale = inner.last.as_ref().map(|(_, _, payload)| payload.clone());
+                let stale = inner
+                    .last
+                    .as_ref()
+                    .filter(|(_, _, payload)| payload.stale_usable())
+                    .map(|(_, _, payload)| payload.clone());
                 match cached {
                     Some(payload) => Role::Cached(payload),
                     None => match &inner.flight {
@@ -2172,6 +2211,24 @@ impl<T> PayloadFlight<T> {
                                 }
                             }
                             Err(_) => {
+                                // Wave 100 batch B: record
+                                // the panic verdict so a herd
+                                // shares it after one re-claim
+                                // instead of N serial computes.
+                                {
+                                    let mut inner = shared.inner.lock();
+                                    let count = match inner.panic_verdict {
+                                        Some((at, gen, count))
+                                            if gen == generation_now
+                                                && at.elapsed() < Duration::from_secs(5) =>
+                                        {
+                                            count + 1
+                                        }
+                                        _ => 1,
+                                    };
+                                    inner.panic_verdict =
+                                        Some((Instant::now(), generation_now, count));
+                                }
                                 // Panic: clear the flight
                                 // slot BEFORE the sender
                                 // drops below, or a waiter
@@ -2268,6 +2325,22 @@ impl<T> PayloadFlight<T> {
                         if Instant::now() >= wait_deadline {
                             return stale_payload.clone();
                         }
+                    }
+                    // One waiter re-claims (transient
+                    // panic recovery, wave 96); a second
+                    // panic under the same generation is
+                    // the shared verdict for the herd.
+                    let panic_count = match self.shared.inner.lock().panic_verdict {
+                        Some((at, gen, count))
+                            if gen == claimed_generation
+                                && at.elapsed() < Duration::from_secs(5) =>
+                        {
+                            count
+                        }
+                        _ => 0,
+                    };
+                    if panic_count >= 2 {
+                        panic!("payload compute panicked");
                     }
                     continue;
                 }
@@ -4869,6 +4942,13 @@ impl AppState {
     pub fn warm_model_evidence(self: &Arc<Self>) {
         let state = self.clone();
         tokio::spawn(async move {
+            state.warm_model_evidence_inner().await;
+        });
+    }
+
+    async fn warm_model_evidence_inner(self: &Arc<Self>) {
+        let state = self.clone();
+        {
             let evidence = state
                 .model_evidence_cached_bounded(STORAGE_READ_TIMEOUT)
                 .await;
@@ -4890,6 +4970,20 @@ impl AppState {
                 proven_state = evidence.proven_state,
                 "startup evidence warm complete"
             );
+        }
+    }
+
+    /// Startup warm sequence (wave 100 batch B):
+    /// evidence first, dashboard after. Warming all
+    /// four flights beside each other let totals/costs
+    /// take the single SQLite connection first and
+    /// cold assignment evidence degraded behind
+    /// dashboard scans.
+    pub fn warm_startup_caches(self: &Arc<Self>) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.warm_model_evidence_inner().await;
+            state.warm_dashboard_caches_inner().await;
         });
     }
 
@@ -4913,6 +5007,13 @@ impl AppState {
     pub fn warm_dashboard_caches(self: &Arc<Self>) {
         let state = self.clone();
         tokio::spawn(async move {
+            state.warm_dashboard_caches_inner().await;
+        });
+    }
+
+    async fn warm_dashboard_caches_inner(self: &Arc<Self>) {
+        let state = self.clone();
+        {
             let (totals, costs) = tokio::join!(state.totals_cached(), state.costs_cached());
             if let Err(e) = totals {
                 tracing::warn!("startup dashboard warm: totals unavailable: {e}");
@@ -4921,7 +5022,7 @@ impl AppState {
                 tracing::warn!("startup dashboard warm: costs unavailable: {e}");
             }
             tracing::debug!("startup dashboard warm complete");
-        });
+        }
     }
 
     /// Bump the assignment TTL generation after a change
@@ -5169,9 +5270,15 @@ impl AppState {
                     // permit instead of piling parked
                     // blocking threads on the connection
                     // mutex. The permit rides the scan.
-                    let _permit = gate
-                        .acquire_owned()
+                    // Wave 100 batch B: distinct-day
+                    // flights queued unbounded on the gate,
+                    // then each ran its obsolete scan
+                    // serially. Queue only the waiter bound;
+                    // past it the flight drops instead of
+                    // scanning stale work.
+                    let _permit = tokio::time::timeout(STORAGE_WAITER_BOUND, gate.acquire_owned())
                         .await
+                        .map_err(|_| "usage daily scan gate busy; serving degraded".to_string())?
                         .map_err(|_| "usage daily scan gate closed".to_string())?;
                     sqlite.flush().await.map_err(|e| e.to_string())?;
                     tokio::task::spawn_blocking(move || {
@@ -9561,6 +9668,103 @@ mod tests {
             .expect("landed snapshot serves");
         assert_eq!(fresh, 9, "detached completion landed fresh");
         assert_eq!(calls.load(Ordering::Relaxed), 1, "no duplicate scan");
+    }
+
+    #[tokio::test]
+    async fn seeded_snapshot_error_backoff_wave100() {
+        // Wave 100 batch B: a seeded snapshot re-stamped
+        // on refresh failure kept seeded=true and cleared
+        // the error, so every sequential poll claimed a
+        // fresh scan of a failing store with no backoff.
+        let cache = Arc::new(FlightCache::<u64, ()>::new());
+        cache.seed_stale((), 7);
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..3 {
+            let calls = calls.clone();
+            let value = cache
+                .get_or_fetch(
+                    (),
+                    Duration::from_secs(10),
+                    Duration::from_secs(2),
+                    "timed out".to_string(),
+                    true,
+                    move || {
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            Err("store down".to_string())
+                        }
+                    },
+                )
+                .await
+                .expect("seed serves stale");
+            assert_eq!(value, 7);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "one scan inside backoff");
+    }
+
+    #[tokio::test]
+    async fn payload_flight_panic_herd_bounded_wave100() {
+        // Wave 100 batch B: deterministic compute panic
+        // made every waiter re-claim serially (N computes
+        // for N polls). One waiter re-claim is allowed;
+        // the rest share the panic verdict.
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            handles.push(tokio::spawn(async move {
+                flight
+                    .get_or_compute(move || {
+                        let computes = computes.clone();
+                        async move {
+                            computes.fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            panic!("compute boom");
+                        }
+                    })
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.is_err(), "panic verdict shared");
+        }
+        assert!(
+            computes.load(Ordering::Relaxed) <= 2,
+            "bounded computes: {}",
+            computes.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_flight_stale_error_does_not_answer_wave100() {
+        // Wave 100 batch B: last landed admin payload
+        // could be an error; a slow successful rebuild
+        // past the wait bound answered that old error
+        // instead of waiting for recovery.
+        let flight = Arc::new(AdminFlight::with_ttl_wait_bound(
+            Duration::ZERO,
+            Duration::from_millis(100),
+        ));
+        let first = flight
+            .get_or_compute(|| async { Err(AdminPayloadError::Persistence("down".to_string())) })
+            .await;
+        assert!(first.is_err());
+        let second = tokio::time::timeout(
+            Duration::from_secs(2),
+            flight.get_or_compute(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(Arc::new(SerializedPayload::new(
+                    serde_json::json!({"ok": true}),
+                )))
+            }),
+        )
+        .await
+        .expect("rebuild completes");
+        assert!(second.is_ok(), "recovered build answers, not stale error");
     }
 
     #[tokio::test]
