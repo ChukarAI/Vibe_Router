@@ -909,7 +909,11 @@ impl HttpUpstream {
             }
             (Auth::None, _) => {}
         }
-        presented_secrets.push(secret);
+        // Whole value plus any scheme token (wave 98
+        // batch A): a secret stating `Bearer <token>`
+        // echoed as the token alone leaked, where the
+        // header-secret path already split it.
+        push_presented_secret(&mut presented_secrets, &secret);
         Ok((builder, presented_secrets))
     }
 
@@ -1088,7 +1092,7 @@ impl HttpUpstream {
         let text = String::from_utf8_lossy(&bytes);
         let mut body: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
-            Err(_) => serde_json::Value::String(truncate_text(&text)),
+            Err(_) => serde_json::Value::String(scrub_then_truncate(&text, &presented_secrets)),
         };
         if !is_success || error_bearing(&body) {
             scrub_error_value(&mut body, &presented_secrets);
@@ -1239,7 +1243,7 @@ impl HttpUpstream {
             let text = read_error_body(response, body_budget).await;
             let mut body: serde_json::Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
-                Err(_) => serde_json::Value::String(truncate_text(&text)),
+                Err(_) => serde_json::Value::String(scrub_then_truncate(&text, &presented_secrets)),
             };
             scrub_error_value(&mut body, &presented_secrets);
             return (
@@ -1314,7 +1318,7 @@ impl HttpUpstream {
             };
             let mut body: serde_json::Value = match serde_json::from_str(&text) {
                 Ok(v) => v,
-                Err(_) => serde_json::Value::String(truncate_text(&text)),
+                Err(_) => serde_json::Value::String(scrub_then_truncate(&text, &presented_secrets)),
             };
             if error_bearing(&body) {
                 scrub_error_value(&mut body, &presented_secrets);
@@ -2062,7 +2066,7 @@ fn push_presented_secret(secrets: &mut Vec<String>, value: &str) {
         if !token.is_empty()
             && matches!(
                 scheme.to_ascii_lowercase().as_str(),
-                "bearer" | "basic" | "token"
+                "bearer" | "basic" | "token" | "apikey" | "api-key" | "signature" | "hmac"
             )
         {
             secrets.push(token.to_string());
@@ -2088,12 +2092,14 @@ fn push_url_secrets(secrets: &mut Vec<String>, url: &str) {
             push_url_secret_value(secrets, part);
         }
     }
-    if let Some((_, query)) = url.split_once('?') {
-        let query = query.split('#').next().unwrap_or(query);
-        for pair in query.split('&') {
-            if let Some((_, value)) = pair.split_once('=') {
-                push_url_secret_value(secrets, value);
-            }
+    // Query and fragment values ride whole (wave 98
+    // batch A: a fragment credential and a bare
+    // `?token` pair with no `=` were presented but
+    // never exact-scrubbed).
+    for part in url.split(['?', '#']).skip(1) {
+        for pair in part.split('&') {
+            let value = pair.split_once('=').map_or(pair, |(_, value)| value);
+            push_url_secret_value(secrets, value);
         }
     }
 }
@@ -6808,6 +6814,17 @@ fn transport_after(
         message: message.into(),
         retry_after,
     }
+}
+
+/// Scrub before truncating (wave 98 batch A): a secret
+/// straddling the truncation cap left a partial tail
+/// too short for the exact/shape scrub to catch, the
+/// same leak `error_detail` already guards against.
+fn scrub_then_truncate(s: &str, presented_secrets: &[String]) -> String {
+    truncate_text(&scrub_upstream_error_message(&scrub_exact_secrets(
+        s,
+        presented_secrets,
+    )))
 }
 
 fn truncate_text(s: &str) -> String {

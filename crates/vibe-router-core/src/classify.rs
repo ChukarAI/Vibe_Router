@@ -1149,8 +1149,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
     // `Bearer <token>` / `Basic <token>` (any case): the token span only, so
     // the scheme word the message states survives. A short
     // token is prose (`bearer token is invalid`), not a
-    // credential.
+    // credential. The token may be quoted (wave 98 batch
+    // A: `Bearer "…"` leaked).
     let lower = text.to_ascii_lowercase();
+    let token_end = |from: usize| {
+        let mut end = from;
+        while end < text.len()
+            && (bytes[end].is_ascii_alphanumeric()
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+        {
+            end += 1;
+        }
+        end
+    };
     for scheme in ["bearer", "basic"] {
         for (start, _) in lower.match_indices(scheme) {
             if !boundary_before(start) {
@@ -1165,39 +1176,52 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             }
             while bytes
                 .get(token_start)
-                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
             {
                 token_start += 1;
             }
-            let mut end = token_start;
-            while end < text.len()
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
-            {
-                end += 1;
-            }
+            let end = token_end(token_start);
             let token = &text[token_start..end];
             if token.len() >= 8 && !placeholder_word(token) {
                 spans.push((token_start, end));
             }
         }
     }
-    // Credential header echoes (wave 97 batch A):
-    // `x-api-key: <value>` and friends stated the
-    // presented (or a sibling) credential verbatim; the
-    // exact-secret scrub covers the presented value,
-    // this covers the shape. A short value is prose.
+    // Credential field/header echoes (wave 97 batch A,
+    // generalized wave 98 batch A): `x-api-key: <value>`,
+    // the JSON echo `"api_key": "<value>"`, and friends
+    // stated the presented (or a sibling/rotated)
+    // credential verbatim; the exact-secret scrub covers
+    // the presented value, this covers the shape. The
+    // separator may be `:` or `=`, the name and value
+    // may be quoted, and an authorization value may carry
+    // a non-Bearer scheme (`Token`, `ApiKey`, …) whose
+    // credential is the token after it. A cookie value
+    // is every `name=value` pair it states. A short value
+    // is prose.
     for name in [
         "x-api-key",
         "api-key",
+        "api_key",
+        "apikey",
         "x-goog-api-key",
         "proxy-authorization",
         "authorization",
         "x-auth-token",
         "auth-token",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "id_token",
         "x-access-token",
         "x-session-id",
         "session-id",
+        "session_id",
+        "client_secret",
+        "api_secret",
+        "private_key",
+        "password",
+        "passwd",
         "cookie",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -1205,28 +1229,115 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 continue;
             }
             let mut value_start = start + name.len();
+            // Optional closing quote of a JSON field name,
+            // then the separator.
+            if bytes
+                .get(value_start)
+                .is_some_and(|b| matches!(b, b'"' | b'\''))
+            {
+                value_start += 1;
+            }
             while bytes
                 .get(value_start)
                 .is_some_and(|b| matches!(b, b' ' | b'\t'))
             {
                 value_start += 1;
             }
-            if bytes.get(value_start) != Some(&b':') {
+            if !bytes
+                .get(value_start)
+                .is_some_and(|b| matches!(b, b':' | b'='))
+            {
                 continue;
             }
             value_start += 1;
             while bytes
                 .get(value_start)
-                .is_some_and(|b| matches!(b, b' ' | b'\t'))
+                .is_some_and(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
             {
                 value_start += 1;
             }
-            let mut end = value_start;
-            while end < text.len()
-                && (bytes[end].is_ascii_alphanumeric()
-                    || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
-            {
-                end += 1;
+            if name == "cookie" {
+                // Every pair value in the cookie string:
+                // `session=…; theme=…` — the first pair
+                // alone was scrubbed before, the rest
+                // leaked. Pair names survive.
+                let mut cursor = value_start;
+                loop {
+                    // Pair name only: the token charset
+                    // includes `=`, which is the pair
+                    // separator here.
+                    let mut pair_end = cursor;
+                    while pair_end < text.len()
+                        && (bytes[pair_end].is_ascii_alphanumeric()
+                            || matches!(bytes[pair_end], b'_' | b'-' | b'.'))
+                    {
+                        pair_end += 1;
+                    }
+                    if bytes.get(pair_end) == Some(&b'=') {
+                        let v_start = pair_end + 1;
+                        let v_end = token_end(v_start);
+                        let value = &text[v_start..v_end];
+                        if value.len() >= 8 && !placeholder_word(value) {
+                            spans.push((v_start, v_end));
+                        }
+                        cursor = v_end;
+                    } else {
+                        let value = &text[cursor..pair_end];
+                        if value.len() >= 8 && !placeholder_word(value) {
+                            spans.push((cursor, pair_end));
+                        }
+                        cursor = pair_end;
+                    }
+                    // `; next=value` continues the cookie.
+                    let mut next = cursor;
+                    while bytes.get(next).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+                        next += 1;
+                    }
+                    if bytes.get(next) != Some(&b';') {
+                        break;
+                    }
+                    next += 1;
+                    while bytes.get(next).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+                        next += 1;
+                    }
+                    if next >= text.len() || token_end(next) == next {
+                        break;
+                    }
+                    cursor = next;
+                }
+                continue;
+            }
+            let mut end = token_end(value_start);
+            // Authorization scheme: the credential is the
+            // token after a known scheme word, not the
+            // scheme itself.
+            if matches!(name, "authorization" | "proxy-authorization") {
+                let scheme = &lower[value_start..end];
+                if matches!(
+                    scheme,
+                    "token"
+                        | "apikey"
+                        | "api-key"
+                        | "digest"
+                        | "signature"
+                        | "hmac"
+                        | "negotiate"
+                        | "ntlm"
+                        | "aws4-hmac-sha256"
+                ) {
+                    let mut token_start = end;
+                    while bytes
+                        .get(token_start)
+                        .is_some_and(|b| matches!(b, b' ' | b'\t' | b'"' | b'\''))
+                    {
+                        token_start += 1;
+                    }
+                    let token_span_end = token_end(token_start);
+                    if token_span_end > token_start {
+                        value_start = token_start;
+                        end = token_span_end;
+                    }
+                }
             }
             let value = &text[value_start..end];
             if value.len() >= 8 && !placeholder_word(value) {
@@ -2659,5 +2770,67 @@ mod in_stream_error_status_tests {
             ),
             "GET https://api.example/v1?access_token=[redacted]&model=m failed"
         );
+    }
+
+    #[test]
+    fn credential_echo_json_quoted_and_scheme_forms_scrub_wave98() {
+        // Wave 98 batch A: the shape scrubber only knew
+        // `name: value` / `name=value` with an unquoted
+        // value, so the JSON echo an upstream actually
+        // sends (`"api_key": "…"`, a sibling/rotated key
+        // the exact-secret scrub cannot know), a quoted
+        // Bearer token, a non-Bearer auth scheme
+        // (`Authorization: Token …` scrubbed only the
+        // scheme word when it was long enough), and the
+        // second cookie pair all leaked verbatim.
+        for (input, want) in [
+            (
+                r#"rejected {"api_key": "abc123secret456"}"#,
+                r#"rejected {"api_key": "[redacted]"}"#,
+            ),
+            (
+                r#"rejected {"x-api-key":"abc123secret456"}"#,
+                r#"rejected {"x-api-key":"[redacted]"}"#,
+            ),
+            (
+                "rejected {'password': 'abc123secret456'}",
+                "rejected {'password': '[redacted]'}",
+            ),
+            (
+                "rejected api_key: abc123secret456",
+                "rejected api_key: [redacted]",
+            ),
+            (
+                "invalid Authorization: Token abc123secret456",
+                "invalid Authorization: Token [redacted]",
+            ),
+            (
+                "invalid Authorization: ApiKey abc123secret456",
+                "invalid Authorization: ApiKey [redacted]",
+            ),
+            (
+                "invalid Proxy-Authorization: Signature abc123secret456",
+                "invalid Proxy-Authorization: Signature [redacted]",
+            ),
+            (
+                "invalid Bearer \"abc123secret456\"",
+                "invalid Bearer \"[redacted]\"",
+            ),
+            (
+                "rejected Cookie: session=abc123secret; theme=darksecretvalue",
+                "rejected Cookie: session=[redacted]; theme=[redacted]",
+            ),
+            // Prose stating no credential value stays.
+            (
+                "the api_key field is required",
+                "the api_key field is required",
+            ),
+            (
+                r#"{"token_type": "bearer", "expires_in": 3600}"#,
+                r#"{"token_type": "bearer", "expires_in": 3600}"#,
+            ),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
     }
 }
