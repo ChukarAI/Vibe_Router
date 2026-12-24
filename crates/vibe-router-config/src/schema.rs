@@ -6322,6 +6322,33 @@ id = "gpt-x"
         );
         assert!(!cfg.providers.is_empty());
         assert!(!cfg.combos.is_empty());
+        // Wave 103 batch C: the example is copy-paste
+        // first-touch, so its declared model ids must be
+        // ids the upstream still serves. Retired ids a
+        // stranger would 404 on (verified 2026-12-24:
+        // gemini-2.0-flash shut down 2026-06-01,
+        // gemini-1.5-pro earlier, Claude 3.5 Sonnet
+        // snapshots retired 2025-10-28 and the bare
+        // claude-3-5-sonnet was never an Anthropic API
+        // id, gpt-4o/gpt-4o-mini shut down 2027-01-14)
+        // must not come back.
+        for provider in &cfg.providers {
+            for model in &provider.models {
+                assert!(
+                    !matches!(
+                        model.id.as_str(),
+                        "gemini-2.0-flash"
+                            | "gemini-1.5-pro"
+                            | "claude-3-5-sonnet"
+                            | "claude-3-5-haiku"
+                            | "gpt-4o"
+                            | "gpt-4o-mini"
+                    ),
+                    "example declares retired model id {}",
+                    model.id
+                );
+            }
+        }
         assert!(
             cfg.limits
                 .rate_limits

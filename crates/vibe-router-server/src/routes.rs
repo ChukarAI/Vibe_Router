@@ -21344,11 +21344,31 @@ const KNOWN_ENDPOINTS: &[&str] = &[
 /// C): a trailing slash on a real endpoint, a missing
 /// `/v1` prefix (base URL without it), an `/api` prefix
 /// too many, the legacy `/v1/completions`, or the bare
-/// `/v1` / `/health` roots. The hint only names the
-/// spelling — routing stays exact, nothing is served at
-/// the misspelling, and a genuinely unknown path earns
-/// no invented suggestion.
+/// `/v1` / `/health` roots. Wave 103 batch C adds the
+/// doubled slash a trailing-slash base URL joins into
+/// (`/v1//chat/completions`) and the singular/plural
+/// slip (`/v1/chat/completion`, `/v1/model`). The hint
+/// only names the spelling — routing stays exact,
+/// nothing is served at the misspelling, and a genuinely
+/// unknown path earns no invented suggestion.
 fn endpoint_hint(path: &str) -> Option<String> {
+    // Collapse repeated slashes first: every check below
+    // then sees the spelling the client plainly meant.
+    let mut collapsed = String::with_capacity(path.len());
+    let mut prev_slash = false;
+    for ch in path.chars() {
+        if ch == '/' {
+            if prev_slash {
+                continue;
+            }
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+        }
+        collapsed.push(ch);
+    }
+    let spelling_differs = collapsed != path;
+    let path = collapsed.as_str();
     let trimmed = path.trim_end_matches('/');
     match trimmed {
         "" => return None,
@@ -21372,6 +21392,26 @@ fn endpoint_hint(path: &str) -> Option<String> {
         if KNOWN_ENDPOINTS.contains(&rest_v1.as_str()) {
             return Some(rest_v1);
         }
+    }
+    // Singular/plural slip on the last segment only:
+    // exactly one trailing `s` added or dropped against
+    // a known endpoint (`/v1/model`, `/v1/messages/`
+    // already handled above, `/v1/chat/completion`).
+    let plural = format!("{trimmed}s");
+    if KNOWN_ENDPOINTS.contains(&plural.as_str()) {
+        return Some(plural);
+    }
+    if let Some(singular) = trimmed.strip_suffix('s') {
+        if KNOWN_ENDPOINTS.contains(&singular) {
+            return Some(singular.to_string());
+        }
+    }
+    // A collapsed doubled slash that lands exactly on a
+    // known endpoint (`//v1/messages` -> `/v1/messages`):
+    // the checks above only fire when something else was
+    // also wrong, so name the plain spelling here.
+    if spelling_differs && KNOWN_ENDPOINTS.contains(&trimmed) {
+        return Some(trimmed.to_string());
     }
     None
 }
@@ -29801,6 +29841,17 @@ mod wave77_batch_b_tests {
             ("POST", "/messages", "/v1/messages"),
             ("GET", "/v1", "/v1/models"),
             ("GET", "/api/status/", "/api/status"),
+            // Wave 103 batch C: a base URL pasted with a
+            // trailing slash joins into a doubled slash,
+            // and the singular/plural slip is the other
+            // classic first-touch spelling; both answered
+            // a bare 404 with no hint.
+            ("POST", "/v1//chat/completions", "/v1/chat/completions"),
+            ("POST", "//v1/messages", "/v1/messages"),
+            ("POST", "/v1/chat/completion", "/v1/chat/completions"),
+            ("POST", "/v1/message", "/v1/messages"),
+            ("POST", "/v1/response", "/v1/responses"),
+            ("GET", "/v1/model", "/v1/models"),
         ] {
             let resp = request(state.clone(), method, path, &[], Value::Null).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");

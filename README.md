@@ -272,7 +272,7 @@ display_name = "Google Gemini"
 base_url = "https://generativelanguage.googleapis.com/v1beta"
 format = "gemini"
 auth = { scheme = { Custom = { header_name = "x-goog-api-key" } }, secret = "env:GEMINI_API_KEY" }
-models = [{ id = "gemini-2.0-flash", context = 1000000 }]
+models = [{ id = "gemini-3.6-flash", context = 1000000 }]
 ```
 
 Export the key the config references, then validate (skip the export
@@ -410,7 +410,7 @@ environment and is never printed.
   - Opt-in stream caching (`cache.stream_cache`) buffers and replays only cleanly completed SSE streams — truncated, over-cap, or errored streams are never cached; cache hits are recorded as zero-cost usage rows.
   - Exact-match semantics, stated plainly (wave 52 audit, pinned by test): this is an exact-match cache, not a semantic one. Every routed answer states `x-vibe-router-cache: HIT|MISS` (alias `x-vr-cache`). An exact repeat replays verbatim — including a `temperature > 0` request (temperature keys the entry; absent temperature is also a sampling default upstream, so replay cannot key on it — force variation per request with `Cache-Control: no-cache`/`no-store`, which bypasses both replay and store, or disable the cache) and a tool-call answer (identical body means identical agent state, so a retry receives the same call instead of a second upstream generation). Weak 200s (empty/error-finished choices) and fallback-served answers are never stored, and identity changes (endpoint, members, combo strategy/sticky, routing metadata) purge. The cache is shared across client keys and roles by default — keys are anonymous slots in a single-operator deployment and the key carries no caller identity. Before any multi-tenant use, opt in to `cache.partition_by_client_key = true` (wave 57): entries then key per presenting client key (a truncated hash of the key material, never the raw key) on the chat, stream, Anthropic, and Responses surfaces, so one caller's answer never replays to another; the same caller still shares across surfaces. Default off is byte-identical keys and zero behaviour change, and the flag hot-reloads (a successful reload purges the cache as usual, so toggling starts cold; the partition itself needs no purge — other-partition entries simply miss). Open mode has no caller identity and stays shared even with the flag on, duplicate keys share one partition, a key-list reorder keeps partitions, and rotating a key cold-starts that caller's partition (key material is the interim identity until named clients land). The self-asserted `x-vibe-role` header is deliberately not a partition axis: any caller can claim any role.
 - **Virtual Model Aliasing**:
-  - Map arbitrary model names (e.g., `gpt-4o`, `claude-3-7-sonnet`) to underlying combos or provider targets via REST, CLI, or Web UI.
+  - Map arbitrary model names (e.g., `fast`, `coder`) to underlying combos or provider targets via REST, CLI, or Web UI.
 - **Automatic `Vibe Local` Node Discovery**:
   - Discovers local worker nodes on this PC and across the LAN via a UDP probe (`VIBE_DISCOVER_V1` on port 20131, loopback + broadcast) with an HTTP fallback (`GET http://127.0.0.1:20129/v1/models`) for hosts that block UDP.
   - Responding nodes are registered as passthrough OpenAI providers (`vibe-local` for the canonical loopback node, `vibe-local-<host>` for LAN workers) and removed automatically when they stop responding.

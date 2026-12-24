@@ -419,7 +419,7 @@ scope = "RequestsPerMinute"
 limit = 20
 safety_margin_pct = 90
 
-[limits.rate_limits."openai/gpt-4o"]
+[limits.rate_limits."openai/gpt-6-luna"]
 scope = "RequestsPerMinute"
 limit = 60
 safety_margin_pct = 90
@@ -644,8 +644,7 @@ auth = { scheme = "Bearer", secret = "env:OPENAI_API_KEY" }
 # api_keys = ["env:OPENAI_API_KEY_2"]
 # key_strategy = "round-robin"
 models = [
-    { id = "gpt-4o", context = 128000, supports_vision = true },
-    { id = "gpt-4o-mini", context = 128000, supports_vision = true }
+    { id = "gpt-6-luna", context = 128000, supports_vision = true }
     # Reasoning-effort capability, per model (optional). Values come from
     # the ladder: minimal < low < medium < high < xhigh.
     #   effort_levels = ["low", "medium", "high"]  # accepts these levels
@@ -701,8 +700,8 @@ format = "anthropic"
 auth = { scheme = { Custom = { header_name = "x-api-key" } }, secret = "env:ANTHROPIC_API_KEY" }
 headers = [["anthropic-version", "2023-06-01"]]
 models = [
-    { id = "claude-3-5-sonnet", context = 200000, supports_vision = true },
-    { id = "claude-3-5-haiku", context = 200000, supports_vision = true }
+    { id = "claude-sonnet-5-5", context = 200000, supports_vision = true },
+    { id = "claude-haiku-4-5", context = 200000, supports_vision = true }
 ]
 
 [[providers]]
@@ -718,8 +717,8 @@ base_url = "https://generativelanguage.googleapis.com/v1beta"
 format = "gemini"
 auth = { scheme = { Custom = { header_name = "x-goog-api-key" } }, secret = "env:GEMINI_API_KEY" }
 models = [
-    { id = "gemini-2.0-flash", context = 1000000 },
-    { id = "gemini-1.5-pro", context = 2000000 }
+    { id = "gemini-3.6-flash", context = 1000000 },
+    { id = "gemini-3.5-flash-lite", context = 1000000 }
 ]
 
 [[providers]]
@@ -771,8 +770,8 @@ models = []
 name = "fast-cheap"
 description = "Fast cloud first, local fallback"
 models = [
-    "openai/gpt-4o-mini",
-    "gemini/gemini-2.0-flash",
+    "openai/gpt-6-luna",
+    "gemini/gemini-3.6-flash",
     "openrouter/meta-llama/llama-3.3-70b-instruct",
     "ollama/llama3.2"
 ]
@@ -781,7 +780,7 @@ models = [
 name = "coder"
 description = "Coding chain with local fallback"
 models = [
-    "anthropic/claude-3-5-sonnet",
+    "anthropic/claude-sonnet-5-5",
     "openrouter/deepseek/deepseek-chat",
     "ollama/qwen2.5-coder:7b"
 ]
@@ -799,7 +798,7 @@ models = [
 # [[combos]]
 # name = "spread"
 # description = "Rotate load across equivalent endpoints"
-# models = ["openai/gpt-4o-mini", "gemini/gemini-2.0-flash"]
+# models = ["openai/gpt-6-luna", "gemini/gemini-3.6-flash"]
 # strategy = "round_robin"
 # sticky_limit = 3
 
@@ -808,7 +807,7 @@ models = [
 # ============================================================================
 
 [roles.boss]
-model = "anthropic/claude-3-5-sonnet"
+model = "anthropic/claude-sonnet-5-5"
 class = "flagship"
 context_window = 200000
 

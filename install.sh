@@ -118,7 +118,12 @@ version="${version#v}"
 case "$version" in
   [0-9]*.[0-9]*.[0-9]*)
     case "$version" in
-      *[!0-9A-Za-z.+-]*)
+      # Empty components (`1..2.3`, `1.0.0.`) passed the
+      # shape above and reached the download, whose 404
+      # then blamed unpublished assets; install.ps1's
+      # regex refuses them by name (wave 103 batch C
+      # parity).
+      *[!0-9A-Za-z.+-]*|*..*|*.)
         fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     ;;
