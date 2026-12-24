@@ -1070,6 +1070,21 @@ const STORAGE_WAITER_BOUND: Duration = Duration::from_secs(2);
 /// 10s caller bound so a merely slow scan under host
 /// load still lands for the next poll.
 const STORAGE_FLIGHT_CAP: Duration = Duration::from_secs(60);
+/// Bound on cap-abandoned scans still running per
+/// flight/budget (wave 103 batch B): the wave-102 cap
+/// let a later poll re-claim beside an abandoned scan
+/// (recovery when the store healed but that scan
+/// stayed wedged), but nothing bounded the pile -
+/// every TTL/backoff expiry queued another duplicate
+/// behind the same connection mutex / writer flush,
+/// exhausting the blocking pool under a wedged store
+/// and serializing obsolete scans ahead of fresh
+/// reads on recovery. One recovery re-claim beside
+/// the first abandoned scan stays; at this bound no
+/// new claim starts until an abandoned scan actually
+/// completes (a watcher counts it down and wakes
+/// waiters), so the pile is bounded per cache.
+const MAX_ABANDONED_FLIGHT_SCANS: usize = 2;
 /// Error backoff a failed flight arms even with no
 /// snapshot to re-stamp: callers inside it share the
 /// failure instead of each re-entering a wedged store.
@@ -1384,6 +1399,9 @@ struct FlightInner<T, K> {
     /// id; cleared only by that flight's completion (or
     /// its supervisor dying), never by a caller timeout.
     flight: Option<u64>,
+    /// Cap-abandoned scans still running (wave 103
+    /// batch B; see [`MAX_ABANDONED_FLIGHT_SCANS`]).
+    abandoned: usize,
     next_flight: u64,
     /// Bumped by `invalidate`: a flight claimed before
     /// the bump does not store its result over it.
@@ -1407,6 +1425,7 @@ impl<T, K> FlightCache<T, K> {
                     snapshot: None,
                     error: None,
                     flight: None,
+                    abandoned: 0,
                     next_flight: 0,
                     epoch: 0,
                 }),
@@ -1430,7 +1449,10 @@ impl<T, K> FlightCache<T, K> {
     /// cache and start a duplicate scan, breaking the
     /// single-flight the cache exists for.
     fn has_active_flight(&self) -> bool {
-        self.shared.inner.lock().flight.is_some()
+        let inner = self.shared.inner.lock();
+        // An abandoned scan still owns work a duplicate
+        // would pile behind (wave 103 batch B).
+        inner.flight.is_some() || inner.abandoned > 0
     }
 
     /// Standing-snapshot state for phase logging (wave
@@ -1542,7 +1564,12 @@ where
                          serving degraded"
                     ));
                 }
-                if inner.flight.is_none() {
+                // Claim only below the abandoned-pile
+                // bound (wave 103 batch B): at the bound
+                // this caller waits/degrades exactly as
+                // behind a live flight, and the watcher
+                // wakeup re-evaluates it.
+                if inner.flight.is_none() && inner.abandoned < MAX_ABANDONED_FLIGHT_SCANS {
                     inner.next_flight = inner.next_flight.wrapping_add(1);
                     let flight_id = inner.next_flight;
                     inner.flight = Some(flight_id);
@@ -1597,13 +1624,32 @@ where
             // thread may still run detached, but flight
             // ownership ends and the backoff/stale
             // discipline below decides the next claim.
-            let fetched = tokio::time::timeout(flight_cap, tokio::spawn(fetch())).await;
+            let mut handle = tokio::spawn(fetch());
+            let fetched = tokio::time::timeout(flight_cap, &mut handle).await;
             let result = match fetched {
                 Ok(Ok(result)) => result,
                 Ok(Err(e)) => Err(format!("storage read task failed: {e}")),
-                Err(_) => Err(format!(
-                    "storage read flight exceeded {flight_cap:?}; abandoning wedged scan"
-                )),
+                Err(_) => {
+                    // Count the abandoned scan before
+                    // publishing the flight error, so no
+                    // re-claim slips past the pile bound
+                    // (wave 103 batch B). The watcher
+                    // owns the handle until the scan
+                    // actually completes, then counts it
+                    // down and wakes waiters.
+                    shared.inner.lock().abandoned += 1;
+                    let watcher_shared = shared.clone();
+                    tokio::spawn(async move {
+                        let _ = handle.await;
+                        let mut inner = watcher_shared.inner.lock();
+                        inner.abandoned = inner.abandoned.saturating_sub(1);
+                        drop(inner);
+                        watcher_shared.done.notify_waiters();
+                    });
+                    Err(format!(
+                        "storage read flight exceeded {flight_cap:?}; abandoning wedged scan"
+                    ))
+                }
             };
             let served = {
                 let mut inner = shared.inner.lock();
@@ -2611,6 +2657,9 @@ struct BudgetInner {
     /// when the scan actually completes, so an abandoned
     /// blocking scan is never duplicated.
     refreshing: Option<u64>,
+    /// Cap-abandoned spend scans still running (wave
+    /// 103 batch B; see [`MAX_ABANDONED_FLIGHT_SCANS`]).
+    abandoned: usize,
     next_flight: u64,
     /// Set when the cap transitions disabled → enabled: spend may
     /// have accrued while the gate was off, so the next refresh must
@@ -2972,6 +3021,17 @@ impl DailyBudget {
                     // Await the flight below, then re-evaluate:
                     // the total it lands (or the backoff it sets)
                     // decides, not the pre-flight cache.
+                } else if inner.abandoned >= MAX_ABANDONED_FLIGHT_SCANS {
+                    // Abandoned-pile bound (wave 103
+                    // batch B): two cap-abandoned spend
+                    // scans still run behind the same
+                    // flush/mutex; queueing a third only
+                    // piles obsolete work. Answer from
+                    // cache (fail-closed with no same-day
+                    // total) until one actually
+                    // completes; a force/backoff bypass
+                    // must not bypass this bound.
+                    return;
                 } else if inner
                     .next_retry_at
                     .is_some_and(|next| Instant::now() < next)
@@ -3038,17 +3098,29 @@ impl DailyBudget {
             // abandoned as a refresh error (backoff
             // arms below); its blocking thread may
             // still run detached.
-            let spend_result = match tokio::time::timeout(
-                flight_cap,
-                tokio::spawn(async move { backend.get_spend_micros_since(day_start).await }),
-            )
-            .await
-            {
+            let mut handle =
+                tokio::spawn(async move { backend.get_spend_micros_since(day_start).await });
+            let spend_result = match tokio::time::timeout(flight_cap, &mut handle).await {
                 Ok(Ok(result)) => result.map_err(|e| e.to_string()),
                 Ok(Err(e)) => Err(format!("spend query task failed: {e}")),
-                Err(_) => Err(format!(
-                    "spend query flight exceeded {flight_cap:?}; abandoning wedged scan"
-                )),
+                Err(_) => {
+                    // Count before publishing the error,
+                    // watcher counts down on actual
+                    // completion (wave 103 batch B; see
+                    // [`MAX_ABANDONED_FLIGHT_SCANS`]).
+                    shared.inner.lock().abandoned += 1;
+                    let watcher_shared = shared.clone();
+                    tokio::spawn(async move {
+                        let _ = handle.await;
+                        let mut inner = watcher_shared.inner.lock();
+                        inner.abandoned = inner.abandoned.saturating_sub(1);
+                        drop(inner);
+                        watcher_shared.refresh_done.notify_waiters();
+                    });
+                    Err(format!(
+                        "spend query flight exceeded {flight_cap:?}; abandoning wedged scan"
+                    ))
+                }
             };
             match spend_result {
                 Ok(spend_micros) => {
@@ -8284,6 +8356,60 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn budget_flight_cap_abandoned_pile_bounded_wave103() {
+        // Wave 103 batch B: same abandoned-pile bound
+        // for the budget spend scan. One recovery
+        // re-claim beside the first cap-abandoned scan
+        // stays (wave 102); while two abandoned scans
+        // still run, a refresh past the backoff must
+        // not queue a third duplicate behind the same
+        // flush/mutex, and the gate stays fail-closed.
+        let stub = StubBackend::new(vec![Ok(50), Ok(50), Ok(50)]);
+        *stub.delay.lock() = Duration::from_secs(2);
+        let backend = stub.as_backend();
+        let mut budget = DailyBudget::new(Some(100));
+        budget.flight_cap = Duration::from_millis(200);
+        let budget = Arc::new(budget);
+        for expected_failures in 1..=2 {
+            budget
+                .refresh_bounded(&backend, Duration::from_millis(50))
+                .await;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let (refreshing, failures) = {
+                    let inner = budget.shared.inner.lock();
+                    (inner.refreshing.is_some(), inner.consecutive_failures)
+                };
+                if !refreshing && failures == expected_failures {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "flight cap abandons");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            budget.shared.inner.lock().next_retry_at = None;
+        }
+        assert_eq!(stub.calls(), 2);
+        budget
+            .refresh_bounded(&backend, Duration::from_millis(50))
+            .await;
+        assert_eq!(
+            stub.calls(),
+            2,
+            "abandoned spend scans pile no further duplicates"
+        );
+        assert!(budget.over_budget(), "no total yet: fail closed");
+        // Abandoned scans complete; recovery re-queries.
+        *stub.delay.lock() = Duration::ZERO;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        budget.shared.inner.lock().next_retry_at = None;
+        budget
+            .refresh_bounded(&backend, Duration::from_secs(2))
+            .await;
+        assert_eq!(stub.calls(), 3, "recovery re-queries once");
+        assert_eq!(cached_spend(&budget), Some(50));
+    }
+
     /// AppState over a stub backend (in-memory storage path,
     /// no discovery), for deferred-record and stats-feed tests.
     async fn state_with_stub(stub: &Arc<StubBackend>) -> Arc<AppState> {
@@ -9892,7 +10018,7 @@ mod tests {
         // Past the cap the flight must clear (pre-fix it
         // held forever), re-stamping the stale snapshot.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while cache.has_active_flight() {
+        while cache.shared.inner.lock().flight.is_some() {
             assert!(Instant::now() < deadline, "wedged flight never abandoned");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -9919,6 +10045,114 @@ mod tests {
             2,
             "one wedged scan, one recovery"
         );
+    }
+
+    #[tokio::test]
+    async fn flight_cap_abandoned_pile_bounded_wave103() {
+        // Wave 103 batch B: the wave-102 flight cap
+        // abandons a wedged scan as an error and a later
+        // poll re-claims, but nothing bounded how many
+        // abandoned scans could pile up behind the same
+        // connection mutex / writer flush: every TTL /
+        // backoff expiry queued another duplicate scan,
+        // exhausting the blocking pool under a wedged
+        // store and serializing obsolete scans ahead of
+        // fresh reads on recovery. One recovery re-claim
+        // beside the first abandoned scan stays (wave
+        // 102); a third claim waits until an abandoned
+        // scan actually completes.
+        let mut cache = FlightCache::<u64, ()>::new();
+        cache.flight_cap = Duration::from_millis(200);
+        let cache = Arc::new(cache);
+        let stale_at = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("monotonic clock");
+        cache.shared.inner.lock().snapshot = Some((stale_at, (), 7, false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let fetch = {
+            let calls = calls.clone();
+            let released = released.clone();
+            move || {
+                let calls = calls.clone();
+                let released = released.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::Relaxed) < 2 {
+                        while !released.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Ok(8)
+                    } else {
+                        Ok(9)
+                    }
+                }
+            }
+        };
+        // Two wedged scans, each cap-abandoned in turn.
+        for expected_calls in 1..=2 {
+            let value = cache
+                .get_or_fetch(
+                    (),
+                    Duration::from_millis(10),
+                    Duration::from_millis(50),
+                    "timed out".to_string(),
+                    false,
+                    fetch.clone(),
+                )
+                .await
+                .expect("stale stands");
+            assert_eq!(value, 7);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cache.shared.inner.lock().flight.is_some() {
+                assert!(Instant::now() < deadline, "flight cap abandons");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+            // Past the re-stamp TTL, as a later poll sees it.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Third poll: both abandoned scans still run, so
+        // no third duplicate may claim; stale answers.
+        let value = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.get_or_fetch(
+                (),
+                Duration::from_millis(10),
+                Duration::from_millis(50),
+                "timed out".to_string(),
+                false,
+                fetch.clone(),
+            ),
+        )
+        .await
+        .expect("bounded degrade")
+        .expect("stale stands");
+        assert_eq!(value, 7);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "abandoned scans pile no further duplicates"
+        );
+        // The wedged scans complete (store recovered):
+        // the next poll may claim again and lands fresh.
+        released.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.get_or_fetch(
+                (),
+                Duration::from_millis(10),
+                Duration::from_secs(2),
+                "timed out".to_string(),
+                false,
+                fetch,
+            ),
+        )
+        .await
+        .expect("re-claim answers")
+        .expect("fresh lands");
+        assert_eq!(fresh, 9);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     #[tokio::test]

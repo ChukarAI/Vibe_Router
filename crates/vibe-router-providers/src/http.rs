@@ -2529,7 +2529,14 @@ fn emit_pool_transition(
     upstream_status: Option<u16>,
     auth_failed: bool,
 ) {
-    let healthy_keys = pool.healthy_keys();
+    // Proven count for the event field; the known
+    // verdict decides exhaustion (wave 103 batch B):
+    // a cold file-secret verdict is unknown, not
+    // proven-dead, and must neither park this worker
+    // judging it nor fabricate an Exhausted event
+    // while its background refresh lands.
+    let (healthy_keys, healthy_unknown) = pool.healthy_keys_verdict();
+    let healthy_known = (!healthy_unknown).then_some(healthy_keys);
     let total_keys = pool.total_keys();
     if total_keys == 0 {
         return;
@@ -2545,7 +2552,7 @@ fn emit_pool_transition(
             reopen_after,
         });
     }
-    if healthy_keys == 0 {
+    if healthy_known == Some(0) {
         sink.provider_event(ProviderEvent {
             kind: ProviderEventKind::Exhausted,
             provider_id: provider_id.to_string(),

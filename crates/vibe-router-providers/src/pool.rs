@@ -297,7 +297,7 @@ fn file_secret_resolvable_with(
     header: bool,
     read: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> bool {
-    file_secret_resolvable_bounded(path, header, SECRET_VERDICT_WAIT, read)
+    file_secret_resolvable_bounded(path, header, SECRET_VERDICT_WAIT, read).unwrap_or(false)
 }
 
 /// Non-parking [`file_secret_resolvable_with`] (wave 101
@@ -321,7 +321,23 @@ fn file_secret_resolvable_nonblocking_with(
     header: bool,
     read: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> bool {
-    file_secret_resolvable_bounded(path, header, Duration::ZERO, read)
+    file_secret_resolvable_bounded(path, header, Duration::ZERO, read).unwrap_or(false)
+}
+
+/// Known-verdict form of
+/// [`file_secret_resolvable_nonblocking`] (wave 103
+/// batch B): `None` when the verdict is cold/unknown
+/// (refresh claimed, nobody parked), `Some` for a
+/// fresh or stale standing verdict. Callers that must
+/// not fabricate a verdict from unknown (the pool
+/// exhaustion event) judge this; counters that only
+/// report proven-healthy keys map `None` to not
+/// counted.
+fn file_secret_resolvable_known_nonblocking(path: &str, header: bool) -> Option<bool> {
+    let owned = path.to_string();
+    file_secret_resolvable_bounded(path, header, Duration::ZERO, move || {
+        vibe_router_core::read_secret_file(&owned).ok()
+    })
 }
 
 fn file_secret_resolvable_nonblocking(path: &str, header: bool) -> bool {
@@ -333,13 +349,16 @@ fn file_secret_resolvable_nonblocking(path: &str, header: bool) -> bool {
 
 /// [`file_secret_resolvable_with`] with the cold wait
 /// injected, so the bound is testable without waiting
-/// out the production bound.
+/// out the production bound. `None` = cold verdict
+/// unknown at the bound (wave 103 batch B); the bool
+/// wrappers answer unresolvable for it, exactly as
+/// before.
 fn file_secret_resolvable_bounded(
     path: &str,
     header: bool,
     cold_wait: Duration,
     read: impl FnOnce() -> Option<String> + Send + 'static,
-) -> bool {
+) -> Option<bool> {
     let pick = |auth: bool, header_verdict: bool| {
         if header {
             header_verdict
@@ -355,7 +374,7 @@ fn file_secret_resolvable_bounded(
             Some(entry) => {
                 if let Some((at, auth, header_verdict)) = entry.verdict {
                     if at.elapsed() < SECRET_VERDICT_TTL {
-                        return pick(auth, header_verdict);
+                        return Some(pick(auth, header_verdict));
                     }
                     if entry.refreshing {
                         // Stale-while-revalidate: the
@@ -368,7 +387,7 @@ fn file_secret_resolvable_bounded(
                         // thread per path, claim-held, no
                         // herd) — stated trade against
                         // parking every poll.
-                        return pick(auth, header_verdict);
+                        return Some(pick(auth, header_verdict));
                     }
                     // Expired, unclaimed: claim the
                     // background refresh and serve stale.
@@ -376,14 +395,14 @@ fn file_secret_resolvable_bounded(
                     let read = read.take().expect("claimer holds the read");
                     drop(cache);
                     spawn_secret_verdict_refresh(path.to_string(), read);
-                    return pick(auth, header_verdict);
+                    return Some(pick(auth, header_verdict));
                 }
                 if entry.refreshing {
                     // Cold path, refresh reading: wait
                     // bounded for its verdict.
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
-                        return false;
+                        return None;
                     }
                     let _ = secret_verdict_cache().done.wait_for(&mut cache, remaining);
                     continue;
@@ -407,7 +426,7 @@ fn file_secret_resolvable_bounded(
                             // and no inline read on the
                             // caller's worker; unknown
                             // answers unresolvable.
-                            return false;
+                            return None;
                         }
                         // Every slot is a live claim:
                         // read uncached rather than grow
@@ -415,12 +434,12 @@ fn file_secret_resolvable_bounded(
                         // this caller does not own.
                         drop(cache);
                         let contents = read.take().expect("uncached read")();
-                        return pick(
+                        return Some(pick(
                             contents
                                 .as_deref()
                                 .is_some_and(vibe_router_config::presentable_server_key),
                             contents.as_deref().is_some_and(header_presentable),
-                        );
+                        ));
                     }
                 }
             }
@@ -468,6 +487,16 @@ pub(crate) fn secret_resolvable(secret: &SecretRef) -> bool {
 /// identical.
 pub(crate) fn secret_resolvable_nonblocking(secret: &SecretRef) -> bool {
     secret_resolvable_impl(secret, true)
+}
+
+/// Known-verdict non-parking resolvability (wave 103
+/// batch B): `None` only for a cold file verdict;
+/// env/literal/empty verdicts are instant and known.
+pub(crate) fn secret_resolvable_known_nonblocking(secret: &SecretRef) -> Option<bool> {
+    match secret {
+        SecretRef::File(path) => file_secret_resolvable_known_nonblocking(path, false),
+        _ => Some(secret_resolvable_impl(secret, true)),
+    }
 }
 
 fn secret_resolvable_impl(secret: &SecretRef, nonblocking: bool) -> bool {
@@ -791,24 +820,46 @@ impl ProviderKeyPool {
         self.slots.lock().len()
     }
 
-    /// Number of keys that could actually serve: not in
-    /// cooldown/pacing, and with a secret that resolves
-    /// (wave 75 batch A: an unset `env:` secret counted
-    /// healthy on the dashboard while every attempt failed
-    /// NoCredential). Selection is unchanged — an
-    /// unresolvable key is still attempted and rotated past
-    /// exactly as before; only the reported health is
-    /// truthful, and it recovers by itself if the secret
-    /// becomes resolvable (a file appearing, say).
+    /// Proven-healthy keys: not in cooldown/pacing,
+    /// with a secret whose resolvability verdict is
+    /// known good (wave 75 batch A: an unset `env:`
+    /// secret counted healthy on the dashboard while
+    /// every attempt failed NoCredential). Never parks
+    /// (wave 103 batch B): a cold file-secret verdict
+    /// is not counted while its claimed background
+    /// refresh lands, instead of condvar-parking the
+    /// caller up to the cold wait per key in turn -
+    /// the callers are the pool-transition event on a
+    /// request worker and the admin/metrics builds
+    /// judging every provider sequentially, so cold
+    /// verdicts stacked 2s per provider into those
+    /// segments. A standing stale verdict answers as
+    /// before. Selection is unchanged; only the
+    /// reported count is proven-healthy, and it
+    /// recovers by itself once the verdict lands.
     pub fn healthy_keys(&self) -> usize {
+        self.healthy_keys_verdict().0
+    }
+
+    /// [`Self::healthy_keys`] with the unknown leg
+    /// stated (wave 103 batch B): `None` when any
+    /// unblocked key's file verdict is still cold, so
+    /// a caller must not fabricate an exhaustion
+    /// verdict from a proven count of zero that may
+    /// only be unknown. `Some(n)` is the exact
+    /// proven-healthy count.
+    pub fn healthy_keys_known(&self) -> Option<usize> {
+        let (proven, unknown) = self.healthy_keys_verdict();
+        (!unknown).then_some(proven)
+    }
+
+    pub(crate) fn healthy_keys_verdict(&self) -> (usize, bool) {
         // Snapshot the unblocked secret refs under the
-        // lock, resolve them after dropping it (wave 87
-        // batch B): resolving a `file:` secret is blocking
-        // filesystem I/O, and holding the pool lock across
-        // it stalled every selection/release behind a slow
-        // filesystem on a dashboard/readiness read. The
+        // lock, judge them after dropping it (wave 87
+        // batch B): holding the pool lock across secret
+        // judging stalled every selection/release. The
         // blocked verdict is the snapshot's; a cooldown
-        // recorded during resolution applies to the next
+        // recorded during judging applies to the next
         // read, exactly as one recorded a moment after
         // this call returned always did.
         let now = Instant::now();
@@ -819,7 +870,16 @@ impl ProviderKeyPool {
             .filter(|s| !s.is_blocked(now))
             .map(|s| s.secret_ref.clone())
             .collect();
-        candidates.iter().filter(|s| secret_resolvable(s)).count()
+        let mut proven = 0;
+        let mut unknown = false;
+        for secret in &candidates {
+            match secret_resolvable_known_nonblocking(secret) {
+                Some(true) => proven += 1,
+                Some(false) => {}
+                None => unknown = true,
+            }
+        }
+        (proven, unknown)
     }
 
     /// Select the next healthy key according to strategy, excluding already-attempted keys.
@@ -2113,7 +2173,7 @@ mod tests {
                 let _ = release_rx.recv();
                 Some("sk-cold-ok".to_string())
             });
-        assert!(!cold, "cold bound answers unresolvable");
+        assert_eq!(cold, None, "cold bound answers unknown");
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "cold wait bounded: {:?}",
@@ -2174,6 +2234,67 @@ mod tests {
             panic!("landed verdict must not re-read")
         }) {
             assert!(Instant::now() < deadline, "cold refresh lands");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn healthy_keys_cold_file_verdict_never_parks_wave103() {
+        // Wave 103 batch B: healthy_keys judged cold
+        // file-secret verdicts with the bounded 2s wait,
+        // sequentially per key. Its callers are the
+        // pool-transition event on a request worker and
+        // the admin/metrics builds judging every
+        // provider in turn, so a cold/wedged secret
+        // filesystem parked a worker (or stacked 2s per
+        // provider into the admin flight segment).
+        // The count is proven-healthy keys only: a cold
+        // unknown is not counted, its refresh is
+        // claimed, and nobody parks.
+        let path = format!(
+            "/nonexistent/wave103-healthy-{}-{}.key",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        assert!(!file_secret_resolvable_nonblocking_with(
+            &path,
+            false,
+            move || {
+                let _ = release_rx.recv();
+                Some("sk-cold-ok".to_string())
+            }
+        ));
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::File(path.clone()),
+                SecretRef::Literal("sk-ok".into()),
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        let started = Instant::now();
+        assert_eq!(
+            pool.healthy_keys(),
+            1,
+            "cold unknown not counted, proven key counts"
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "healthy_keys must not park on a cold verdict: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            pool.healthy_keys_known(),
+            None,
+            "cold unknown stated, never fabricated exhaustion"
+        );
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.healthy_keys() != 2 {
+            assert!(Instant::now() < deadline, "landed verdict counts");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
