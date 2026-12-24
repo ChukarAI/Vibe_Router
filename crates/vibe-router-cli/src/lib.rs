@@ -4439,6 +4439,26 @@ fn providers_list_models_str(p: &vibe_router_config::ProviderConfig) -> String {
     }
 }
 
+/// The `providers list` AUTH cell for one provider. A
+/// provider stating no credential at all (empty or
+/// whitespace-only `secret`/`secrets`/`api_keys`, the exact
+/// set `AuthConfig::resolve_with_extras` folds into
+/// `Auth::None`) reads `none`, never the default scheme:
+/// the scheme label alone claimed a configured key where
+/// the transport sends none (wave 98 batch C).
+fn providers_list_auth_str(p: &vibe_router_config::ProviderConfig) -> String {
+    let has_credential = !p.auth.secret.trim().is_empty()
+        || p.auth.secrets.iter().any(|s| !s.trim().is_empty())
+        || p.auth.api_keys.iter().any(|s| !s.trim().is_empty());
+    if !has_credential {
+        return "none".to_string();
+    }
+    match &p.auth.scheme {
+        vibe_router_config::AuthScheme::Bearer => "bearer".to_string(),
+        vibe_router_config::AuthScheme::Custom { header_name } => sanitize_terminal(header_name),
+    }
+}
+
 fn cmd_providers_list(args: CommonArgs) -> Result<()> {
     let loaded = load_cli_config(&args.config)?;
     let config_existed = loaded.config_existed;
@@ -4460,12 +4480,7 @@ fn cmd_providers_list(args: CommonArgs) -> Result<()> {
     ));
     out.push_str(&format!("{}\n", "-".repeat(78)));
     for p in &cfg.providers {
-        let auth_str = match &p.auth.scheme {
-            vibe_router_config::AuthScheme::Bearer => "bearer".to_string(),
-            vibe_router_config::AuthScheme::Custom { header_name } => {
-                sanitize_terminal(header_name)
-            }
-        };
+        let auth_str = providers_list_auth_str(p);
         let models_str = providers_list_models_str(p);
         let redacted = redact_url_display(&p.base_url);
         let base = truncate_chars(&redacted, 34);
@@ -13651,6 +13666,36 @@ models = ["deepseek/deepseek-chat"]
             providers_list_models_str(&cfg.providers[2]),
             "(all / passthrough)"
         );
+    }
+
+    #[test]
+    fn providers_list_auth_labels_no_credential_as_none_wave98() {
+        // Wave 98 batch C (first-touch audit): a provider
+        // with `auth = { secret = "" }` resolves to
+        // Auth::None and sends no credential, but
+        // `providers list` labelled its AUTH cell `bearer`
+        // (the default scheme), telling a stranger a key
+        // was configured where none exists. The same held
+        // for a custom header name with no secret behind
+        // it. Only a stated credential earns the scheme
+        // label; empty/whitespace-only secret lists are
+        // `none`, exactly as resolution treats them.
+        let cfg = AppConfig::parse_str(
+            "[[providers]]\nid = \"local\"\nbase_url = \"http://127.0.0.1:11434/api/chat\"\n\
+             auth = { secret = \"\" }\n\
+             [[providers]]\nid = \"bare-custom\"\nbase_url = \"https://h.test/v1\"\n\
+             auth = { scheme = { Custom = { header_name = \"x-api-key\" } }, secret = \"  \" }\n\
+             [[providers]]\nid = \"cloud\"\nbase_url = \"https://h.test/v1\"\n\
+             auth = { scheme = \"Bearer\", secret = \"env:CLOUD_KEY\" }\n\
+             [[providers]]\nid = \"pooled\"\nbase_url = \"https://h.test/v1\"\n\
+             auth = { scheme = { Custom = { header_name = \"x-api-key\" } }, \
+             secrets = [\"\", \"env:POOLED_KEY\"] }\n",
+        )
+        .unwrap();
+        assert_eq!(providers_list_auth_str(&cfg.providers[0]), "none");
+        assert_eq!(providers_list_auth_str(&cfg.providers[1]), "none");
+        assert_eq!(providers_list_auth_str(&cfg.providers[2]), "bearer");
+        assert_eq!(providers_list_auth_str(&cfg.providers[3]), "x-api-key");
     }
 
     #[test]
