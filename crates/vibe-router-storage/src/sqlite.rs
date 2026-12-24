@@ -115,9 +115,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::backend::{BackendError, BackendResult, StorageBackend};
 use crate::types::{
-    CatalogSnapshot, Combo, CostBreakdown, CostLine, ModelUsageAggregate, Provider, ProxyRecord,
-    Rates, TagCostBreakdown, TagCostLine, UsageMetricsSummary, UsageRecord,
-    MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
+    CatalogSnapshot, Combo, CostBreakdown, CostLine, EvidenceSnapshot, ModelUsageAggregate,
+    Provider, ProxyRecord, Rates, TagCostBreakdown, TagCostLine, UsageMetricsSummary, UsageRecord,
+    MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS,
 };
 use crate::{
     ComboStore, DailyUsage, ProviderStore, RuntimeCombo, RuntimeProvider, StorageError,
@@ -247,6 +247,11 @@ CREATE TABLE IF NOT EXISTS catalog_snapshot (
     saved_at     INTEGER NOT NULL,
     payload      TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS evidence_snapshot (
+    id           INTEGER PRIMARY KEY CHECK (id = 1),
+    saved_at     INTEGER NOT NULL,
+    payload      TEXT NOT NULL
+);
 "#;
 
 /// Indexes are applied only after [`migrate_schema`] has validated
@@ -338,7 +343,9 @@ CREATE INDEX IF NOT EXISTS idx_usage_tag_tag ON usage_tag (tag, usage_id);
 /// EXISTS` in SCHEMA with no backfill, so it deliberately does
 /// not bump the version: an older build opening a newer file
 /// ignores the extra table, and this build creates it on any
-/// database it opens.)
+/// database it opens. The `evidence_snapshot` table
+/// (wave 97 batch B) is the same additive shape and likewise
+/// does not bump the version.)
 const SCHEMA_VERSION: i64 = 10;
 
 /// Default raw-usage retention: rows older than this are folded
@@ -4449,6 +4456,77 @@ impl StorageBackend for SqliteStore {
                 // resurrects on restart.
                 dirty.store(true, Ordering::Relaxed);
             }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_evidence_snapshot(&self) -> BackendResult<Option<EvidenceSnapshot>> {
+        // Same discipline as the catalog snapshot load:
+        // blocking pool, payload cap checked in SQL so an
+        // over-cap row is never materialized whole.
+        let conn = self.conn.clone();
+        run_blocking_backend("evidence snapshot load", move || {
+            let conn = conn.lock();
+            let cap = MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES as i64;
+            let row = conn.query_row(
+                "SELECT saved_at,
+                        CASE WHEN length(CAST(payload AS BLOB)) <= ?1
+                             THEN payload ELSE '' END,
+                        length(CAST(payload AS BLOB))
+                 FROM evidence_snapshot WHERE id = 1",
+                [cap],
+                |r| {
+                    Ok((
+                        EvidenceSnapshot {
+                            saved_at: r.get(0)?,
+                            payload: r.get(1)?,
+                        },
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            );
+            match row {
+                Ok((snapshot, payload_bytes)) => {
+                    if payload_bytes > cap {
+                        return Err(BackendError::Invalid(format!(
+                            "evidence snapshot payload is {payload_bytes} bytes, over the \
+                             {MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it"
+                        )));
+                    }
+                    Ok(Some(snapshot))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(BackendError::Query(e.to_string())),
+            }
+        })
+        .await
+    }
+
+    async fn save_evidence_snapshot(&self, snapshot: &EvidenceSnapshot) -> BackendResult<()> {
+        if snapshot.payload.len() > MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES {
+            return Err(BackendError::Invalid(format!(
+                "evidence snapshot payload is {} bytes, over the \
+                 {MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES}-byte cap; not saving it",
+                snapshot.payload.len()
+            )));
+        }
+        let conn = self.conn.clone();
+        let dirty = self.dirty.clone();
+        let snapshot = snapshot.clone();
+        run_blocking_backend("evidence snapshot save", move || {
+            let conn = conn.lock();
+            conn.execute(
+                "INSERT INTO evidence_snapshot (id, saved_at, payload)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET
+                    saved_at = ?1, payload = ?2",
+                rusqlite::params![snapshot.saved_at, snapshot.payload],
+            )
+            .map_err(|e| BackendError::Query(e.to_string()))?;
+            // Portable mode: the seed must reach disk too,
+            // or a restart replays the older snapshot.
+            dirty.store(true, Ordering::Relaxed);
             Ok(())
         })
         .await
@@ -10053,6 +10131,63 @@ mod tests {
         assert!(matches!(err, BackendError::Invalid(_)), "{err}");
         assert!(err.to_string().contains("cap"), "{err}");
         drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn evidence_snapshot_round_trips_upserts_and_caps_wave97() {
+        // Wave 97 batch B: persisted evidence seed for the
+        // assignment/models caches. Single-row upsert,
+        // survives reopen, payload cap on save and load,
+        // additive table (schema version unchanged).
+        let (path, dir) = temp_db("evidence-snapshot");
+        let store = SqliteStore::open(&path).await.unwrap();
+        assert_eq!(store.get_evidence_snapshot().await.unwrap(), None);
+        let snap = EvidenceSnapshot {
+            saved_at: 1_700_000_100,
+            payload: "{\"v\":1}".to_string(),
+        };
+        store.save_evidence_snapshot(&snap).await.unwrap();
+        assert!(store.is_dirty(), "portable mode must flush the seed");
+        assert_eq!(store.get_evidence_snapshot().await.unwrap(), Some(snap));
+        let snap2 = EvidenceSnapshot {
+            saved_at: 1_700_000_200,
+            payload: "{\"v\":1,\"proven\":[]}".to_string(),
+        };
+        store.save_evidence_snapshot(&snap2).await.unwrap();
+        assert_eq!(store.get_evidence_snapshot().await.unwrap(), Some(snap2));
+        let oversized = EvidenceSnapshot {
+            saved_at: 1,
+            payload: "x".repeat(MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES + 1),
+        };
+        let err = store
+            .save_evidence_snapshot(&oversized)
+            .await
+            .expect_err("over-cap save refused");
+        assert!(matches!(err, BackendError::Invalid(_)), "{err}");
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO evidence_snapshot (id, saved_at, payload) \
+                 VALUES (1, 1, ?1) \
+                 ON CONFLICT(id) DO UPDATE SET saved_at = 1, payload = ?1",
+                rusqlite::params![oversized.payload],
+            )
+            .unwrap();
+        let err = store
+            .get_evidence_snapshot()
+            .await
+            .expect_err("over-cap row refused on load");
+        assert!(matches!(err, BackendError::Invalid(_)), "{err}");
+        drop(store);
+        let reopened = SqliteStore::open(&path).await.unwrap();
+        let version: i64 = reopened
+            .conn
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
         std::fs::remove_dir_all(dir).ok();
     }
 

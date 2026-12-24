@@ -1002,6 +1002,38 @@ impl std::fmt::Debug for CatalogSnapshot {
     }
 }
 
+/// The last landed assignment/models evidence pair
+/// (trailing-24h aggregates + all-history proven keys),
+/// persisted so a restart seeds the evidence caches
+/// stale instead of paying the cold scan bound (or
+/// flipping readiness to `evidence_unavailable`) on the
+/// first poll (wave 97 batch B). `payload` is the opaque
+/// JSON document the server produced — storage never
+/// parses it. `saved_at` is when the evidence landed
+/// (epoch seconds); the server refuses to seed from a
+/// snapshot too old for its window. Hard cap on the
+/// payload (1 MiB), enforced on save *and* on load like
+/// the catalog snapshot: a row written by anything else
+/// must not be read whole into memory.
+pub const MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceSnapshot {
+    pub saved_at: i64,
+    pub payload: String,
+}
+
+/// Manual `Debug`: the payload is a whole evidence
+/// document — byte count only, never verbatim.
+impl std::fmt::Debug for EvidenceSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvidenceSnapshot")
+            .field("saved_at", &self.saved_at)
+            .field("payload", &format_args!("<{} bytes>", self.payload.len()))
+            .finish()
+    }
+}
+
 /// Per-million-token rates, in micro-dollars, keyed by `provider/model`
 /// or a bare upstream model id.
 ///

@@ -37,11 +37,11 @@ pub use sqlite::{
 pub use types::{
     canonical_request_tags, capped_request_id, capped_route_explanation, capped_trace_id,
     is_valid_request_id, is_valid_request_tag, is_valid_trace_id, CatalogSnapshot, Combo,
-    CostBreakdown, CostLine, ModelRecord, ModelUsageAggregate, PriceMicros, Provider, ProxyRecord,
-    Rates, TagCostBreakdown, TagCostLine, UnitQuantity, UsageMetricsSummary, UsageRecord,
-    MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_RATE_MICROS, MAX_REQUEST_TAGS, MAX_REQUEST_TAG_CHARS,
-    MAX_ROUTE_EXPLANATION_BYTES, THROUGHPUT_MAX_COMPLETION_TOKENS,
-    THROUGHPUT_MIN_COMPLETION_TOKENS, THROUGHPUT_MIN_DECODE_MS,
+    CostBreakdown, CostLine, EvidenceSnapshot, ModelRecord, ModelUsageAggregate, PriceMicros,
+    Provider, ProxyRecord, Rates, TagCostBreakdown, TagCostLine, UnitQuantity, UsageMetricsSummary,
+    UsageRecord, MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES, MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES,
+    MAX_RATE_MICROS, MAX_REQUEST_TAGS, MAX_REQUEST_TAG_CHARS, MAX_ROUTE_EXPLANATION_BYTES,
+    THROUGHPUT_MAX_COMPLETION_TOKENS, THROUGHPUT_MIN_COMPLETION_TOKENS, THROUGHPUT_MIN_DECODE_MS,
 };
 
 use std::path::Path;

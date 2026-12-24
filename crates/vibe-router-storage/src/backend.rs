@@ -10,8 +10,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use crate::types::{
-    CatalogSnapshot, Combo, CostBreakdown, ModelUsageAggregate, Provider, ProxyRecord, Rates,
-    UsageMetricsSummary, UsageRecord,
+    CatalogSnapshot, Combo, CostBreakdown, EvidenceSnapshot, ModelUsageAggregate, Provider,
+    ProxyRecord, Rates, UsageMetricsSummary, UsageRecord,
 };
 
 /// Storage failures, surfaced to callers with enough context to act on.
@@ -230,6 +230,22 @@ pub trait StorageBackend: Send + Sync {
     /// the live catalog has since delisted. Default: no-op,
     /// matching [`Self::get_catalog_snapshot`].
     async fn delete_catalog_snapshot(&self) -> BackendResult<()> {
+        Ok(())
+    }
+
+    // -- evidence snapshot -------------------------------------------------
+    /// The persisted assignment/models evidence snapshot,
+    /// if one was saved (wave 97 batch B). Default: none —
+    /// a backend without snapshot storage cold-scans on
+    /// the first poll after a restart, the
+    /// pre-persistence behaviour.
+    async fn get_evidence_snapshot(&self) -> BackendResult<Option<EvidenceSnapshot>> {
+        Ok(None)
+    }
+
+    /// Persist (replace) the evidence snapshot. Default:
+    /// no-op, matching [`Self::get_evidence_snapshot`].
+    async fn save_evidence_snapshot(&self, _snapshot: &EvidenceSnapshot) -> BackendResult<()> {
         Ok(())
     }
 

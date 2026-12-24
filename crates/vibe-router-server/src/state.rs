@@ -421,6 +421,12 @@ pub struct AppState {
     /// already know about. `Arc` so the flight's
     /// generation reader can own it.
     assignment_generation: Arc<AtomicU64>,
+    /// Last persisted-evidence save (unix seconds, wave
+    /// 97 batch B): the evidence pair re-persists at
+    /// most once a minute so a restart can seed the
+    /// aggregates/proven caches stale instead of paying
+    /// the cold scan bound on the first poll.
+    last_evidence_save_unix: AtomicU64,
 }
 
 /// Hard cap on one inference/admin request body (the axum
@@ -1322,7 +1328,13 @@ struct FlightShared<T, K> {
 }
 
 struct FlightInner<T, K> {
-    snapshot: Option<(Instant, K, T)>,
+    /// Standing snapshot: landed-at, key, value, and
+    /// whether it is a persisted seed (wave 97 batch B)
+    /// rather than a landed fetch. A seed serves stale
+    /// immediately (never as fresh, whatever its
+    /// timestamp) while the refresh flight runs, and is
+    /// never re-persisted as fresh evidence.
+    snapshot: Option<(Instant, K, T, bool)>,
     error: Option<(Instant, K, String)>,
     /// The flight that currently owns the fetch work, by
     /// id; cleared only by that flight's completion (or
@@ -1383,10 +1395,30 @@ impl<T, K> FlightCache<T, K> {
     /// only; keyed callers do not log this.
     fn state_label(&self, ttl: Duration) -> &'static str {
         match &self.shared.inner.lock().snapshot {
-            Some((at, _, _)) if at.elapsed() < ttl => "fresh",
+            Some((at, _, _, seeded)) if !seeded && at.elapsed() < ttl => "fresh",
             Some(_) => "stale",
             None => "cold",
         }
+    }
+
+    /// Seed a persisted snapshot as standing stale
+    /// evidence (wave 97 batch B): the first poll after
+    /// a restart serves it immediately under
+    /// stale-while-revalidate while the refresh flight
+    /// scans, instead of paying the cold bound or
+    /// flipping to `evidence_unavailable`. Only seeds an
+    /// empty cache; a landed fetch always wins.
+    fn seed_stale(&self, key: K, value: T) {
+        let mut inner = self.shared.inner.lock();
+        if inner.snapshot.is_none() {
+            inner.snapshot = Some((Instant::now(), key, value, true));
+        }
+    }
+
+    /// Whether the standing snapshot is a persisted
+    /// seed that no landed fetch has replaced yet.
+    fn snapshot_seeded(&self) -> bool {
+        matches!(&self.shared.inner.lock().snapshot, Some((_, _, _, true)))
     }
 }
 
@@ -1416,13 +1448,13 @@ where
         let waiter_deadline = Instant::now() + waiter_bound;
         let mut fetch = Some(fetch);
         let mut waited = false;
-        let (stale, epoch, flight_id) = loop {
+        let (stale, stale_seeded, epoch, flight_id) = loop {
             let notified = self.shared.done.notified();
             tokio::pin!(notified);
             {
                 let mut inner = self.shared.inner.lock();
-                if let Some((at, snapshot_key, value)) = &inner.snapshot {
-                    if *snapshot_key == key && at.elapsed() < ttl {
+                if let Some((at, snapshot_key, value, seeded)) = &inner.snapshot {
+                    if *snapshot_key == key && !seeded && at.elapsed() < ttl {
                         return Ok(value.clone());
                     }
                 }
@@ -1433,7 +1465,9 @@ where
                 // refreshes it off the caller's path. Only
                 // a cold cache waits the bound.
                 let stale_snapshot = match &inner.snapshot {
-                    Some((_, snapshot_key, value)) if *snapshot_key == key => Some(value.clone()),
+                    Some((_, snapshot_key, value, _)) if *snapshot_key == key => {
+                        Some(value.clone())
+                    }
                     _ => None,
                 };
                 if let Some((at, error_key, error)) = &inner.error {
@@ -1452,7 +1486,7 @@ where
                     // the bound). Stale stands when one
                     // exists under this key — a waiter
                     // never 500s over a usable snapshot.
-                    if let Some((_, snapshot_key, value)) = &inner.snapshot {
+                    if let Some((_, snapshot_key, value, _)) = &inner.snapshot {
                         if *snapshot_key == key {
                             return Ok(value.clone());
                         }
@@ -1466,13 +1500,13 @@ where
                     inner.next_flight = inner.next_flight.wrapping_add(1);
                     let flight_id = inner.next_flight;
                     inner.flight = Some(flight_id);
-                    let stale = match &inner.snapshot {
-                        Some((_, snapshot_key, value)) if *snapshot_key == key => {
-                            Some(value.clone())
+                    let (stale, stale_seeded) = match &inner.snapshot {
+                        Some((_, snapshot_key, value, seeded)) if *snapshot_key == key => {
+                            (Some(value.clone()), *seeded)
                         }
-                        _ => None,
+                        _ => (None, false),
                     };
-                    break (stale, inner.epoch, flight_id);
+                    break (stale, stale_seeded, inner.epoch, flight_id);
                 }
                 if stale_while_revalidate {
                     if let Some(stale) = stale_snapshot {
@@ -1520,7 +1554,8 @@ where
                 if inner.epoch == epoch {
                     match &result {
                         Ok(value) => {
-                            inner.snapshot = Some((Instant::now(), key.clone(), value.clone()));
+                            inner.snapshot =
+                                Some((Instant::now(), key.clone(), value.clone(), false));
                             inner.error = None;
                         }
                         Err(e) => match &supervisor_stale {
@@ -1531,7 +1566,12 @@ where
                                 tracing::warn!(
                                     "bounded storage read failed, serving stale snapshot: {e}"
                                 );
-                                inner.snapshot = Some((Instant::now(), key.clone(), stale.clone()));
+                                inner.snapshot = Some((
+                                    Instant::now(),
+                                    key.clone(),
+                                    stale.clone(),
+                                    stale_seeded,
+                                ));
                                 inner.error = None;
                             }
                             None => {
@@ -2125,6 +2165,50 @@ pub(crate) struct ModelEvidence {
     pub proven: Result<Arc<HashSet<String>>, String>,
     pub aggregates_state: &'static str,
     pub proven_state: &'static str,
+}
+
+/// Seed age cap for persisted aggregates (wave 97
+/// batch B): the aggregates describe the trailing 24h
+/// at save time, so a seed older than an hour would
+/// present a shifted window as current measured data.
+const EVIDENCE_SEED_AGGREGATES_MAX_AGE_SECS: i64 = 3600;
+/// Seed age cap for persisted proven keys: all-history
+/// monotone, bounded at a day so retention pruning
+/// cannot leave a seeded key proven forever.
+const EVIDENCE_SEED_PROVEN_MAX_AGE_SECS: i64 = 86_400;
+/// Minimum seconds between persisted-evidence saves.
+const EVIDENCE_SAVE_THROTTLE_SECS: u64 = 60;
+/// Entry caps for one persisted evidence snapshot.
+const EVIDENCE_SEED_MAX_AGGREGATES: usize = 4096;
+const EVIDENCE_SEED_MAX_PROVEN: usize = 8192;
+
+/// Decode one persisted evidence payload (wave 97 batch
+/// B): versioned JSON, entry caps enforced, aggregate
+/// success rates must be finite probabilities. Any
+/// deviation returns `None` — the seed is an
+/// optimization, never a reason to fail startup or
+/// serve invented evidence.
+fn decode_evidence_snapshot(
+    payload: &str,
+) -> Option<(HashMap<String, ModelUsageAggregate>, HashSet<String>)> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if value.get("v").and_then(serde_json::Value::as_u64) != Some(1) {
+        return None;
+    }
+    let aggregates: HashMap<String, ModelUsageAggregate> =
+        serde_json::from_value(value.get("aggregates")?.clone()).ok()?;
+    if aggregates.len() > EVIDENCE_SEED_MAX_AGGREGATES
+        || aggregates
+            .values()
+            .any(|a| !a.success_rate.is_finite() || !(0.0..=1.0).contains(&a.success_rate))
+    {
+        return None;
+    }
+    let proven: Vec<String> = serde_json::from_value(value.get("proven")?.clone()).ok()?;
+    if proven.len() > EVIDENCE_SEED_MAX_PROVEN {
+        return None;
+    }
+    Some((aggregates, proven.into_iter().collect()))
 }
 
 /// How long the 24h aggregates may be served from cache.
@@ -3517,6 +3601,7 @@ impl AppState {
             assignment_flight: AssignmentFlight::new(),
             models_flight: ModelsFlight::new(),
             assignment_generation: Arc::new(AtomicU64::new(0)),
+            last_evidence_save_unix: AtomicU64::new(0),
         };
         // Stated prices must price usage from the first request:
         // config and restored runtime declarations are already in
@@ -3526,6 +3611,24 @@ impl AppState {
         // prices under a price ceiling from the first
         // request, exactly as they price usage.
         state.refresh_persisted_rates();
+        // Seed the evidence caches from the persisted
+        // snapshot (wave 97 batch B): the first
+        // assignment/models poll after a restart serves
+        // the seeded aggregates/proven stale immediately
+        // while the boot warm refreshes them, instead of
+        // paying the cold bound or flipping readiness to
+        // `evidence_unavailable`. Non-fatal: a missing,
+        // corrupt, or too-old snapshot cold-scans exactly
+        // as before.
+        match state.backend.get_evidence_snapshot().await {
+            Ok(Some(snapshot)) => {
+                state.seed_evidence_snapshot(&snapshot);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("evidence snapshot load failed, cold evidence: {e}");
+            }
+        }
         Ok(state)
     }
 }
@@ -4454,6 +4557,16 @@ impl AppState {
             self.model_aggregates_cached_bounded(bound),
             self.proven_model_keys_cached_bounded(bound)
         );
+        // Persist the landed pair for the next restart's
+        // seed (wave 97 batch B), throttled, only when
+        // both sides stand on a landed fetch — a seeded
+        // snapshot re-persisted would refresh its
+        // saved-at stamp and defeat the seed age caps.
+        if let (Ok(aggregates), Ok(proven)) = (&aggregates, &proven) {
+            if !self.aggregates_cache.snapshot_seeded() && !self.proven_cache.snapshot_seeded() {
+                self.maybe_save_evidence_snapshot(aggregates.clone(), proven.clone());
+            }
+        }
         ModelEvidence {
             aggregates_state: if aggregates.is_err() {
                 "degraded"
@@ -4468,6 +4581,107 @@ impl AppState {
             aggregates,
             proven,
         }
+    }
+
+    /// Seed the evidence caches from a persisted
+    /// snapshot (wave 97 batch B; see
+    /// [`FlightCache::seed_stale`]). Age caps keep the
+    /// seed honest: aggregates are a trailing-24h window
+    /// at save time, so they seed only within an hour of
+    /// saving; proven keys are all-history monotone, so
+    /// they seed within a day. A corrupt, oversized, or
+    /// future-stamped payload seeds nothing and the
+    /// first poll cold-scans exactly as before.
+    fn seed_evidence_snapshot(&self, snapshot: &vibe_router_storage::EvidenceSnapshot) {
+        let now = now_unix_secs();
+        let age = now.saturating_sub(snapshot.saved_at);
+        if age < -300 {
+            tracing::warn!("evidence snapshot saved in the future, ignoring it");
+            return;
+        }
+        let Some((aggregates, proven)) = decode_evidence_snapshot(&snapshot.payload) else {
+            tracing::warn!("evidence snapshot payload unreadable, ignoring it");
+            return;
+        };
+        let mut seeded = Vec::new();
+        if age <= EVIDENCE_SEED_AGGREGATES_MAX_AGE_SECS {
+            self.aggregates_cache.seed_stale((), Arc::new(aggregates));
+            seeded.push("aggregates");
+        }
+        if age <= EVIDENCE_SEED_PROVEN_MAX_AGE_SECS {
+            self.proven_cache.seed_stale((), Arc::new(proven));
+            seeded.push("proven");
+        }
+        if !seeded.is_empty() {
+            tracing::debug!(
+                age_secs = age,
+                seeded = seeded.join("+"),
+                "evidence caches seeded from persisted snapshot"
+            );
+        }
+    }
+
+    /// Persist the landed evidence pair (wave 97 batch
+    /// B), at most once per
+    /// [`EVIDENCE_SAVE_THROTTLE_SECS`], off the caller's
+    /// path: serialization and the storage write run in
+    /// a spawned task, and a failure only logs — the
+    /// next restart cold-scans, exactly as before this
+    /// seed existed. Entry caps keep the payload bounded
+    /// (a catalog-sized evidence set skips the save
+    /// rather than truncating evidence silently).
+    fn maybe_save_evidence_snapshot(
+        &self,
+        aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
+        proven: Arc<HashSet<String>>,
+    ) {
+        let now = now_unix_secs().max(0) as u64;
+        let last = self.last_evidence_save_unix.load(Ordering::Relaxed);
+        if now.saturating_sub(last) < EVIDENCE_SAVE_THROTTLE_SECS {
+            return;
+        }
+        if self
+            .last_evidence_save_unix
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        if aggregates.len() > EVIDENCE_SEED_MAX_AGGREGATES
+            || proven.len() > EVIDENCE_SEED_MAX_PROVEN
+        {
+            tracing::debug!(
+                aggregates = aggregates.len(),
+                proven = proven.len(),
+                "evidence snapshot skipped: entry caps exceeded"
+            );
+            return;
+        }
+        let backend = self.backend.clone();
+        tokio::spawn(async move {
+            let mut proven_sorted: Vec<&String> = proven.iter().collect();
+            proven_sorted.sort();
+            let payload = serde_json::json!({
+                "v": 1,
+                "aggregates": &*aggregates,
+                "proven": proven_sorted,
+            })
+            .to_string();
+            if payload.len() > vibe_router_storage::MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES {
+                tracing::debug!(
+                    bytes = payload.len(),
+                    "evidence snapshot skipped: payload over cap"
+                );
+                return;
+            }
+            let snapshot = vibe_router_storage::EvidenceSnapshot {
+                saved_at: now as i64,
+                payload,
+            };
+            if let Err(e) = backend.save_evidence_snapshot(&snapshot).await {
+                tracing::warn!("evidence snapshot save failed: {e}");
+            }
+        });
     }
 
     /// Startup evidence warm (wave 93 batch B): spawn
@@ -7592,7 +7806,7 @@ mod tests {
             .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
             .expect("monotonic clock past TTL");
         state.aggregates_cache.shared.inner.lock().snapshot =
-            Some((stale_at, (), Arc::new(HashMap::new())));
+            Some((stale_at, (), Arc::new(HashMap::new()), false));
         stub.hang_aggregates.store(true, Ordering::Relaxed);
         let bound = Duration::from_millis(100);
         let first = tokio::time::timeout(
@@ -7671,7 +7885,7 @@ mod tests {
             .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
             .expect("monotonic clock past TTL");
         state.aggregates_cache.shared.inner.lock().snapshot =
-            Some((stale_at, (), Arc::new(HashMap::new())));
+            Some((stale_at, (), Arc::new(HashMap::new()), false));
         stub.hang_aggregates.store(true, Ordering::Relaxed);
         let started = Instant::now();
         let first = state
@@ -7862,14 +8076,14 @@ mod tests {
             .checked_sub(AGGREGATES_CACHE_TTL + Duration::from_secs(1))
             .expect("monotonic clock past TTL");
         state.aggregates_cache.shared.inner.lock().snapshot =
-            Some((stale_agg, (), Arc::new(HashMap::new())));
+            Some((stale_agg, (), Arc::new(HashMap::new()), false));
         let stale_proven = Instant::now()
             .checked_sub(PROVEN_CACHE_TTL + Duration::from_secs(1))
             .expect("monotonic clock past TTL");
         let mut proven = HashSet::new();
         proven.insert("p/m".to_string());
         state.proven_cache.shared.inner.lock().snapshot =
-            Some((stale_proven, (), Arc::new(proven)));
+            Some((stale_proven, (), Arc::new(proven), false));
         for round in 0..3 {
             let started = Instant::now();
             let evidence = state
@@ -7941,6 +8155,89 @@ mod tests {
         }
         assert_eq!(stub.aggregates_calls.load(Ordering::Relaxed), 1);
         assert_eq!(stub.proven_calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn evidence_seed_survives_restart_wave97() {
+        // Wave 97 batch B (deferred persisted evidence
+        // seed): after a restart the first evidence read
+        // used to cold-scan under the 2s bound and flip
+        // readiness to `evidence_unavailable` past it.
+        // The persisted pair now seeds both caches stale:
+        // the first read answers the seed immediately
+        // (stale-while-revalidate refreshes behind it),
+        // and a too-old aggregates side does not seed
+        // while the proven side still does.
+        let dir = std::env::temp_dir().join(format!("vr-evidence-seed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("router.db");
+        let cfg = AppConfig::parse_str(&format!(
+            "[storage]\nsqlite_path = \"{}\"\n[server]\n\
+             auto_discover_proxies = false\nauto_discover_local = false\n",
+            db.display()
+        ))
+        .expect("fixture");
+        let payload = serde_json::json!({
+            "v": 1,
+            "aggregates": {
+                "p/m": {
+                    "model": "p/m",
+                    "latency_p50_ms": 123,
+                    "success_rate": 0.9,
+                    "samples": 10,
+                    "success_samples": 9
+                }
+            },
+            "proven": ["p/m"]
+        })
+        .to_string();
+        {
+            let state = AppState::build(&cfg, None).await.unwrap();
+            state
+                .backend
+                .save_evidence_snapshot(&vibe_router_storage::EvidenceSnapshot {
+                    saved_at: now_unix_secs(),
+                    payload: payload.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        // Restart: seeded, answers without a cold scan
+        // (the usage table is empty, so only the seed can
+        // produce this evidence).
+        let state = AppState::build(&cfg, None).await.unwrap();
+        assert!(state.aggregates_cache.snapshot_seeded());
+        assert!(state.proven_cache.snapshot_seeded());
+        let evidence = state
+            .model_evidence_cached_bounded(Duration::from_millis(200))
+            .await;
+        let aggregates = evidence.aggregates.expect("seeded aggregates answer");
+        assert_eq!(aggregates["p/m"].samples, 10);
+        assert_eq!(aggregates["p/m"].latency_p50_ms, Some(123));
+        assert!(evidence
+            .proven
+            .expect("seeded proven answers")
+            .contains("p/m"));
+        assert_eq!(evidence.aggregates_state, "stale");
+        drop(state);
+        // Two hours old: aggregates (1h cap) no longer
+        // seed, proven (24h cap) still does.
+        {
+            let state = AppState::build(&cfg, None).await.unwrap();
+            state
+                .backend
+                .save_evidence_snapshot(&vibe_router_storage::EvidenceSnapshot {
+                    saved_at: now_unix_secs() - 7200,
+                    payload,
+                })
+                .await
+                .unwrap();
+        }
+        let state = AppState::build(&cfg, None).await.unwrap();
+        assert!(!state.aggregates_cache.snapshot_seeded());
+        assert!(state.proven_cache.snapshot_seeded());
+        drop(state);
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]
@@ -8751,7 +9048,7 @@ mod tests {
         let stale_at = Instant::now()
             .checked_sub(Duration::from_secs(60))
             .expect("monotonic clock");
-        cache.shared.inner.lock().snapshot = Some((stale_at, (), 7));
+        cache.shared.inner.lock().snapshot = Some((stale_at, (), 7, false));
         let calls = Arc::new(AtomicUsize::new(0));
         let released = Arc::new(AtomicBool::new(false));
         let fetch = {
