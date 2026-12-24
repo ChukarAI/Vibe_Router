@@ -1051,6 +1051,25 @@ fn warn_if_connection_cap_starves(cfg: &AppConfig, profile: &HardwareProfile) {
 /// reader serially, and cold-cache failures re-fetched
 /// once per queued caller — assignment took 26s).
 const STORAGE_WAITER_BOUND: Duration = Duration::from_secs(2);
+/// Cap on one flight-owned storage scan itself (wave
+/// 102 batch B): caller/waiter bounds only bound who
+/// waits, never the scan, so a fetch that hangs
+/// outright (wedged writer flush, a blocking-pool scan
+/// parked behind a hung connection-mutex holder) held
+/// its flight forever - every later poll degraded at
+/// its bound against a flight that would never land,
+/// stale evidence never refreshed, and the budget
+/// gate stayed fail-closed, even after the store
+/// recovered. Past this cap the supervisor abandons
+/// the scan as a flight error: stale re-stamps / the
+/// error backoff arms exactly as for a failed scan,
+/// and a later poll re-claims. The abandoned blocking
+/// scan itself cannot be cancelled and may still hold
+/// the connection mutex; the cap bounds flight
+/// ownership, not that thread. Generous beside the
+/// 10s caller bound so a merely slow scan under host
+/// load still lands for the next poll.
+const STORAGE_FLIGHT_CAP: Duration = Duration::from_secs(60);
 /// Error backoff a failed flight arms even with no
 /// snapshot to re-stamp: callers inside it share the
 /// failure instead of each re-entering a wedged store.
@@ -1341,6 +1360,10 @@ impl DailyCaches {
 /// re-claim after it lands.
 struct FlightCache<T, K> {
     shared: Arc<FlightShared<T, K>>,
+    /// Supervisor cap on the flight-owned fetch (see
+    /// [`STORAGE_FLIGHT_CAP`]); a field so tests can
+    /// shrink it without waiting out the production cap.
+    flight_cap: Duration,
 }
 
 struct FlightShared<T, K> {
@@ -1371,6 +1394,7 @@ impl<T, K> Clone for FlightCache<T, K> {
     fn clone(&self) -> Self {
         Self {
             shared: self.shared.clone(),
+            flight_cap: self.flight_cap,
         }
     }
 }
@@ -1388,6 +1412,7 @@ impl<T, K> FlightCache<T, K> {
                 }),
                 done: tokio::sync::Notify::new(),
             }),
+            flight_cap: STORAGE_FLIGHT_CAP,
         }
     }
 
@@ -1552,6 +1577,7 @@ where
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let shared = self.shared.clone();
         let supervisor_stale = stale.clone();
+        let flight_cap = self.flight_cap;
         tokio::spawn(async move {
             let mut guard = FlightGuard {
                 shared: shared.clone(),
@@ -1561,11 +1587,23 @@ where
             // The fetch itself spawns too, so a panicking
             // fetch is a named flight error (backoff armed)
             // instead of a supervisor death that only the
-            // guard would clean up.
-            let fetched = tokio::spawn(fetch()).await;
+            // guard would clean up. Wave 102 batch B: the
+            // supervisor also caps the fetch itself
+            // ([`STORAGE_FLIGHT_CAP`]) - caller bounds
+            // never bounded the scan, so one hung fetch
+            // held the flight (and every later poll's
+            // degrade) forever. Past the cap the scan is
+            // abandoned as a flight error; its blocking
+            // thread may still run detached, but flight
+            // ownership ends and the backoff/stale
+            // discipline below decides the next claim.
+            let fetched = tokio::time::timeout(flight_cap, tokio::spawn(fetch())).await;
             let result = match fetched {
-                Ok(result) => result,
-                Err(e) => Err(format!("storage read task failed: {e}")),
+                Ok(Ok(result)) => result,
+                Ok(Err(e)) => Err(format!("storage read task failed: {e}")),
+                Err(_) => Err(format!(
+                    "storage read flight exceeded {flight_cap:?}; abandoning wedged scan"
+                )),
             };
             let served = {
                 let mut inner = shared.inner.lock();
@@ -2548,6 +2586,10 @@ const MAX_DEFERRED_RECORDS: usize = 256;
 /// after the cap is crossed, not up to 30 seconds later.
 pub struct DailyBudget {
     shared: Arc<BudgetShared>,
+    /// Supervisor cap on the flight-owned spend scan
+    /// (see [`STORAGE_FLIGHT_CAP`]); a field so tests
+    /// can shrink it without waiting out the cap.
+    flight_cap: Duration,
 }
 
 struct BudgetShared {
@@ -2729,6 +2771,7 @@ impl DailyBudget {
                 inner: Mutex::new(BudgetInner::default()),
                 refresh_done: tokio::sync::Notify::new(),
             }),
+            flight_cap: STORAGE_FLIGHT_CAP,
         }
     }
 
@@ -2977,19 +3020,36 @@ impl DailyBudget {
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let shared = self.shared.clone();
         let backend = backend.clone();
+        let flight_cap = self.flight_cap;
         tokio::spawn(async move {
             let mut guard = RefreshGuard {
                 shared: shared.clone(),
                 flight_id,
                 armed: true,
             };
-            let spend_result =
-                match tokio::spawn(async move { backend.get_spend_micros_since(day_start).await })
-                    .await
-                {
-                    Ok(result) => result.map_err(|e| e.to_string()),
-                    Err(e) => Err(format!("spend query task failed: {e}")),
-                };
+            // Wave 102 batch B: cap the scan itself
+            // ([`STORAGE_FLIGHT_CAP`]), like the storage
+            // flights. The caller bound never bounded
+            // the query, so one hung spend scan held
+            // `refreshing` forever: no retry ever
+            // claimed, and with no same-day total the
+            // gate stayed fail-closed past the store's
+            // recovery. Past the cap the scan is
+            // abandoned as a refresh error (backoff
+            // arms below); its blocking thread may
+            // still run detached.
+            let spend_result = match tokio::time::timeout(
+                flight_cap,
+                tokio::spawn(async move { backend.get_spend_micros_since(day_start).await }),
+            )
+            .await
+            {
+                Ok(Ok(result)) => result.map_err(|e| e.to_string()),
+                Ok(Err(e)) => Err(format!("spend query task failed: {e}")),
+                Err(_) => Err(format!(
+                    "spend query flight exceeded {flight_cap:?}; abandoning wedged scan"
+                )),
+            };
             match spend_result {
                 Ok(spend_micros) => {
                     let mut inner = shared.inner.lock();
@@ -8145,6 +8205,64 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn budget_flight_cap_abandons_wedged_scan_wave102() {
+        // Wave 102 batch B: the caller bound never
+        // bounded the flight-owned spend query, so one
+        // hung scan held `refreshing` forever - no
+        // retry ever claimed and, with no same-day
+        // total, the gate stayed fail-closed past the
+        // store's recovery. Past the flight cap the
+        // supervisor abandons the scan as a refresh
+        // error: backoff arms, the flight clears, and
+        // a later refresh (backoff cleared here, as a
+        // day rollover / cap re-enable would) lands
+        // the recovered total.
+        let stub = StubBackend::new(vec![Ok(50), Ok(50)]);
+        *stub.delay.lock() = Duration::from_secs(60);
+        let backend = stub.as_backend();
+        let mut budget = DailyBudget::new(Some(100));
+        budget.flight_cap = Duration::from_millis(300);
+        let budget = Arc::new(budget);
+        budget
+            .refresh_bounded(&backend, Duration::from_millis(100))
+            .await;
+        assert_eq!(stub.calls(), 1);
+        assert!(budget.over_budget(), "no total yet: fail closed");
+        // Past the cap the flight clears and the error
+        // backoff arms (pre-fix: refreshing held
+        // forever, failures stayed 0).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (refreshing, failures) = {
+                let inner = budget.shared.inner.lock();
+                (inner.refreshing.is_some(), inner.consecutive_failures)
+            };
+            if !refreshing && failures == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "wedged budget flight never abandoned (refreshing={refreshing}, failures={failures})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cached_spend(&budget), None, "no total invented");
+        // Store recovered: the next refresh past the
+        // backoff lands the total and reopens the gate.
+        *stub.delay.lock() = Duration::ZERO;
+        budget.shared.inner.lock().next_retry_at = None;
+        budget
+            .refresh_bounded(&backend, Duration::from_secs(2))
+            .await;
+        assert_eq!(stub.calls(), 2, "recovery re-queries once");
+        assert_eq!(cached_spend(&budget), Some(50));
+        assert!(
+            !budget.over_budget(),
+            "recovered total under cap: gate open"
+        );
+    }
+
     /// AppState over a stub backend (in-memory storage path,
     /// no discovery), for deferred-record and stats-feed tests.
     async fn state_with_stub(stub: &Arc<StubBackend>) -> Arc<AppState> {
@@ -9702,6 +9820,84 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1, "one scan inside backoff");
+    }
+
+    #[tokio::test]
+    async fn flight_cap_abandons_wedged_fetch_wave102() {
+        // Wave 102 batch B: caller/waiter bounds never
+        // bounded the flight-owned fetch itself, so one
+        // hung scan held the flight forever - every
+        // later poll degraded at its bound, stale never
+        // refreshed, even after the store recovered.
+        // The supervisor now abandons a fetch past the
+        // flight cap as a flight error (stale re-stamps
+        // here), and the next poll past the TTL
+        // re-claims and lands fresh.
+        let mut cache = FlightCache::<u64, ()>::new();
+        cache.flight_cap = Duration::from_millis(300);
+        let cache = Arc::new(cache);
+        let stale_at = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("monotonic clock");
+        cache.shared.inner.lock().snapshot = Some((stale_at, (), 7, false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetch = {
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                        // First scan wedges outright.
+                        std::future::pending::<()>().await;
+                        unreachable!()
+                    } else {
+                        Ok(9)
+                    }
+                }
+            }
+        };
+        let claimer = cache
+            .get_or_fetch(
+                (),
+                Duration::from_millis(10),
+                Duration::from_millis(100),
+                "timed out".to_string(),
+                false,
+                fetch.clone(),
+            )
+            .await
+            .expect("claimer timeout serves stale");
+        assert_eq!(claimer, 7);
+        // Past the cap the flight must clear (pre-fix it
+        // held forever), re-stamping the stale snapshot.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while cache.has_active_flight() {
+            assert!(Instant::now() < deadline, "wedged flight never abandoned");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Past the re-stamp TTL the next poll re-claims
+        // and the recovered store lands fresh.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.get_or_fetch(
+                (),
+                Duration::from_millis(10),
+                Duration::from_secs(2),
+                "timed out".to_string(),
+                false,
+                fetch,
+            ),
+        )
+        .await
+        .expect("re-claim answers inside its bound")
+        .expect("recovered store lands fresh");
+        assert_eq!(fresh, 9);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "one wedged scan, one recovery"
+        );
     }
 
     #[tokio::test]
