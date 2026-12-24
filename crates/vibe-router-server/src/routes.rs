@@ -15033,7 +15033,17 @@ impl ModelFilters {
             .map_err(|_| format!("query parameter `{key}` is too large, got `{value}`"))
     }
 
+    #[cfg(test)]
     fn matches(&self, info: &ModelInfo) -> bool {
+        self.matches_key(&model_filter_key(info))
+    }
+
+    /// The one filter predicate (wave 98 batch B),
+    /// judged on the advertised-field snapshot a landed
+    /// listing carries, so a filtered poll selects from
+    /// the shared build instead of building its own.
+    /// `matches` delegates here; the two cannot drift.
+    fn matches_key(&self, info: &crate::state::ModelFilterKey) -> bool {
         for capability in &self.capabilities {
             let stated = info.capabilities.contains(capability)
                 || (*capability == vibe_router_core::Capability::Tools
@@ -15064,7 +15074,7 @@ impl ModelFilters {
             // never included on the token sides alone
             // (a unit-only rate read as price 0/0 and
             // passed `max_price_micros=0`).
-            if info.unit_price_micros.is_some_and(|unit| unit.is_nonzero()) {
+            if info.unit_price_nonzero {
                 return false;
             }
             let Some(price) = info.price_micros else {
@@ -15201,6 +15211,21 @@ fn percent_decode(raw: &str) -> Result<String, String> {
         }
     }
     String::from_utf8(out).map_err(|_| format!("query parameter is not valid UTF-8: `{raw}`"))
+}
+
+/// Snapshot the fields a `/v1/models` filter judges
+/// from the final advertised entry (wave 98 batch B;
+/// see [`crate::state::ModelFilterKey`]).
+fn model_filter_key(info: &ModelInfo) -> crate::state::ModelFilterKey {
+    crate::state::ModelFilterKey {
+        capabilities: info.capabilities.clone(),
+        context_length: info.context_length,
+        price_micros: info.price_micros,
+        unit_price_nonzero: info.unit_price_micros.is_some_and(|unit| unit.is_nonzero()),
+        free: info.free,
+        supports_tools: info.supports_tools,
+        supports_vision: info.supports_vision,
+    }
 }
 
 #[cfg(test)]
@@ -15638,44 +15663,56 @@ pub async fn models(
 /// landed listing serves sequential polls for the
 /// payload TTL unless a readiness generation moved,
 /// and a slow build past the wait bound answers the
-/// last listing stale. Filtered builds differ per
-/// filter set and bypass the flight. Either way the
-/// synchronous build segment runs on a dedicated
-/// thread, never on a tokio worker and never queued
-/// behind storage scans on the shared blocking pool.
+/// last listing stale. Filtered polls select from
+/// that shared build by the advertised-field keys it
+/// carries (wave 98 batch B): they used to bypass the
+/// flight, so every distinct filter value re-ran the
+/// whole build on a fresh dedicated thread — a herd
+/// varying `min_context` multiplied exactly the CPU
+/// the flight exists to share, bounded only by the
+/// connection cap. The synchronous build segment runs
+/// on a dedicated thread, never on a tokio worker and
+/// never queued behind storage scans on the shared
+/// blocking pool.
 async fn models_data(
     state: &Arc<AppState>,
     filters: &ModelFilters,
 ) -> Result<Arc<crate::state::ModelsListing>, Box<Response>> {
-    if filters.listing_unfiltered() {
-        let compute_state = state.clone();
-        return match state
-            .models_listing(move || async move {
-                compute_models_data(compute_state, ModelFilters::default()).await
-            })
-            .await
-        {
-            Ok(listing) => Ok(listing),
-            Err(e) => Err(Box::new(openai_persistence_error(&e))),
-        };
-    }
-    compute_models_data(state.clone(), filters.clone())
+    let compute_state = state.clone();
+    let listing = match state
+        .models_listing(move || async move { compute_models_data(compute_state).await })
         .await
-        .map_err(|e| Box::new(openai_persistence_error(&e)))
+    {
+        Ok(listing) => listing,
+        Err(e) => return Err(Box::new(openai_persistence_error(&e))),
+    };
+    if filters.listing_unfiltered() {
+        return Ok(listing);
+    }
+    let mut entries = Vec::new();
+    let mut keys = Vec::new();
+    for (entry, key) in listing.entries.iter().zip(listing.filter_keys.iter()) {
+        if filters.matches_key(key) {
+            entries.push(entry.clone());
+            keys.push(key.clone());
+        }
+    }
+    Ok(Arc::new(crate::state::ModelsListing::filtered(
+        entries, keys,
+    )))
 }
 
 /// One models-listing build (see [`models_data`]): the
 /// evidence pair fetches under the shared cold bound,
 /// then the synchronous segment (registry list,
 /// augmentation screening, persisted-rate fold,
-/// combo/alias aggregation, filter, health snapshot,
-/// JSON assembly) runs on a dedicated thread with
+/// combo/alias aggregation, health snapshot, JSON
+/// assembly) runs on a dedicated thread with
 /// owned inputs (wave 96 batch B). The error arm is
 /// the persisted-rates storage failure message; the
 /// caller shapes it as the persistence 500.
 async fn compute_models_data(
     state: Arc<AppState>,
-    filters: ModelFilters,
 ) -> Result<Arc<crate::state::ModelsListing>, String> {
     // TTL-cached + single-flight (45s): the 24h aggregate scan
     // is O(rows in window) and /v1/models is polled by clients.
@@ -15740,13 +15777,8 @@ async fn compute_models_data(
     crate::state::run_on_dedicated_thread("models-listing", move || {
         // Serialize the wire body here, once, on the
         // dedicated thread (wave 97 batch B).
-        Arc::new(crate::state::ModelsListing::new(models_listing_sync(
-            sync_state,
-            filters,
-            aggregates,
-            proven_history,
-            rates,
-        )))
+        let (entries, keys) = models_listing_sync(sync_state, aggregates, proven_history, rates);
+        Arc::new(crate::state::ModelsListing::with_filter_keys(entries, keys))
     })
     .await
     .map_err(|e| {
@@ -15759,16 +15791,18 @@ async fn compute_models_data(
 /// batch B), run on a dedicated thread by
 /// [`compute_models_data`] with owned inputs: registry
 /// list, augmentation screening, persisted-rate fold,
-/// combo/alias aggregation, filter, health snapshot,
-/// JSON assembly. Never on a tokio worker, never
-/// queued behind storage scans.
+/// combo/alias aggregation, health snapshot, JSON
+/// assembly. Never on a tokio worker, never queued
+/// behind storage scans. Always the full unfiltered
+/// build (wave 98 batch B): filtered polls select
+/// from it by the returned keys, aligned with the
+/// entries.
 fn models_listing_sync(
     state: Arc<AppState>,
-    filters: ModelFilters,
     aggregates: Arc<HashMap<String, vibe_router_storage::ModelUsageAggregate>>,
     proven_history: Arc<std::collections::HashSet<String>>,
     rates: HashMap<String, vibe_router_storage::Rates>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Vec<crate::state::ModelFilterKey>) {
     let registry = router_registry(&state);
     let mut list = registry.list();
     augment_advertised_models(
@@ -15929,10 +15963,13 @@ fn models_listing_sync(
         }
     }
 
-    // Filters judge the final advertised fields (persisted
-    // rates, combo aggregation, alias targets all folded in
-    // above); the default empty filter keeps every entry.
-    list.retain(|info| filters.matches(info));
+    // Filter keys snapshot the final advertised fields
+    // (persisted rates, combo aggregation, alias targets
+    // all folded in above), so a filtered poll judges
+    // exactly what this build advertised (wave 98
+    // batch B) instead of rebuilding per filter value.
+    let filter_keys: Vec<crate::state::ModelFilterKey> =
+        list.iter().map(model_filter_key).collect();
 
     // Only the listed models' health (plus alias targets,
     // whose state aliases advertise): cloning every
@@ -16119,7 +16156,7 @@ fn models_listing_sync(
             entry
         })
         .collect();
-    data
+    (data, filter_keys)
 }
 
 /// `GET /v1/models/{id}` — OpenAI models.retrieve. Ids
@@ -24470,6 +24507,66 @@ mod wave86_models_price_tests {
         let measured = measured_model_json(Some(&aggregate));
         assert_eq!(measured["ttft_samples"], 2);
         assert!(measured["throughput_samples"].is_null(), "{measured}");
+    }
+}
+
+#[cfg(test)]
+mod wave98_filtered_models_flight_tests {
+    use super::*;
+
+    /// Wave 98 batch B: a filtered `/v1/models` request
+    /// bypassed the single-flight entirely — every
+    /// distinct filter value (`min_context=1`, `=2`, ...)
+    /// re-ran the whole listing build on a fresh
+    /// dedicated thread, so a poll herd with varying
+    /// filters multiplied exactly the CPU the flight
+    /// exists to share (models is permit-exempt; only
+    /// the connection cap bounded the thread count).
+    /// Filtered requests must judge the shared
+    /// unfiltered build instead of building their own.
+    #[tokio::test]
+    async fn filtered_models_share_the_listing_flight_wave98() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"p\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let free_only = ModelFilters::parse(Some("free=true")).unwrap();
+        let data = models_data(&state, &free_only)
+            .await
+            .expect("listing builds");
+        assert!(
+            !data.iter().any(|m| m["id"] == "p/m"),
+            "unpriced model is not stated-free: {data:?}"
+        );
+        // A zero rate now makes p/m stated-free in any
+        // fresh build. Inside the payload TTL with no
+        // generation move, a filtered poll must still
+        // answer from the shared landed build (the same
+        // stated staleness the unfiltered poll has),
+        // not rebuild its own listing.
+        state
+            .backend
+            .set_rate("p/m", vibe_router_storage::Rates::default())
+            .await
+            .unwrap();
+        let data = models_data(&state, &free_only)
+            .await
+            .expect("listing builds");
+        assert!(
+            !data.iter().any(|m| m["id"] == "p/m"),
+            "filtered poll rebuilt instead of sharing the flight: {data:?}"
+        );
+        // A different filter value shares it too.
+        let priced = ModelFilters::parse(Some("max_price_micros=0")).unwrap();
+        let data = models_data(&state, &priced).await.expect("listing builds");
+        assert!(
+            !data.iter().any(|m| m["id"] == "p/m"),
+            "distinct filter rebuilt instead of sharing the flight: {data:?}"
+        );
     }
 }
 

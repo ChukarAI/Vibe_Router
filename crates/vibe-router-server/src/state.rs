@@ -1748,21 +1748,53 @@ impl AssignmentPayload {
     }
 }
 
+/// The advertised fields a `/v1/models` filter judges,
+/// snapshotted beside each landed entry (wave 98
+/// batch B): a filtered poll selects from the shared
+/// unfiltered build by these keys instead of re-running
+/// the whole build per distinct filter value, which
+/// bypassed the single-flight entirely. Captured from
+/// the final advertised `ModelInfo` (persisted rates,
+/// combo aggregation, alias targets folded in), so the
+/// selection judges exactly what the build advertised.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ModelFilterKey {
+    pub capabilities: Vec<vibe_router_core::Capability>,
+    pub context_length: Option<u32>,
+    pub price_micros: Option<vibe_router_core::PriceMicros>,
+    pub unit_price_nonzero: bool,
+    pub free: Option<bool>,
+    pub supports_tools: Option<bool>,
+    pub supports_vision: Option<bool>,
+}
+
 /// One landed unfiltered models listing with its wire
 /// body pre-serialized (wave 97 batch B, same herd
 /// reasoning as [`AssignmentPayload`]: the listing is
 /// tens of KiB and every poll deep-cloned the entry
 /// vector and re-serialized it on a worker). `entries`
 /// stays for retrieve/pagination, which read without
-/// cloning the whole list.
+/// cloning the whole list. `filter_keys` aligns with
+/// `entries` (wave 98 batch B, see [`ModelFilterKey`]).
 #[derive(Debug)]
 pub(crate) struct ModelsListing {
     pub entries: Arc<Vec<serde_json::Value>>,
+    pub filter_keys: Arc<Vec<ModelFilterKey>>,
     pub body: axum::body::Bytes,
 }
 
 impl ModelsListing {
+    #[cfg(test)]
     pub(crate) fn new(entries: Vec<serde_json::Value>) -> Self {
+        let keys = vec![ModelFilterKey::default(); entries.len()];
+        Self::with_filter_keys(entries, keys)
+    }
+
+    pub(crate) fn with_filter_keys(
+        entries: Vec<serde_json::Value>,
+        filter_keys: Vec<ModelFilterKey>,
+    ) -> Self {
+        debug_assert_eq!(entries.len(), filter_keys.len());
         let body = serde_json::to_vec(&serde_json::json!({
             "object": "list",
             "data": entries,
@@ -1770,7 +1802,25 @@ impl ModelsListing {
         .unwrap_or_else(|_| b"{\"object\":\"list\",\"data\":[]}".to_vec());
         Self {
             entries: Arc::new(entries),
+            filter_keys: Arc::new(filter_keys),
             body: axum::body::Bytes::from(body),
+        }
+    }
+
+    /// A filtered view of a landed listing (wave 98
+    /// batch B): matching entries cloned, no wire body
+    /// serialized — the filtered handler answers from
+    /// `entries` (pagination windows them), so a body
+    /// here would be pure waste on the async worker.
+    pub(crate) fn filtered(
+        entries: Vec<serde_json::Value>,
+        filter_keys: Vec<ModelFilterKey>,
+    ) -> Self {
+        debug_assert_eq!(entries.len(), filter_keys.len());
+        Self {
+            entries: Arc::new(entries),
+            filter_keys: Arc::new(filter_keys),
+            body: axum::body::Bytes::new(),
         }
     }
 }
@@ -4789,9 +4839,8 @@ impl AppState {
     /// readiness generation moved, and a slow build
     /// past the wait bound answers the last listing
     /// stale instead of holding every poll. Filtered
-    /// listings bypass this (their build differs) but
-    /// still run their synchronous segment off the
-    /// async workers.
+    /// polls select from this shared build by its
+    /// filter keys (wave 98 batch B).
     pub(crate) async fn models_listing<Fut>(
         &self,
         compute: impl FnOnce() -> Fut + Send + 'static,
