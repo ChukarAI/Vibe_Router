@@ -6930,12 +6930,13 @@ async fn bare_v1_base_url_derives_chat_endpoint_wave90c() {
 }
 
 /// Wave 92 batch A: an advisory count_tokens contacts at
-/// most one pooled key. It records nothing, so rotating
-/// through the pool burned every key's quota uncharged;
-/// the first contacted verdict returns and the driver
-/// estimates locally. Selection counters do not move
-/// either: the next generating request still picks the
-/// key the count peeked.
+/// most one pooled key; rotating through the pool would
+/// burn every key's quota uncharged, so the first
+/// contacted verdict returns and the driver estimates
+/// locally. Selection counters do not move either.
+/// Wave 99 batch A: the tried key books its 429 mark,
+/// so the next generating request picks the next
+/// healthy key instead of the known-dead head.
 #[tokio::test]
 async fn count_tokens_contacts_one_pooled_key_wave92() {
     let mut mock = MockUpstream::sequence(vec![
@@ -6962,9 +6963,14 @@ async fn count_tokens_contacts_one_pooled_key_wave92() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(mock.request_count(), 1, "count contacted one key only");
     let pool = &registry.provider("mock").unwrap().key_pool;
-    assert_eq!(pool.healthy_keys(), 3, "count records no key cooldown");
-    // The count peeked k1 without moving selection: the
-    // generating request picks k1 again (and serves).
+    assert_eq!(
+        pool.healthy_keys(),
+        2,
+        "count marks the tried key (wave 99)"
+    );
+    // The count peeked k1 without moving selection, and
+    // marked it cooling: the generating request picks
+    // the next healthy key, k2 (and serves).
     let resp = upstream
         .execute(req("mock", false, Duration::from_secs(5)))
         .await;
@@ -6977,9 +6983,78 @@ async fn count_tokens_contacts_one_pooled_key_wave92() {
     let second = mock.request_text(1).await.to_ascii_lowercase();
     assert!(first.contains("bearer k1"), "count peeked first key");
     assert!(
-        second.contains("bearer k1"),
-        "selection counter unmoved by the count"
+        second.contains("bearer k2"),
+        "generating request skips the count-marked key"
     );
+}
+
+/// Wave 99 batch A: a native count that met a pooled
+/// key verdict (generic 401, 429, bare 402 account
+/// fault) returned without marking the tried key, and
+/// advisory selection never advances, so every later
+/// count re-contacted the same known-dead key and the
+/// pool read fully healthy. The count still contacts
+/// at most one key and rotates nothing, but the tried
+/// key books the same mark a generating attempt books.
+/// A content-only verdict marks no key, as generating.
+#[tokio::test]
+async fn count_tokens_marks_tried_key_on_key_verdict_wave99() {
+    for (status, body, healthy_after) in [
+        (401u16, r#"{"error":{"message":"invalid api key"}}"#, 2usize),
+        (429, r#"{"error":{"message":"slow down"}}"#, 2),
+        (402, r#"{"error":{"message":"insufficient credits"}}"#, 2),
+        (
+            403,
+            r#"{"error":{"message":"your prompt was flagged by the content policy","type":"content_filter"}}"#,
+            3,
+        ),
+    ] {
+        let mut mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, r#"{"input_tokens":7}"#.into()),
+        ])
+        .await;
+        let mut p = pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]);
+        p.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+        let registry = registry_for(p);
+        let upstream = HttpUpstream::new(registry.clone());
+        let mut request = req("mock", false, Duration::from_secs(5));
+        request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+        let resp = upstream.execute(request).await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+            "{status}: first contacted verdict stands, no rotation: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(1).await, 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(mock.request_count(), 1, "{status}: count contacted one key");
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(
+            pool.healthy_keys(),
+            healthy_after,
+            "{status}: tried key marked exactly as a generating attempt marks it"
+        );
+        // The next count selects a healthy key, not the
+        // known-dead head again.
+        let mut request = req("mock", false, Duration::from_secs(5));
+        request.operation = vibe_router_core::UpstreamOperation::CountTokens;
+        let resp = upstream.execute(request).await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "{status}: second count serves: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(2).await, 2);
+        let second = mock.request_text(1).await.to_ascii_lowercase();
+        let want = if healthy_after == 2 {
+            "bearer k2"
+        } else {
+            "bearer k1"
+        };
+        assert!(
+            second.contains(want),
+            "{status}: second count key: {second}"
+        );
+    }
 }
 
 /// Wave 94 batch C: a native count forward carried the

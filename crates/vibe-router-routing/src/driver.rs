@@ -1783,8 +1783,10 @@ where
         // known-dead head is skipped next time instead of
         // re-contacted by every count. Success records
         // nothing (a count proves no chat serve), pooled
-        // generic auth records nothing (the transport owns
-        // key rotation and a count marks no key), and no
+        // generic auth records nothing at model scope
+        // (the transport marks the tried key, wave 99
+        // batch A; the model must not cool for one key's
+        // verdict), and no
         // usage/RPM/rotation state moves: the record
         // carries no in-flight ownership and no claim, and
         // the stated wait floors the cooldown exactly as
@@ -1812,8 +1814,7 @@ where
                 // account/billing wording record too —
                 // the same verdicts a generating attempt
                 // books (and marks its tried key for);
-                // the count still marks no key and
-                // rotates nothing.
+                // the count rotates nothing.
                 // Wave 95 batch A: the remaining holes —
                 // a pooled 401/403 stating quota/clear/
                 // billing wording is the account verdict,

@@ -293,8 +293,7 @@ impl HttpUpstream {
     /// that leaves zero healthy keys also reports
     /// `provider.exhausted`. Called only after a mark was
     /// actually recorded — pool-less attempts record no mark
-    /// and emit nothing, and `count_tokens` records nothing
-    /// at all. (Missing-secret rotations emit
+    /// and emit nothing. (Missing-secret rotations emit
     /// `provider.secret_unresolvable` instead; see
     /// `emit_secret_unresolvable`.)
     /// The payload carries counts and the earliest reopen
@@ -377,9 +376,9 @@ impl HttpUpstream {
             pairs.iter().map(|(n, v)| (n.as_str(), v.as_str())),
             now_ms(),
         )?;
-        // count_tokens records nothing (no cooldown, no
-        // observed-limit state): the parsed observation still
-        // returns for the caller's in-request decisions.
+        // count_tokens records no observed-limit state:
+        // the parsed observation still returns for the
+        // caller's in-request decisions.
         if req.operation != UpstreamOperation::CountTokens {
             if let Some(health) = &self.health {
                 health.record_observed_limit(&req.health_key(), observed.clone());
@@ -3372,19 +3371,23 @@ impl UpstreamClient for HttpUpstream {
             }
             contacted_sends = contacted_sends.saturating_add(contact.contacted_sends());
 
-            // count_tokens records no key cooldown/success
-            // and contacts at most one key (wave 92 batch
-            // A): the first contacted verdict stands and
-            // the driver falls back to its local estimate
-            // instead of the count rotating through every
-            // pooled key uncharged and unrecorded. Rotation
+            // count_tokens contacts at most one key (wave
+            // 92 batch A): the first contacted verdict
+            // stands and the driver falls back to its
+            // local estimate instead of the count rotating
+            // through every pooled key uncharged. Rotation
             // past an unusable secret (no contact) below
-            // still applies.
-            let record_key_state = req.operation != UpstreamOperation::CountTokens;
+            // still applies. The tried key still books the
+            // key verdict it met (wave 99 batch A: a
+            // generic pooled 401/429/402 account fault
+            // marked nothing, advisory selection never
+            // advances, so every later count re-contacted
+            // the same known-dead key and the pool read
+            // fully healthy); success/proactive pacing and
+            // the secret-unresolvable event stay
+            // generating-only, as before.
+            let generating = req.operation != UpstreamOperation::CountTokens;
             if is_rate_limited(&resp) {
-                if !record_key_state {
-                    return resp;
-                }
                 // Server-guided cooldown: when the 429 carries a valid
                 // Retry-After / reset hint, wait at least that long
                 // (capped) instead of under-waiting and hammering.
@@ -3425,23 +3428,25 @@ impl UpstreamClient for HttpUpstream {
                     provider = %provider.id,
                     key_index = idx,
                     server_hint = ?hint,
-                    "upstream 429: key cooled down, retrying with next key"
+                    rotating = generating,
+                    "upstream 429: key cooled down"
                 );
+                if !generating {
+                    return resp;
+                }
                 last_contacted_error = Some(resp);
                 continue;
             }
 
             if is_key_fault(&resp) {
-                if !record_key_state {
-                    return resp;
-                }
                 // Quota/account wording on 401/403 (wave 91
                 // batch A, M3) is the account's quota state,
                 // not a dead credential: hinted cooldown by
                 // the stated wait, no auth-failure event.
                 // Generic invalid-key wording retires the
-                // key, floored by any stated wait. Either
-                // way rotation continues. Log only the key
+                // key, floored by any stated wait. A
+                // generating attempt then rotates; a count
+                // returns. Log only the key
                 // index, never the key material.
                 let hint = response_stated_wait(&resp, observed.as_ref());
                 let detail = response_detail(&resp);
@@ -3465,8 +3470,12 @@ impl UpstreamClient for HttpUpstream {
                     provider = %provider.id,
                     key_index = idx,
                     quota,
-                    "upstream auth fault (401/403): key cooled, retrying with next key"
+                    rotating = generating,
+                    "upstream auth fault (401/403): key cooled"
                 );
+                if !generating {
+                    return resp;
+                }
                 last_contacted_error = Some(resp);
                 continue;
             }
@@ -3482,20 +3491,19 @@ impl UpstreamClient for HttpUpstream {
                 // and pooled sibling policy stay undecided;
                 // this is the key mark only). The driver
                 // skips siblings on the narrower clear
-                // wording alone.
-                if record_key_state {
-                    let hint = response_stated_wait(&resp, observed.as_ref());
-                    provider.key_pool.mark_cooldown_stated(
-                        idx,
-                        hint,
-                        key_cooldown_floor_for_status(
-                            response_status(&resp).unwrap_or(0),
-                            &response_detail(&resp),
-                        ),
-                        self.operator_cooldown_max(),
-                    );
-                    self.emit_after_mark(&provider, response_status(&resp), false);
-                }
+                // wording alone. A count marks the tried
+                // key the same way (wave 99 batch A).
+                let hint = response_stated_wait(&resp, observed.as_ref());
+                provider.key_pool.mark_cooldown_stated(
+                    idx,
+                    hint,
+                    key_cooldown_floor_for_status(
+                        response_status(&resp).unwrap_or(0),
+                        &response_detail(&resp),
+                    ),
+                    self.operator_cooldown_max(),
+                );
+                self.emit_after_mark(&provider, response_status(&resp), false);
                 return resp;
             }
 
@@ -3510,7 +3518,7 @@ impl UpstreamClient for HttpUpstream {
                 // the variable heals the key immediately, and a
                 // cooldown would mask the specific missing-secret
                 // message behind a generic "all keys cooling".
-                if record_key_state {
+                if generating {
                     self.emit_secret_unresolvable(&provider);
                 }
                 tracing::warn!(
@@ -3528,7 +3536,7 @@ impl UpstreamClient for HttpUpstream {
             // at open — booking it here would clear the cooldown before
             // a single byte arrived.
             if is_success(&resp) {
-                if !req.stream && record_key_state {
+                if !req.stream && generating {
                     provider.key_pool.mark_success_since(idx, Some(started));
                 }
                 // Proactive exhaustion rotation: the response succeeded
@@ -3541,7 +3549,7 @@ impl UpstreamClient for HttpUpstream {
                     proactive_cooldown(observed.as_ref(), self.operator_cooldown_max())
                 {
                     if provider.key_pool.has_healthy_except(&[idx]) {
-                        if record_key_state {
+                        if generating {
                             provider.key_pool.mark_proactive_cooldown(
                                 idx,
                                 cooldown,

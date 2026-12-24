@@ -12235,8 +12235,9 @@ async fn count_tokens_records_failure_verdicts_only_wave93() {
         (401u16, err_body("invalid api key"), true, true),
         (403, err_body("invalid api key"), true, true),
         // Pooled generic auth: the transport owns key
-        // rotation and count records no key state, so the
-        // model must not cool for one key's verdict.
+        // rotation; the transport marks the tried key
+        // (wave 99), so the model must not cool for one
+        // key's verdict.
         (401, err_body("invalid api key"), false, false),
         (404, err_body("model_not_found: x"), false, true),
         (410, err_body("gone"), false, true),
@@ -12419,9 +12420,11 @@ async fn count_tokens_records_pooled_quota_overload_invalid_model_wave95() {
             "{status} {body}: pooled verdict stays model scope, sibling ready"
         );
     }
-    // Unchanged: generic pooled auth records nothing (the
-    // transport owns key rotation; a count marks no key),
-    // so the second count contacts again.
+    // Unchanged at this layer: generic pooled auth
+    // records nothing at model scope (the transport
+    // marks the tried key, wave 99; this scripted
+    // upstream has no pool), so the second count
+    // contacts again.
     let mut chains = HashMap::new();
     chains.insert("chain".to_string(), vec!["a/x".to_string()]);
     let mut formats = HashMap::new();
