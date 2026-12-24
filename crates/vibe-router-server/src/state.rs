@@ -3462,8 +3462,8 @@ impl AppState {
             Duration::from_millis(cfg.limits.cooldown.transient_ms),
             Duration::from_millis(cfg.limits.cooldown.max_ms),
         ));
-        apply_rate_limits(&health, cfg);
         let registry = Arc::new(Registry::from_config(cfg));
+        apply_rate_limits(&health, &registry, cfg);
 
         // One storage owner. Portable mode hydrates into RAM once; everything
         // else is disk-backed (or in-memory when no path is configured).
@@ -5160,7 +5160,6 @@ impl AppState {
                 allow_open_non_loopback: cfg.server.allow_open_non_loopback,
             };
         }
-        apply_rate_limits(&self.health, cfg);
         // Cooldown bounds apply live, both halves: the classifier
         // swapped with the rebuilt router above, and the health
         // tracker's transient/max bounds swap here (they used to
@@ -5294,6 +5293,11 @@ impl AppState {
                 *self.router.write() = router;
             },
         );
+        // After the registry publish: configured RPM keys
+        // canonicalize through the new twin map (wave 97
+        // batch D), so a limit named on either exact twin
+        // lands on the health entry reservations book.
+        apply_rate_limits(&self.health, &self.registry, cfg);
         // Roles/registry/policy moved under the swap; the
         // assignment TTL cache must not answer past it
         // (wave 94 batch B). Bumped after the publish
@@ -5343,17 +5347,32 @@ pub fn proxy_record_from_entry(p: &ProxyEntry) -> ProxyRecord {
 /// Matching on the enum is exhaustive *on purpose*: when RPD/TPM/concurrency
 /// join `RateLimitScope`, this is the line that fails to compile and forces
 /// the accounting decision, instead of new scopes silently doing nothing.
-fn apply_rate_limits(health: &HealthState, cfg: &AppConfig) {
+fn apply_rate_limits(health: &HealthState, registry: &Registry, cfg: &AppConfig) {
     use vibe_router_config::RateLimitScope;
     // Replace semantics: unchanged limits keep their windows
     // across a reload, and a limit deleted from config stops
     // being enforced (the old add-only apply refunded windows
     // on every TOML touch and never cleared removals).
+    // Keys canonicalize through the exact-twin map (wave 97
+    // batch D): reservations book the canonical health key,
+    // so a limit configured on the non-canonical twin must
+    // land on that same entry or it silently never binds.
+    // Limits named on both twins collide on one entry; the
+    // most constrained (smallest effective allowance) wins.
     let mut desired: HashMap<String, (u32, u32)> = HashMap::new();
     for (model, limit) in &cfg.limits.rate_limits {
         match limit.scope {
             RateLimitScope::RequestsPerMinute => {
-                desired.insert(model.clone(), (limit.limit, limit.safety_margin_pct));
+                let key = registry.health_model_id(model);
+                let candidate = (limit.limit, limit.safety_margin_pct);
+                match desired.get(&key) {
+                    Some(&(l, m))
+                        if u64::from(l) * u64::from(m)
+                            <= u64::from(candidate.0) * u64::from(candidate.1) => {}
+                    _ => {
+                        desired.insert(key, candidate);
+                    }
+                }
             }
         }
     }
