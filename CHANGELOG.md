@@ -6,6 +6,66 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 99 batch D numbers/deploy**: binary
+  16,438,552 bytes (16.44 MB / 15.68 MiB, sha256
+  `a19ced81...332a0`), 2716 tests listed (full run
+  2715 pass, 1 fail: sandbox UDP-loopback
+  environmental only), 99 waves, sampler frozen
+  2026-12-23 at 6210 one-minute samples (6121
+  assignment 200, 89 non-200 rows; current log at
+  batch D 8035 samples, 7880 assignment 200, 155
+  non-200, mean RSS 17.44 MiB over assignment-200
+  rows, re-freeze before 1 Jan), frozen RSS mean
+  15.59 MiB, local models 61 entries (24 stated
+  tier, 50 latency p50, 51 offer), Rust 252,672
+  lines (crates .rs), demo 12 beats exit 0 on the
+  final binary. Local deploy and external VM
+  `vibe-router1` both run the wave-99 binary
+  (sha256 verified, wave-98 kept bak-pre-wave99,
+  auth state unchanged, no public address mapping;
+  VM router was down on arrival and the deploy
+  restarted it): local assignment 200 with
+  tier/ready/`observed_success` on all roles,
+  `offline_fallback_recommended` false,
+  `catalog_replay_pending` false; the bounded local
+  `daily-free` completion answered exact `OK` in
+  2.79 s at wave 99 (wave 98 did not answer). VM
+  assignment with key 200 tier ready
+  `observed_success`, 401 without key, groq
+  completion exact `OK` in 0.44 s.
+- **Wave 99 batch C first-touch**: installers name
+  the pre-1.0.0 asset gap and remedy on download
+  404 instead of a bare curl error, the Next line
+  uses the full path when the install dir is off
+  PATH, and README/release doc stop claiming no
+  v0.1.0 release exists (the old v0.1.0 release
+  asset gap is an owner decision: delete or mark
+  it); alias/proxy/keys positional help describes
+  every argument instead of blank lines, and
+  `keys add` warns a literal argv key is visible
+  in ps and shell history.
+- **Wave 99 batch B load/assignment**: admin
+  payloads single-flight per surface
+  (status/health/free-tiers/providers/combos/
+  rates/connect) so a dashboard herd shares one
+  build, sequential polls still rebuild for live
+  counters; the storage flight claimer serves
+  stale at the waiter bound instead of holding the
+  first dashboard poll past the TTL; totals and
+  costs flights warm at serve start beside the
+  evidence warm; metrics scrapes single-flight
+  the exposition render.
+- **Wave 99 batch A quota/key**: `count_tokens`
+  marks the tried pooled key on a key verdict
+  (generic auth/429/402 account) instead of
+  re-contacting the known-dead head every count,
+  still rotating nothing; duplicate resolved
+  credentials share key marks so rotation never
+  re-sends the same dead credential through its
+  twin slot; stated-wait verbs (wait/available
+  after/come back in/try in) and FastAPI
+  detail-object waits pace the cooldown; bare JWT
+  shape scrubbed from upstream error messages.
 - **Wave 98 batch D numbers/deploy**: binary
   16,137,880 bytes (16.14 MB / 15.39 MiB, sha256
   `9e679e70...621f0`), 2709 tests listed (full run
