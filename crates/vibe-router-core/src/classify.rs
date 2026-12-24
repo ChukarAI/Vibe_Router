@@ -146,8 +146,20 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "retryafter:",
         "retryafter ",
         "retryafter=",
+        // Wave 103 batch A: reset/retry-later/
+        // check-back/cooldown phrasings stating the
+        // same window.
+        "resets after ",
+        "reset after ",
+        "retry later in ",
+        "check back in ",
+        "come back after ",
+        "available again after ",
+        "cooldown for ",
+        "cooling down for ",
     ];
     const SOFTENERS: &[&str] = &[
+        "another ",
         "about ",
         "approximately ",
         "approx. ",
@@ -175,11 +187,17 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         ("hr", 3_600.0),
         ("days", 86_400.0),
         ("day", 86_400.0),
+        // Wave 103 batch A: week units (a monthly
+        // allowance reset stated in weeks paced
+        // nothing; the 7-day cap still bounds it).
+        ("weeks", 604_800.0),
+        ("week", 604_800.0),
         ("ms", 0.001),
         ("s", 1.0),
         ("m", 60.0),
         ("h", 3_600.0),
         ("d", 86_400.0),
+        ("w", 604_800.0),
     ];
     /// One `<number><unit>` component at the head of
     /// `rest`: `(seconds, tail)`. The number may carry
@@ -272,10 +290,38 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                 // Word-number unit (wave 102 batch A):
                 // "retry in an hour" / "try again in a
                 // minute" states the same wait with the
-                // count spelled as the article.
-                if let Some(unit_rest) =
-                    rest.strip_prefix("an ").or_else(|| rest.strip_prefix("a "))
-                {
+                // count spelled as the article. Wave 103
+                // batch A: spelled-out counts state it
+                // too ("retry in five minutes").
+                const WORD_COUNTS: &[(&str, f64)] = &[
+                    ("one ", 1.0),
+                    ("two ", 2.0),
+                    ("three ", 3.0),
+                    ("four ", 4.0),
+                    ("five ", 5.0),
+                    ("six ", 6.0),
+                    ("seven ", 7.0),
+                    ("eight ", 8.0),
+                    ("nine ", 9.0),
+                    ("ten ", 10.0),
+                    ("eleven ", 11.0),
+                    ("twelve ", 12.0),
+                    ("fifteen ", 15.0),
+                    ("twenty ", 20.0),
+                    ("thirty ", 30.0),
+                    ("forty ", 40.0),
+                    ("fifty ", 50.0),
+                    ("sixty ", 60.0),
+                    ("ninety ", 90.0),
+                ];
+                let word_count = WORD_COUNTS
+                    .iter()
+                    .find_map(|(word, count)| rest.strip_prefix(word).map(|r| (*count, r)));
+                if let Some((count, unit_rest)) = word_count.or_else(|| {
+                    rest.strip_prefix("an ")
+                        .or_else(|| rest.strip_prefix("a "))
+                        .map(|r| (1.0, r))
+                }) {
                     let mut units: Vec<&(&str, f64)> = UNITS.iter().collect();
                     units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
                     for (unit, secs) in units {
@@ -287,7 +333,7 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                             {
                                 continue;
                             }
-                            let wait = Duration::from_secs_f64(*secs);
+                            let wait = Duration::from_secs_f64((count * secs).min(7.0 * 86_400.0));
                             best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
                             break;
                         }
@@ -628,8 +674,31 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         let v = raw.trim();
         // ISO-8601 duration shape (wave 102 batch A):
         // `PT1M30S` states the same wait as `1m30s`.
+        // Wave 103 batch A: the full shape too
+        // (`P1DT2H`, `P1W`); a date-side `M`/`Y` is a
+        // month/year, not a stated wait, and refuses.
         let lowered = v.to_ascii_lowercase();
-        let v = lowered.strip_prefix("pt").unwrap_or(&lowered);
+        let iso_owned;
+        let v = if let Some(rest) = lowered.strip_prefix('p') {
+            let (date, time) = match rest.split_once('t') {
+                Some((date, time)) => (date, time),
+                None => (rest, ""),
+            };
+            let date_ok = date.is_empty()
+                || date
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'w' | b'd'));
+            let time_ok = time
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'h' | b'm' | b's'));
+            if !date_ok || !time_ok || (date.is_empty() && time.is_empty()) {
+                return None;
+            }
+            iso_owned = format!("{date}{time}");
+            &iso_owned
+        } else {
+            &lowered
+        };
         let bytes = v.as_bytes();
         let mut i = 0;
         let mut total_secs = 0.0f64;
@@ -674,6 +743,8 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 ("hour", 3_600.0),
                 ("days", 86_400.0),
                 ("day", 86_400.0),
+                ("weeks", 604_800.0),
+                ("week", 604_800.0),
                 ("secs", 1.0),
                 ("sec", 1.0),
                 ("mins", 60.0),
@@ -685,6 +756,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 ("m", 60.0),
                 ("h", 3_600.0),
                 ("d", 86_400.0),
+                ("w", 604_800.0),
             ];
             let mut matched = None;
             for (unit, secs) in UNITS {
@@ -847,6 +919,13 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retryDelay",
             "retry_delay_seconds",
             "delay_seconds",
+            // Wave 103 batch A: `*_secs`, reset-after,
+            // and backoff spellings of the same wait.
+            "retry_after_secs",
+            "retryAfterSecs",
+            "reset_after_seconds",
+            "reset_after",
+            "backoff_seconds",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -862,6 +941,8 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry_in_ms",
             "reset_in_ms",
             "retry_delay_ms",
+            "delay_ms",
+            "backoff_ms",
         ] {
             if let Some(value) = container.get(field) {
                 consider(millis_value(value, now_unix_secs));
@@ -1186,6 +1267,25 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         429
     } else if message.contains("overloaded") {
         529
+    } else if is_auth_wording(&message) {
+        // Wave 103 batch A: message-only verdicts the
+        // typed vocabulary already mapped — an
+        // "invalid api key" stated only in the message
+        // read as a generic 502, so the pump cooled
+        // the model briefly and never retired the
+        // dead key, where the pre-stream twin rotates.
+        401
+    } else if is_permission_wording(&message) {
+        403
+    } else if message.contains("payment required")
+        || message.contains("payment_required")
+        || message.contains("add credits")
+        || message.contains("billing_error")
+        || message.contains("billing error")
+    {
+        402
+    } else if is_invalid_model_wording(&message) {
+        400
     } else {
         // `api_error`/`server_error`/`internal`: a
         // candidate-scoped 502 the chain can fail over from,
@@ -1485,6 +1585,31 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "_token",
         "_secret",
         "_password",
+        // Wave 103 batch A: camelCase compounds
+        // (lowercased here: `secretKey`, `accessKey`,
+        // `xApiKey`, `bearerToken`, `csrfToken`),
+        // env compounds whose credential segment is
+        // not final (`MY_SECRET_KEY`, `MY_SESSION_ID`,
+        // `MY_AUTHORIZATION`), and the remaining
+        // common header compounds.
+        "secretkey",
+        "accesskey",
+        "xapikey",
+        "bearertoken",
+        "csrftoken",
+        "sessiontoken",
+        "personalaccesstoken",
+        "_secret_key",
+        "_session_id",
+        "_authorization",
+        "x-api-token",
+        "api-token",
+        "auth-key",
+        "x-auth-key",
+        "subscription-key",
+        "ocp-apim-subscription-key",
+        "x-rapidapi-key",
+        "x-authorization",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -1657,6 +1782,17 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("_token", false),
         ("_secret", false),
         ("_password", false),
+        // Wave 103 batch A: camelCase/env compounds
+        // in query form, as in the field list above.
+        ("secretkey", false),
+        ("accesskey", false),
+        ("xapikey", false),
+        ("bearertoken", false),
+        ("csrftoken", false),
+        ("sessiontoken", false),
+        ("_secret_key", false),
+        ("_session_id", false),
+        ("_authorization", false),
         ("signature", true),
         ("password", true),
         ("key", true),
@@ -2241,7 +2377,20 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
     if (matches!(status, 402 | 429) || status >= 500) && is_content_filter_only_wording(detail) {
         return 403;
     }
-    if !matches!(status, 400 | 409 | 422) || is_content_filter_wording(detail) {
+    // Wave 103 batch A: the same wording verdict on a
+    // candidate-fault envelope (404/410 dead catalog,
+    // 405/413/415/421/424/426/451 candidate-scoped)
+    // stands for its 429/529/401/403 too — judged at
+    // the envelope it cooled one model (or nothing)
+    // and no key rotated or retired, so siblings
+    // re-burned the dead/limited key. A 402 envelope
+    // keeps its billing verdict above (owner
+    // decision); 401/403/429 keep their own.
+    if !matches!(
+        status,
+        400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+    ) || is_content_filter_wording(detail)
+    {
         return status;
     }
     if is_rate_limit_wording(detail) {
@@ -3498,6 +3647,184 @@ mod in_stream_error_status_tests {
             (
                 json!({"error": {"message": "slow down", "details": {"retryDelay": "57s"}}}),
                 Duration::from_secs(57),
+            ),
+        ] {
+            assert_eq!(super::body_stated_wait(&body), Some(want), "{body}");
+        }
+    }
+
+    #[test]
+    fn candidate_fault_envelope_wording_and_in_stream_message_verdicts_wave103() {
+        // Wave 103 batch A: a rate/auth verdict stated
+        // in words on a candidate-fault envelope (404
+        // dead catalog, 405/413/415/421/424/426/451
+        // candidate-scoped) kept the envelope status,
+        // so no key rotated or retired and every
+        // sibling re-burned the same dead/limited key,
+        // where the typed numeric twin and the
+        // 400/408/5xx wording twins already governed.
+        for status in [404u16, 410, 405, 413, 415, 421, 424, 426, 451] {
+            assert_eq!(
+                super::pre_stream_effective_status(status, "rate limit exceeded"),
+                429,
+                "{status} rate wording"
+            );
+            assert_eq!(
+                super::pre_stream_effective_status(status, "invalid api key"),
+                401,
+                "{status} auth wording"
+            );
+            assert_eq!(
+                super::pre_stream_effective_status(status, "permission denied"),
+                403,
+                "{status} permission wording"
+            );
+            // Generic wording keeps the envelope verdict.
+            assert_eq!(
+                super::pre_stream_effective_status(status, "gone"),
+                status,
+                "{status} generic"
+            );
+        }
+        // A 402 envelope keeps its billing verdict
+        // (owner decision), wording or not.
+        assert_eq!(
+            super::pre_stream_effective_status(402, "invalid api key"),
+            402
+        );
+        // Message-only in-stream verdicts: the typed
+        // vocabulary mapped auth/permission/billing/
+        // invalid-model, but the same verdict stated
+        // only in the message read as a generic 502, so
+        // the pump cooled the model briefly and never
+        // retired the dead key.
+        for (message, want) in [
+            ("invalid api key", 401u16),
+            ("unauthorized", 401),
+            ("permission denied", 403),
+            ("payment required: add credits", 402),
+            ("model `x` does not exist", 400),
+            ("rate limit exceeded", 429),
+        ] {
+            assert_eq!(
+                in_stream_error_status(&json!({"message": message})).0,
+                want,
+                "{message}"
+            );
+        }
+        // A parameter error naming the model field is
+        // not a gone model, message-only included.
+        assert_eq!(
+            in_stream_error_status(&json!({"message": "unknown model parameter"})).0,
+            502
+        );
+    }
+
+    #[test]
+    fn scrub_compound_and_camelcase_credential_names_wave103() {
+        // Wave 103 batch A: camelCase field spellings
+        // (`secretKey`, `accessKey`, `xApiKey`,
+        // `bearerToken`) lowercased to compounds the
+        // field list did not name, and env compounds
+        // whose suffix is not the final segment
+        // (`MY_SECRET_KEY`, `MY_SESSION_ID`) defeated
+        // the suffix matches, so a custom sibling
+        // credential in those shapes leaked verbatim.
+        for (input, want) in [
+            (
+                r#"{"secretKey": "customsecret123"}"#,
+                r#"{"secretKey": "[redacted]"}"#,
+            ),
+            (
+                r#"{"accessKey": "customsecret123"}"#,
+                r#"{"accessKey": "[redacted]"}"#,
+            ),
+            (
+                r#"{"xApiKey": "customsecret123"}"#,
+                r#"{"xApiKey": "[redacted]"}"#,
+            ),
+            (
+                r#"{"bearerToken": "customsecret123"}"#,
+                r#"{"bearerToken": "[redacted]"}"#,
+            ),
+            (
+                r#"{"csrfToken": "customsecret123"}"#,
+                r#"{"csrfToken": "[redacted]"}"#,
+            ),
+            (
+                "export MY_SECRET_KEY=customsecret123",
+                "export MY_SECRET_KEY=[redacted]",
+            ),
+            (
+                "export MY_SESSION_ID=customsecret123",
+                "export MY_SESSION_ID=[redacted]",
+            ),
+            (
+                "export MY_AUTHORIZATION=customsecret123",
+                "export MY_AUTHORIZATION=[redacted]",
+            ),
+            ("x-api-token: customsecret123", "x-api-token: [redacted]"),
+            (
+                "ocp-apim-subscription-key: customsecret123",
+                "ocp-apim-subscription-key: [redacted]",
+            ),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+        for clean in [
+            "the secretKey field is required",
+            "set MY_SECRET_KEY in your environment",
+        ] {
+            assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
+    }
+
+    #[test]
+    fn stated_wait_week_word_number_and_field_dialects_wave103() {
+        // Wave 103 batch A: the same stated wait under
+        // spellings the parsers did not know reopened
+        // the candidate inside the window — week units,
+        // spelled-out counts, reset/retry-later verbs,
+        // `*_secs` / `delay_ms` / `backoff_*` body
+        // fields, and full ISO-8601 durations.
+        for (input, want) in [
+            ("retry in 1 week", Duration::from_secs(7 * 86_400)),
+            // Past the parser cap, the 7-day ceiling applies.
+            ("retry in 2 weeks", Duration::from_secs(7 * 86_400)),
+            ("retry in five minutes", Duration::from_secs(300)),
+            ("try again in thirty seconds", Duration::from_secs(30)),
+            ("limit resets after 90 seconds", Duration::from_secs(90)),
+            ("retry later in 90 seconds", Duration::from_secs(90)),
+            ("check back in 5 minutes", Duration::from_secs(300)),
+            ("please wait another 45 seconds", Duration::from_secs(45)),
+            ("cooldown for 90 seconds", Duration::from_secs(90)),
+        ] {
+            assert_eq!(parse_stated_wait(input), Some(want), "{input}");
+        }
+        for (body, want) in [
+            (
+                json!({"error": {"message": "slow down", "retry_after_secs": 90}}),
+                Duration::from_secs(90),
+            ),
+            (
+                json!({"error": {"message": "slow down", "delay_ms": 45000}}),
+                Duration::from_secs(45),
+            ),
+            (
+                json!({"error": {"message": "slow down", "backoff_seconds": 30}}),
+                Duration::from_secs(30),
+            ),
+            (
+                json!({"error": {"message": "slow down", "reset_after_seconds": 120}}),
+                Duration::from_secs(120),
+            ),
+            (
+                json!({"error": {"message": "slow down", "retry_after": "P1DT2H"}}),
+                Duration::from_secs(86_400),
+            ),
+            (
+                json!({"error": {"message": "slow down", "retry_after": "1w"}}),
+                Duration::from_secs(86_400),
             ),
         ] {
             assert_eq!(super::body_stated_wait(&body), Some(want), "{body}");

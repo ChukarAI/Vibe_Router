@@ -5540,28 +5540,37 @@ async fn gemini_and_ollama_shapeless_2xx_is_502() {
     // Both shape-gate copies (non-streaming, and a stream
     // request answered with JSON), both formats. A Gemini
     // blocked prompt keeps its reason in the 502 message.
-    for (format, body, needle) in [
-        ("gemini", "{}", "without a usable"),
+    for (format, body, needle, want_status) in [
+        ("gemini", "{}", "without a usable", 502u16),
         (
             "gemini",
             r#"{"promptFeedback":{"blockReason":"SAFETY","blockReasonMessage":"nope"}}"#,
             "SAFETY",
+            502,
         ),
         (
             "gemini",
             r#"{"candidates":[{"content":{"parts":[]},"finishReason":"STOP"}]}"#,
             "without a usable",
+            502,
         ),
-        ("ollama", "{}", "without a usable"),
+        ("ollama", "{}", "without a usable", 502),
         (
             "ollama",
             r#"{"error":"model not found"}"#,
             "model not found",
+            // Wave 103 batch A: a gone model stated only
+            // in the message is the invalid-model 400
+            // verdict the typed vocabulary already
+            // mapped (dead-candidate cooling), not a
+            // generic 502.
+            400,
         ),
         (
             "ollama",
             r#"{"message":{"role":"assistant","content":""},"done":true}"#,
             "without a usable",
+            502,
         ),
     ] {
         for stream in [false, true] {
@@ -5576,7 +5585,7 @@ async fn gemini_and_ollama_shapeless_2xx_is_502() {
                 .await;
             match resp {
                 UpstreamResponse::Json { status, body, .. } => {
-                    assert_eq!(status, 502, "{format} stream={stream}");
+                    assert_eq!(status, want_status, "{format} stream={stream}");
                     let message = body["error"]["message"].as_str().unwrap_or_default();
                     assert!(
                         message.contains(needle),
@@ -8103,4 +8112,109 @@ async fn typed_verdict_on_odd_envelope_rotates_and_marks_wave102() {
         1,
         "count marks the typed-dead key"
     );
+}
+
+/// Wave 103 batch A: a rate/auth/clear-account verdict
+/// stated in words on a candidate-fault envelope
+/// (404/410 dead catalog, 405/413/415/421/424/426/451
+/// candidate-scoped) neither rotated nor marked, so
+/// siblings re-burned the dead/limited key and a
+/// 405-style envelope cooled nothing at all. The typed
+/// numeric twin governed on any envelope (wave 102)
+/// and the wording twin governed on 400/408/5xx; the
+/// candidate-fault envelopes were the remaining hole.
+/// Clear-account wording marks without rotating,
+/// exactly as on 400; a generic candidate fault still
+/// neither rotates nor marks.
+#[tokio::test]
+async fn candidate_fault_envelope_wording_rotates_and_marks_wave103() {
+    for (status, body, rotates, min_cd, max_cd) in [
+        (
+            404u16,
+            r#"{"error":{"message":"invalid api key provided"}}"#,
+            true,
+            1500u64,
+            1800u64,
+        ),
+        (
+            405,
+            r#"{"error":{"message":"rate limit exceeded, slow down","retry_after":120}}"#,
+            true,
+            100,
+            140,
+        ),
+        (
+            451,
+            r#"{"error":{"message":"permission denied for this key"}}"#,
+            true,
+            1500,
+            1800,
+        ),
+        // Clear-account wording marks the tried key at
+        // the quota floor and never rotates, as on 400.
+        (
+            404,
+            r#"{"error":{"message":"insufficient_quota: free allowance exhausted"}}"#,
+            false,
+            550,
+            650,
+        ),
+        (
+            413,
+            r#"{"error":{"message":"insufficient_quota"}}"#,
+            false,
+            550,
+            650,
+        ),
+        // A generic candidate fault states no key fault.
+        (
+            404,
+            r#"{"error":{"message":"model not found"}}"#,
+            false,
+            0,
+            0,
+        ),
+        (
+            405,
+            r#"{"error":{"message":"method not allowed"}}"#,
+            false,
+            0,
+            0,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        if rotates {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+                "{status} {body} rotates to the healthy key: {resp:?}"
+            );
+            assert_eq!(mock.wait_for_requests(2).await, 2, "{status} {body}");
+        } else {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+                "{status} {body} surfaces without rotation: {resp:?}"
+            );
+            assert_eq!(mock.request_count(), 1, "{status} {body}: one request");
+        }
+        if max_cd > 0 {
+            assert_eq!(pool.healthy_keys(), 1, "{status} {body}: tried key marked");
+            let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+            assert!(
+                cooldown > Duration::from_secs(min_cd) && cooldown <= Duration::from_secs(max_cd),
+                "{status} {body}: cooldown {cooldown:?} outside ({min_cd}, {max_cd}]"
+            );
+        } else {
+            assert_eq!(pool.healthy_keys(), 2, "{status} {body}: no key marked");
+            assert!(pool.earliest_cooldown().is_none(), "{status} {body}");
+        }
+    }
 }

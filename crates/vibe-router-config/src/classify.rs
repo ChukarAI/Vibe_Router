@@ -239,6 +239,32 @@ impl ConfigClassifier {
         {
             return self.quota_verdict(status, lower, prev_level);
         }
+        // Wave 103 batch A: the same account/quota
+        // evidence on a candidate-fault envelope
+        // (404/410 dead catalog, 405/413/415/421/424/
+        // 426/451 candidate-scoped) is the same account
+        // fault — judged at the envelope it cooled one
+        // model at model scope (or failed over cooling
+        // nothing), so siblings re-burned attempts on
+        // an account the upstream stated cannot serve.
+        // Generic wording keeps the envelope verdict
+        // below; an explicit operator status rule was
+        // checked earlier and still wins.
+        if matches!(status, 404 | 405 | 410 | 413 | 415 | 421 | 424 | 426 | 451)
+            && (ACCOUNT_BLOCKED_NEEDLES
+                .iter()
+                .any(|needle| lower.contains(needle))
+                || is_billing_wording(lower))
+        {
+            return self.account_blocked_verdict(status, lower);
+        }
+        if matches!(status, 404 | 405 | 410 | 413 | 415 | 421 | 424 | 426 | 451)
+            && (lower.contains("quota exceeded")
+                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+                || is_provider_scope_wording(lower))
+        {
+            return self.quota_verdict(status, lower, prev_level);
+        }
         // A content-only verdict on a 402/429/5xx
         // envelope (wave 97 batch A) is the 403
         // failover-without-cooldown verdict: with the
@@ -619,9 +645,14 @@ fn scope_for(status: u16, lower: &str) -> CooldownScope {
     if is_non_json_gateway_wording(status, lower) {
         return CooldownScope::Provider;
     }
-    if matches!(status, 404 | 410) || is_model_scope_wording(lower) {
+    if is_model_scope_wording(lower) {
         return CooldownScope::Model;
     }
+    // Wave 103 batch A: clear provider wording on a
+    // 404/410 is the account verdict, not the
+    // dead-catalog model verdict; a JSON
+    // model-not-found states no such wording and
+    // stays model scope below.
     if status == 402 || is_provider_scope_wording(lower) {
         CooldownScope::Provider
     } else {
@@ -2022,5 +2053,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn clear_account_wording_on_candidate_fault_envelopes_wave103() {
+        // Wave 103 batch A: clear account/billing
+        // wording on a candidate-fault envelope
+        // (404/410 dead catalog, 405/413/415/421/424/
+        // 426/451 candidate-scoped) took the envelope
+        // verdict — model-scope dead-candidate cooling
+        // or failover-without-cooldown — so siblings
+        // re-burned attempts on an account the upstream
+        // stated cannot serve, where the same wording
+        // on 400/408/5xx already cooled at provider
+        // scope. Generic wording keeps the envelope
+        // verdict, and an explicit operator status rule
+        // still wins.
+        let c = classifier(vec![]);
+        for status in [404u16, 410, 405, 413, 415, 421, 424, 426, 451] {
+            let o = c.classify(status, "insufficient_quota: free allowance exhausted", 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{status}: clear account wording is provider scope: {o:?}"
+            );
+            assert!(
+                fb(&o)
+                    .cooldown
+                    .is_some_and(|d| d >= Duration::from_secs(600)),
+                "{status}: quota floor applies: {o:?}"
+            );
+            let o = c.classify(status, "account suspended", 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{status}: account-blocked wording is provider scope: {o:?}"
+            );
+        }
+        // Generic candidate faults keep their verdicts.
+        assert_eq!(
+            fb(&c.classify(404, "model not found", 0)).scope,
+            vibe_router_core::CooldownScope::Model
+        );
+        assert_eq!(
+            c.classify(405, "method not allowed", 0),
+            Outcome::FailoverNoCooldown { status: 405 }
+        );
+        // Per-model scope stated in the wording wins.
+        assert_eq!(
+            fb(&c.classify(
+                404,
+                "free token allowance for this model has been reached",
+                0
+            ))
+            .scope,
+            vibe_router_core::CooldownScope::Model
+        );
     }
 }

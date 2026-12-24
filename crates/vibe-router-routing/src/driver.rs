@@ -1811,14 +1811,17 @@ where
                 // (wave 102 batch A), as the generating
                 // walk judges it; a 402 envelope keeps
                 // its billing verdict (owner decision).
+                // Wave 103 batch A: the wording verdict
+                // governs on candidate-fault envelopes
+                // too (`pre_stream_effective_status`
+                // states the envelope set; every other
+                // status passes through unchanged).
                 let effective = if *status == 402 {
                     *status
-                } else if matches!(*status, 400 | 409 | 422) {
+                } else {
                     vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
                         vibe_router_core::pre_stream_effective_status(*status, &detail)
                     })
-                } else {
-                    vibe_router_core::typed_numeric_status(body).unwrap_or(*status)
                 };
                 effective_status = Some(effective);
                 // Wave 94 batch A: a bare 402 and clear
@@ -5345,8 +5348,13 @@ where
         // every sibling shares (wave 91 batch A, H2). Bare
         // or ambiguous pooled 402/5xx keeps sibling contact:
         // its other keys are untested.
-        let clear_account = matches!(status, 402 | 400 | 408 | 409 | 422 | 500..=599)
-            && vibe_router_core::is_clear_account_wording(&detail);
+        // Wave 103 batch A: candidate-fault envelopes
+        // join the sibling-skip set, transport parity.
+        let clear_account = matches!(
+            status,
+            400 | 402 | 404 | 405 | 408 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451 | 500
+                ..=599
+        ) && vibe_router_core::is_clear_account_wording(&detail);
         let quota_dead_reopen = match &outcome {
             Outcome::Fallback(f)
                 if f.is_provider_scope()
@@ -6703,14 +6711,15 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // A 402 envelope keeps its billing
                 // verdict (owner decision: no rotation
                 // scope change around it).
+                // Wave 103 batch A: the wording verdict
+                // governs on candidate-fault envelopes
+                // too, as the count path judges it.
                 let effective_status = if *status == 402 {
                     *status
-                } else if matches!(*status, 400 | 409 | 422) {
+                } else {
                     vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
                         vibe_router_core::pre_stream_effective_status(*status, &message)
                     })
-                } else {
-                    vibe_router_core::typed_numeric_status(body).unwrap_or(*status)
                 };
                 let fields = UpstreamErrorFields::from_body(body);
                 // The classifier keeps the appended tokens;

@@ -214,7 +214,9 @@ impl ObservedLimit {
                 | "x-rate-limit-reset-requests"
                 | "anthropic-ratelimit-requests-reset"
                 | "x-ratelimit-reset-after"
-                | "ratelimit-reset-after" => {
+                | "ratelimit-reset-after"
+                // Wave 103 batch A: hyphenated twin.
+                | "x-rate-limit-reset-after" => {
                     reset_ms = reset_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset" | "x-rate-limit-reset" | "ratelimit-reset" => {
@@ -227,14 +229,48 @@ impl ObservedLimit {
                 | "anthropic-ratelimit-output-tokens-reset" => {
                     reset_tokens_ms = reset_tokens_ms.max(parse_reset_ms(value, now_ms));
                 }
-                "retry-after" => {
+                // Wave 103 batch A: the `x-` prefixed
+                // spellings state the same wait.
+                "retry-after" | "x-retry-after" => {
                     retry_ms = retry_ms.max(parse_retry_after_ms(value, now_ms));
                 }
                 // Millisecond spelling (wave 98 batch A):
                 // the same stated wait, longest wins
                 // across both spellings.
-                "retry-after-ms" => {
+                "retry-after-ms" | "x-retry-after-ms" => {
                     retry_ms = retry_ms.max(parse_retry_after_ms_value(value));
+                }
+                // Combined standard header (wave 103
+                // batch A): `RateLimit: limit=100,
+                // remaining=0, reset=45` states the same
+                // window as the split spellings; the
+                // most constrained remaining and the
+                // longest reset win, as everywhere here.
+                "ratelimit" => {
+                    for pair in value.split(',') {
+                        let Some((key, raw)) = pair.split_once('=') else {
+                            continue;
+                        };
+                        let raw = raw.trim();
+                        match key.trim().to_ascii_lowercase().as_str() {
+                            "limit" => {
+                                limit_generic =
+                                    limit_generic.or_else(|| raw.parse::<u64>().ok());
+                            }
+                            "remaining" => {
+                                if let Ok(parsed) = raw.parse::<u64>() {
+                                    remaining_generic = Some(
+                                        remaining_generic.map_or(parsed, |cur| cur.min(parsed)),
+                                    );
+                                }
+                            }
+                            "reset" => {
+                                reset_generic_ms =
+                                    reset_generic_ms.max(parse_reset_ms(raw, now_ms));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -611,8 +647,31 @@ fn parse_reset_ms(raw: &str, now_ms: u64) -> Option<u64> {
 fn parse_duration_ms(v: &str) -> Option<u64> {
     // ISO-8601 duration shape (wave 102 batch A):
     // `PT1M30S` states the same wait as `1m30s`.
+    // Wave 103 batch A: the full shape too (`P1DT2H`,
+    // `P1W`); a date-side `M`/`Y` is a month/year,
+    // not a stated wait, and refuses.
     let lowered = v.to_ascii_lowercase();
-    let v = lowered.strip_prefix("pt").unwrap_or(&lowered);
+    let iso_owned;
+    let v = if let Some(rest) = lowered.strip_prefix('p') {
+        let (date, time) = match rest.split_once('t') {
+            Some((date, time)) => (date, time),
+            None => (rest, ""),
+        };
+        let date_ok = date.is_empty()
+            || date
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'w' | b'd'));
+        let time_ok = time
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'h' | b'm' | b's'));
+        if !date_ok || !time_ok || (date.is_empty() && time.is_empty()) {
+            return None;
+        }
+        iso_owned = format!("{date}{time}");
+        &iso_owned
+    } else {
+        &lowered
+    };
     let bytes = v.as_bytes();
     let mut i = 0;
     let mut total: f64 = 0.0;
@@ -660,6 +719,8 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
             ("hour", 3_600_000.0),
             ("days", 86_400_000.0),
             ("day", 86_400_000.0),
+            ("weeks", 604_800_000.0),
+            ("week", 604_800_000.0),
             ("secs", 1000.0),
             ("sec", 1000.0),
             ("mins", 60_000.0),
@@ -671,6 +732,7 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
             ("m", 60_000.0),
             ("h", 3_600_000.0),
             ("d", 86_400_000.0),
+            ("w", 604_800_000.0),
         ];
         let mut matched = None;
         for (unit, unit_ms) in UNITS {
@@ -1458,6 +1520,32 @@ mod tests {
             assert_eq!(parse_retry_after_ms(raw, NOW), Some(90_000), "{raw}");
             let o = parse(vec![("x-ratelimit-reset-requests", raw)]).unwrap();
             assert_eq!(o.reset_after_ms, Some(90_000), "{raw}");
+        }
+    }
+
+    #[test]
+    fn combined_ratelimit_and_x_retry_after_headers_wave103() {
+        // Wave 103 batch A: the combined standard
+        // `RateLimit` header (`limit=…, remaining=…,
+        // reset=…`), the `x-retry-after` spelling, and
+        // week/full-ISO-8601 duration waits stated the
+        // same window and paced nothing, reopening the
+        // key inside it.
+        let o = parse(vec![("ratelimit", "limit=100, remaining=0, reset=45")]).unwrap();
+        assert_eq!(o.limit_requests, Some(100));
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.cooldown_hint_ms(), Some(45_000));
+        let o = parse(vec![("x-retry-after", "90")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(90_000));
+        let o = parse(vec![("x-retry-after-ms", "2500")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(2_500));
+        let o = parse(vec![("x-rate-limit-reset-after", "45")]).unwrap();
+        assert_eq!(o.reset_after_ms, Some(45_000));
+        for raw in ["1w", "P1DT2H"] {
+            assert!(
+                parse_retry_after_ms(raw, NOW).is_some_and(|ms| ms > 86_400_000),
+                "{raw} states a wait past a day"
+            );
         }
     }
 }

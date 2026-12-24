@@ -416,10 +416,21 @@ impl HttpUpstream {
         // The millisecond spelling states the same wait
         // unclamped (wave 98 batch A): the observed hint
         // alone would cap it at the cooldown ceiling.
-        for value in headers.get_all("retry-after-ms") {
+        // The `x-` prefixed spellings state the same
+        // wait (wave 103 batch A).
+        for value in headers.get_all("x-retry-after") {
             if let Ok(raw) = value.to_str() {
-                if let Some(ms) = parse_retry_after_ms_value(raw) {
+                if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
                     header_wait = header_wait.max(Some(Duration::from_millis(ms)));
+                }
+            }
+        }
+        for name in ["retry-after-ms", "x-retry-after-ms"] {
+            for value in headers.get_all(name) {
+                if let Ok(raw) = value.to_str() {
+                    if let Some(ms) = parse_retry_after_ms_value(raw) {
+                        header_wait = header_wait.max(Some(Duration::from_millis(ms)));
+                    }
                 }
             }
         }
@@ -2040,6 +2051,21 @@ fn credential_named_header(name: &str) -> bool {
             | "sessionid"
             | "privatekey"
             | "clientsecret"
+            // Wave 103 batch A: the remaining
+            // separator-less compounds (`secretkey`,
+            // `sessiontoken`, …) state a credential
+            // exactly as `accesstoken` does; their
+            // literal values were presented but never
+            // exact-scrubbed.
+            | "secretkey"
+            | "accesskey"
+            | "sessiontoken"
+            | "bearertoken"
+            | "csrftoken"
+            | "apisecret"
+            | "authkey"
+            | "xapikey"
+            | "personalaccesstoken"
     ) {
         return true;
     }
@@ -2211,12 +2237,14 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
     match status {
         429 => true,
         // Rate wording on a client-error envelope
-        // (wave 93 batch A) or a 408/5xx envelope
-        // (wave 102 batch A: the classifier already
-        // judges it pacing there, but no key rotated
-        // or marked, so siblings re-burned the limited
-        // key).
-        400 | 408 | 409 | 422 | 500..=599 => {
+        // (wave 93 batch A), a 408/5xx envelope
+        // (wave 102 batch A), or a candidate-fault
+        // envelope (wave 103 batch A: 404/410 dead
+        // catalog, 405/413/415/421/424/426/451
+        // candidate-scoped — the classifier judges it
+        // pacing there, but no key rotated or marked,
+        // so siblings re-burned the limited key).
+        400 | 404 | 405 | 408 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451 | 500..=599 => {
             !is_content_filter_error(body) && is_rate_limit_wording(&detail)
         }
         _ => false,
@@ -2351,13 +2379,28 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 && !is_overloaded_wording(&detail))
         }
         // Auth/permission wording on a client-error
-        // envelope (wave 93 batch A) or a 408/5xx
-        // envelope (wave 102 batch A: a gateway
-        // wrapping the downstream auth verdict stated
-        // the dead key in words, and it was neither
-        // rotated past nor retired).
+        // envelope (wave 93 batch A), a 408/5xx
+        // envelope (wave 102 batch A), or a
+        // candidate-fault envelope (wave 103 batch A):
+        // a gateway wrapping the downstream auth
+        // verdict stated the dead key in words, and it
+        // was neither rotated past nor retired.
         UpstreamResponse::Json {
-            status: status @ (400 | 408 | 409 | 422 | 500..=599),
+            status:
+                status @ (400
+                | 404
+                | 405
+                | 408
+                | 409
+                | 410
+                | 413
+                | 415
+                | 421
+                | 422
+                | 424
+                | 426
+                | 451
+                | 500..=599),
             body,
             ..
         } => {
@@ -2433,11 +2476,26 @@ fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
     if !matches!(
         resp,
         UpstreamResponse::Json {
-            // 408 included (wave 98 batch A): the
-            // classifier books clear account wording on
-            // a 408 as the same provider-scope account
-            // verdict, but the tried key was never marked.
-            status: 400 | 408 | 409 | 422 | 500..=599,
+            // 408 included (wave 98 batch A) and the
+            // candidate-fault envelopes (wave 103 batch
+            // A): the classifier books clear account
+            // wording there as the same provider-scope
+            // account verdict, but the tried key was
+            // never marked.
+            status: 400
+                | 404
+                | 405
+                | 408
+                | 409
+                | 410
+                | 413
+                | 415
+                | 421
+                | 422
+                | 424
+                | 426
+                | 451
+                | 500..=599,
             ..
         }
     ) {
@@ -6002,7 +6060,20 @@ impl StreamCompletion {
                     typed.retry_after,
                     key_cooldown_floor_for_status(402, &typed.detail),
                 ),
-                400 | 408 | 409 | 422 | 500..=599
+                400
+                | 404
+                | 405
+                | 408
+                | 409
+                | 410
+                | 413
+                | 415
+                | 421
+                | 422
+                | 424
+                | 426
+                | 451
+                | 500..=599
                     if is_clear_account_wording(&typed.detail)
                         || is_account_billing_wording(&typed.detail) =>
                 {
@@ -6023,7 +6094,10 @@ impl StreamCompletion {
                 // loop's order), and quota wording floors
                 // either mark stated instead of hinted /
                 // retired.
-                400 | 409 | 422
+                // Wave 103 batch A: candidate-fault
+                // envelopes join the 400/409/422 arms
+                // below, pre-stream parity.
+                400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
                     if !is_content_filter_wording(&typed.detail)
                         && is_rate_limit_wording(&typed.detail) =>
                 {
@@ -6033,7 +6107,7 @@ impl StreamCompletion {
                         KeyAction::Hinted(typed.retry_after)
                     }
                 }
-                400 | 409 | 422
+                400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
                     if !is_content_filter_wording(&typed.detail)
                         && (is_auth_wording(&typed.detail)
                             || is_permission_wording(&typed.detail)) =>

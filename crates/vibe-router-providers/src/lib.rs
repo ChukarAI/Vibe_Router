@@ -2097,7 +2097,8 @@ pub(crate) fn same_pool_identity(old: &ConfigProvider, new: &ConfigProvider) -> 
     // else (host, non-default port, path case, query,
     // userinfo, static headers, auth scheme/keys/order)
     // still compares exactly: a real change is fresh.
-    normalized_base_url(&old.transport.base_url) == normalized_base_url(&new.transport.base_url)
+    normalized_base_url(&old.transport.base_url, old.transport.format)
+        == normalized_base_url(&new.transport.base_url, new.transport.format)
         && old.transport.format == new.transport.format
         && same_headers_identity(&old.transport.headers, &new.transport.headers)
         && same_auth_identity(&old.auth, &new.auth)
@@ -2172,7 +2173,10 @@ fn health_canonical_map(
     let mut buckets: HashMap<String, Vec<&ConfigProvider>> = HashMap::new();
     for provider in providers.values() {
         buckets
-            .entry(normalized_base_url(&provider.transport.base_url))
+            .entry(normalized_base_url(
+                &provider.transport.base_url,
+                provider.transport.format,
+            ))
             .or_default()
             .push(provider);
     }
@@ -2265,9 +2269,18 @@ fn adopt_standing_pool<'a>(
 /// Base URL with cosmetic spelling normalized for pool
 /// identity: scheme/host lowercased and a default port
 /// dropped by the URL parser, trailing path slashes
-/// trimmed. Path case, query, fragment, and userinfo
-/// stay exact. An unparseable URL compares as written.
-fn normalized_base_url(raw: &str) -> String {
+/// trimmed. Wave 103 batch A: the bare `…/v1` base
+/// states the same effective endpoint as the full
+/// `…/v1/chat/completions` (OpenAI) / `…/v1/messages`
+/// (Anthropic) spelling the transport derives from it
+/// (wave 90), so it normalizes to that endpoint — the
+/// two spellings held separate pools/health identity
+/// and a retirement through one id was bypassed
+/// through the twin. Path case, query, fragment, and
+/// userinfo stay exact; a custom path and the other
+/// format's suffix stay distinct. An unparseable URL
+/// compares as written.
+fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> String {
     let Ok(url) = url::Url::parse(raw) else {
         return raw.to_string();
     };
@@ -2294,7 +2307,15 @@ fn normalized_base_url(raw: &str) -> String {
         out.push(':');
         out.push_str(&port.to_string());
     }
-    out.push_str(url.path().trim_end_matches('/'));
+    let path = url.path().trim_end_matches('/');
+    out.push_str(path);
+    if path.ends_with("/v1") {
+        match format {
+            vibe_router_core::WireFormat::OpenAi => out.push_str("/chat/completions"),
+            vibe_router_core::WireFormat::Anthropic => out.push_str("/messages"),
+            vibe_router_core::WireFormat::Gemini | vibe_router_core::WireFormat::Ollama => {}
+        }
+    }
     if let Some(query) = url.query() {
         out.push('?');
         out.push_str(query);
@@ -4947,6 +4968,74 @@ mod tests {
             ),
             "unresolvable header reference is no twin"
         );
+    }
+
+    #[test]
+    fn endpoint_spelling_twins_share_pool_and_health_wave103() {
+        // Wave 103 batch A: the bare `…/v1` base and the
+        // full `…/v1/chat/completions` endpoint are the
+        // same effective endpoint (the transport derives
+        // one from the other, wave 90), but pool/health
+        // identity compared the stated path, so the same
+        // keys under the two spellings held separate
+        // pools and health identity and a retirement
+        // through one id was bypassed through the twin.
+        // Anthropic's `…/v1` / `…/v1/messages` pair is
+        // the same shape. A custom path or the other
+        // format's suffix is a different endpoint.
+        let mut a = provider("a", vec!["x"], false);
+        a.base_url = "https://api.example.test/v1".into();
+        a.auth.secret = "sk-a-key-1".into();
+        a.api_keys = vec!["sk-a-key-2".into()];
+        let mut b = a.clone();
+        b.id = "b".into();
+        b.base_url = "https://api.example.test/v1/chat/completions".into();
+        let r = Registry::from_config(&cfg(vec![a.clone(), b], vec![]));
+        let pool_a = r.provider("a").unwrap().key_pool.clone();
+        let pool_b = r.provider("b").unwrap().key_pool.clone();
+        assert!(
+            Arc::ptr_eq(&pool_a, &pool_b),
+            "bare-v1 and full-endpoint twins share the pool"
+        );
+        assert_eq!(r.canonical_health_provider_id("b"), "a");
+        pool_a.mark_auth_fault(0);
+        assert_eq!(pool_b.healthy_keys(), 1, "retirement benches the twin");
+
+        // Reload respelling keeps the standing pool.
+        let r = Registry::from_config(&cfg(vec![a.clone()], vec![]));
+        let pool = r.provider("a").unwrap().key_pool.clone();
+        pool.mark_auth_fault(0);
+        let mut respelled = a.clone();
+        respelled.base_url = "https://api.example.test/v1/chat/completions/".into();
+        r.reload(&cfg(vec![respelled], vec![]));
+        assert!(Arc::ptr_eq(
+            &pool,
+            &r.provider("a").unwrap().key_pool.clone()
+        ));
+
+        // Anthropic pair converges; the OpenAI suffix on
+        // an Anthropic provider does not.
+        let mut a = provider("a", vec!["x"], false);
+        a.format = vibe_router_config::schema::WireFormatSerde("anthropic".into());
+        a.base_url = "https://api.example.test/v1".into();
+        a.auth.secret = "sk-a-key-1".into();
+        let mut b = a.clone();
+        b.id = "b".into();
+        b.base_url = "https://api.example.test/v1/messages".into();
+        let mut c = a.clone();
+        c.id = "c".into();
+        c.base_url = "https://api.example.test/v1/chat/completions".into();
+        let r = Registry::from_config(&cfg(vec![a, b, c], vec![]));
+        assert!(Arc::ptr_eq(
+            &r.provider("a").unwrap().key_pool.clone(),
+            &r.provider("b").unwrap().key_pool.clone()
+        ));
+        assert_eq!(r.canonical_health_provider_id("b"), "a");
+        assert!(!Arc::ptr_eq(
+            &r.provider("a").unwrap().key_pool.clone(),
+            &r.provider("c").unwrap().key_pool.clone()
+        ));
+        assert_eq!(r.canonical_health_provider_id("c"), "c");
     }
 
     #[test]
