@@ -1008,22 +1008,38 @@ impl ProviderKeyPool {
     /// only a cooldown that predates the attempt is this
     /// attempt's to clear.
     pub fn mark_success_since(&self, idx: usize, started: Option<Instant>) {
+        // Wave 100 batch A: twins share failure marks,
+        // so success resets every twin's backoff state.
+        // Routine healthy success skips twin resolution
+        // (file-secret IO) when nothing stands to reset.
+        let needs_twins = self
+            .slots
+            .lock()
+            .get(idx)
+            .is_some_and(|slot| slot.cooldown_until.is_some() || slot.consecutive_429s > 0);
+        let twins = if needs_twins {
+            self.twin_indices(idx)
+        } else {
+            vec![idx]
+        };
         let mut slots = self.slots.lock();
         let mut cleared = false;
-        if let Some(slot) = slots.get_mut(idx) {
-            let predates = match (started, slot.cooldown_recorded_at) {
-                (Some(s), Some(at)) => at <= s,
-                _ => true,
-            };
-            if predates {
-                // Transition only (wave 95 batch B): a
-                // routine success on a healthy key changes
-                // no readiness, and bumping for it churned
-                // the assignment generation under traffic.
-                cleared = slot.cooldown_until.is_some();
-                slot.cooldown_until = None;
-                slot.cooldown_recorded_at = None;
-                slot.consecutive_429s = 0;
+        for twin in twins {
+            if let Some(slot) = slots.get_mut(twin) {
+                let predates = match (started, slot.cooldown_recorded_at) {
+                    (Some(s), Some(at)) => at <= s,
+                    _ => true,
+                };
+                if predates {
+                    // Transition only (wave 95 batch B): a
+                    // routine success on a healthy key changes
+                    // no readiness, and bumping for it churned
+                    // the assignment generation under traffic.
+                    cleared |= slot.cooldown_until.is_some();
+                    slot.cooldown_until = None;
+                    slot.cooldown_recorded_at = None;
+                    slot.consecutive_429s = 0;
+                }
             }
         }
         drop(slots);
@@ -1278,6 +1294,28 @@ mod tests {
         );
         pool.mark_proactive_cooldown(0, Duration::from_secs(600), None);
         assert_eq!(pool.healthy_keys(), 1, "pacing twins share the window");
+        // Wave 100 batch A: success resets the shared
+        // consecutive-429 state on every twin, not only
+        // the slot that served.
+        let pool = ProviderKeyPool::new(
+            vec![
+                SecretRef::Literal("sk-twin".into()),
+                SecretRef::Literal("sk-twin".into()),
+            ],
+            KeySelectionStrategy::RoundRobin,
+        );
+        pool.mark_cooldown(0, Some(Duration::from_millis(1)));
+        std::thread::sleep(Duration::from_millis(5));
+        pool.mark_success(0);
+        pool.mark_cooldown(1, Some(Duration::from_secs(10)));
+        let reopen = pool.slots.lock()[1]
+            .cooldown_until
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(
+            reopen <= Duration::from_secs(10),
+            "twin success reset backoff: {reopen:?}"
+        );
         pool.mark_cooldown_hinted(2, None, None);
         assert_eq!(pool.healthy_keys(), 0, "distinct key cools on its own mark");
         std::env::remove_var("VIBE_ROUTER_TEST_TWIN_A_WAVE99");

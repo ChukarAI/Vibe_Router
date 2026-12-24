@@ -1353,6 +1353,34 @@ mod tests {
     }
 
     #[test]
+    fn specific_quota_account_wording_beats_generic_pacing_wave100() {
+        // Wave 100 batch A: generic pacing needles were
+        // declared before quota/account needles, so a
+        // message stating both took the short backoff and
+        // reopened inside the quota/account window.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        for (status, body, secs) in [
+            (429, "rate limit exceeded: insufficient_quota", 600),
+            (429, "overloaded: quota_exceeded", 600),
+            (403, "capacity exceeded: account suspended", 1_800),
+        ] {
+            assert_eq!(
+                fb(&c.classify(status, body, 0)).cooldown,
+                Some(Duration::from_secs(secs)),
+                "{status} {body}"
+            );
+        }
+        // Content plus an explicit pacing verdict is not
+        // content-only: the pacing fault cools/rotates.
+        assert!(
+            fb(&c.classify(429, "content policy violation; rate limit exceeded", 0))
+                .cooldown
+                .is_some()
+        );
+    }
+
+    #[test]
     fn account_blocked_403_cools_content_filter_and_dead_key_do_not() {
         // Wave 88 quota-failover (live daily-free): OpenRouter
         // `*:free` candidates answered 403 inference_blocked

@@ -2066,14 +2066,13 @@ pub(crate) fn default_error_rules() -> Vec<ErrorRule> {
             ..text_backoff(needle)
         }
     }
-    let mut rules = vec![
-        // Text rules first — they catch wording a bare status would miss.
-        text_backoff("rate limit"),
-        text_backoff("too many requests"),
-        text_quota_backoff("quota exceeded"),
-        text_backoff("overloaded"),
-        text_backoff("capacity"),
-    ];
+    // Specific quota/account wording before generic
+    // pacing (wave 100 batch A): a message stating both
+    // ("rate limit exceeded: insufficient_quota",
+    // "capacity exceeded: account suspended") took the
+    // short generic backoff and reopened inside the
+    // quota/account window.
+    let mut rules = vec![text_quota_backoff("quota exceeded")];
     rules.extend(
         QUOTA_NEEDLES
             .iter()
@@ -2092,6 +2091,12 @@ pub(crate) fn default_error_rules() -> Vec<ErrorRule> {
         cooldown_ms: Some(ACCOUNT_BLOCKED_COOLDOWN_MS),
         failover_without_cooldown: false,
     }));
+    rules.extend([
+        text_backoff("rate limit"),
+        text_backoff("too many requests"),
+        text_backoff("overloaded"),
+        text_backoff("capacity"),
+    ]);
     rules.extend([
         // Then status rules. 401/403 are key faults: the transport rotates to
         // the next healthy key and cools the offending key (long auth cooldown).

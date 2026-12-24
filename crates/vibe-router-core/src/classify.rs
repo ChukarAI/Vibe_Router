@@ -251,6 +251,42 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             // following word ("3 attempts") is not a wait,
             // and a stated unit takes the compound path.
             if component(rest).is_none() {
+                // Colon duration (wave 100 batch A):
+                // "retry in 1:30" / "1:30:00" is mm:ss /
+                // hh:mm:ss; the bare-seconds scan below
+                // read only the first component.
+                let colon_parts: Vec<&str> = rest
+                    .split(|c: char| !(c.is_ascii_digit() || c == ':'))
+                    .next()
+                    .unwrap_or_default()
+                    .split(':')
+                    .collect();
+                if (2..=3).contains(&colon_parts.len())
+                    && colon_parts
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    let values: Vec<u64> = colon_parts
+                        .iter()
+                        .filter_map(|part| part.parse().ok())
+                        .collect();
+                    let tail = &rest[colon_parts.join(":").len()..];
+                    let clause_end = tail.is_empty()
+                        || tail.starts_with(['.', ',', ';', ')', ']', '}', '"', '\'']);
+                    if values.len() == colon_parts.len()
+                        && values[1..].iter().all(|value| *value < 60)
+                        && clause_end
+                    {
+                        let secs = values.iter().fold(0u64, |acc, value| {
+                            acc.saturating_mul(60).saturating_add(*value)
+                        });
+                        if secs > 0 {
+                            let wait = Duration::from_secs(secs.min(7 * 86_400));
+                            best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
+                        }
+                        continue;
+                    }
+                }
                 // Digits with internal separators only: a
                 // trailing comma/dot is clause punctuation
                 // ("retry in 60, please", "in 45.").
@@ -496,6 +532,12 @@ pub fn is_content_filter_only_wording(text: &str) -> bool {
         && !is_account_billing_wording(text)
         && !is_auth_wording(text)
         && !is_permission_wording(text)
+        // Wave 100 batch A: explicit pacing beside the
+        // content verdict is likewise not content-only;
+        // classifier cooled the model while transport
+        // left every key untouched.
+        && !is_rate_limit_wording(text)
+        && !is_overloaded_wording(text)
 }
 
 /// The longest wait an error body states in its own
@@ -1274,16 +1316,24 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "x-auth-token",
         "auth-token",
         "auth_token",
+        "authtoken",
         "access_token",
+        "accesstoken",
         "refresh_token",
+        "refreshtoken",
         "id_token",
+        "idtoken",
         "x-access-token",
         "x-session-id",
         "session-id",
         "session_id",
+        "sessionid",
         "client_secret",
+        "clientsecret",
         "api_secret",
+        "apisecret",
         "private_key",
+        "privatekey",
         "password",
         "passwd",
         "cookie",
@@ -1420,12 +1470,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("apikey", false),
         ("api-key", false),
         ("access_token", false),
+        ("accesstoken", false),
         ("auth_token", false),
+        ("authtoken", false),
         ("refresh_token", false),
+        ("refreshtoken", false),
         ("id_token", false),
+        ("idtoken", false),
         ("client_secret", false),
+        ("clientsecret", false),
         ("api_secret", false),
+        ("apisecret", false),
         ("session_id", false),
+        ("sessionid", false),
         ("signature", true),
         ("password", true),
         ("key", true),
@@ -1940,6 +1997,30 @@ fn named_model_gone(lower: &str) -> bool {
 /// (and an explicit operator status rule still wins
 /// there). Any other status, and a generic 400/409/422
 /// stating none of these verdicts, is unchanged.
+/// Typed numeric code/status differing from a generic
+/// 400/409/422 envelope (wave 91 batch A; shared wave
+/// 100 batch A so transport key marking judges the
+/// same verdict as the driver): `error.code: 401` on
+/// HTTP 400 is the auth verdict, not a terminal bad
+/// request. Another generic 400/409/422 states nothing.
+pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
+    let error = body.get("error").unwrap_or(body);
+    for field in ["code", "status"] {
+        let value = error.get(field).or_else(|| body.get(field));
+        let code = match value {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        if let Some(code) = code {
+            if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
+                return u16::try_from(code).ok();
+            }
+        }
+    }
+    None
+}
+
 pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
     // A content-only verdict on a 429/402/5xx envelope
     // stands for the 403 failover-without-cooldown
@@ -2537,6 +2618,11 @@ mod in_stream_error_status_tests {
         assert_eq!(secs("quota exceeded, available after 5 minutes"), Some(300));
         assert_eq!(secs("come back in 2 hours"), Some(7_200));
         assert_eq!(secs("please try in 30 seconds"), Some(30));
+        // Wave 100 batch A: colon durations are
+        // mm:ss / hh:mm:ss, not bare delay-seconds.
+        assert_eq!(secs("retry in 1:30"), Some(90));
+        assert_eq!(secs("retry after 1:30:00"), Some(5_400));
+        assert_eq!(secs("retry after 12:30"), Some(750));
     }
 
     #[test]
@@ -2973,6 +3059,21 @@ mod in_stream_error_status_tests {
             (
                 r#"{"token_type": "bearer", "expires_in": 3600}"#,
                 r#"{"token_type": "bearer", "expires_in": 3600}"#,
+            ),
+            // Wave 100 batch A: camelCase credential
+            // names lowercased to a spelling the scrubber
+            // did not know, so sibling credentials leaked.
+            (
+                r#"rejected {"accessToken": "abc123secret456"}"#,
+                r#"rejected {"accessToken": "[redacted]"}"#,
+            ),
+            (
+                "GET https://api.example/v1?refreshToken=abc123secret456&x=1",
+                "GET https://api.example/v1?refreshToken=[redacted]&x=1",
+            ),
+            (
+                r#"rejected {"clientSecret":"abc123secret456","sessionId":"abc123secret456"}"#,
+                r#"rejected {"clientSecret":"[redacted]","sessionId":"[redacted]"}"#,
             ),
         ] {
             assert_eq!(scrub_upstream_error_message(input), want, "{input}");

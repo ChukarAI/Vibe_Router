@@ -56,11 +56,11 @@ use vibe_router_core::{
     is_quota_account_wording, is_quota_wording, is_rate_limit_wording, key_cooldown_floor,
     key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable, openai_choice_error,
     openai_choice_error_finished, openai_choice_usable, read_canonical_usage, scrub_exact_secrets,
-    scrub_upstream_error_message, token_field_unreadable, Auth, ChoiceFrameMode, ChoiceTracker,
-    ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound,
-    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
-    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
-    UpstreamResponse, Usage, WireFormat,
+    scrub_upstream_error_message, token_field_unreadable, typed_numeric_status, Auth,
+    ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
+    Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
+    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -1821,10 +1821,14 @@ fn error_finished_response(
         return None;
     }
     let error = openai_choice_error(body)?;
+    // Wave 100 batch A: a wait beside the choice error
+    // (body or choice level) was lost in reconstruction.
+    let beside_wait =
+        stated_wait_in_body(body).max(choices.iter().filter_map(stated_wait_in_body).max());
     Some(typed_choice_error_response(
         error,
         dropped_fields,
-        stated_wait,
+        stated_wait.max(beside_wait),
     ))
 }
 
@@ -2186,7 +2190,11 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
             status: status @ (400 | 409 | 422),
             body,
             ..
-        } => !is_content_filter_error(body) && is_rate_limit_wording(&error_detail(body, *status)),
+        } => {
+            !is_content_filter_error(body)
+                && (typed_numeric_status(body) == Some(429)
+                    || is_rate_limit_wording(&error_detail(body, *status)))
+        }
         _ => false,
     }
 }
@@ -2295,7 +2303,9 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
         } => {
             !is_content_filter_error(body) && {
                 let detail = error_detail(body, *status);
-                is_auth_wording(&detail) || is_permission_wording(&detail)
+                matches!(typed_numeric_status(body), Some(401 | 403))
+                    || is_auth_wording(&detail)
+                    || is_permission_wording(&detail)
             }
         }
         _ => false,
@@ -4619,10 +4629,13 @@ async fn pump_stream_inner(
             Ok(Err(e)) => {
                 send_terminal(
                     &tx,
-                    StreamEvent::Error(scrub_exact_secrets(
-                        &format!("upstream read failed: {e}"),
-                        &presented_secrets,
-                    )),
+                    // Wave 100 batch A: raw reqwest display
+                    // embeds the request URL (host/path and
+                    // any credential in it); map+scrub like
+                    // the pre-stream path.
+                    StreamEvent::Error(
+                        scrub_transport_error(map_reqwest_error(&e), &presented_secrets).message,
+                    ),
                     deadline,
                 )
                 .await;
@@ -6925,6 +6938,42 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn typed_numeric_verdict_marks_key_and_choice_wait_survives_wave100() {
+        // Wave 100 batch A: driver judged numeric
+        // code 401/429 on a 400 envelope as the real
+        // verdict, but transport predicates missed it,
+        // so pooled keys neither rotated nor marked.
+        let resp = |code: u64| UpstreamResponse::Json {
+            status: 400,
+            body: serde_json::json!({"error": {"code": code, "message": "request failed"}}),
+            usage: None,
+            retry_after: None,
+            dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
+            rotation_exhausted: false,
+        };
+        assert!(is_key_fault(&resp(401)));
+        assert!(is_rate_limited(&resp(429)));
+        // A wait beside the typed choice error was lost
+        // in reconstruction.
+        let body = serde_json::json!({
+            "retry_after": 3600,
+            "choices": [{
+                "finish_reason": "error",
+                "error": {"code": "quota_exceeded", "message": "quota exceeded"}
+            }]
+        });
+        let failure = error_finished_response(&body, &[], None).unwrap();
+        match failure {
+            UpstreamResponse::Json { retry_after, .. } => {
+                assert_eq!(retry_after, Some(Duration::from_secs(3600)));
+            }
+            other => panic!("expected JSON failure, got {other:?}"),
+        }
+    }
 
     #[test]
     fn oversized_secret_file_is_refused() {

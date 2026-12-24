@@ -1803,7 +1803,7 @@ where
             if !(200..300).contains(status) {
                 let detail = extract_error_message(body, *status);
                 let effective = if matches!(*status, 400 | 409 | 422) {
-                    typed_numeric_status(body).unwrap_or_else(|| {
+                    vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
                         vibe_router_core::pre_stream_effective_status(*status, &detail)
                     })
                 } else {
@@ -6673,7 +6673,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // terminal.
                 let message = extract_error_message(body, *status);
                 let effective_status = if matches!(*status, 400 | 409 | 422) {
-                    typed_numeric_status(body).unwrap_or_else(|| {
+                    vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
                         vibe_router_core::pre_stream_effective_status(*status, &message)
                     })
                 } else {
@@ -6816,23 +6816,6 @@ fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
 /// Typed numeric `code`/`status` (nested or top-level)
 /// naming a verdict status other than a generic
 /// 400/409/422 envelope (see `classify_response`).
-fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
-    let error = body.get("error").unwrap_or(body);
-    for field in ["code", "status"] {
-        let value = error.get(field).or_else(|| body.get(field));
-        let code = match value {
-            Some(serde_json::Value::Number(n)) => n.as_u64(),
-            Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().ok(),
-            _ => None,
-        };
-        if let Some(code) = code {
-            if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
-                return u16::try_from(code).ok();
-            }
-        }
-    }
-    None
-}
 
 /// Drop every trailing ` (code: TOKEN)` the shared detail
 /// builder appended, for the client-facing message.
