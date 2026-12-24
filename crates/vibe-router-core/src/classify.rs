@@ -1180,6 +1180,36 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             }
         }
     }
+    // Bare JWTs (wave 99 batch A): three base64url
+    // segments, the first the `eyJ` JSON-header shape.
+    // The presented secret is exact-scrubbed at the
+    // transport; this catches a sibling/rotated session
+    // credential echoed beside it, like the key
+    // prefixes above. Two segments or a short eyJ word
+    // is prose, and trailing sentence punctuation is
+    // not part of the token.
+    for (start, _) in text.match_indices("eyJ") {
+        if !boundary_before(start) {
+            continue;
+        }
+        let mut end = start;
+        while end < text.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+        {
+            end += 1;
+        }
+        while end > start && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        let candidate = &text[start..end];
+        let mut segments = candidate.split('.');
+        let jwt_shape = candidate.len() >= 40
+            && segments.clone().count() == 3
+            && segments.all(|segment| segment.len() >= 4);
+        if jwt_shape && !placeholder_word(candidate) {
+            spans.push((start, end));
+        }
+    }
     // `Bearer <token>` / `Basic <token>` (any case): the token span only, so
     // the scheme word the message states survives. A short
     // token is prose (`bearer token is invalid`), not a
@@ -2409,6 +2439,29 @@ mod in_stream_error_status_tests {
         for (input, want) in cases {
             assert_eq!(scrub_upstream_error_message(&input), want, "{input}");
         }
+        // Wave 99 batch A: a bare JWT echoed in the
+        // refusal (a sibling/rotated session credential,
+        // not the presented secret the exact scrub knows)
+        // relayed verbatim; the three-segment eyJ shape
+        // is a credential wherever it stands.
+        let jwt = format!(
+            "{}.{}.{}",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ",
+            "abc123def456ghi789jkl012mno345pqr678"
+        );
+        assert_eq!(
+            scrub_upstream_error_message(&format!("invalid token {jwt} for this account")),
+            "invalid token [redacted] for this account"
+        );
+        assert_eq!(
+            scrub_upstream_error_message(&format!("session \"{jwt}\" expired")),
+            "session \"[redacted]\" expired"
+        );
+        assert_eq!(
+            scrub_upstream_error_message(&format!("invalid token {jwt}.")),
+            "invalid token [redacted]."
+        );
         // Prose and placeholders are not credentials.
         for clean in [
             "quota exceeded, retry in 60 seconds",
@@ -2417,6 +2470,9 @@ mod in_stream_error_status_tests {
             "monkey=banana is not a query",
             "use sk-xxxxxxxxxxxxxxxxxxxx as a placeholder",
             "https://api.example/v1/models not found",
+            // Two segments / a short eyJ word is not a JWT.
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0",
+            "eyJunk is not a token",
         ] {
             assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
         }
