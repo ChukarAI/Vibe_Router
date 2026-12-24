@@ -109,10 +109,14 @@ archive="vibe-router-${version}-${target}.tar.gz"
 tmp="$(mktemp -d)"
 
 echo "Downloading Vibe Router ${version} (${target})..."
+# A 404 here usually means the resolved release predates the
+# installer assets (the old v0.1.0 release publishes none), not a
+# network problem: name that and the remedy instead of leaving a
+# bare curl 404 as the whole explanation (wave 99 batch C).
 curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" \
-  || fail "download failed: ${base_url}/${archive}"
+  || fail "download failed: ${base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
-  || fail "download failed: ${base_url}/checksums.txt"
+  || fail "download failed: ${base_url}/checksums.txt — release v${version} may not publish installer assets yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 
 # Strip a trailing CR from the filename field: a
 # mirror-hosted checksums.txt with CRLF endings (the
@@ -167,7 +171,11 @@ staged=""
 echo "Installed: ${INSTALL_DIR}/vibe-router"
 "${INSTALL_DIR}/vibe-router" --version
 case ":$PATH:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) echo "Note: ${INSTALL_DIR} is not on your PATH — add it, or run the binary by full path." ;;
+  *":${INSTALL_DIR}:"*)
+    echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
+    ;;
+  *)
+    echo "Note: ${INSTALL_DIR} is not on your PATH — add it, or run the binary by full path."
+    echo "Next: ${INSTALL_DIR}/vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
+    ;;
 esac
-echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/)"

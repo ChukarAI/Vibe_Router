@@ -70,15 +70,18 @@ up the mock upstreams and the demo database.
 
 ## Install
 
-> **Install honesty, first:** the first binary release is **1.0.0**
-> (in preparation for the 1 January 2027 introduction). Until that
-> release is published, the one-line install scripts below have
-> **nothing to download** — building from source (Quick Start,
-> below) or the Docker image (built from a clone) is the way in
-> today. The release pipeline, installers, and checksums are
-> already in the repo and dry-run tested, so publishing is a
-> single tag push; this section flips to leading with the
-> one-liner once 1.0.0 exists.
+> **Install honesty, first:** the first release with installer
+> assets is **1.0.0** (in preparation for the 1 January 2027
+> introduction). An older v0.1.0 release exists on GitHub, but it
+> publishes no installer assets in the layout the scripts below
+> expect, so until 1.0.0 is published the one-line install
+> scripts have **nothing to download** (they resolve v0.1.0 as
+> "latest", get a 404, and say so) — building from source
+> (Quick Start, below) or the Docker image (built from a clone)
+> is the way in today. The release pipeline, installers, and
+> checksums are already in the repo and dry-run tested, so
+> publishing is a single tag push; this section flips to leading
+> with the one-liner once 1.0.0 exists.
 
 **Docker (works today, needs a clone):**
 

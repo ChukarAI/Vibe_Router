@@ -16,8 +16,15 @@
 > Remote tag check (wave 34 batch C, 2026-12-19, read-only
 > `git ls-remote --tags origin`): a **`v0.1.0` tag already exists
 > on the remote** (annotated tag object `618db31…`, peeling to
-> commit `ae6dc18…`). It is not a published release and this wave
-> did not push, move, or delete any tag. The release wave must not
+> commit `ae6dc18…`). Correction (wave 99 batch C, verified
+> against the GitHub API): it **is** a published release
+> (2026-10-26, not draft/prerelease) with a single Windows zip
+> asset in a pre-installer layout, so `releases/latest` resolves
+> to v0.1.0, `update --check` reports it as the latest release,
+> and the install scripts 404 on it (they now name that and the
+> remedy). Whether to delete or mark that release before the
+> 1.0.0 introduction is an owner decision; no wave has pushed,
+> moved, or deleted any tag or release. The release wave must not
 > reuse or force-move it; `v1.0.0` is a fresh tag. Note the
 > workflow triggers on any `v*` tag push — pushing `v0.1.0` again
 > is not a thing (it exists), but re-pushing/moving it would

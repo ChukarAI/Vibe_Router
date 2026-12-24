@@ -42,8 +42,17 @@ $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("vibe-router-install-" + [gu
 New-Item -ItemType Directory -Force $Tmp | Out-Null
 try {
     Write-Host "Downloading Vibe Router $Version ($Target)..."
-    Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile (Join-Path $Tmp $Archive)
-    Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
+    # A 404 here usually means the resolved release predates the
+    # installer assets (the old v0.1.0 release publishes none in
+    # this layout), not a network problem: name that and the
+    # remedy instead of leaving a bare web error as the whole
+    # explanation (wave 99 batch C).
+    try {
+        Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile (Join-Path $Tmp $Archive)
+        Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
+    } catch {
+        throw "install: download failed from $BaseUrl - release v$Version may not publish installer assets for $Target yet (the first release with them is 1.0.0). Build from source instead (see README Install). ($($_.Exception.Message))"
+    }
 
     $expected = $null
     foreach ($line in Get-Content (Join-Path $Tmp "checksums.txt")) {
@@ -81,8 +90,10 @@ try {
     & (Join-Path $InstallDir "vibe-router.exe") --version
     if (($env:PATH -split ';') -notcontains $InstallDir) {
         Write-Host "Note: $InstallDir is not on your PATH - add it, or run the binary by full path."
+        Write-Host "Next: $InstallDir\vibe-router.exe serve   (dashboard at http://127.0.0.1:20128/)"
+    } else {
+        Write-Host "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
     }
-    Write-Host "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/)"
 } finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
 }
