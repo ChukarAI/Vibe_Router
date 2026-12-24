@@ -390,7 +390,7 @@ echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
 
 beat "12. Dashboard"
-curl -fsS -m 30 "$BASE/" | grep -q "Vibe Router" || fail "dashboard did not serve"
+curl -fsS -m 30 "$BASE/" | grep "Vibe Router" >/dev/null || fail "dashboard did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."

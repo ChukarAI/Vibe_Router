@@ -6,6 +6,48 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 96 batch D numbers/deploy**: binary
+  15,998,104 bytes (16.00 MB / 15.26 MiB, sha256
+  `03c160a0...fd81a`), 2686 tests listed (full run
+  2683 pass, 3 fail: sandbox UDP-loopback
+  environmental plus 2 timing flakes passing in
+  isolation), 96 waves, sampler frozen 2026-12-23 at
+  6210 one-minute samples (6121 assignment 200, 89
+  non-200 rows; current log at batch D 7488 samples,
+  7406 assignment 200, 82 non-200, mean RSS
+  16.76 MiB over assignment-200 rows, re-freeze before
+  1 Jan), frozen RSS mean 15.59 MiB, local models
+  63 entries (25 stated tier, 52 latency p50), Rust
+  248,771 lines (crates .rs), zero-key demo 12 beats
+  exit 0 on the final binary (beat-12 dashboard grep
+  no longer races curl under pipefail). Local deploy
+  and external VM `vibe-router1` both run the wave-96
+  binary (sha256 verified, wave-95 kept
+  bak-pre-wave96, auth state unchanged, no public
+  address mapping): local assignment 200 fast with
+  tier/ready/`observed_success` on all roles and
+  `offline_fallback_recommended` false, one bounded
+  `daily-free` completion exact `OK` in 3.19 s,
+  `/api/free-tiers` `catalog_offers` one-time labels
+  unchanged; VM assignment with key 200 tier ready
+  `observed_success`, 401 without key, groq
+  completion exact `OK`.
+- **Wave 96 batch C first-touch**: unknown-offer
+  dashboard label fail-closed (en/fa), demo config
+  chmod 600, member-cap default docs corrected.
+- **Wave 96 batch B load/assignment**: assignment and
+  models payload flights own their work with a 2s
+  stale-answer bound, dedicated threads off the
+  blocking pool, models single-flight, credential
+  judging role-models-first.
+- **Wave 96 batch A quota/key**: per-member elapsed
+  cap defaults to 30s (explicit 0 disables, last
+  member uncapped) so hung daily-free members fail
+  over instead of hanging, TimedOut cooldown floors
+  at the hang duration, exact-twin pool sharing,
+  duplicate remaining-requests most-constrained, bare
+  Retry-After phrases, `count_tokens` 503-overloaded
+  verdict, session/signature header scrub.
 - **Wave 95 batch D numbers/deploy**: binary
   15,875,960 bytes (15.88 MB / 15.14 MiB, sha256
   `cbe4fd78...a46db`), 2674 tests listed (full run
