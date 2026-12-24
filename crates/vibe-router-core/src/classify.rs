@@ -554,12 +554,44 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                 texts.push(text);
             }
         }
-        if let Some(details) = value.get("details").and_then(serde_json::Value::as_array) {
-            for detail in details {
+        match value.get("details") {
+            Some(serde_json::Value::Array(details)) => {
+                for detail in details {
+                    for field in ["message", "reason", "code", "type"] {
+                        if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
+                            texts.push(text);
+                        }
+                    }
+                }
+            }
+            // Wave 105 batch A: `details` as one object
+            // states the same verdict as the array.
+            Some(detail @ serde_json::Value::Object(_)) => {
                 for field in ["message", "reason", "code", "type"] {
                     if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
                         texts.push(text);
                     }
+                }
+            }
+            _ => {}
+        }
+        // Wave 105 batch A: the FastAPI `detail`
+        // container and `errors[]` entries state the
+        // verdict the same way (the stated-wait reader
+        // already judges both); stated only there, a
+        // content block cooled the model as a provider
+        // fault instead of failing over.
+        match value.get("detail") {
+            Some(serde_json::Value::String(text)) => texts.push(text),
+            Some(detail @ serde_json::Value::Object(_)) => push_fields(texts, detail),
+            _ => {}
+        }
+        if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
+            for error in errors {
+                match error {
+                    serde_json::Value::Object(_) => push_fields(texts, error),
+                    serde_json::Value::String(text) => texts.push(text),
+                    _ => {}
                 }
             }
         }
@@ -1206,6 +1238,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     if vocabulary.contains("quota")
                         || vocabulary.contains("rate_limit")
                         || vocabulary.contains("resource_exhausted")
+                        || vocabulary.contains("throttl")
                     {
                         return (429, retry_after);
                     }
@@ -1215,13 +1248,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     if vocabulary.contains("authentication")
                         || vocabulary.contains("invalid_api_key")
                         || vocabulary.contains("unauthenticated")
+                        || vocabulary.contains("unauthorized")
                     {
                         return (401, retry_after);
                     }
-                    if vocabulary.contains("permission") {
+                    if vocabulary.contains("permission")
+                        || vocabulary.contains("forbidden")
+                        || vocabulary.contains("access_denied")
+                        || vocabulary.contains("accessdenied")
+                    {
                         return (403, retry_after);
                     }
-                    if vocabulary.contains("billing") || vocabulary.contains("payment") {
+                    if vocabulary.contains("billing")
+                        || vocabulary.contains("payment")
+                        || ACCOUNT_BLOCKED_NEEDLES
+                            .iter()
+                            .any(|needle| vocabulary.contains(needle))
+                    {
                         return (402, retry_after);
                     }
                 }
@@ -1269,6 +1312,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("too_many_requests")
         || vocabulary.contains("resource_exhausted")
         || vocabulary.contains("quota")
+        || vocabulary.contains("throttl")
     {
         429
     } else if vocabulary.contains("overloaded") {
@@ -1276,11 +1320,21 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     } else if vocabulary.contains("authentication")
         || vocabulary.contains("invalid_api_key")
         || vocabulary.contains("unauthenticated")
+        || vocabulary.contains("unauthorized")
     {
         401
-    } else if vocabulary.contains("permission") {
+    } else if vocabulary.contains("permission")
+        || vocabulary.contains("forbidden")
+        || vocabulary.contains("access_denied")
+        || vocabulary.contains("accessdenied")
+    {
         403
-    } else if vocabulary.contains("billing") || vocabulary.contains("payment") {
+    } else if vocabulary.contains("billing")
+        || vocabulary.contains("payment")
+        || ACCOUNT_BLOCKED_NEEDLES
+            .iter()
+            .any(|needle| vocabulary.contains(needle))
+    {
         402
     } else if vocabulary.contains("context_length_exceeded")
         || vocabulary.contains("context_window_exceeded")
@@ -1310,6 +1364,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     } else if message.contains("rate limit")
         || message.contains("too many requests")
         || message.contains("quota")
+        || is_rate_limit_wording(&message)
     {
         429
     } else if message.contains("overloaded") {
@@ -1329,6 +1384,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || message.contains("add credits")
         || message.contains("billing_error")
         || message.contains("billing error")
+        || is_account_billing_wording(&message)
     {
         402
     } else if is_invalid_model_wording(&message) {
@@ -1515,8 +1571,11 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 // part of the credential (`abc:def`, a
                 // percent-encoded echo); stopping there
                 // scrubbed only the head and leaked the
-                // tail (wave 102 batch A).
-                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%'))
+                // tail (wave 102 batch A). A pipe joins
+                // the same way (wave 105 batch A: the
+                // Sanctum `123|secret` shape scrubbed
+                // only the short head).
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%' | b'|'))
         {
             end += 1;
         }
@@ -1678,6 +1737,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "-secret",
         "-token",
         "-password",
+        // Wave 105 batch A: camelCase twins of the
+        // hyphenated names above (`apiToken` beside
+        // `api-token`, `subscriptionKey` beside
+        // `subscription-key`; lowercased here).
+        "apitoken",
+        "authkey",
+        "xauthkey",
+        "xapitoken",
+        "privatetoken",
+        "subscriptionkey",
+        "secrettoken",
+        "ocpapimsubscriptionkey",
+        "xrapidapikey",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -1868,6 +1940,15 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("signature", true),
         ("password", true),
         ("key", true),
+        // Wave 105 batch A: camelCase twins in query
+        // form, as in the field list above.
+        ("apitoken", false),
+        ("authkey", false),
+        ("xauthkey", false),
+        ("xapitoken", false),
+        ("privatetoken", false),
+        ("subscriptionkey", false),
+        ("secrettoken", false),
         // Wave 104 batch A: signed-URL query spellings.
         ("token", true),
         ("secret", true),
@@ -2062,6 +2143,25 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "balance exhausted",
     "insufficient funds",
     "billing disabled",
+    // Wave 105 batch A: the underscore machine-code
+    // spellings of the same account verdicts
+    // (`insufficient_balance`, `credits_exhausted`
+    // stated only as `error.code` matched no needle,
+    // where the spaced message spelling cooled the
+    // account and skipped siblings).
+    "insufficient_credits",
+    "insufficient_credit",
+    "credits_exhausted",
+    "credit_exhausted",
+    "insufficient_balance",
+    "balance_exhausted",
+    "insufficient_funds",
+    "account_deactivated",
+    "account_banned",
+    "organization_suspended",
+    "organisation_suspended",
+    "workspace_suspended",
+    "billing_disabled",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -2183,6 +2283,13 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "rate-limited",
         "too_many_requests",
         "too many requests",
+        // Wave 105 batch A: the throttle spelling of
+        // the same pacing verdict (AWS
+        // `ThrottlingException` stated only as the
+        // type read as a generic fault).
+        "throttled",
+        "throttlingexception",
+        "throttling exception",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -2240,7 +2347,18 @@ pub fn is_auth_wording(text: &str) -> bool {
 /// typed/text verdict a 403 states (`permission_error`,
 /// `permission_denied`). Narrow phrase shapes only.
 pub fn is_permission_wording(text: &str) -> bool {
-    const NEEDLES: &[&str] = &["permission_error", "permission_denied", "permission denied"];
+    // Wave 105 batch A: the access-denied spelling of
+    // the same verdict (`access_denied` /
+    // `AccessDeniedException` stated only as the
+    // code/type read as a generic fault).
+    const NEEDLES: &[&str] = &[
+        "permission_error",
+        "permission_denied",
+        "permission denied",
+        "access denied",
+        "access_denied",
+        "accessdenied",
+    ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2671,6 +2789,19 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "organization suspended",
         "organisation suspended",
         "workspace suspended",
+        // Wave 105 batch A: underscore/throttle twins
+        // of the same verdicts, as in
+        // ACCOUNT_BLOCKED_NEEDLES.
+        "insufficient_credits",
+        "insufficient_credit",
+        "credits_exhausted",
+        "credit_exhausted",
+        "insufficient_balance",
+        "balance_exhausted",
+        "insufficient_funds",
+        "account_deactivated",
+        "account_banned",
+        "throttled",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -2764,18 +2895,62 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 _ => {}
             }
         }
-        if let Some(details) = value.get("details").and_then(serde_json::Value::as_array) {
-            for detail in details {
-                for field in ["reason", "code", "type"] {
-                    if let Some(token) = detail
-                        .get(field)
-                        .and_then(serde_json::Value::as_str)
-                        .and_then(bounded_token)
-                    {
-                        if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
-                            tokens.push(token);
-                        }
+        let detail_objects: Vec<&serde_json::Value> = match value.get("details") {
+            Some(serde_json::Value::Array(details)) => details.iter().collect(),
+            // Wave 105 batch A: `details` as one object
+            // states the same typed verdict as the array.
+            Some(detail @ serde_json::Value::Object(_)) => vec![detail],
+            _ => Vec::new(),
+        };
+        for detail in detail_objects {
+            for field in ["reason", "code", "type"] {
+                if let Some(token) = detail
+                    .get(field)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(bounded_token)
+                {
+                    if !tokens.iter().any(|t| t.eq_ignore_ascii_case(&token)) {
+                        tokens.push(token);
                     }
+                }
+            }
+        }
+        // Wave 105 batch A: the FastAPI `detail` object
+        // and `errors[]` entries state the typed verdict
+        // the same way (the stated-wait and content
+        // readers judge both); a generic message beside
+        // an `errors[]` quota code classified terminal
+        // and stopped the chain.
+        if let Some(detail @ serde_json::Value::Object(_)) = value.get("detail") {
+            push_tokens(tokens, detail, status);
+        }
+        if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
+            for error in errors {
+                if error.is_object() {
+                    push_tokens(tokens, error, status);
+                }
+            }
+        }
+    }
+    /// Secondary verdict text beside the message: a
+    /// `detail` string or an `errors[]` entry message
+    /// at either level (wave 105 batch A).
+    fn push_secondary<'a>(texts: &mut Vec<&'a str>, value: &'a serde_json::Value) {
+        if let Some(text) = value.get("detail").and_then(serde_json::Value::as_str) {
+            texts.push(text);
+        }
+        if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
+            for error in errors {
+                match error {
+                    serde_json::Value::Object(_) => {
+                        if let Some(text) = error.get("message").and_then(serde_json::Value::as_str)
+                        {
+                            texts.push(text);
+                        }
+                        push_secondary(texts, error);
+                    }
+                    serde_json::Value::String(text) => texts.push(text),
+                    _ => {}
                 }
             }
         }
@@ -2784,9 +2959,16 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         return clean(text);
     }
     let mut tokens: Vec<String> = Vec::new();
+    let mut secondary: Vec<&str> = Vec::new();
     let message = match body.get("error") {
         Some(error @ serde_json::Value::Object(_)) => {
             push_tokens(&mut tokens, error, status);
+            // Top-level `errors[]` / `detail` beside the
+            // error object state the same verdict
+            // (wave 105 batch A).
+            push_tokens(&mut tokens, body, status);
+            push_secondary(&mut secondary, error);
+            push_secondary(&mut secondary, body);
             error
                 .get("message")
                 .and_then(serde_json::Value::as_str)
@@ -2794,10 +2976,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         }
         Some(serde_json::Value::String(text)) => {
             push_tokens(&mut tokens, body, status);
+            push_secondary(&mut secondary, body);
             Some(text.as_str())
         }
         _ => {
             push_tokens(&mut tokens, body, status);
+            push_secondary(&mut secondary, body);
             body.get("message").and_then(serde_json::Value::as_str)
         }
     };
@@ -2805,6 +2989,17 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         return truncate(&scrub_upstream_error_message(&body.to_string()));
     };
     let mut detail = clean(message);
+    for text in secondary {
+        let cleaned = clean(text);
+        if !cleaned.is_empty()
+            && !detail
+                .to_ascii_lowercase()
+                .contains(&cleaned.to_ascii_lowercase())
+        {
+            detail.push_str(": ");
+            detail.push_str(&cleaned);
+        }
+    }
     let lower = detail.to_ascii_lowercase();
     for token in tokens {
         if !lower.contains(&token.to_ascii_lowercase()) {
@@ -4041,5 +4236,139 @@ mod in_stream_error_status_tests {
             super::in_stream_error_status(&json!({"code": 404, "message": "model not found"})).0,
             404
         );
+    }
+
+    #[test]
+    fn typed_account_auth_and_throttle_vocabulary_wave105() {
+        // Wave 105 batch A: typed verdict vocabulary the
+        // message-wording helpers already judge read as a
+        // generic 502 in-stream (`unauthorized`,
+        // `access_denied`, `ThrottlingException`), and the
+        // underscore account codes (`insufficient_balance`,
+        // `credits_exhausted`) matched no account needle
+        // (only the spaced spellings were listed), so the
+        // model cooled briefly, no key retired/cooled on
+        // the account scale, and siblings re-burned the
+        // same dead account. Pre-stream twins judge the
+        // same wording on a candidate envelope.
+        for (error, want) in [
+            (json!({"code": "unauthorized"}), 401),
+            (json!({"code": "forbidden"}), 403),
+            (json!({"code": "access_denied"}), 403),
+            (json!({"type": "ThrottlingException"}), 429),
+            (json!({"code": "throttled"}), 429),
+            (json!({"code": "insufficient_balance"}), 402),
+            (json!({"code": "insufficient_credits"}), 402),
+            (json!({"code": "credits_exhausted"}), 402),
+            (json!({"code": "account_suspended"}), 402),
+            (json!({"code": 400, "type": "insufficient_balance"}), 402),
+            (json!({"code": 404, "type": "unauthorized"}), 401),
+            (json!({"code": 422, "type": "access_denied"}), 403),
+        ] {
+            assert_eq!(super::in_stream_error_status(&error).0, want, "{error}");
+        }
+        assert!(super::is_account_billing_wording(
+            "insufficient_balance: top up"
+        ));
+        assert!(super::is_account_billing_wording("credits_exhausted"));
+        assert_eq!(
+            super::pre_stream_effective_status(400, "access denied for this key"),
+            403
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "request throttled, slow down"),
+            429
+        );
+        // A generic verdict still reads generic.
+        assert_eq!(
+            super::in_stream_error_status(&json!({"code": "validation_error"})).0,
+            502
+        );
+    }
+
+    #[test]
+    fn error_detail_errors_and_detail_containers_wave105() {
+        // Wave 105 batch A: the stated wait learned the
+        // `errors[]` / `detail` containers (waves 99/104),
+        // but the classifier detail and the content-filter
+        // verdict never did — a generic message beside an
+        // `errors[]` quota code classified as a terminal
+        // client error and stopped the chain, and a
+        // content block stated only there cooled the model
+        // as a provider fault.
+        let detail = super::error_detail(
+            &json!({
+                "error": {"message": "Request failed"},
+                "errors": [{"code": "insufficient_quota", "message": "no quota left"}],
+            }),
+            400,
+        );
+        assert!(detail.contains("insufficient_quota"), "{detail}");
+        let detail = super::error_detail(
+            &json!({"error": {"message": "Request failed", "detail": {"code": "rate_limit_exceeded"}}}),
+            400,
+        );
+        assert!(detail.contains("rate_limit_exceeded"), "{detail}");
+        let detail = super::error_detail(
+            &json!({"error": {"message": "Request failed", "details": {"reason": "RESOURCE_EXHAUSTED"}}}),
+            400,
+        );
+        assert!(detail.contains("RESOURCE_EXHAUSTED"), "{detail}");
+        let detail = super::error_detail(
+            &json!({"error": {"message": "Request failed", "detail": "insufficient quota for this account"}}),
+            400,
+        );
+        assert!(detail.contains("insufficient quota"), "{detail}");
+        assert!(super::is_content_filter_error(&json!({
+            "errors": [{"code": "content_filter", "message": "prompt was blocked"}],
+        })));
+        assert!(super::is_content_filter_error(&json!({
+            "detail": {"code": "content_filter"},
+        })));
+        assert!(super::is_content_filter_error(&json!({
+            "error": {"message": "Request failed", "detail": "content policy violation"},
+        })));
+        // An echoed prompt in an unrelated field still
+        // states no verdict.
+        assert!(!super::is_content_filter_error(&json!({
+            "error": {"message": "invalid api key"},
+            "prompt": "explain the content policy",
+        })));
+    }
+
+    #[test]
+    fn scrub_camelcase_twins_and_pipe_token_wave105() {
+        // Wave 105 batch A: camelCase twins of the
+        // hyphenated credential names (`apiToken` beside
+        // `api-token`, `subscriptionKey` beside
+        // `subscription-key`) leaked the echoed value, and
+        // a pipe-joined token (the Sanctum shape
+        // `123|secret`) scrubbed only the short head
+        // before the pipe, leaving the credential tail.
+        for (input, want) in [
+            ("apiToken: customsecret123", "apiToken: [redacted]"),
+            ("authKey: customsecret123", "authKey: [redacted]"),
+            ("privateToken: customsecret123", "privateToken: [redacted]"),
+            (
+                "subscriptionKey: customsecret123",
+                "subscriptionKey: [redacted]",
+            ),
+            ("xApiToken: customsecret123", "xApiToken: [redacted]"),
+            ("secretToken: customsecret123", "secretToken: [redacted]"),
+            (
+                "see https://api.example.test/v1?apiToken=customsecret123&model=x",
+                "see https://api.example.test/v1?apiToken=[redacted]&model=x",
+            ),
+            (
+                "Authorization: Bearer 123|customsecret123",
+                "Authorization: Bearer [redacted]",
+            ),
+            ("x-api-key: 123|customsecret123", "x-api-key: [redacted]"),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+        for clean in ["the apiToken header is required", "authKey is missing"] {
+            assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
     }
 }

@@ -406,25 +406,30 @@ impl HttpUpstream {
         // parseable value understated the wait a short
         // duplicate stated beside a longer one).
         let mut header_wait = None;
-        for value in headers.get_all(reqwest::header::RETRY_AFTER) {
-            if let Ok(raw) = value.to_str() {
-                if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
-                    header_wait = header_wait.max(Some(Duration::from_millis(ms)));
+        // The `x-` prefixed spellings state the same
+        // wait (wave 103 batch A), and the
+        // `retry-after-seconds` spelling too (wave 105
+        // batch A: it joined the observed parser in
+        // wave 104, but here only the clamped observed
+        // hint carried it, understating a long stated
+        // wait to the client).
+        for name in [
+            "retry-after",
+            "x-retry-after",
+            "retry-after-seconds",
+            "x-retry-after-seconds",
+        ] {
+            for value in headers.get_all(name) {
+                if let Ok(raw) = value.to_str() {
+                    if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
+                        header_wait = header_wait.max(Some(Duration::from_millis(ms)));
+                    }
                 }
             }
         }
         // The millisecond spelling states the same wait
         // unclamped (wave 98 batch A): the observed hint
         // alone would cap it at the cooldown ceiling.
-        // The `x-` prefixed spellings state the same
-        // wait (wave 103 batch A).
-        for value in headers.get_all("x-retry-after") {
-            if let Ok(raw) = value.to_str() {
-                if let Some(ms) = parse_retry_after_ms(raw, now_ms()) {
-                    header_wait = header_wait.max(Some(Duration::from_millis(ms)));
-                }
-            }
-        }
         for name in ["retry-after-ms", "x-retry-after-ms"] {
             for value in headers.get_all(name) {
                 if let Ok(raw) = value.to_str() {

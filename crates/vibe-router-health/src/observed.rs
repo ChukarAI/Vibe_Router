@@ -375,6 +375,13 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if let Some(ms) = parse_duration_ms(v) {
         return Some(ms);
     }
+    // An RFC 3339 instant states the same wait (wave
+    // 105 batch A): the reset headers already parse
+    // that shape, a `Retry-After` stated that way
+    // paced nothing.
+    if let Some(epoch_ms) = parse_rfc3339_ms(v) {
+        return Some(epoch_ms.saturating_sub(now_ms));
+    }
     // RFC 9110: a recipient must parse all three
     // HTTP-date spellings (wave 97 batch A). IMF-fixdate
     // is the sender's form; RFC 850 and asctime still
@@ -624,10 +631,11 @@ fn parse_reset_ms(raw: &str, now_ms: u64) -> Option<u64> {
     if v.is_empty() {
         return None;
     }
-    if v.contains('T') {
-        if let Some(epoch_ms) = parse_rfc3339_ms(v) {
-            return Some(epoch_ms.saturating_sub(now_ms));
-        }
+    // The space-separated RFC 3339 spelling states the
+    // same instant (wave 105 batch A): the parser
+    // accepts it, the `T` gate here refused it.
+    if let Some(epoch_ms) = parse_rfc3339_ms(v) {
+        return Some(epoch_ms.saturating_sub(now_ms));
     }
     // HTTP-date reset (wave 98 batch A): Retry-After
     // dates parsed, the same date on a reset header
@@ -1593,5 +1601,32 @@ mod tests {
         assert_eq!(o.remaining_requests, Some(0));
         assert_eq!(o.remaining_tokens, Some(0));
         assert_eq!(o.cooldown_hint_ms(), Some(60_000));
+    }
+
+    #[test]
+    fn rfc3339_retry_after_and_space_reset_headers_wave105() {
+        // Wave 105 batch A: a `Retry-After` stated as an
+        // RFC 3339 instant (the reset headers already
+        // parse that shape) stated no wait, and a reset
+        // stated in the space-separated RFC 3339 spelling
+        // the body instant parser accepts was gated out
+        // by the `T` check, reopening inside the window.
+        // NOW is 2026-11-27T12:00:00Z.
+        assert_eq!(
+            parse_retry_after_ms("2026-11-27T12:01:05Z", NOW),
+            Some(65_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms("2026-11-27T13:01:05+01:00", NOW),
+            Some(65_000)
+        );
+        let o = parse(vec![("retry-after", "2026-11-27T12:01:05Z")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(65_000));
+        let o = parse(vec![("x-ratelimit-reset-requests", "2026-11-27 12:01:05Z")]).unwrap();
+        assert_eq!(o.reset_after_ms, Some(65_000));
+        // A past instant is "retry now", not absent.
+        assert_eq!(parse_retry_after_ms("2026-11-27T11:59:00Z", NOW), Some(0));
+        // Garbage still states nothing.
+        assert_eq!(parse_retry_after_ms("2026-13-27T12:01:05Z", NOW), None);
     }
 }

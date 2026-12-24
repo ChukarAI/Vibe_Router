@@ -2346,8 +2346,10 @@ fn adopt_standing_pool<'a>(
 /// (wave 90), so it normalizes to that endpoint — the
 /// two spellings held separate pools/health identity
 /// and a retirement through one id was bypassed
-/// through the twin. Path case, query, fragment, and
-/// userinfo stay exact; a custom path and the other
+/// through the twin. Path case, query, and userinfo
+/// stay exact; a fragment (never sent) and a trailing
+/// host dot state nothing (wave 105 batch A). A custom
+/// path and the other
 /// format's suffix stay distinct. An unparseable URL
 /// compares as written.
 fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> String {
@@ -2365,7 +2367,11 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
         }
         out.push('@');
     }
-    let host = url.host_str().unwrap_or_default();
+    // Wave 105 batch A: a trailing host dot is the
+    // same DNS name (the guard/catalog layers already
+    // judge it so); keeping it distinct split
+    // pool/health identity across the twin spelling.
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
     if host.contains(':') && !host.starts_with('[') {
         out.push('[');
         out.push_str(host);
@@ -2390,10 +2396,11 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
         out.push('?');
         out.push_str(query);
     }
-    if let Some(fragment) = url.fragment() {
-        out.push('#');
-        out.push_str(fragment);
-    }
+    // Wave 105 batch A: a fragment is never sent on
+    // the wire, so it states no endpoint identity; a
+    // `#frag` twin held a separate pool/health and a
+    // retirement through one id was bypassed through
+    // the other.
     out
 }
 
@@ -5301,6 +5308,46 @@ mod tests {
             base,
             fingerprint(&|p| p.base_url = "https://api.other.test/v1/chat/completions".into()),
             "a real endpoint move still purges"
+        );
+    }
+
+    #[test]
+    fn endpoint_fragment_and_trailing_dot_twin_identity_wave105() {
+        // Wave 105 batch A: a fragment is never sent on
+        // the wire and a trailing host dot is the same
+        // DNS name (the guard/catalog layers already
+        // judge it so), but pool/health/fingerprint
+        // identity kept both spellings distinct, so a
+        // retirement recorded through one id was bypassed
+        // through the twin and a respelling purged the
+        // prompt cache. A real path/query difference
+        // still states a different endpoint.
+        let fingerprint = |base_url: &str| {
+            let mut p = provider("a", vec!["m"], false);
+            p.base_url = base_url.into();
+            p.auth.secret = "sk-a-key-1".into();
+            Registry::from_config(&cfg(vec![p], vec![])).identity_fingerprint()
+        };
+        let base = fingerprint("https://api.example.test/v1/chat/completions");
+        assert_eq!(
+            base,
+            fingerprint("https://api.example.test/v1/chat/completions#frag"),
+            "a fragment states nothing on the wire"
+        );
+        assert_eq!(
+            base,
+            fingerprint("https://api.example.test./v1/chat/completions"),
+            "a trailing host dot is the same DNS name"
+        );
+        assert_ne!(
+            base,
+            fingerprint("https://api.example.test/v1/chat/completions?tenant=b"),
+            "a query still states a different endpoint"
+        );
+        assert_ne!(
+            base,
+            fingerprint("https://api.example.test/v2/chat/completions"),
+            "a real path move still purges"
         );
     }
 

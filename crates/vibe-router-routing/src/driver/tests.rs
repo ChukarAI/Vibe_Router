@@ -12662,6 +12662,92 @@ async fn count_tokens_records_503_overloaded_wording_wave96() {
 }
 
 #[tokio::test]
+async fn count_tokens_records_contacted_transport_failure_wave105() {
+    // Wave 105 batch A: the asymmetric count verdict
+    // recorded every stated HTTP fault (waves 93-98)
+    // but a contacted transport failure (connect
+    // refused / timeout, the generating walk's 502/504
+    // fallback) recorded nothing, so every later count
+    // re-contacted the known-dead head and paid the
+    // connect/member-cap wait again instead of
+    // estimating zero-contact. A local no-contact
+    // refusal still records nothing: no upstream
+    // evidence exists.
+    use super::CountTokensOutcome;
+    for (script, cooling) in [
+        (
+            Script::Transport {
+                timeout: false,
+                msg: "connect refused".to_string(),
+            },
+            true,
+        ),
+        (
+            Script::Transport {
+                timeout: true,
+                msg: "timed out".to_string(),
+            },
+            true,
+        ),
+        (Script::Local("provider vanished".to_string()), false),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        let registry = MapRegistry::new(chains).with_formats(formats);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![script]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        for round in 0..2 {
+            let outcome = r
+                .count_tokens(
+                    serde_json::json!({
+                        "model": "chain",
+                        "messages": [{"role": "user", "content": "hello"}]
+                    }),
+                    None,
+                    vibe_router_core::DataPolicyRequirement::default(),
+                    true,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(outcome, CountTokensOutcome::Counted { native: false, .. }),
+                "round {round}: estimate, got {outcome:?}"
+            );
+        }
+        assert_eq!(
+            upstream.calls.load(Ordering::SeqCst),
+            if cooling { 1 } else { 2 },
+            "second count contact (cooling={cooling})"
+        );
+        assert_eq!(
+            !health.peek("a/x").is_ready(),
+            cooling,
+            "model cooling (cooling={cooling})"
+        );
+        assert!(
+            health.peek("a/z").is_ready(),
+            "transport verdict stays model scope, sibling ready"
+        );
+    }
+}
+
+#[tokio::test]
 async fn member_cap_not_armed_by_metered_free_only_tail_wave93() {
     // Wave 93 batch A finding 9: has_alternative judged
     // the tail's free state only for the daily-budget

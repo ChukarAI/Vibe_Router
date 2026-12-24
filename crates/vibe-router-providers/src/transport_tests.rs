@@ -1048,6 +1048,43 @@ async fn error_response_carries_upstream_stated_wait_unclamped() {
     }
 }
 
+#[tokio::test]
+async fn retry_after_seconds_header_carries_unclamped_wait_wave105() {
+    // Wave 105 batch A: the `retry-after-seconds`
+    // spelling joined the observed-limit parser in
+    // wave 104, but the terminal stated-wait reader
+    // never learned it, so a one-hour wait stated that
+    // way reached the client clamped to the 600s
+    // health-cooldown ceiling the plain `Retry-After`
+    // spelling already bypasses.
+    for name in ["retry-after-seconds", "x-retry-after-seconds"] {
+        let mock = MockUpstream::json_with_headers(
+            429,
+            r#"{"error":{"message":"rate limit"}}"#,
+            vec![(name.into(), "3600".into())],
+        )
+        .await;
+        let resp = upstream_for(&mock)
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        match resp {
+            UpstreamResponse::Json {
+                status,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(
+                    retry_after,
+                    Some(Duration::from_secs(3600)),
+                    "{name} states the wait unclamped"
+                );
+            }
+            other => panic!("expected Json, got {other:?}"),
+        }
+    }
+}
+
 /// Wave 94 batch A: a short positive Retry-After must
 /// not suppress the longer stated rate-limit reset on
 /// the terminal-error wait; longest stated wait wins.

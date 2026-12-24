@@ -1903,6 +1903,55 @@ where
                 }
             }
         }
+        // A contacted transport failure records the
+        // same asymmetric verdict (wave 105 batch A):
+        // connect/timeout is the generating walk's
+        // 502/504 fallback, but the count recorded
+        // nothing, so every later count re-contacted
+        // the known-dead head instead of estimating
+        // zero-contact. A local no-contact refusal
+        // (vanished provider, SSRF block, all keys
+        // cooling, format mismatch) records nothing:
+        // no upstream evidence exists. The classifier
+        // judges the verdict, exactly as the JSON arm
+        // above; pooled scope downgrades to model.
+        if let UpstreamResponse::Transport(error) = &response {
+            if matches!(
+                error.kind,
+                TransportErrorKind::Connect | TransportErrorKind::Timeout
+            ) {
+                let status = if error.kind == TransportErrorKind::Timeout {
+                    504
+                } else {
+                    502
+                };
+                let detail = format!("{}: {}", transport_kind(error.kind), error.message);
+                let prev_level = self.health.backoff_level(&selected.health_key());
+                let outcome = match self.classifier.classify_with_retry_after(
+                    status,
+                    &detail,
+                    prev_level,
+                    error.retry_after,
+                ) {
+                    Outcome::Success => Outcome::fallback(status),
+                    other => other,
+                };
+                if matches!(outcome, Outcome::Fallback(_)) {
+                    let recorded = if selected.provider_pool_less {
+                        outcome
+                    } else {
+                        outcome.downgrade_to_model_scope()
+                    };
+                    self.health.record_since_claim_owned(
+                        &selected,
+                        recorded,
+                        count_started,
+                        None,
+                        false,
+                    );
+                }
+            }
+        }
         // A native attempt that falls back to the local
         // estimate drops the same unread body fields a
         // direct estimate drops (wave 97 batch C); the
