@@ -624,8 +624,14 @@ pub struct HealthState {
     cap_cursors: Arc<Mutex<PruneCursors>>,
     cap_counters: Arc<CapCounters>,
     /// Readiness generation (wave 94 batch B): bumped on
-    /// every recorded outcome / observed cooldown /
-    /// manual trip, reset, or clear, so a cached
+    /// every readiness-changing verdict — failures,
+    /// extending observed cooldowns, manual trip, reset,
+    /// or clear, and successes that transition (first
+    /// success, clearing cooldown/error, closing the
+    /// breaker; wave 98 batch B: a routine success on an
+    /// already-ready member does not bump, or ordinary
+    /// traffic defeats the payload TTL entirely) — so a
+    /// cached
     /// assignment payload can tell health moved since it
     /// landed and refuse to serve a stale `ready` past a
     /// cooldown that started inside its TTL. Shared
@@ -1691,6 +1697,15 @@ impl HealthState {
     ) {
         self.maybe_prune();
         let provider = provider_of(model);
+        // Wave 98 batch B: a routine success on an
+        // already-ready member must not bump the readiness
+        // generation (ordinary traffic defeated the
+        // assignment/models payload TTL). Only a success
+        // that transitions readiness bumps: closing /
+        // clearing the breaker here, or first success /
+        // clearing cooldown/error on the entry below.
+        // Every non-success outcome still bumps.
+        let mut circuit_transition = false;
         {
             let mut cg = self.circuits.write();
             // Ephemeral circuit (hard cap / over-long key):
@@ -1719,6 +1734,22 @@ impl HealthState {
                 let stale_claim = claim.is_some() && !episode_claim;
                 let failure = matches!(&outcome, Outcome::TimedOut)
                     || matches!(&outcome, Outcome::Fallback(f) if f.status >= 500);
+                if matches!(&outcome, Outcome::Success) {
+                    // Will this success actually move the
+                    // breaker (mirrors the branch ladder
+                    // below, raw state included), and is
+                    // there anything to move?
+                    let pre_state = cb.state;
+                    let applies = !stale_claim
+                        && (episode_claim
+                            || (pre_state != CircuitState::HalfOpen
+                                && !(stale_vs_trip && pre_state == CircuitState::Open)));
+                    circuit_transition = applies
+                        && (pre_state != CircuitState::Closed
+                            || cb.consecutive_failures > 0
+                            || cb.half_open_probe
+                            || cb.tripped_until.is_some());
+                }
                 if stale_claim {
                     cb.last_touched = Instant::now();
                 } else if failure {
@@ -1822,8 +1853,12 @@ impl HealthState {
             // (cooldown, backoff, error, in-flight release)
             // is dropped, but the circuit verdict above
             // already landed — a flooded model name cannot
-            // shield its provider from the breaker.
-            self.bump_generation();
+            // shield its provider from the breaker. A
+            // routine success that moved neither still
+            // does not bump (wave 98 batch B).
+            if !matches!(&outcome, Outcome::Success) || circuit_transition {
+                self.bump_generation();
+            }
             return;
         };
         let now = Instant::now();
@@ -1842,21 +1877,34 @@ impl HealthState {
             (Some(s), Some(err)) => err.at > s,
             _ => false,
         };
+        let mut entry_transition = false;
+        let is_success = matches!(&outcome, Outcome::Success);
         match outcome {
             Outcome::Success => {
-                e.last_success_at = Some(now);
                 let cooldown_predates = match (started, e.cooldown_recorded_at) {
                     (Some(s), Some(at)) => at <= s,
                     _ => true,
                 };
-                if cooldown_predates {
-                    e.cooldown_until = None;
-                    e.cooldown_recorded_at = None;
-                }
                 let error_predates = match (started, e.last_error.as_ref()) {
                     (Some(s), Some(err)) => err.at <= s,
                     _ => true,
                 };
+                // First success (basis never_observed ->
+                // observed_success), actually clearing a
+                // cooldown, or clearing error/backoff. A
+                // success that clears nothing because a
+                // fresher verdict stands (predates = false)
+                // is not a transition either. Refreshing
+                // `last_success_at` alone is not: the
+                // payload TTL bounds the age's staleness.
+                entry_transition = e.last_success_at.is_none()
+                    || (cooldown_predates && e.cooldown_until.is_some())
+                    || (error_predates && (e.last_error.is_some() || e.backoff_level > 0));
+                e.last_success_at = Some(now);
+                if cooldown_predates {
+                    e.cooldown_until = None;
+                    e.cooldown_recorded_at = None;
+                }
                 if error_predates {
                     e.backoff_level = 0;
                     e.last_error = None;
@@ -1930,7 +1978,9 @@ impl HealthState {
             }
         }
         drop(g);
-        self.bump_generation();
+        if !is_success || circuit_transition || entry_transition {
+            self.bump_generation();
+        }
     }
 
     /// Neutral verdict for a half-open canary that will never record
@@ -2019,14 +2069,21 @@ impl HealthState {
         // Ephemeral entry: pacing is dropped (the model
         // simply is not paced) rather than minting past
         // the hard cap.
+        let mut extended = false;
         if let Some(e) = self.ensure_entry(&mut g, model) {
             e.last_touched = Instant::now();
             if e.observed_cooldown_until.is_none_or(|t| t < until) {
                 e.observed_cooldown_until = Some(until);
+                extended = true;
             }
         }
         drop(g);
-        self.bump_generation();
+        // Transition-only bump (wave 98 batch B): a
+        // re-applied pacing window that extends nothing
+        // must not invalidate the payload TTL.
+        if extended {
+            self.bump_generation();
+        }
     }
 
     /// Record provider latency in milliseconds.
@@ -3625,6 +3682,85 @@ mod tests {
         let gen = h.generation();
         h.release_probe_claim("p/m", reservation.claim);
         assert!(h.generation() > gen, "canary release moves generation");
+    }
+
+    #[test]
+    fn routine_success_does_not_bump_generation_wave98() {
+        // Wave 98 batch B: every recorded success bumped
+        // the readiness generation, so under ordinary chat
+        // traffic the assignment/models payload TTL never
+        // served — every poll herd recomputed the whole
+        // payload (credential judging included) because a
+        // routine success on an already-ready member had
+        // "moved" readiness. The key pool already bumps
+        // transition-only for exactly this reason (wave
+        // 95). Only a success that changes readiness
+        // bumps: first success, clearing a cooldown/error,
+        // or a circuit transition. Failures always bump.
+        let h = HealthState::default();
+        let gen = h.generation();
+        h.record("p/m", Outcome::Success);
+        assert!(h.generation() > gen, "first success is a transition");
+        let gen = h.generation();
+        h.record("p/m", Outcome::Success);
+        assert_eq!(
+            h.generation(),
+            gen,
+            "routine success on a ready member must not churn the generation"
+        );
+        h.record("p/m", Outcome::fallback(503));
+        assert!(h.generation() > gen, "failure/cooldown always bumps");
+        let gen = h.generation();
+        h.record("p/m", Outcome::Success);
+        assert!(
+            h.generation() > gen,
+            "success clearing a cooldown/error is a transition"
+        );
+        let gen = h.generation();
+        h.record("p/m", Outcome::Success);
+        assert_eq!(h.generation(), gen, "ready again: routine success is quiet");
+
+        // A canary success closing a half-open breaker is
+        // a transition even when the model entry itself is
+        // already proven and error-free: clear the entry
+        // with a non-canary success first (breaker stays
+        // half-open), then the claimed canary's success
+        // must still move the generation.
+        let h = half_open_health();
+        h.record("p/m", Outcome::Success);
+        assert_eq!(h.circuit_state("p"), CircuitState::HalfOpen);
+        let (usability, reservation) = h.reserve_claim("p/m");
+        assert!(usability.is_ready());
+        let gen = h.generation();
+        h.record_since_claim("p/m", Outcome::Success, None, reservation.claim);
+        assert_eq!(h.circuit_state("p"), CircuitState::Closed);
+        assert!(
+            h.generation() > gen,
+            "canary success closing the breaker is a transition"
+        );
+        let gen = h.generation();
+        h.record("p/m", Outcome::Success);
+        assert_eq!(h.generation(), gen, "closed and proven: quiet again");
+    }
+
+    #[test]
+    fn observed_cooldown_bumps_only_when_it_extends_wave98() {
+        // Same churn class: proactive pacing re-applied
+        // with a shorter/equal window changed nothing but
+        // still bumped, invalidating the payload TTL.
+        let h = HealthState::default();
+        let gen = h.generation();
+        h.apply_observed_cooldown("p/m", Duration::from_secs(60));
+        assert!(h.generation() > gen, "new pacing window bumps");
+        let gen = h.generation();
+        h.apply_observed_cooldown("p/m", Duration::from_secs(30));
+        assert_eq!(
+            h.generation(),
+            gen,
+            "non-extending pacing must not churn the generation"
+        );
+        h.apply_observed_cooldown("p/m", Duration::from_secs(90));
+        assert!(h.generation() > gen, "extending pacing bumps");
     }
 
     #[test]
