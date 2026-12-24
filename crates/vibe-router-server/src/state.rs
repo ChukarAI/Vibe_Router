@@ -411,6 +411,13 @@ pub struct AppState {
     /// each re-running augment screening, aggregation,
     /// and JSON assembly on a tokio worker.
     models_flight: ModelsFlight,
+    /// In-flight admin payload builds, one flight per
+    /// surface (wave 99 batch B; see [`AdminSurface`]):
+    /// concurrent dashboard polls share one build
+    /// instead of each spawning a dedicated thread or
+    /// queueing a storage list. Zero TTL - sequential
+    /// polls rebuild, so live counters never stale.
+    admin_flights: [AdminFlight; AdminSurface::COUNT],
     /// Assignment-cache invalidation generation (wave 94
     /// batch B): bumped after aggregates are invalidated,
     /// a config swap publishes, an admin publish lands,
@@ -1851,6 +1858,78 @@ type AssignmentFlight = PayloadFlight<Arc<AssignmentPayload>>;
 /// listing (it is an in-memory snapshot read; a real
 /// failure re-surfaces on the next compute).
 type ModelsFlight = PayloadFlight<Result<Arc<ModelsListing>, String>>;
+
+/// One landed admin payload with its wire body
+/// pre-serialized (wave 99 batch B, admin herd
+/// residual): the dashboard payloads carry live
+/// counters and cooling countdowns, so they get no
+/// TTL - sequential polls rebuild - but concurrent
+/// polls share one build through a payload flight
+/// instead of each spawning a dedicated thread (or
+/// queueing a blocking-pool storage list) and
+/// re-serializing tens of KiB on a worker. Only the
+/// body is retained: no admin consumer reads the
+/// `Value` back, so keeping it beside the body (as
+/// [`AssignmentPayload`] does) would double the
+/// retained bytes per surface for nothing. The last
+/// landed payload still answers stale past the
+/// flight wait bound, like assignment/models.
+#[derive(Debug)]
+pub(crate) struct SerializedPayload {
+    pub body: axum::body::Bytes,
+}
+
+impl SerializedPayload {
+    pub(crate) fn new(value: serde_json::Value) -> Self {
+        let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        Self {
+            body: axum::body::Bytes::from(body),
+        }
+    }
+}
+
+/// Why an admin payload build failed, in the two
+/// shapes the handlers already answered before the
+/// flight: a storage read failure (the persistence
+/// envelope) or a build failure (the admin
+/// internal-error envelope). The flight carries the
+/// distinction so sharing a build never changes a
+/// surface's error shape.
+#[derive(Debug, Clone)]
+pub(crate) enum AdminPayloadError {
+    Persistence(String),
+    Build(String),
+}
+
+/// The admin surfaces whose payload builds
+/// single-flight (wave 99 batch B): the 5s dashboard
+/// polls (status, health) plus the page-load lists
+/// (free-tiers, providers, combos, rates, connect),
+/// each of which rebuilt the whole registry/health
+/// JSON per request. One flight per surface; surfaces
+/// never answer from each other's payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminSurface {
+    Status,
+    Health,
+    FreeTiers,
+    Providers,
+    Combos,
+    Rates,
+    Connect,
+}
+
+impl AdminSurface {
+    const COUNT: usize = 7;
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// One admin surface's payload flight: concurrent-only
+/// sharing (zero TTL, see [`SerializedPayload`]).
+type AdminFlight = PayloadFlight<Result<Arc<SerializedPayload>, AdminPayloadError>>;
 
 struct PayloadFlight<T> {
     shared: Arc<PayloadFlightShared<T>>,
@@ -3660,6 +3739,9 @@ impl AppState {
             daily_scan_gate: Arc::new(tokio::sync::Semaphore::new(1)),
             assignment_flight: AssignmentFlight::new(),
             models_flight: ModelsFlight::new(),
+            admin_flights: std::array::from_fn(|_| {
+                AdminFlight::with_ttl_wait_bound(Duration::ZERO, PAYLOAD_FLIGHT_WAIT_BOUND)
+            }),
             assignment_generation: Arc::new(AtomicU64::new(0)),
             last_evidence_save_unix: AtomicU64::new(0),
             catalog_replay_pending: AtomicBool::new(false),
@@ -4849,6 +4931,34 @@ impl AppState {
         Fut: std::future::Future<Output = Result<Arc<ModelsListing>, String>> + Send + 'static,
     {
         self.models_flight
+            .get_or_compute_with_generation(self.payload_generation_reader(), compute)
+            .await
+    }
+
+    /// One admin surface's payload through its
+    /// single-flight (wave 99 batch B; see
+    /// [`AdminSurface`]): concurrent polls share one
+    /// build, sequential polls rebuild (zero TTL), a
+    /// slow build past the wait bound answers the last
+    /// landed payload stale, and a waiter that arrived
+    /// after a readiness/admin generation move loops
+    /// and recomputes instead of accepting a payload
+    /// claimed before the change it already knows
+    /// about. Auth and query validation stay per
+    /// request in the handlers, before the flight: a
+    /// shared payload never answers an unauthenticated
+    /// or malformed poll.
+    pub(crate) async fn admin_payload<Fut>(
+        &self,
+        surface: AdminSurface,
+        compute: impl FnOnce() -> Fut + Send + 'static,
+    ) -> Result<Arc<SerializedPayload>, AdminPayloadError>
+    where
+        Fut: std::future::Future<Output = Result<Arc<SerializedPayload>, AdminPayloadError>>
+            + Send
+            + 'static,
+    {
+        self.admin_flights[surface.index()]
             .get_or_compute_with_generation(self.payload_generation_reader(), compute)
             .await
     }
@@ -8659,6 +8769,91 @@ mod tests {
             .expect("listing builds");
         assert_eq!(fresh.entries[0]["n"], 2, "generation change rebuilds");
         assert_eq!(builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn admin_payload_herd_shares_one_build_per_surface_wave99() {
+        // Wave 99 batch B (admin herd residual): the
+        // dashboard payloads (status/health/free-tiers
+        // and the page-load lists) each rebuilt per poll
+        // - status/health/free-tiers spawning a dedicated
+        // thread per request, providers queueing one
+        // blocking-pool list per poll - so a herd of tabs
+        // multiplied exactly the CPU it was polling
+        // about. Concurrent polls of one surface now
+        // share one build; sequential polls still rebuild
+        // (no TTL: live counters and cooling countdowns
+        // stay fresh), and surfaces never share each
+        // other's payload.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let builds = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let state = state.clone();
+            let builds = builds.clone();
+            let released = released.clone();
+            handles.push(tokio::spawn(async move {
+                state
+                    .admin_payload(AdminSurface::Status, move || {
+                        let builds = builds.clone();
+                        let released = released.clone();
+                        async move {
+                            let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+                            while !released.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Ok(Arc::new(SerializedPayload::new(
+                                serde_json::json!({ "n": n }),
+                            )))
+                        }
+                    })
+                    .await
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        released.store(true, Ordering::Relaxed);
+        for handle in handles {
+            let payload = handle.await.expect("poll task").expect("payload builds");
+            assert_eq!(payload.body.as_ref(), br#"{"n":1}"#);
+        }
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "one build for the herd");
+        // Sequential poll rebuilds: no TTL staleness for
+        // live counters.
+        let builds2 = builds.clone();
+        let again = state
+            .admin_payload(AdminSurface::Status, move || {
+                let builds = builds2.clone();
+                async move {
+                    let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(Arc::new(SerializedPayload::new(
+                        serde_json::json!({ "n": n }),
+                    )))
+                }
+            })
+            .await
+            .expect("payload builds");
+        assert_eq!(
+            again.body.as_ref(),
+            br#"{"n":2}"#,
+            "sequential poll rebuilds"
+        );
+        // A different surface has its own flight.
+        let builds3 = builds.clone();
+        let health = state
+            .admin_payload(AdminSurface::Health, move || {
+                let builds = builds3.clone();
+                async move {
+                    let n = builds.fetch_add(1, Ordering::Relaxed) + 1;
+                    Ok(Arc::new(SerializedPayload::new(
+                        serde_json::json!({ "n": n }),
+                    )))
+                }
+            })
+            .await
+            .expect("payload builds");
+        assert_eq!(health.body.as_ref(), br#"{"n":3}"#, "surfaces do not share");
     }
 
     #[tokio::test]

@@ -16351,6 +16351,34 @@ fn router_registry(state: &Arc<AppState>) -> Arc<vibe_router_providers::Registry
 
 // ---------------------------------------------------------------- /api (dashboard)
 
+/// Answer one admin payload flight's verdict (wave 99
+/// batch B): the pre-serialized body refcounted to
+/// every poll in the herd, or the surface's existing
+/// error envelope for the failure kind the build
+/// reported.
+fn admin_payload_response(
+    result: Result<Arc<crate::state::SerializedPayload>, crate::state::AdminPayloadError>,
+) -> Response {
+    match result {
+        Ok(payload) => {
+            let mut resp = Response::new(Body::from(payload.body.clone()));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            );
+            resp
+        }
+        Err(crate::state::AdminPayloadError::Persistence(message)) => persistence_error(&message),
+        Err(crate::state::AdminPayloadError::Build(message)) => admin_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &message,
+            "server_error",
+            "internal_error",
+        ),
+    }
+}
+
 /// `GET /api/status` — return full payload of active providers, combos, and health metrics.
 pub async fn api_status(
     State(state): State<Arc<AppState>>,
@@ -16359,33 +16387,34 @@ pub async fn api_status(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    // Totals first (TTL-cached, single-flight), then the
-    // synchronous payload build on a dedicated thread
-    // (wave 97 batch B): registry lists, provider/combo
-    // JSON assembly, and the status macro used to run on
-    // a tokio worker per dashboard poll, queueing
-    // assignment/health behind dashboard CPU under load.
-    let totals = match state.totals_cached().await {
-        Ok(totals) => totals,
-        Err(e) => return persistence_error(&e),
-    };
-    let sync_state = state.clone();
-    match crate::state::run_on_dedicated_thread("api-status", move || {
-        api_status_sync(sync_state, totals)
-    })
-    .await
-    {
-        Ok(status) => Json(status).into_response(),
-        Err(e) => {
-            tracing::warn!("api status build failed: {e}");
-            admin_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "status build failed",
-                "server_error",
-                "internal_error",
-            )
-        }
-    }
+    // Concurrent polls share one build (wave 99 batch
+    // B, admin herd residual): totals first (TTL-cached,
+    // single-flight), then the synchronous payload
+    // build on a dedicated thread (wave 97 batch B),
+    // serialized there once for the whole herd.
+    // Sequential polls rebuild - live counters stay
+    // fresh.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Status, move || async move {
+            let totals = compute_state
+                .totals_cached()
+                .await
+                .map_err(crate::state::AdminPayloadError::Persistence)?;
+            crate::state::run_on_dedicated_thread("api-status", move || {
+                Arc::new(crate::state::SerializedPayload::new(api_status_sync(
+                    compute_state,
+                    totals,
+                )))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api status build failed: {e}");
+                crate::state::AdminPayloadError::Build("status build failed".to_string())
+            })
+        })
+        .await;
+    admin_payload_response(result)
 }
 
 /// The synchronous `GET /api/status` payload build (wave
@@ -16589,9 +16618,10 @@ fn api_status_sync(state: Arc<AppState>, totals: vibe_router_storage::Totals) ->
             "rejected_total": concurrency_rejected,
         },
         // Accepted-connection gate: effective cap, connections
-        // currently open (this status request's own included),
-        // and excess connections closed at accept since process
-        // start.
+        // open at build time (the claiming poll's own
+        // included; a herd sharing the build reads that
+        // same instantaneous count), and excess connections
+        // closed at accept since process start.
         "connections": {
             "limit": connections_limit,
             "open": connections_open,
@@ -16788,13 +16818,40 @@ pub async fn api_connect(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
+    // Concurrent polls share one render (wave 99 batch
+    // B); the synchronous snippet render runs on a
+    // dedicated thread, not a tokio worker.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Connect, move || async move {
+            crate::state::run_on_dedicated_thread("api-connect", move || {
+                api_connect_sync(&compute_state)
+                    .map(|value| Arc::new(crate::state::SerializedPayload::new(value)))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api connect build failed: {e}");
+                crate::state::AdminPayloadError::Build("connect build failed".to_string())
+            })?
+            .map_err(crate::state::AdminPayloadError::Build)
+        })
+        .await;
+    admin_payload_response(result)
+}
+
+/// The synchronous `GET /api/connect` render (wave 99
+/// batch B), run on a dedicated thread by
+/// [`api_connect`]. The error is the renderer's own
+/// message, answered in the admin internal-error
+/// envelope exactly as before the flight.
+fn api_connect_sync(state: &Arc<AppState>) -> Result<Value, String> {
     let root = state
         .endpoint_url
         .strip_suffix("/v1")
         .unwrap_or(&state.endpoint_url)
         .to_string();
     let key = state.connect_key_ref();
-    let model = connect_model(&state);
+    let model = connect_model(state);
     let mut tools = serde_json::Map::new();
     for tool in vibe_router_config::connect::ConnectTool::ALL {
         match vibe_router_config::connect::render_connect_snippet(
@@ -16831,22 +16888,14 @@ pub async fn api_connect(
                     }),
                 );
             }
-            Err(e) => {
-                return admin_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &e.0,
-                    "server_error",
-                    "internal_error",
-                );
-            }
+            Err(e) => return Err(e.0),
         }
     }
-    Json(json!({
+    Ok(json!({
         "endpoint": root,
         "model": model,
         "tools": tools,
     }))
-    .into_response()
 }
 
 /// `GET /api/cache/stats` — cache metrics for dashboards and agents.
@@ -17037,15 +17086,46 @@ pub async fn api_providers(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
+    // Concurrent polls share one build (wave 99 batch
+    // B): the stored-provider list used to queue one
+    // blocking-pool task per poll behind the SQLite
+    // connection mutex, and the merge/JSON build ran
+    // per poll on a tokio worker. One flight, one list,
+    // synchronous segment on a dedicated thread.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Providers, move || async move {
+            // Stored runtime providers carry the operator's enabled flag;
+            // disabled ones are not in the registry at all (they must not
+            // route or be advertised), so the list merges both sources or
+            // a disabled provider would be invisible and un-re-enableable.
+            let stored = store_list_providers(&compute_state)
+                .await
+                .map_err(crate::state::AdminPayloadError::Persistence)?;
+            crate::state::run_on_dedicated_thread("api-providers", move || {
+                Arc::new(crate::state::SerializedPayload::new(api_providers_sync(
+                    &compute_state,
+                    stored,
+                )))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api providers build failed: {e}");
+                crate::state::AdminPayloadError::Build("providers build failed".to_string())
+            })
+        })
+        .await;
+    admin_payload_response(result)
+}
+
+/// The synchronous `GET /api/providers` merge/build
+/// (wave 99 batch B), run on a dedicated thread by
+/// [`api_providers`] with the stored list fetched.
+fn api_providers_sync(
+    state: &Arc<AppState>,
+    stored: Vec<vibe_router_storage::RuntimeProvider>,
+) -> Value {
     let registry = state.registry.clone();
-    // Stored runtime providers carry the operator's enabled flag;
-    // disabled ones are not in the registry at all (they must not
-    // route or be advertised), so the list merges both sources or
-    // a disabled provider would be invisible and un-re-enableable.
-    let stored = match store_list_providers(&state).await {
-        Ok(stored) => stored,
-        Err(e) => return persistence_error(&e),
-    };
     let stored_enabled: HashMap<&str, Option<bool>> = stored
         .iter()
         .map(|rp| (rp.id.as_str(), rp.enabled))
@@ -17156,7 +17236,7 @@ pub async fn api_providers(
             "models": models,
         }));
     }
-    Json(Value::Array(out)).into_response()
+    Value::Array(out)
 }
 
 /// Deserialize a double-Option field: absent = `None` (preserve
@@ -18000,6 +18080,31 @@ pub async fn api_combos(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
+    // Concurrent polls share one build (wave 99 batch
+    // B); the registry list + combo JSON assembly runs
+    // on a dedicated thread, not a tokio worker.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Combos, move || async move {
+            crate::state::run_on_dedicated_thread("api-combos", move || {
+                Arc::new(crate::state::SerializedPayload::new(api_combos_sync(
+                    &compute_state,
+                )))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api combos build failed: {e}");
+                crate::state::AdminPayloadError::Build("combos build failed".to_string())
+            })
+        })
+        .await;
+    admin_payload_response(result)
+}
+
+/// The synchronous `GET /api/combos` build (wave 99
+/// batch B), run on a dedicated thread by
+/// [`api_combos`].
+fn api_combos_sync(state: &Arc<AppState>) -> Value {
     let registry = state.registry.clone();
     let auto_combos: std::collections::HashSet<String> =
         registry.auto_combo_names().into_iter().collect();
@@ -18014,7 +18119,7 @@ pub async fn api_combos(
         };
         out.push(combo_json(&registry, &combo, &auto_combos));
     }
-    Json(Value::Array(out)).into_response()
+    Value::Array(out)
 }
 
 #[derive(serde::Deserialize)]
@@ -19210,13 +19315,43 @@ pub async fn api_rates(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    let persisted = match state.backend.get_rates().await {
-        Ok(rates) => rates,
-        Err(e) => return persistence_error(&e.to_string()),
-    };
+    // Concurrent polls share one build (wave 99 batch
+    // B); the registry list + per-model price fold runs
+    // on a dedicated thread, not a tokio worker.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Rates, move || async move {
+            let persisted = compute_state
+                .backend
+                .get_rates()
+                .await
+                .map_err(|e| crate::state::AdminPayloadError::Persistence(e.to_string()))?;
+            crate::state::run_on_dedicated_thread("api-rates", move || {
+                Arc::new(crate::state::SerializedPayload::new(api_rates_sync(
+                    &compute_state,
+                    persisted,
+                )))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api rates build failed: {e}");
+                crate::state::AdminPayloadError::Build("rates build failed".to_string())
+            })
+        })
+        .await;
+    admin_payload_response(result)
+}
+
+/// The synchronous `GET /api/rates` build (wave 99
+/// batch B), run on a dedicated thread by
+/// [`api_rates`] with the persisted rates fetched.
+fn api_rates_sync(
+    state: &Arc<AppState>,
+    persisted: HashMap<String, vibe_router_storage::Rates>,
+) -> Value {
     let declared = state.sqlite.declared_rates_snapshot();
     let mut out = Vec::new();
-    for info in concrete_models(&state) {
+    for info in concrete_models(state) {
         let keys = vibe_router_storage::price_keys_for(&info.owned_by, &info.id);
         let persisted_rate = keys.iter().find_map(|k| persisted.get(k).copied());
         let declared_rate = keys.iter().find_map(|k| declared.get(k).copied());
@@ -19239,7 +19374,7 @@ pub async fn api_rates(
             "frontier": rate_json(frontier_rate),
         }));
     }
-    Json(json!({ "rates": out })).into_response()
+    json!({ "rates": out })
 }
 
 #[derive(serde::Deserialize)]
@@ -19610,111 +19745,118 @@ pub async fn api_health(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    // Capped inside the health lock (wave 92 batch B):
-    // cooling/degraded/in-flight models and non-closed
-    // circuits first, exact totals beside the arrays.
-    // The rollup below reads per-provider summaries
-    // computed in the lock instead of a full clone.
-    let (circuits, circuits_total) = state.health.circuit_snapshots_capped(MAX_HEALTH_CIRCUITS);
-    let (models, models_total) = state.health.snapshot_capped(MAX_HEALTH_MODELS);
-    let now = Instant::now();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    // TTL-cached + single-flight (45s), shared with
-    // /v1/models: the 5s dashboard poll costs no scan.
-    // Cold cache waits only the shared cold bound (wave
-    // 93 batch B), degrading measured to unavailable
-    // while the flight lands its snapshot.
-    let (aggregates, measured_available) = match state
-        .model_aggregates_cached_bounded(crate::state::COLD_EVIDENCE_BOUND)
-        .await
-    {
-        Ok(aggregates) => (Some(aggregates), true),
-        Err(e) => {
-            tracing::warn!(
+    // Concurrent polls share one build (wave 99 batch
+    // B): each dashboard poll used to snapshot health
+    // on a tokio worker and spawn its own dedicated
+    // build thread, so a herd of tabs multiplied the
+    // capped-snapshot scans and JSON assembly.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Health, move || async move {
+            let state = compute_state;
+            // TTL-cached + single-flight (45s), shared with
+            // /v1/models: the 5s dashboard poll costs no scan.
+            // Cold cache waits only the shared cold bound (wave
+            // 93 batch B), degrading measured to unavailable
+            // while the flight lands its snapshot.
+            let (aggregates, measured_available) = match state
+                .model_aggregates_cached_bounded(crate::state::COLD_EVIDENCE_BOUND)
+                .await
+            {
+                Ok(aggregates) => (Some(aggregates), true),
+                Err(e) => {
+                    tracing::warn!(
                 "health measured aggregates unavailable, reporting measured as unknown: {e}"
             );
-            (None, false)
-        }
-    };
-    // Provider rollup seeds: serving providers from the
-    // registry, then disabled runtime providers from storage
-    // (absent from the registry by design, but the operator
-    // must still see them — same merge as /api/providers). A
-    // storage failure degrades to serving-only rather than
-    // darkening health, matching the measured degradation.
-    // One list at a time, bounded wait (wave 97 batch
-    // B): the unbounded spawn_blocking list queued one
-    // parked task per dashboard poll behind a scan
-    // holding the connection mutex. A poll that cannot
-    // take the permit, or whose list misses the cold
-    // bound, degrades to serving-only providers (the
-    // storage-error degradation below), never a queue.
-    let stored = match state.try_provider_list_permit() {
-        Some(permit) => match tokio::time::timeout(
-            crate::state::COLD_EVIDENCE_BOUND,
-            store_list_providers_gated(&state, Some(permit)),
-        )
-        .await
-        {
-            Ok(Ok(stored)) => stored,
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    "health provider rollup: stored providers unavailable, \
+                    (None, false)
+                }
+            };
+            // Provider rollup seeds: serving providers from the
+            // registry, then disabled runtime providers from storage
+            // (absent from the registry by design, but the operator
+            // must still see them — same merge as /api/providers). A
+            // storage failure degrades to serving-only rather than
+            // darkening health, matching the measured degradation.
+            // One list at a time, bounded wait (wave 97 batch
+            // B): the unbounded spawn_blocking list queued one
+            // parked task per dashboard poll behind a scan
+            // holding the connection mutex. A poll that cannot
+            // take the permit, or whose list misses the cold
+            // bound, degrades to serving-only providers (the
+            // storage-error degradation below), never a queue.
+            let stored = match state.try_provider_list_permit() {
+                Some(permit) => match tokio::time::timeout(
+                    crate::state::COLD_EVIDENCE_BOUND,
+                    store_list_providers_gated(&state, Some(permit)),
+                )
+                .await
+                {
+                    Ok(Ok(stored)) => stored,
+                    Ok(Err(e)) => {
+                        tracing::warn!(
+                            "health provider rollup: stored providers unavailable, \
                      disabled providers omitted: {e}"
-                );
-                Vec::new()
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "health provider rollup: stored provider list timed out, \
+                        );
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "health provider rollup: stored provider list timed out, \
                      disabled providers omitted"
-                );
-                Vec::new()
-            }
-        },
-        None => {
-            tracing::warn!(
-                "health provider rollup: stored provider list already in flight, \
+                        );
+                        Vec::new()
+                    }
+                },
+                None => {
+                    tracing::warn!(
+                        "health provider rollup: stored provider list already in flight, \
                  disabled providers omitted"
-            );
-            Vec::new()
-        }
-    };
-    // Synchronous build on a dedicated thread (wave 97
-    // batch B): capped-model JSON, provider seeds, and
-    // rollup assembly used to run on a tokio worker per
-    // dashboard poll.
-    let sync_state = state.clone();
-    match crate::state::run_on_dedicated_thread("api-health", move || {
-        api_health_sync(
-            sync_state,
-            circuits,
-            circuits_total,
-            models,
-            models_total,
-            now,
-            now_ms,
-            aggregates,
-            measured_available,
-            stored,
-        )
-    })
-    .await
-    {
-        Ok(payload) => Json(payload).into_response(),
-        Err(e) => {
-            tracing::warn!("api health build failed: {e}");
-            admin_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "health build failed",
-                "server_error",
-                "internal_error",
-            )
-        }
-    }
+                    );
+                    Vec::new()
+                }
+            };
+            // Synchronous build on a dedicated thread (wave 97
+            // batch B): capped-model JSON, provider seeds, and
+            // rollup assembly used to run on a tokio worker per
+            // dashboard poll.
+            let sync_state = state.clone();
+            crate::state::run_on_dedicated_thread("api-health", move || {
+                // Capped inside the health lock (wave 92 batch
+                // B): cooling/degraded/in-flight models and
+                // non-closed circuits first, exact totals beside
+                // the arrays. Snapshots run here, on the build
+                // thread (wave 99 batch B), not on the async
+                // worker that claimed the flight.
+                let (circuits, circuits_total) = sync_state
+                    .health
+                    .circuit_snapshots_capped(MAX_HEALTH_CIRCUITS);
+                let (models, models_total) = sync_state.health.snapshot_capped(MAX_HEALTH_MODELS);
+                let now = Instant::now();
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                Arc::new(crate::state::SerializedPayload::new(api_health_sync(
+                    sync_state,
+                    circuits,
+                    circuits_total,
+                    models,
+                    models_total,
+                    now,
+                    now_ms,
+                    aggregates,
+                    measured_available,
+                    stored,
+                )))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api health build failed: {e}");
+                crate::state::AdminPayloadError::Build("health build failed".to_string())
+            })
+        })
+        .await;
+    admin_payload_response(result)
 }
 
 /// The synchronous `GET /api/health` payload build (wave
@@ -20289,27 +20431,27 @@ pub async fn api_free_tiers(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    // Synchronous seed + aggregation build on a
-    // dedicated thread (wave 97 batch B), like the other
-    // dashboard payloads: no dashboard poll builds JSON
-    // on a tokio worker.
-    let sync_state = state.clone();
-    match crate::state::run_on_dedicated_thread("api-free-tiers", move || {
-        api_free_tiers_sync(&sync_state)
-    })
-    .await
-    {
-        Ok(payload) => Json(payload).into_response(),
-        Err(e) => {
-            tracing::warn!("api free-tiers build failed: {e}");
-            admin_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "free-tiers build failed",
-                "server_error",
-                "internal_error",
-            )
-        }
-    }
+    // Concurrent polls share one build (wave 99 batch
+    // B); the synchronous seed + aggregation build runs
+    // on a dedicated thread (wave 97 batch B), like the
+    // other dashboard payloads: no dashboard poll
+    // builds JSON on a tokio worker.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::FreeTiers, move || async move {
+            crate::state::run_on_dedicated_thread("api-free-tiers", move || {
+                Arc::new(crate::state::SerializedPayload::new(api_free_tiers_sync(
+                    &compute_state,
+                )))
+            })
+            .await
+            .map_err(|e| {
+                tracing::warn!("api free-tiers build failed: {e}");
+                crate::state::AdminPayloadError::Build("free-tiers build failed".to_string())
+            })
+        })
+        .await;
+    admin_payload_response(result)
 }
 
 /// The synchronous `GET /api/free-tiers` build (wave 97
