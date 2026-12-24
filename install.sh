@@ -114,7 +114,12 @@ curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" \
 curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
   || fail "download failed: ${base_url}/checksums.txt"
 
-expected="$(awk -v f="$archive" '$2 == f || $2 == "*" f {print $1}' "${tmp}/checksums.txt")"
+# Strip a trailing CR from the filename field: a
+# mirror-hosted checksums.txt with CRLF endings (the
+# documented VIBE_ROUTER_BASE_URL override) otherwise
+# reads as "no checksum entry" for a valid archive
+# (wave 97 batch C).
+expected="$(awk -v f="$archive" '{sub(/\r$/, "", $2)} $2 == f || $2 == "*" f {print $1}' "${tmp}/checksums.txt")"
 [ -n "$expected" ] || fail "no checksum entry for ${archive} in checksums.txt"
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "${tmp}/${archive}" | awk '{print $1}')"
@@ -127,6 +132,12 @@ fi
   || fail "checksum mismatch for ${archive} (expected ${expected}, got ${actual}) — refusing to install"
 
 tar -xzf "${tmp}/${archive}" -C "$tmp"
+# A missing staged binary is an archive-layout error,
+# not a platform failure: name it before the test-run
+# below can blame glibc/macOS for a packaging error
+# (wave 97 batch C).
+[ -f "${tmp}/vibe-router-${version}-${target}/vibe-router" ] \
+  || fail "unexpected archive layout: ${archive} does not contain vibe-router-${version}-${target}/vibe-router. Nothing was installed"
 # Test-run the staged binary BEFORE installing: on a system
 # below the platform floor (glibc < 2.39 on Linux, older
 # than macOS 15 on macOS) it cannot exec, and installing it

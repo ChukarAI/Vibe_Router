@@ -11671,6 +11671,27 @@ id = "m"
             staged_ps1 < copied_ps1,
             "ps1 test-runs the staged binary before overwriting any existing install"
         );
+        // Wave 97 batch C: a mirror-hosted checksums.txt
+        // with CRLF endings made awk's $2 carry the \r,
+        // so a valid entry read as "no checksum entry";
+        // and an archive whose layout is not the release
+        // layout (binary at the root) failed the staged
+        // test-run as "does not run ... glibc >= 2.39",
+        // blaming the platform for a packaging error.
+        // The checksum parse strips the \r, and both
+        // installers name a missing staged binary as an
+        // archive-layout error before any test-run.
+        for needle in [
+            "sub(/\\r$/, \"\", $2)",
+            "archive layout",
+            "[ -f \"${tmp}/vibe-router-${version}-${target}/vibe-router\" ]",
+        ] {
+            assert!(install_sh.contains(needle), "install.sh: {needle}");
+        }
+        assert!(
+            install_ps1.contains("Test-Path $Staged") && install_ps1.contains("archive layout"),
+            "ps1 names a missing staged binary: {install_ps1}"
+        );
         let readme = read("README.md");
         for needle in ["glibc >= 2.39", "macOS 15", "AMD64"] {
             assert!(readme.contains(needle), "README floor states {needle}");

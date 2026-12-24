@@ -64,6 +64,12 @@ try {
     # destroy a working existing install when the new
     # binary cannot run here (non-AMD64 without emulation).
     $Staged = Join-Path $Tmp "vibe-router-$Version-$Target\vibe-router.exe"
+    # A missing staged binary is an archive-layout error,
+    # not a platform failure: name it before the test-run
+    # can blame the architecture (wave 97 batch C).
+    if (-not (Test-Path $Staged)) {
+        throw "install: unexpected archive layout: $Archive does not contain vibe-router-$Version-$Target\vibe-router.exe. Nothing was installed; any existing install is untouched."
+    }
     & $Staged --version | Out-Null
     if ($LASTEXITCODE -ne 0) {
         throw "install: the downloaded binary does not run on this system (only x86_64/AMD64 Windows is published). Nothing was installed; any existing install is untouched. Build from source instead (see README Install)."
