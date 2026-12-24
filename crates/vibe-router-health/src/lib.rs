@@ -3016,22 +3016,22 @@ pub trait HealthView: Send + Sync {
 
 impl HealthView for HealthState {
     fn reserve(&self, candidate: &Candidate) -> Usability {
-        self.reserve(&candidate.model)
+        self.reserve(&candidate.health_key())
     }
     fn reserve_claim(&self, candidate: &Candidate) -> (Usability, Reservation) {
-        self.reserve_claim(&candidate.model)
+        self.reserve_claim(&candidate.health_key())
     }
     fn peek(&self, candidate: &Candidate) -> Usability {
-        self.peek(&candidate.model)
+        self.peek(&candidate.health_key())
     }
     fn peek_cooldown(&self, candidate: &Candidate) -> Option<Instant> {
-        self.peek_cooldown(&candidate.model)
+        self.peek_cooldown(&candidate.health_key())
     }
     fn record(&self, candidate: &Candidate, outcome: Outcome) {
-        self.record(&candidate.model, outcome)
+        self.record(&candidate.health_key(), outcome)
     }
     fn record_since(&self, candidate: &Candidate, outcome: Outcome, started: Instant) {
-        self.record_since(&candidate.model, outcome, Some(started))
+        self.record_since(&candidate.health_key(), outcome, Some(started))
     }
     fn record_since_claim(
         &self,
@@ -3040,7 +3040,7 @@ impl HealthView for HealthState {
         started: Instant,
         claim: Option<u64>,
     ) {
-        self.record_since_claim(&candidate.model, outcome, Some(started), claim)
+        self.record_since_claim(&candidate.health_key(), outcome, Some(started), claim)
     }
     fn record_since_claim_owned(
         &self,
@@ -3051,7 +3051,7 @@ impl HealthView for HealthState {
         in_flight_owned: bool,
     ) {
         self.record_since_claim_owned(
-            &candidate.model,
+            &candidate.health_key(),
             outcome,
             Some(started),
             claim,
@@ -3062,13 +3062,13 @@ impl HealthView for HealthState {
         self.backoff_level(model)
     }
     fn release_probe(&self, candidate: &Candidate) {
-        self.release_probe(&candidate.model)
+        self.release_probe(&candidate.health_key())
     }
     fn release_probe_claim(&self, candidate: &Candidate, claim: Option<u64>) {
-        self.release_probe_claim(&candidate.model, claim)
+        self.release_probe_claim(&candidate.health_key(), claim)
     }
     fn refund_reservation(&self, candidate: &Candidate, generation: u64) {
-        self.refund_reservation(&candidate.model, generation)
+        self.refund_reservation(&candidate.health_key(), generation)
     }
     fn refund_reservation_owned(
         &self,
@@ -3076,13 +3076,13 @@ impl HealthView for HealthState {
         generation: u64,
         in_flight_owned: bool,
     ) {
-        self.refund_reservation_owned(&candidate.model, generation, in_flight_owned)
+        self.refund_reservation_owned(&candidate.health_key(), generation, in_flight_owned)
     }
     fn charge_additional(&self, candidate: &Candidate) -> Result<u64, Instant> {
-        self.charge_additional(&candidate.model)
+        self.charge_additional(&candidate.health_key())
     }
     fn refund_additional(&self, candidate: &Candidate, generation: u64) {
-        self.refund_additional(&candidate.model, generation)
+        self.refund_additional(&candidate.health_key(), generation)
     }
     fn charge_retry(
         &self,
@@ -3090,16 +3090,16 @@ impl HealthView for HealthState {
         claim: Option<u64>,
         charge_rpm: bool,
     ) -> Result<(Option<u64>, Option<u64>), Instant> {
-        self.charge_retry(&candidate.model, claim, charge_rpm)
+        self.charge_retry(&candidate.health_key(), claim, charge_rpm)
     }
     fn release_in_flight(&self, candidate: &Candidate) {
-        self.release_in_flight(&candidate.model)
+        self.release_in_flight(&candidate.health_key())
     }
     fn release_in_flight_owned(&self, candidate: &Candidate, in_flight_owned: bool) {
-        self.release_in_flight_owned(&candidate.model, in_flight_owned)
+        self.release_in_flight_owned(&candidate.health_key(), in_flight_owned)
     }
     fn in_flight(&self, candidate: &Candidate) -> u32 {
-        self.in_flight(&candidate.model)
+        self.in_flight(&candidate.health_key())
     }
 }
 

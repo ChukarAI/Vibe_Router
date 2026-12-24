@@ -137,6 +137,19 @@ pub struct Candidate {
     /// Boxed like `persisted_rate`: candidates are
     /// materialised per request in chains.
     pub stated_offer: Option<Box<StatedOffer>>,
+    /// Canonical health provider id when this provider is
+    /// an exact twin of another registration (wave 97
+    /// batch A): same endpoint, presentation, and keys
+    /// (or the same keyless endpoint) under a second id
+    /// is the same upstream account, so health cooling,
+    /// circuit, and provider-scope verdicts key on the
+    /// canonical (smallest) twin id instead of the raw
+    /// id a twin could evade them through. `None` = the
+    /// candidate's own provider id is its health
+    /// identity (the common case, and every candidate
+    /// built without resolve knowledge). Identity is
+    /// exact/stated only, never guessed from names.
+    pub health_provider: Option<String>,
 }
 
 impl Candidate {
@@ -161,6 +174,7 @@ impl Candidate {
             provider_pool_empty: false,
             require_unmetered: false,
             stated_offer: None,
+            health_provider: None,
         }
     }
 
@@ -185,6 +199,7 @@ impl Candidate {
             provider_pool_empty: false,
             require_unmetered: false,
             stated_offer: None,
+            health_provider: None,
         }
     }
 
@@ -340,6 +355,41 @@ impl Candidate {
     pub fn persisted_rate_for_ceiling(&self) -> Option<PersistedRate> {
         self.persisted_rate()
             .filter(|rate| !(self.offer_blocks_known_free() && !rate.is_nonzero()))
+    }
+
+    /// Attach the canonical health provider id for an
+    /// exact-twin registration (see
+    /// [`Candidate::health_provider`]).
+    pub fn with_health_provider(mut self, health_provider: Option<String>) -> Self {
+        self.health_provider = health_provider;
+        self
+    }
+
+    /// The health-tracker key for this candidate:
+    /// `model` itself, or the canonical twin provider
+    /// id over the same model suffix for an exact twin.
+    pub fn health_key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.health_provider {
+            Some(provider) => {
+                let suffix = self
+                    .model
+                    .split_once('/')
+                    .map_or(self.model.as_str(), |(_, rest)| rest);
+                std::borrow::Cow::Owned(format!("{provider}/{suffix}"))
+            }
+            None => std::borrow::Cow::Borrowed(&self.model),
+        }
+    }
+
+    /// The provider id health verdicts key on: the
+    /// canonical twin id when stated, else the model's
+    /// own provider segment.
+    pub fn health_provider_id(&self) -> &str {
+        self.health_provider.as_deref().unwrap_or_else(|| {
+            self.model
+                .split_once('/')
+                .map_or(self.model.as_str(), |(provider, _)| provider)
+        })
     }
 
     pub fn with_index(mut self, index: usize) -> Self {

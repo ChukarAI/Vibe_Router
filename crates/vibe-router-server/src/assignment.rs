@@ -428,7 +428,16 @@ fn evidence_of(
             .collect()
     };
     if !missing.is_empty() {
-        let fetched = state.health.evidence_many(&missing);
+        // Exact-twin canonical health keys (wave 97
+        // batch A): evidence recorded through one twin
+        // judges the other, or assignment recommends a
+        // cooling upstream under its second id.
+        let health_keys: Vec<String> = missing
+            .iter()
+            .map(|member| state.registry.health_model_id(member))
+            .collect();
+        let health_refs: Vec<&str> = health_keys.iter().map(String::as_str).collect();
+        let fetched = state.health.evidence_many(&health_refs);
         let mut cache = cache.borrow_mut();
         for (member, evidence) in missing.into_iter().zip(fetched) {
             cache.insert(member.to_string(), evidence);
@@ -1663,8 +1672,12 @@ fn assignment_payload_sync(
                 }
             }
         }
-        let member_refs: Vec<&str> = members.iter().map(String::as_str).collect();
-        let fetched = state.health.evidence_many(&member_refs);
+        let health_keys: Vec<String> = members
+            .iter()
+            .map(|member| state.registry.health_model_id(member))
+            .collect();
+        let health_refs: Vec<&str> = health_keys.iter().map(String::as_str).collect();
+        let fetched = state.health.evidence_many(&health_refs);
         let mut cache = evidence_cache.borrow_mut();
         for (member, evidence) in members.into_iter().zip(fetched) {
             cache.insert(member, evidence);

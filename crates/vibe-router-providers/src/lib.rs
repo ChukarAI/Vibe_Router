@@ -351,6 +351,16 @@ struct RegistryData {
     generated_free_only_combos: HashSet<String>,
     /// Set of `provider/model` strings declared by providers with model lists.
     known: HashSet<String>,
+    /// Exact-twin health identity (wave 97 batch A):
+    /// provider id -> canonical (smallest) twin id, for
+    /// registrations stating the same endpoint,
+    /// presentation, and keys (or the same keyless
+    /// endpoint) under a second id. Health cooling /
+    /// circuit / provider-scope verdicts key on the
+    /// canonical id so a twin id cannot evade them.
+    /// Only non-canonical twins are stored; absence =
+    /// the provider's own id is its health identity.
+    health_canonical: HashMap<String, String>,
 }
 
 impl Registry {
@@ -364,6 +374,7 @@ impl Registry {
                 auto_combos: HashMap::new(),
                 generated_free_only_combos: HashSet::new(),
                 known: HashSet::new(),
+                health_canonical: HashMap::new(),
             })),
             runtime: Arc::new(RwLock::new(HashMap::new())),
             runtime_providers: Arc::new(RwLock::new(HashMap::new())),
@@ -722,6 +733,7 @@ impl Registry {
                 combos.insert(name.clone(), combo.clone());
             }
         }
+        let health_canonical = health_canonical_map(&providers);
         *self.inner.write() = RegistryData {
             providers,
             file_providers,
@@ -730,6 +742,7 @@ impl Registry {
             auto_combos,
             generated_free_only_combos,
             known,
+            health_canonical,
         };
         // Log each persistent collision once, not on every rebuild.
         let mut logged = self.logged_collisions.write();
@@ -1497,6 +1510,34 @@ impl Registry {
         self.inner.read().providers.get(id).cloned()
     }
 
+    /// The health-tracker provider id for `id` (wave 97
+    /// batch A): the canonical twin id when `id` is an
+    /// exact twin of another registration, else `id`
+    /// itself. Assignment, dashboard health, and circuit
+    /// summaries judge through this so a twin cannot
+    /// read ready/unknown while its exact twin cools.
+    pub fn canonical_health_provider_id(&self, id: &str) -> String {
+        self.inner
+            .read()
+            .health_canonical
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    /// The health-tracker key for a concrete
+    /// `provider/model`: canonical twin provider over
+    /// the same model suffix (wave 97 batch A).
+    pub fn health_model_id(&self, model: &str) -> String {
+        let Some((provider_id, suffix)) = model.split_once('/') else {
+            return model.to_string();
+        };
+        match self.inner.read().health_canonical.get(provider_id) {
+            Some(canonical) => format!("{canonical}/{suffix}"),
+            None => model.to_string(),
+        }
+    }
+
     /// One-generation snapshot for a request: the serving provider
     /// and whether it is file-declared (operator-trusted, SSRF-exempt),
     /// read under a single lock. Reading the two separately lets a
@@ -2070,6 +2111,59 @@ fn adopt_same_id_pool(provider: &mut ConfigProvider, existing: &ConfigProvider) 
     true
 }
 
+/// Exact-twin health identity map (wave 97 batch A):
+/// provider id -> canonical (smallest) id among
+/// registrations stating the same endpoint,
+/// presentation, and keys in the same order (the pool
+/// identity, live slots included, so a pool that
+/// gained a key no longer states the twin identity),
+/// or the same keyless endpoint. A different key,
+/// header, format, or endpoint is a different account
+/// and never converges; identity is never guessed
+/// from names. Auth-cooldown differences do not split
+/// health identity: the keys and account are the same
+/// even when the twins state different retirement
+/// windows for their (separate) pools. Bucketed by
+/// normalized endpoint so a catalog-sized registry
+/// does not pay a quadratic identity scan per rebuild.
+fn health_canonical_map(
+    providers: &HashMap<String, Arc<ConfigProvider>>,
+) -> HashMap<String, String> {
+    let mut buckets: HashMap<String, Vec<&ConfigProvider>> = HashMap::new();
+    for provider in providers.values() {
+        buckets
+            .entry(normalized_base_url(&provider.transport.base_url))
+            .or_default()
+            .push(provider);
+    }
+    let mut canonical: HashMap<String, String> = HashMap::new();
+    for bucket in buckets.values().filter(|bucket| bucket.len() > 1) {
+        let mut groups: Vec<Vec<&ConfigProvider>> = Vec::new();
+        for provider in bucket {
+            match groups.iter_mut().find(|group| {
+                let first = group[0];
+                same_pool_identity(first, provider) && first.key_pool.same_slots(&provider.key_pool)
+            }) {
+                Some(group) => group.push(provider),
+                None => groups.push(vec![provider]),
+            }
+        }
+        for group in groups.iter().filter(|group| group.len() > 1) {
+            let smallest = group
+                .iter()
+                .map(|p| p.id.as_str())
+                .min()
+                .unwrap_or_default();
+            for provider in group {
+                if provider.id != smallest {
+                    canonical.insert(provider.id.clone(), smallest.to_string());
+                }
+            }
+        }
+    }
+    canonical
+}
+
 /// Adopt an exact twin's key pool (wave 96 batch A):
 /// same endpoint, same presentation, same keys under a
 /// different provider id is the same credential state,
@@ -2476,6 +2570,9 @@ impl ModelRegistry for Registry {
                         m,
                     );
                     let cand = Candidate::combo(&combo.name, m)
+                        .with_health_provider(m.split_once('/').and_then(|(provider_id, _)| {
+                            data.health_canonical.get(provider_id).cloned()
+                        }))
                         .with_index(i)
                         .with_strategy(combo.strategy)
                         .with_data_policy(provider_policy)
@@ -2525,6 +2622,7 @@ impl ModelRegistry for Registry {
             }
             let subscription = p.billing == Some(ProviderBilling::Subscription);
             let cand = Candidate::direct(target)
+                .with_health_provider(data.health_canonical.get(provider_id).cloned())
                 .with_data_policy(p.data_policy.clone())
                 .with_provider_pool_less(p.key_pool.total_keys() <= 1)
                 .with_provider_pool_empty(p.key_pool.total_keys() == 0)
@@ -4646,6 +4744,63 @@ mod tests {
         let pool_b = r.provider("b").unwrap().key_pool.clone();
         assert!(Arc::ptr_eq(&pool, &pool_b), "added twin joins the pool");
         assert_eq!(pool_b.healthy_keys(), 1, "standing retirement inherited");
+    }
+
+    #[test]
+    fn exact_twin_health_cooling_not_evaded_by_twin_id_wave97() {
+        // Wave 97 batch A: exact twins shared the key pool
+        // (wave 96) but health cooling/circuit/provider
+        // verdicts keyed on the raw provider id, so a model
+        // or provider-scope cooldown recorded through one
+        // twin left the other twin's same model ready and
+        // assignment/routing re-burned attempts on the same
+        // dead upstream account. Identity is exact only:
+        // same endpoint, presentation, and keys (or the
+        // same keyless endpoint); a different key is a
+        // different account and keeps its own verdicts.
+        use vibe_router_core::{CooldownScope, Fallback, Outcome};
+        use vibe_router_health::{HealthState, HealthView};
+
+        let mut a = provider("a", vec!["x", "y"], false);
+        a.base_url = "https://api.example.test/v1/chat/completions".into();
+        a.auth.secret = "sk-shared-key".into();
+        let mut b = a.clone();
+        b.id = "b".into();
+        // Same endpoint, different key: not a twin.
+        let mut c = a.clone();
+        c.id = "c".into();
+        c.auth.secret = "sk-other-key".into();
+        let r = Registry::from_config(&cfg(vec![a, b, c], vec![]));
+        let candidate = |model: &str| match r.resolve(model).unwrap() {
+            Resolution::Single(candidate) => candidate,
+            Resolution::Chain(_) => panic!("direct model resolves single"),
+        };
+        let health = HealthState::default();
+        // Provider-scope verdict through twin `a`.
+        health.record(
+            "a/x",
+            Outcome::Fallback(
+                Fallback::new(402)
+                    .with_scope(CooldownScope::Provider)
+                    .with_cooldown(Duration::from_secs(600)),
+            ),
+        );
+        assert!(
+            !<HealthState as HealthView>::peek(&health, &candidate("b/x")).is_ready(),
+            "twin same model shares the cooldown"
+        );
+        assert!(
+            !<HealthState as HealthView>::peek(&health, &candidate("b/y")).is_ready(),
+            "twin sibling shares the provider-scope verdict"
+        );
+        assert!(
+            <HealthState as HealthView>::peek(&health, &candidate("c/x")).is_ready(),
+            "different key keeps its own verdicts"
+        );
+        assert_eq!(r.health_model_id("b/y"), "a/y");
+        assert_eq!(r.health_model_id("c/y"), "c/y");
+        assert_eq!(r.canonical_health_provider_id("b"), "a");
+        assert_eq!(r.canonical_health_provider_id("a"), "a");
     }
 
     #[test]

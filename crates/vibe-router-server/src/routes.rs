@@ -15918,14 +15918,22 @@ fn models_listing_sync(
     // tracked entry per listing paid for client-minted
     // passthrough names this response never shows (wave
     // 92 batch B).
-    let health_keys: Vec<&str> = list
+    // Exact-twin canonical health keys (wave 97 batch
+    // A): a twin model advertises the shared verdict,
+    // not unknown beside its cooling twin.
+    let health_keys: Vec<String> = list
         .iter()
-        .map(|m| m.id.as_str())
-        .chain(alias_targets.values().map(String::as_str))
+        .map(|m| registry.health_model_id(&m.id))
+        .chain(
+            alias_targets
+                .values()
+                .map(|target| registry.health_model_id(target)),
+        )
         .collect();
+    let health_refs: Vec<&str> = health_keys.iter().map(String::as_str).collect();
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
         .health
-        .snapshot_for(&health_keys)
+        .snapshot_for(&health_refs)
         .into_iter()
         .map(|h| (h.model.clone(), h))
         .collect();
@@ -15985,17 +15993,20 @@ fn models_listing_sync(
             // advertised rpm_used 0, a measured-looking zero, where
             // the combo itself advertises null.
             let health_key = if m.owned_by == "alias" {
-                alias_targets.get(&m.id).map(String::as_str).filter(|t| {
-                    by_id
-                        .get(*t)
-                        .is_none_or(|target| target.owned_by != "combo")
-                })
+                alias_targets
+                    .get(&m.id)
+                    .filter(|t| {
+                        by_id
+                            .get(t.as_str())
+                            .is_none_or(|target| target.owned_by != "combo")
+                    })
+                    .map(|t| registry.health_model_id(t))
             } else if m.owned_by == "combo" {
                 None
             } else {
-                Some(m.id.as_str())
+                Some(registry.health_model_id(&m.id))
             };
-            let model_health = health_key.and_then(|k| health.get(k));
+            let model_health = health_key.as_deref().and_then(|k| health.get(k));
             let mut entry = json!({
                 "id": m.id,
                 "object": "model",
@@ -16944,9 +16955,15 @@ pub async fn api_providers(
         .iter()
         .filter_map(|id| registry.provider(id))
         .collect();
+    let declared_registry = registry.clone();
     let declared: Vec<String> = serving
         .iter()
-        .flat_map(|p| p.models.iter().map(move |m| format!("{}/{}", p.id, m.id)))
+        .flat_map(|p| {
+            let registry = declared_registry.clone();
+            p.models
+                .iter()
+                .map(move |m| registry.health_model_id(&format!("{}/{}", p.id, m.id)))
+        })
         .collect();
     let declared_refs: Vec<&str> = declared.iter().map(String::as_str).collect();
     let health: HashMap<String, vibe_router_health::ModelHealth> = state
@@ -16971,7 +16988,7 @@ pub async fn api_providers(
             .models
             .iter()
             .map(|m| {
-                let qualified = format!("{}/{}", p.id, m.id);
+                let qualified = registry.health_model_id(&format!("{}/{}", p.id, m.id));
                 let h = health.get(&qualified);
                 // Never "healthy" by mere existence: a model
                 // whose freshest verdict is a 503 reads
@@ -19299,9 +19316,15 @@ fn measured_model_json(aggregate: Option<&vibe_router_storage::ModelUsageAggrega
 /// from the registry (serving) or storage (disabled).
 struct ProviderRollupSeed {
     id: String,
+    /// Canonical exact-twin health provider id (wave 97
+    /// batch A); summaries/circuits key on this.
+    health_id: String,
     display_name: String,
     enabled: bool,
     declared_models: Vec<String>,
+    /// Declared models under their canonical health
+    /// keys, for tracked/untracked judgement.
+    health_declared_models: Vec<String>,
     keys_healthy: usize,
     keys_total: usize,
     earliest_cooldown_ms: Option<u64>,
@@ -19352,7 +19375,7 @@ fn provider_rollup_json(
         }
         // Declared ids deduped, as the old union set did.
         let untracked_declared = seed
-            .declared_models
+            .health_declared_models
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -19608,6 +19631,12 @@ pub async fn api_health(
                 .flatten()
                 .unwrap_or(true);
         seeds.push(ProviderRollupSeed {
+            health_id: registry.canonical_health_provider_id(&p.id),
+            health_declared_models: p
+                .models
+                .iter()
+                .map(|m| registry.health_model_id(&format!("{}/{}", p.id, m.id)))
+                .collect(),
             declared_models: p
                 .models
                 .iter()
@@ -19633,6 +19662,12 @@ pub async fn api_health(
     for rp in disabled {
         let built = vibe_router_providers::build_provider(&crate::state::provider_from_runtime(rp));
         seeds.push(ProviderRollupSeed {
+            health_id: rp.id.clone(),
+            health_declared_models: rp
+                .models
+                .iter()
+                .map(|m| format!("{}/{}", rp.id, m.id))
+                .collect(),
             declared_models: rp
                 .models
                 .iter()
@@ -19654,7 +19689,7 @@ pub async fn api_health(
     // tracked-sample pooling computed inside the health
     // lock, circuits and declared-model health for
     // exactly the seed providers/models.
-    let seed_ids: Vec<&str> = seeds.iter().map(|seed| seed.id.as_str()).collect();
+    let seed_ids: Vec<&str> = seeds.iter().map(|seed| seed.health_id.as_str()).collect();
     let summaries = state.health.provider_summaries(&seed_ids);
     let pooled_tracked = match aggregates.as_deref() {
         Some(aggregates) => state.health.pool_tracked_samples(&seed_ids, |model| {
@@ -19672,7 +19707,7 @@ pub async fn api_health(
         .collect();
     let declared_refs: Vec<&str> = seeds
         .iter()
-        .flat_map(|seed| seed.declared_models.iter().map(String::as_str))
+        .flat_map(|seed| seed.health_declared_models.iter().map(String::as_str))
         .collect();
     let declared_health: std::collections::HashSet<String> = state
         .health
@@ -19685,10 +19720,10 @@ pub async fn api_health(
         .map(|seed| {
             provider_rollup_json(
                 seed,
-                summaries.get(seed.id.as_str()),
+                summaries.get(seed.health_id.as_str()),
                 &declared_health,
-                seed_circuits.get(seed.id.as_str()),
-                pooled_tracked.get(seed.id.as_str()).copied(),
+                seed_circuits.get(seed.health_id.as_str()),
+                pooled_tracked.get(seed.health_id.as_str()).copied(),
                 aggregates.as_deref(),
                 now_ms,
             )

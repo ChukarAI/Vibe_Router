@@ -523,6 +523,26 @@ pub struct UpstreamRequest {
     /// The driver creates a fresh one per `execute` and hands
     /// the clone to the server on the routed outcome.
     pub ttft: TtftSignal,
+    /// Canonical health key for this attempt when the
+    /// candidate's provider is an exact twin of another
+    /// registration (wave 97 batch A; see
+    /// `Candidate::health_provider`): the transport's
+    /// health accounting (observed limits, rotation
+    /// re-admission, stream-pump verdict, proactive
+    /// pacing) must book under the same key the driver
+    /// reserved, not the raw twin id. `None` = the
+    /// ordinary `provider_id/model` key.
+    pub health_model: Option<String>,
+}
+
+impl UpstreamRequest {
+    /// The health-tracker key this attempt books under.
+    pub fn health_key(&self) -> std::borrow::Cow<'_, str> {
+        match &self.health_model {
+            Some(model) => std::borrow::Cow::Borrowed(model),
+            None => std::borrow::Cow::Owned(format!("{}/{}", self.provider_id, self.model)),
+        }
+    }
 }
 
 /// Token accounting extracted from a completed response.

@@ -380,10 +380,7 @@ impl HttpUpstream {
         // returns for the caller's in-request decisions.
         if req.operation != UpstreamOperation::CountTokens {
             if let Some(health) = &self.health {
-                health.record_observed_limit(
-                    &format!("{}/{}", req.provider_id, req.model),
-                    observed.clone(),
-                );
+                health.record_observed_limit(&req.health_key(), observed.clone());
             }
         }
         Some(observed)
@@ -3021,7 +3018,7 @@ impl UpstreamClient for HttpUpstream {
                     in_flight_owned: req.in_flight_owned,
                     guard: None,
                     health: self.health.clone(),
-                    model: format!("{}/{}", req.provider_id, req.model),
+                    model: req.health_key().into_owned(),
                     provider_id: req.provider_id.clone(),
                     provider_events: self.provider_events.clone(),
                     classifier: self.classifier.clone(),
@@ -3098,7 +3095,7 @@ impl UpstreamClient for HttpUpstream {
         // tell the driver nothing was sent (refund + no verdict)
         // when a 429/401 already happened.
         let mut last_contacted_error: Option<UpstreamResponse> = None;
-        let model_id = format!("{}/{}", req.provider_id, req.model);
+        let model_id = req.health_key().into_owned();
         // Canary claim acquired by rotation re-admission, when
         // the breaker half-opened after admission (see
         // `RotationClaimGuard`).
@@ -3280,7 +3277,7 @@ impl UpstreamClient for HttpUpstream {
                         in_flight_owned: req.in_flight_owned,
                         guard: Some(guard),
                         health: self.health.clone(),
-                        model: format!("{}/{}", req.provider_id, req.model),
+                        model: req.health_key().into_owned(),
                         provider_id: req.provider_id.clone(),
                         provider_events: self.provider_events.clone(),
                         classifier: self.classifier.clone(),
@@ -3523,7 +3520,7 @@ impl HttpUpstream {
             return;
         }
         if let Some(health) = &self.health {
-            health.apply_observed_cooldown(&format!("{}/{}", req.provider_id, req.model), cooldown);
+            health.apply_observed_cooldown(&req.health_key(), cooldown);
         }
     }
 

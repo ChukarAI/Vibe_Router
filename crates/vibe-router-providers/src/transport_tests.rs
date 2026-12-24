@@ -126,6 +126,7 @@ fn req(provider: &str, stream: bool, timeout: Duration) -> UpstreamRequest {
         contact: ContactSignal::new(),
         ttft: TtftSignal::new(),
         send_budget: None,
+        health_model: None,
     }
 }
 

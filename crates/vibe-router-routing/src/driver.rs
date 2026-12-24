@@ -1735,6 +1735,10 @@ where
                 // attempt caps; only the asymmetric failure
                 // verdicts below record health (wave 93).
                 send_budget: None,
+                health_model: selected
+                    .health_provider
+                    .as_ref()
+                    .map(|_| selected.health_key().into_owned()),
             })
             .await;
         // The transport's dropped list on the native
@@ -1825,7 +1829,7 @@ where
                     let stated = (*retry_after)
                         .max(vibe_router_core::body_stated_wait(body))
                         .max(vibe_router_core::parse_stated_wait(&detail));
-                    let prev_level = self.health.backoff_level(&selected.model);
+                    let prev_level = self.health.backoff_level(&selected.health_key());
                     let outcome = match self
                         .classifier
                         .classify_with_retry_after(effective, &detail, prev_level, stated)
@@ -3490,7 +3494,12 @@ where
                 // B): skip before reserve, explained as
                 // blocked_cooldown with the reopen, charging
                 // neither a send nor the attempt cap.
-                if let Some((provider_id, _)) = split_model(&cand.model) {
+                if split_model(&cand.model).is_some() {
+                    // Exact twins share the quota-dead
+                    // verdict (wave 97 batch A): the map
+                    // keys on the canonical health
+                    // provider, not the raw twin id.
+                    let provider_id = cand.health_provider_id();
                     if let Some(&until) = quota_dead_providers.get(provider_id) {
                         if until > Instant::now() {
                             blocked_records.insert(cand.model.clone(), (false, until));
@@ -3608,11 +3617,9 @@ where
                     && tail.iter().any(|c| {
                         c.model != cand.model
                             && !attempted.contains(&c.model)
-                            && split_model(&c.model).is_none_or(|(p, _)| {
-                                quota_dead_providers
-                                    .get(p)
-                                    .is_none_or(|until| *until <= Instant::now())
-                            })
+                            && quota_dead_providers
+                                .get(c.health_provider_id())
+                                .is_none_or(|until| *until <= Instant::now())
                             && split_model(&c.model).is_some()
                             && tier_rank(c) <= current_tier
                             && c.context_length
@@ -3858,9 +3865,9 @@ where
                         }
                         explain_push!((*f.explanation).clone());
                         if let Some(until) = f.quota_dead_reopen {
-                            if let Some((provider_id, _)) = split_model(&cand.model) {
+                            if split_model(&cand.model).is_some() {
                                 let entry = quota_dead_providers
-                                    .entry(provider_id.to_string())
+                                    .entry(cand.health_provider_id().to_string())
                                     .or_insert(until);
                                 if *entry < until {
                                     *entry = until;
@@ -4648,6 +4655,13 @@ where
             ttft: vibe_router_core::TtftSignal::new(),
             // Set per execute below from the remaining caps.
             send_budget: None,
+            // Exact-twin canonical health key (wave 97
+            // batch A): transport health accounting books
+            // under the key the driver reserved.
+            health_model: cand
+                .health_provider
+                .as_ref()
+                .map(|_| cand.health_key().into_owned()),
         };
 
         let mut failures = 0u32;
@@ -5216,7 +5230,7 @@ where
         let outcome = if timed_out {
             Outcome::TimedOut
         } else {
-            let prev_level = self.health.backoff_level(&cand.model);
+            let prev_level = self.health.backoff_level(&cand.health_key());
             // The stated wait floors the health cooldown
             // (wave 77 batch C): a 503/529/502/402 or pool-less
             // 429 naming Retry-After must not reopen before it
