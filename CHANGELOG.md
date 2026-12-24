@@ -6,6 +6,51 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 101 batch D numbers/deploy**: binary
+  16,465,592 bytes (16.47 MB / 15.70 MiB, sha256
+  `e17eeb88...62338`), 2734 tests listed (full run
+  2732 pass, 2 fail: sandbox UDP-loopback
+  environmental, and the wave-89 first-touch numbers
+  needle this batch re-froze to the current size),
+  local models 61 entries (24 stated tier, 50
+  latency p50, 51 offer), Rust 254,256 lines
+  (crates .rs), demo 12 beats exit 0 on the final
+  binary. Local deploy runs the wave-101 binary
+  (sha256 verified, wave-100 kept bak-pre-wave101):
+  assignment 200 tier/ready/`observed_success` on
+  all roles, `offline_fallback_recommended` false,
+  `catalog_replay_pending` false. Bounded
+  `daily-free` completion honestly failed this wave:
+  every free candidate quota-exhausted or cooling
+  (terminal llm7 429 with stated retry), answered
+  in 2.78 s, no hang. External VM sync recorded in
+  the wave-101 delta.
+- **Wave 101 batch B load/assignment**: the
+  member-cap alternative check and the count_tokens
+  head walk no longer park a tokio worker on a cold
+  file-secret credential verdict (up to 2 s per
+  distinct provider, serially, before the primary
+  attempt); the non-parking verdict form claims the
+  background refresh and answers not-proven-servable
+  once, assignment/readiness keep the bounded-wait
+  true verdict. `GET /api/metrics` renders its
+  synchronous segment on a dedicated thread, never
+  a worker or the blocking pool.
+- **Wave 101 batch A quota/key**: overload wording
+  on a 401/403 envelope cools hinted instead of
+  retiring every tried key for the 1800 s auth
+  cooldown (auth wording beside it still retires);
+  content-plus-pacing on 401/403 rotates and marks
+  instead of returning unrotated while the
+  classifier cooled the model; hyphenated
+  credential names and `Set-Cookie` scrubbed from
+  upstream error text; millisecond stated waits
+  parse (`retry in 90000ms`); the same credential
+  spelled `env:NAME` under one provider id and
+  literally under a second shares pool and health
+  identity, so a retirement cannot be bypassed
+  through the twin id.
+
 - **Wave 101 batch C first-touch**: unknown-endpoint
   404s name the spelling plainly meant (trailing slash,
   missing `/v1`, legacy `/v1/completions`, bare `/v1`

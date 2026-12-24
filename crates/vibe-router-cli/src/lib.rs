@@ -12159,7 +12159,7 @@ id = "m"
         }
         let release = read("docs/release-1.0.0.md");
         assert!(
-            release.contains("~14.9 MB") && release.contains("~15 MiB RAM"),
+            release.contains("~16.5 MB") && release.contains("~15 MiB RAM"),
             "release draft size/RAM current approx: {release}"
         );
         assert!(

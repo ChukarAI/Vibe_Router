@@ -86,7 +86,7 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (~16.4 MB, ~15 MiB RAM) that sits
+Vibe Router 1.0.0 — one small binary (~16.5 MB, ~15 MiB RAM) that sits
 between your AI tools and every model you can reach:
 
 - OpenAI + Anthropic + Responses client surfaces on one port, with
@@ -246,7 +246,7 @@ publish**. Results, with the exact commands:
   range 7.6-22.5 MiB, rss_kb/1024 over assignment=200 rows).
   README/ARCHITECTURE/CHANGELOG and the intro brief/demo
   script carry these; the release-notes draft above now says
-  ~14.1 MB. The CHANGELOG `## Unreleased` section is the
+  ~16.5 MB. The CHANGELOG `## Unreleased` section is the
   1.0.0 section in waiting — not dated as released; the
   rename above stays a release-wave step.
 
