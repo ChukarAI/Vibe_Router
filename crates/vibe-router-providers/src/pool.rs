@@ -614,6 +614,17 @@ pub(crate) fn header_secret_resolvable_nonblocking(secret: &SecretRef) -> bool {
     header_secret_resolvable_impl(secret, true)
 }
 
+/// Known-verdict non-parking header resolvability
+/// (wave 104 batch B): `None` only for a cold file
+/// verdict, mirroring
+/// [`secret_resolvable_known_nonblocking`].
+pub(crate) fn header_secret_resolvable_known_nonblocking(secret: &SecretRef) -> Option<bool> {
+    match secret {
+        SecretRef::File(path) => file_secret_resolvable_known_nonblocking(path, true),
+        _ => Some(header_secret_resolvable_impl(secret, true)),
+    }
+}
+
 fn header_secret_resolvable_impl(secret: &SecretRef, nonblocking: bool) -> bool {
     match secret {
         SecretRef::Env(name) => {
@@ -1358,6 +1369,62 @@ impl ProviderKeyPool {
     /// tokio worker never condvar-parks on secret files.
     pub fn servability_nonblocking(&self) -> CredentialServability {
         self.servability_impl(true)
+    }
+
+    /// Known-verdict non-parking [`Self::servability`]
+    /// (wave 104 batch B): `Some` when standing
+    /// verdicts decide the answer, `None` when a cold
+    /// file verdict could still change it (an unknown
+    /// unblocked key might serve; an unknown blocked
+    /// key might reopen sooner than the known cooling
+    /// verdict). Cold verdicts claim their background
+    /// refresh exactly as the nonblocking form does.
+    /// Assignment judging uses this to answer warm
+    /// providers inline instead of spawning a judge
+    /// thread per provider per payload compute.
+    pub fn servability_known_nonblocking(&self) -> Option<CredentialServability> {
+        let now = Instant::now();
+        let slots: Vec<(SecretRef, Option<Instant>)> = self
+            .slots
+            .lock()
+            .iter()
+            .map(|s| (s.secret_ref.clone(), s.blocked_until().filter(|t| *t > now)))
+            .collect();
+        let mut earliest: Option<Duration> = None;
+        let mut unknown_could_change = false;
+        for (secret, blocked_until) in &slots {
+            match secret_resolvable_known_nonblocking(secret) {
+                Some(true) => match blocked_until {
+                    None => return Some(CredentialServability::Servable),
+                    Some(until) => {
+                        let remaining = until.duration_since(now);
+                        earliest = Some(earliest.map_or(remaining, |e| e.min(remaining)));
+                    }
+                },
+                Some(false) => {}
+                None => match blocked_until {
+                    // Might serve now: undecided.
+                    None => unknown_could_change = true,
+                    // Might reopen sooner than the known
+                    // cooling verdict: undecided only
+                    // then (judged after the loop, when
+                    // the earliest known reopen stands).
+                    Some(until) => {
+                        let remaining = until.duration_since(now);
+                        if earliest.is_none_or(|e| remaining < e) {
+                            unknown_could_change = true;
+                        }
+                    }
+                },
+            }
+        }
+        if unknown_could_change {
+            return None;
+        }
+        Some(match earliest {
+            Some(remaining) => CredentialServability::Cooling(remaining),
+            None => CredentialServability::Unavailable,
+        })
     }
 
     fn servability_impl(&self, nonblocking: bool) -> CredentialServability {

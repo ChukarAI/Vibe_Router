@@ -484,7 +484,14 @@ const CREDENTIAL_JUDGE_DEADLINE: std::time::Duration = std::time::Duration::from
 /// provider per poll is its own herd. Batches judge
 /// under the shared deadline; providers past the
 /// deadline read `Unavailable` for this payload.
-const CREDENTIAL_JUDGE_BATCH: usize = 64;
+/// Wave 104 batch B: 64 -> 16, and known verdicts no
+/// longer reach this pass at all (see
+/// [`prefetch_credentials`]) — under CPU saturation
+/// (live 2026-12-24 22:55 Tehran, load ~17,
+/// assignment compute 4.4s) spawning a judge thread
+/// per provider per compute fed the saturation that
+/// was starving the payload.
+const CREDENTIAL_JUDGE_BATCH: usize = 16;
 
 /// Judge credential verdicts for `provider_ids` in
 /// parallel under one total `deadline` (wave 93 batch
@@ -627,13 +634,53 @@ fn prefetch_credentials(
 ) -> HashMap<String, CredentialServability> {
     let registry = state.registry.clone();
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    judge_credentials_parallel(provider_ids, remaining, move |id| {
-        registry
-            .provider(id)
-            .map_or(CredentialServability::Servable, |provider| {
-                provider.credential_servability()
-            })
-    })
+    if remaining.is_zero() {
+        // Expired payload deadline starts no new judging
+        // (wave 94 batch B), known verdicts included:
+        // the sync segment's missing pass reads
+        // Unavailable for this payload exactly as before.
+        return provider_ids
+            .into_iter()
+            .map(|id| (id, CredentialServability::Unavailable))
+            .collect();
+    }
+    // Known verdicts judge inline on this dedicated
+    // thread (wave 104 batch B): warm env/literal/
+    // cached-file verdicts are lookups, and spawning a
+    // judge thread per provider per compute (batch 64)
+    // added a thread herd to the CPU saturation that
+    // was already starving assignment (live
+    // 2026-12-24 22:55 Tehran). Only cold file
+    // verdicts — unknown, refresh claimed by the
+    // known pass — spend judge threads, in the same
+    // role-first order, under the same deadline.
+    let mut verdicts: HashMap<String, CredentialServability> =
+        HashMap::with_capacity(provider_ids.len());
+    let mut unknown: Vec<String> = Vec::new();
+    for id in provider_ids {
+        match registry.provider(&id) {
+            None => {
+                verdicts.insert(id, CredentialServability::Servable);
+            }
+            Some(provider) => match provider.credential_servability_known_nonblocking() {
+                Some(verdict) => {
+                    verdicts.insert(id, verdict);
+                }
+                None => unknown.push(id),
+            },
+        }
+    }
+    if !unknown.is_empty() {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        verdicts.extend(judge_credentials_parallel(unknown, remaining, move |id| {
+            registry
+                .provider(id)
+                .map_or(CredentialServability::Servable, |provider| {
+                    provider.credential_servability()
+                })
+        }));
+    }
+    verdicts
 }
 
 /// One member's effective readiness state (wave 90 batch
@@ -4863,6 +4910,42 @@ mod tests {
             });
         assert_eq!(verdicts["p7"], CredentialServability::Unavailable);
         assert_eq!(verdicts["p0"], CredentialServability::Servable);
+    }
+
+    #[test]
+    fn credential_judging_thread_herd_bounded_wave104() {
+        // Wave 104 batch B (live 2026-12-24 22:55
+        // Tehran: assignment 000 under load ~17, payload
+        // compute 4.4s, credential prefetch deadline
+        // missed): one judge thread per provider (batch
+        // 64) spawned per payload compute added a thread
+        // herd to exactly the CPU saturation that made
+        // assignment slow, although warm verdicts are
+        // cache lookups. The parallel pass now bounds
+        // its judge threads; known verdicts judge inline
+        // in the prefetch and never reach this pass.
+        let providers: Vec<String> = (0..64).map(|i| format!("p{i}")).collect();
+        let concurrent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let judge_concurrent = concurrent.clone();
+        let judge_peak = peak.clone();
+        let verdicts = judge_credentials_parallel(
+            providers.clone(),
+            std::time::Duration::from_secs(5),
+            move |_| {
+                let now = judge_concurrent.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                judge_peak.fetch_max(now, std::sync::atomic::Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                judge_concurrent.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                CredentialServability::Servable
+            },
+        );
+        assert_eq!(verdicts.len(), providers.len());
+        let peak = peak.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            peak <= 16,
+            "judge thread herd bounded: peak {peak} concurrent for 64 providers"
+        );
     }
 
     #[test]

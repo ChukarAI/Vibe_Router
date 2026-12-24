@@ -2099,10 +2099,16 @@ struct PayloadFlightInner<T> {
     /// batch B TTL serving; wave 96 batch B bounded
     /// stale answer past the wait bound).
     last: Option<(Instant, AssignmentGeneration, T)>,
-    /// Recent compute panics under one generation
-    /// (wave 100 batch B): deterministic panic made
-    /// every waiter re-claim serially.
-    panic_verdict: Option<(Instant, AssignmentGeneration, u32)>,
+    /// Recent consecutive compute panics (wave 100
+    /// batch B): deterministic panic made every waiter
+    /// re-claim serially. Generation-independent since
+    /// wave 104 batch B: health records bump the
+    /// generation constantly under traffic, so keying
+    /// the verdict to it reset the count on every
+    /// re-claim and the herd recomputed serially anyway.
+    /// The 5s window still lets a later poll retry once
+    /// the cause (e.g. a config swap) has landed.
+    panic_verdict: Option<(Instant, u32)>,
 }
 
 impl<T> PayloadFlight<T> {
@@ -2283,6 +2289,15 @@ impl<T> PayloadFlight<T> {
                                 {
                                     inner.flight = None;
                                 }
+                                // A landed compute breaks the
+                                // panic streak (wave 104
+                                // batch B): the verdict counts
+                                // consecutive panics, so a
+                                // success must not leave a
+                                // stale count that makes the
+                                // next single panic a shared
+                                // herd verdict.
+                                inner.panic_verdict = None;
                                 // TTL-cache only if the
                                 // generation stands where it
                                 // was claimed: a change
@@ -2302,16 +2317,14 @@ impl<T> PayloadFlight<T> {
                                 {
                                     let mut inner = shared.inner.lock();
                                     let count = match inner.panic_verdict {
-                                        Some((at, gen, count))
-                                            if gen == generation_now
-                                                && at.elapsed() < Duration::from_secs(5) =>
+                                        Some((at, count))
+                                            if at.elapsed() < Duration::from_secs(5) =>
                                         {
                                             count + 1
                                         }
                                         _ => 1,
                                     };
-                                    inner.panic_verdict =
-                                        Some((Instant::now(), generation_now, count));
+                                    inner.panic_verdict = Some((Instant::now(), count));
                                 }
                                 // Panic: clear the flight
                                 // slot BEFORE the sender
@@ -2412,15 +2425,12 @@ impl<T> PayloadFlight<T> {
                     }
                     // One waiter re-claims (transient
                     // panic recovery, wave 96); a second
-                    // panic under the same generation is
-                    // the shared verdict for the herd.
+                    // panic inside the window is the
+                    // shared verdict for the herd,
+                    // whatever generation churned between
+                    // the claims (wave 104 batch B).
                     let panic_count = match self.shared.inner.lock().panic_verdict {
-                        Some((at, gen, count))
-                            if gen == claimed_generation
-                                && at.elapsed() < Duration::from_secs(5) =>
-                        {
-                            count
-                        }
+                        Some((at, count)) if at.elapsed() < Duration::from_secs(5) => count,
                         _ => 0,
                     };
                     if panic_count >= 2 {
@@ -10186,6 +10196,48 @@ mod tests {
         assert!(
             computes.load(Ordering::Relaxed) <= 2,
             "bounded computes: {}",
+            computes.load(Ordering::Relaxed)
+        );
+    }
+
+    #[tokio::test]
+    async fn payload_flight_panic_herd_bounded_under_generation_churn_wave104() {
+        // Wave 104 batch B: the wave-100 panic verdict was
+        // keyed to the claimed generation, but health
+        // records bump that generation constantly under
+        // traffic, so every re-claim landed under a fresh
+        // generation, reset the count, and the herd still
+        // recomputed the panicking payload serially.
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
+        let computes = Arc::new(AtomicUsize::new(0));
+        let generation = Arc::new(AtomicU64::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            let generation = generation.clone();
+            handles.push(tokio::spawn(async move {
+                flight
+                    .get_or_compute_with_generation(
+                        move || (generation.fetch_add(1, Ordering::Relaxed), 0, 0, false),
+                        move || {
+                            let computes = computes.clone();
+                            async move {
+                                computes.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(30)).await;
+                                panic!("compute boom");
+                            }
+                        },
+                    )
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.is_err(), "panic verdict shared");
+        }
+        assert!(
+            computes.load(Ordering::Relaxed) <= 2,
+            "bounded computes under generation churn: {}",
             computes.load(Ordering::Relaxed)
         );
     }

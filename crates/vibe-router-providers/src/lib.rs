@@ -151,6 +151,58 @@ impl ConfigProvider {
         self.credential_servability_impl(true)
     }
 
+    /// Known-verdict non-parking
+    /// [`Self::credential_servability`] (wave 104
+    /// batch B): `Some` when standing verdicts decide
+    /// it, `None` when a cold file verdict (header or
+    /// pool) could still change it. A known
+    /// unresolvable header or a known-unavailable auth
+    /// decides `Unavailable` even beside an unknown
+    /// leg. Assignment judging answers `Some` inline
+    /// on its dedicated thread and spends judge
+    /// threads only on the unknown remainder, instead
+    /// of one thread per provider per payload compute
+    /// under CPU saturation.
+    pub fn credential_servability_known_nonblocking(&self) -> Option<CredentialServability> {
+        let mut header_unknown = false;
+        for (_name, value) in &self.transport.headers {
+            if let Some(reference) = vibe_router_core::parse_secret_reference(value) {
+                match pool::header_secret_resolvable_known_nonblocking(&reference) {
+                    Some(true) => {}
+                    Some(false) => return Some(CredentialServability::Unavailable),
+                    None => header_unknown = true,
+                }
+            }
+        }
+        let auth = match &self.auth {
+            vibe_router_core::Auth::None => Some(CredentialServability::Servable),
+            vibe_router_core::Auth::Bearer { key_pool }
+            | vibe_router_core::Auth::Header { key_pool, .. } => {
+                if self.key_pool.is_empty() {
+                    match key_pool.first() {
+                        Some(secret) => {
+                            pool::secret_resolvable_known_nonblocking(secret).map(|resolvable| {
+                                if resolvable {
+                                    CredentialServability::Servable
+                                } else {
+                                    CredentialServability::Unavailable
+                                }
+                            })
+                        }
+                        None => Some(CredentialServability::Unavailable),
+                    }
+                } else {
+                    self.key_pool.servability_known_nonblocking()
+                }
+            }
+        };
+        match auth {
+            Some(CredentialServability::Unavailable) => Some(CredentialServability::Unavailable),
+            Some(verdict) if !header_unknown => Some(verdict),
+            _ => None,
+        }
+    }
+
     fn credential_servability_impl(&self, nonblocking: bool) -> CredentialServability {
         for (_name, value) in &self.transport.headers {
             if let Some(reference) = vibe_router_core::parse_secret_reference(value) {

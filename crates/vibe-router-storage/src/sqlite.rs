@@ -524,6 +524,23 @@ pub struct UsagePruneReport {
 /// never blocks on disk; the async path applies backpressure via `send`.
 const WRITER_CAPACITY: usize = 4096;
 
+/// Caller bound for catalog/evidence snapshot
+/// load/save/delete (wave 104 batch B). Every caller is
+/// a background loop or a non-fatal startup seed (the
+/// catalog sync loop's replay/save/delete, the
+/// assignment evidence seed load/save), yet the awaits
+/// were unbounded: one wedged connection-mutex holder
+/// (an abandoned dashboard scan) stalled the catalog
+/// loop before its first fetch — replay pending
+/// forever, no sync — and held startup before health
+/// could answer. Past the bound the caller degrades
+/// exactly as on a storage error (replay skipped, save
+/// retried next sync, cold evidence); the blocking
+/// task may still land detached, which every caller
+/// already tolerates (idempotent upsert/delete, a
+/// seed that simply arrives too late to use).
+const SNAPSHOT_STORAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a backup (portable hydration / disk snapshot) may
 /// make no progress — consecutive `Busy`/`Locked` steps — before
 /// giving up with an error. `run_to_completion` retries those
@@ -820,6 +837,11 @@ pub struct SqliteStore {
     /// startup; ping then uses the main connection with a
     /// bounded async retry.
     ping_conn: Option<Arc<Mutex<rusqlite::Connection>>>,
+    /// Caller bound for catalog/evidence snapshot
+    /// load/save/delete (wave 104 batch B); a field so
+    /// tests can shrink it without waiting out the
+    /// production bound.
+    snapshot_storage_timeout: Duration,
 }
 
 /// Whether a `PRAGMA journal_mode` result reports WAL. SQLite
@@ -1244,6 +1266,29 @@ where
         .map_err(|e| BackendError::Unavailable(format!("{what} task failed: {e}")))?
 }
 
+/// [`run_blocking_backend`] with a caller bound (wave
+/// 104 batch B, see [`SNAPSHOT_STORAGE_TIMEOUT`]): the
+/// blocking task cannot be cancelled and may still
+/// land detached past the bound, so only callers whose
+/// operation is idempotent or safely late may use it.
+async fn run_blocking_backend_bounded<T, F>(
+    what: &'static str,
+    timeout: Duration,
+    body: F,
+) -> BackendResult<T>
+where
+    F: FnOnce() -> BackendResult<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::time::timeout(timeout, run_blocking_backend(what, body)).await {
+        Ok(result) => result,
+        Err(_) => Err(BackendError::Unavailable(format!(
+            "{what} timed out after {timeout:?} behind a wedged storage lock; \
+             the detached task may still land"
+        ))),
+    }
+}
+
 impl SqliteStore {
     /// Open (creating if needed) a disk-backed store, or `:memory:`.
     ///
@@ -1464,6 +1509,7 @@ impl SqliteStore {
             #[cfg(unix)]
             ping_identity,
             ping_conn,
+            snapshot_storage_timeout: SNAPSHOT_STORAGE_TIMEOUT,
         })
     }
 
@@ -4351,51 +4397,55 @@ impl StorageBackend for SqliteStore {
         // materializes under the connection mutex; keep that
         // read off the tokio worker like the other scans.
         let conn = self.conn.clone();
-        run_blocking_backend("catalog snapshot load", move || {
-            let conn = conn.lock();
-            // No row = no snapshot saved yet (a fresh database, or
-            // one written before snapshot persistence existed).
-            // Load-side payload cap: the byte length is checked in SQL
-            // (CAST AS BLOB — length() on TEXT counts characters) and
-            // an over-cap payload is never materialized into a Rust
-            // String. The cap used to be save-side only, so a row
-            // written by anything else was read and replayed whole.
-            // Over-cap is an Invalid error; the caller warns and
-            // starts empty, exactly like a corrupt payload.
-            let cap = MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES as i64;
-            let row = conn.query_row(
-                "SELECT url, generated_at, saved_at,
+        run_blocking_backend_bounded(
+            "catalog snapshot load",
+            self.snapshot_storage_timeout,
+            move || {
+                let conn = conn.lock();
+                // No row = no snapshot saved yet (a fresh database, or
+                // one written before snapshot persistence existed).
+                // Load-side payload cap: the byte length is checked in SQL
+                // (CAST AS BLOB — length() on TEXT counts characters) and
+                // an over-cap payload is never materialized into a Rust
+                // String. The cap used to be save-side only, so a row
+                // written by anything else was read and replayed whole.
+                // Over-cap is an Invalid error; the caller warns and
+                // starts empty, exactly like a corrupt payload.
+                let cap = MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES as i64;
+                let row = conn.query_row(
+                    "SELECT url, generated_at, saved_at,
                         CASE WHEN length(CAST(payload AS BLOB)) <= ?1
                              THEN payload ELSE '' END,
                         length(CAST(payload AS BLOB))
                  FROM catalog_snapshot WHERE id = 1",
-                [cap],
-                |r| {
-                    Ok((
-                        CatalogSnapshot {
-                            url: r.get(0)?,
-                            generated_at: r.get(1)?,
-                            saved_at: r.get(2)?,
-                            payload: r.get(3)?,
-                        },
-                        r.get::<_, i64>(4)?,
-                    ))
-                },
-            );
-            match row {
-                Ok((snapshot, payload_bytes)) => {
-                    if payload_bytes > cap {
-                        return Err(BackendError::Invalid(format!(
-                            "catalog snapshot payload is {payload_bytes} bytes, over the \
+                    [cap],
+                    |r| {
+                        Ok((
+                            CatalogSnapshot {
+                                url: r.get(0)?,
+                                generated_at: r.get(1)?,
+                                saved_at: r.get(2)?,
+                                payload: r.get(3)?,
+                            },
+                            r.get::<_, i64>(4)?,
+                        ))
+                    },
+                );
+                match row {
+                    Ok((snapshot, payload_bytes)) => {
+                        if payload_bytes > cap {
+                            return Err(BackendError::Invalid(format!(
+                                "catalog snapshot payload is {payload_bytes} bytes, over the \
                              {MAX_CATALOG_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it"
-                        )));
+                            )));
+                        }
+                        Ok(Some(snapshot))
                     }
-                    Ok(Some(snapshot))
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(BackendError::Query(e.to_string())),
                 }
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(BackendError::Query(e.to_string())),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -4415,26 +4465,30 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let snapshot = snapshot.clone();
-        run_blocking_backend("catalog snapshot save", move || {
-            let conn = conn.lock();
-            conn.execute(
-                "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
+        run_blocking_backend_bounded(
+            "catalog snapshot save",
+            self.snapshot_storage_timeout,
+            move || {
+                let conn = conn.lock();
+                conn.execute(
+                    "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
                  VALUES (1, ?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET
                     url = ?1, generated_at = ?2, saved_at = ?3, payload = ?4",
-                rusqlite::params![
-                    snapshot.url,
-                    snapshot.generated_at,
-                    snapshot.saved_at,
-                    snapshot.payload
-                ],
-            )
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-            drop(conn);
-            // Portable mode must snapshot the catalog row to disk too.
-            dirty.store(true, Ordering::Relaxed);
-            Ok(())
-        })
+                    rusqlite::params![
+                        snapshot.url,
+                        snapshot.generated_at,
+                        snapshot.saved_at,
+                        snapshot.payload
+                    ],
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+                drop(conn);
+                // Portable mode must snapshot the catalog row to disk too.
+                dirty.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -4444,20 +4498,24 @@ impl StorageBackend for SqliteStore {
         // must not park an async worker behind a scan.
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
-        run_blocking_backend("catalog snapshot delete", move || {
-            let changed = {
-                let conn = conn.lock();
-                conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
-                    .map_err(|e| BackendError::Query(e.to_string()))?
-            };
-            if changed > 0 {
-                // Portable mode must drop the catalog row on
-                // disk too, or the deleted snapshot
-                // resurrects on restart.
-                dirty.store(true, Ordering::Relaxed);
-            }
-            Ok(())
-        })
+        run_blocking_backend_bounded(
+            "catalog snapshot delete",
+            self.snapshot_storage_timeout,
+            move || {
+                let changed = {
+                    let conn = conn.lock();
+                    conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
+                        .map_err(|e| BackendError::Query(e.to_string()))?
+                };
+                if changed > 0 {
+                    // Portable mode must drop the catalog row on
+                    // disk too, or the deleted snapshot
+                    // resurrects on restart.
+                    dirty.store(true, Ordering::Relaxed);
+                }
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -4466,40 +4524,44 @@ impl StorageBackend for SqliteStore {
         // blocking pool, payload cap checked in SQL so an
         // over-cap row is never materialized whole.
         let conn = self.conn.clone();
-        run_blocking_backend("evidence snapshot load", move || {
-            let conn = conn.lock();
-            let cap = MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES as i64;
-            let row = conn.query_row(
-                "SELECT saved_at,
+        run_blocking_backend_bounded(
+            "evidence snapshot load",
+            self.snapshot_storage_timeout,
+            move || {
+                let conn = conn.lock();
+                let cap = MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES as i64;
+                let row = conn.query_row(
+                    "SELECT saved_at,
                         CASE WHEN length(CAST(payload AS BLOB)) <= ?1
                              THEN payload ELSE '' END,
                         length(CAST(payload AS BLOB))
                  FROM evidence_snapshot WHERE id = 1",
-                [cap],
-                |r| {
-                    Ok((
-                        EvidenceSnapshot {
-                            saved_at: r.get(0)?,
-                            payload: r.get(1)?,
-                        },
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            );
-            match row {
-                Ok((snapshot, payload_bytes)) => {
-                    if payload_bytes > cap {
-                        return Err(BackendError::Invalid(format!(
-                            "evidence snapshot payload is {payload_bytes} bytes, over the \
+                    [cap],
+                    |r| {
+                        Ok((
+                            EvidenceSnapshot {
+                                saved_at: r.get(0)?,
+                                payload: r.get(1)?,
+                            },
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                );
+                match row {
+                    Ok((snapshot, payload_bytes)) => {
+                        if payload_bytes > cap {
+                            return Err(BackendError::Invalid(format!(
+                                "evidence snapshot payload is {payload_bytes} bytes, over the \
                              {MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES}-byte cap; ignoring it"
-                        )));
+                            )));
+                        }
+                        Ok(Some(snapshot))
                     }
-                    Ok(Some(snapshot))
+                    Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                    Err(e) => Err(BackendError::Query(e.to_string())),
                 }
-                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-                Err(e) => Err(BackendError::Query(e.to_string())),
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -4514,21 +4576,25 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let snapshot = snapshot.clone();
-        run_blocking_backend("evidence snapshot save", move || {
-            let conn = conn.lock();
-            conn.execute(
-                "INSERT INTO evidence_snapshot (id, saved_at, payload)
+        run_blocking_backend_bounded(
+            "evidence snapshot save",
+            self.snapshot_storage_timeout,
+            move || {
+                let conn = conn.lock();
+                conn.execute(
+                    "INSERT INTO evidence_snapshot (id, saved_at, payload)
                  VALUES (1, ?1, ?2)
                  ON CONFLICT(id) DO UPDATE SET
                     saved_at = ?1, payload = ?2",
-                rusqlite::params![snapshot.saved_at, snapshot.payload],
-            )
-            .map_err(|e| BackendError::Query(e.to_string()))?;
-            // Portable mode: the seed must reach disk too,
-            // or a restart replays the older snapshot.
-            dirty.store(true, Ordering::Relaxed);
-            Ok(())
-        })
+                    rusqlite::params![snapshot.saved_at, snapshot.payload],
+                )
+                .map_err(|e| BackendError::Query(e.to_string()))?;
+                // Portable mode: the seed must reach disk too,
+                // or a restart replays the older snapshot.
+                dirty.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -6542,6 +6608,100 @@ mod tests {
         store.ping().await.expect("live store pings");
         store.ping().await.expect("ping is repeatable");
         assert_eq!(store.totals().unwrap().requests, 0, "ping wrote nothing");
+    }
+
+    /// Wave 104 batch B: catalog/evidence snapshot
+    /// load/save/delete awaited the blocking pool
+    /// unbounded, so a wedged connection-mutex holder
+    /// stalled the catalog sync loop before its first
+    /// fetch and held the non-fatal evidence seed (and
+    /// startup with it) forever. Each call now answers
+    /// a named timeout at the snapshot bound; the
+    /// detached task may still land, which the
+    /// idempotent callers tolerate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn snapshot_storage_calls_bounded_behind_wedged_lock_wave104() {
+        let mut store = SqliteStore::open_sync(":memory:").unwrap();
+        store.snapshot_storage_timeout = Duration::from_millis(100);
+        let store = Arc::new(store);
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let catalog = CatalogSnapshot {
+            url: "https://example.invalid/catalog.json".into(),
+            generated_at: None,
+            saved_at: 1,
+            payload: "{}".into(),
+        };
+        let evidence = EvidenceSnapshot {
+            saved_at: 1,
+            payload: "{}".into(),
+        };
+        for (what, result) in [
+            (
+                "catalog load",
+                tokio::time::timeout(Duration::from_secs(2), store.get_catalog_snapshot())
+                    .await
+                    .expect("catalog load bounded")
+                    .map(|_| ()),
+            ),
+            (
+                "catalog save",
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    store.save_catalog_snapshot(&catalog),
+                )
+                .await
+                .expect("catalog save bounded"),
+            ),
+            (
+                "catalog delete",
+                tokio::time::timeout(Duration::from_secs(2), store.delete_catalog_snapshot())
+                    .await
+                    .expect("catalog delete bounded"),
+            ),
+            (
+                "evidence load",
+                tokio::time::timeout(Duration::from_secs(2), store.get_evidence_snapshot())
+                    .await
+                    .expect("evidence load bounded")
+                    .map(|_| ()),
+            ),
+            (
+                "evidence save",
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    store.save_evidence_snapshot(&evidence),
+                )
+                .await
+                .expect("evidence save bounded"),
+            ),
+        ] {
+            let err = result.expect_err(&format!("{what} must time out behind the wedged lock"));
+            assert!(
+                err.to_string().contains("timed out"),
+                "{what} names the timeout: {err}"
+            );
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // Recovery: the same calls succeed once the lock frees.
+        store
+            .save_catalog_snapshot(&catalog)
+            .await
+            .expect("catalog save recovers");
+        assert!(store.get_catalog_snapshot().await.unwrap().is_some());
+        store
+            .save_evidence_snapshot(&evidence)
+            .await
+            .expect("evidence save recovers");
+        assert!(store.get_evidence_snapshot().await.unwrap().is_some());
     }
 
     /// Wave 93 batch B: CRUD reads/writes take the
