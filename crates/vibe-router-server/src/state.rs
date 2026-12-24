@@ -1906,6 +1906,12 @@ impl SerializedPayload {
             body: axum::body::Bytes::from(body),
         }
     }
+
+    /// Wrap an already-rendered non-JSON body (the
+    /// Prometheus exposition) for the same flight.
+    pub(crate) fn from_body(body: axum::body::Bytes) -> Self {
+        Self { body }
+    }
 }
 
 /// Why an admin payload build failed, in the two
@@ -1924,10 +1930,11 @@ pub(crate) enum AdminPayloadError {
 /// The admin surfaces whose payload builds
 /// single-flight (wave 99 batch B): the 5s dashboard
 /// polls (status, health) plus the page-load lists
-/// (free-tiers, providers, combos, rates, connect),
-/// each of which rebuilt the whole registry/health
-/// JSON per request. One flight per surface; surfaces
-/// never answer from each other's payload.
+/// (free-tiers, providers, combos, rates, connect)
+/// and the metrics scrape, each of which rebuilt the
+/// whole registry/health payload per request. One
+/// flight per surface; surfaces never answer from
+/// each other's payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AdminSurface {
     Status,
@@ -1937,10 +1944,11 @@ pub(crate) enum AdminSurface {
     Combos,
     Rates,
     Connect,
+    Metrics,
 }
 
 impl AdminSurface {
-    const COUNT: usize = 7;
+    const COUNT: usize = 8;
 
     fn index(self) -> usize {
         self as usize

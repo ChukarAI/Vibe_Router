@@ -162,7 +162,12 @@ fn validation_error(message: String) -> RouterError {
 /// Admin (`/api/*`) error envelope: same `error.message` / `type` /
 /// `code` shape everywhere on the admin surface, so dashboard and CLI
 /// clients parse one shape.
-fn admin_error(status: StatusCode, message: &str, err_type: &str, code: &str) -> Response {
+pub(crate) fn admin_error(
+    status: StatusCode,
+    message: &str,
+    err_type: &str,
+    code: &str,
+) -> Response {
     (
         status,
         Json(json!({"error": {"message": message, "type": err_type, "code": code}})),

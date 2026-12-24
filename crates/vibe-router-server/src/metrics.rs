@@ -180,8 +180,37 @@ pub async fn api_metrics(
     if let Some(err) = reject_unknown_query(&uri, true) {
         return err;
     }
-    let body = render(&state).await;
-    ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
+    // Concurrent scrapes share one render (wave 99
+    // batch B, admin herd residual): the exposition
+    // rebuild (registry list, per-model health/circuit
+    // snapshots, formatting) ran per scrape on a tokio
+    // worker. Sequential scrapes still render fresh -
+    // counters never stale past the flight.
+    let compute_state = state.clone();
+    let result = state
+        .admin_payload(crate::state::AdminSurface::Metrics, move || async move {
+            Ok(Arc::new(crate::state::SerializedPayload::from_body(
+                axum::body::Bytes::from(render(&compute_state).await),
+            )))
+        })
+        .await;
+    match result {
+        Ok(payload) => (
+            [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
+            payload.body.clone(),
+        )
+            .into_response(),
+        // The render is infallible; a flight error here
+        // is unreachable by construction, answered in
+        // the admin envelope rather than panicking.
+        Err(crate::state::AdminPayloadError::Persistence(message))
+        | Err(crate::state::AdminPayloadError::Build(message)) => crate::routes::admin_error(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            &message,
+            "server_error",
+            "internal_error",
+        ),
+    }
 }
 
 async fn render(state: &Arc<AppState>) -> String {
