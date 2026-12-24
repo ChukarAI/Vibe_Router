@@ -595,6 +595,7 @@ const I18N_EN = {
   offer_requires_deposit: "deposit required",
   free_tier_offer_line: "Free tier (recurring stated limits)",
   card_or_deposit_offer_line: "Card or deposit required",
+  unknown_offer_line: "Offer not recognized — not treated as recurring free",
   catalog_offers_title: "One-time credit in the catalog (not registered)",
   catalog_offers_desc: "These catalog providers state a finite one-time credit grant, not daily or recurring free. They have no route here until the operator registers the provider and its credential. A grant size no source stated is shown as not stated, never invented.",
   catalog_offer_unregistered: "Not registered: no route until the operator configures this provider.",
@@ -1130,6 +1131,7 @@ const I18N_FA = {
   offer_requires_deposit: "سپرده لازم است",
   free_tier_offer_line: "سطح رایگان (محدودیت‌های تکرارشونده اعلام‌شده)",
   card_or_deposit_offer_line: "کارت یا سپرده لازم است",
+  unknown_offer_line: "پیشنهاد شناخته‌شده نیست — رایگانِ تکرارشونده به حساب نمی‌آید",
   catalog_offers_title: "اعتبار یک‌باره در کاتالوگ (ثبت‌نشده)",
   catalog_offers_desc: "این ارائه‌دهنده‌های کاتالوگ یک اعتبار محدود یک‌باره اعلام کرده‌اند، نه سهمیه روزانه یا رایگانِ تکرارشونده. تا وقتی اپراتور ارائه‌دهنده و اعتبارنامه‌اش را ثبت نکند، اینجا مسیری ندارند. اندازه اعتباری که هیچ منبعی اعلام نکرده باشد «اعلام‌نشده» نشان داده می‌شود و هرگز ساخته نمی‌شود.",
   catalog_offer_unregistered: "ثبت‌نشده: تا وقتی اپراتور این ارائه‌دهنده را پیکربندی نکند، مسیری ندارد.",
@@ -2787,9 +2789,10 @@ function renderRoleCard(roleKey, roleData) {
     meta.appendChild(
       badge(
         roleOfferLine,
-        roleData.offer.type === "one_time_credit"
-          ? "warn role-offer-badge"
-          : "role-class-badge role-offer-badge",
+        roleData.offer.type === "free_tier" ||
+          roleData.offer.type === "card_or_deposit"
+          ? "role-class-badge role-offer-badge"
+          : "warn role-offer-badge",
         roleData.offer.note ? ltr(roleData.offer.note) : undefined
       )
     );
@@ -3858,7 +3861,12 @@ function offerLine(offer) {
   }
   if (offer.type === "free_tier") return t("free_tier_offer_line");
   if (offer.type === "card_or_deposit") return t("card_or_deposit_offer_line");
-  return null;
+  // Fail closed (wave 96 batch C): `unknown` is the wire
+  // type for unrecognized catalog offer vocabulary, and
+  // any future type this build does not know reads the
+  // same way — labelled not-recurring-free, never
+  // silently unlabelled beside quota lines.
+  return t("unknown_offer_line");
 }
 
 function appendOfferLines(card, offer, claimUrl, requiresCard, requiresDeposit) {

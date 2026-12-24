@@ -11861,6 +11861,15 @@ id = "m"
             demo.contains("exit 130") && demo.contains("exit 143"),
             "INT/TERM traps exit after cleanup, not resume: {demo}"
         );
+        // Wave 96 batch C: the generated demo config is
+        // chmod 600, so a stranger's first run does not
+        // open with group-readable/writable warnings
+        // about a file the script itself just created
+        // (umask 022/007 both trip the config check).
+        assert!(
+            demo.contains("chmod 600 \"$CONFIG\""),
+            "demo config restricted before validate/serve: {demo}"
+        );
         #[cfg(unix)]
         for (name, port, needle) in [
             ("non-numeric", "abc", "must be a port number"),

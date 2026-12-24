@@ -155,6 +155,11 @@ sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:__BACKUP__\//" \
     -e "s/:__BACKUP__\//:$BACKUP_PORT\//" \
     -e "s/:__PEER__\//:$PEER_PORT\//" \
     "$SCRIPT_DIR/vibe-router.toml" > "$CONFIG"
+# Restrict the generated config (wave 96 batch C): at a
+# normal umask it lands group-readable, so a stranger's
+# first run opened with group-readable/writable warnings
+# about a file this script itself just created.
+chmod 600 "$CONFIG"
 DB="$TMP_DIR/vibe-router-demo.db"
 
 if [ ! -x "$BIN" ]; then

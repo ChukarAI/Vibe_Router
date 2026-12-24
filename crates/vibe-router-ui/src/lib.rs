@@ -1019,6 +1019,30 @@ mod tests {
             role_card.contains("offerLine(roleData.offer)"),
             "role card renders offerLine(roleData.offer): {role_card}"
         );
+        // Wave 96 batch C: an `unknown` stated offer (the
+        // fail-closed wire type for unrecognized catalog
+        // vocabulary) must be labelled on free-tier and
+        // role cards, never silently unlabelled beside
+        // quota lines that read as recurring free. Any
+        // unrecognized future type fails closed the same
+        // way (offerLine's default is the unknown line,
+        // not null).
+        assert_eq!(
+            js.matches("unknown_offer_line:").count(),
+            2,
+            "unknown_offer_line in both languages"
+        );
+        let offer_line = js
+            .split("function offerLine")
+            .nth(1)
+            .expect("offerLine present");
+        let offer_line = &offer_line[..offer_line
+            .find("\nfunction appendOfferLines")
+            .unwrap_or(offer_line.len())];
+        assert!(
+            offer_line.contains("unknown_offer_line"),
+            "offerLine labels unknown/unrecognized offers: {offer_line}"
+        );
         assert!(html.contains("id=\"free-tiers-catalog-offers\""));
         assert!(html.contains("id=\"free-tiers-catalog-grid\""));
         assert!(html.contains("One-time credit in the catalog (not registered)"));

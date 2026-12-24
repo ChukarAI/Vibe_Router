@@ -190,7 +190,9 @@ it fails fast with the terminal 429/503 + `Retry-After` instead of sleeping
 inside the request for a whole cooldown, which queued every request behind
 the block under load.
 
-Per-member retry budget (opt-in, absent = today's behaviour):
+Per-member retry budget (`strategy.max_member_elapsed_ms`
+defaults to 30000 since wave 96 batch A, `0` disables it;
+`strategy.max_member_attempts` stays opt-in):
 `strategy.max_member_elapsed_ms` bounds one member's attempt (sends plus
 same-candidate retry sleeps) by `min(global deadline, attempt start + cap)`,
 passed to the transport as the request deadline and used for the
@@ -201,7 +203,7 @@ cap can only hasten failover, never manufacture a terminal timeout.
 caps contacted sends to one member, first send included, as an extra
 condition in the retry gate. A member bound that ends an attempt is named
 honestly in the route explanation (`member_budget_exhausted: true`,
-additive, serialized only when true). Independently of the opt-ins, a
+additive, serialized only when true). Independently of the bounds, a
 same-candidate retry never fires before the upstream's stated
 `Retry-After`: the effective delay is `max(configured, stated)`; with an
 untried alternative behind the member a stated wait longer than the
