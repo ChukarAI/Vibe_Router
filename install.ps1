@@ -46,9 +46,13 @@ if (-not $Version) {
 # not a release version by name, before any download:
 # surrounding spaces used to reach the URL and the
 # failure blamed unpublished assets (wave 102 batch C,
-# install.sh parity).
+# install.sh parity). Wave 104 batch C: the regex now
+# also refuses empty components (`1.0.0.`, `1..2.3`),
+# a trailing prerelease/build separator (`1.0.0-`),
+# and leading-zero core components (`01.0.0`), which
+# install.sh already refused.
 $Version = $Version.Trim() -replace '^v', ''
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*$') {
+if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
     throw "install: VIBE_ROUTER_VERSION '$Version' is not a release version (expected e.g. 1.0.0)"
 }
 
@@ -56,8 +60,24 @@ $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
            else { "https://github.com/$Repo/releases/download/v$Version" }
 # A mirror base URL pasted with a trailing slash doubled
 # the separator in every download URL, which strict
-# static hosts 404 (wave 101 batch C).
-$BaseUrl = $BaseUrl.TrimEnd('/')
+# static hosts 404 (wave 101 batch C). Strip trailing
+# slashes, never the scheme's own `//` (a bare
+# `https://` used to trim to `https:`).
+while ($BaseUrl.EndsWith('/') -and -not $BaseUrl.EndsWith('://')) {
+    $BaseUrl = $BaseUrl.TrimEnd('/')
+}
+# A mirror base carrying a query string or fragment (or
+# no scheme/host at all) mangles every download path,
+# and the failure then blamed unpublished assets
+# (wave 104 batch C, install.sh parity). Refuse it by
+# name before any download; the pasted value is never
+# printed (it may carry a token).
+if ($BaseUrl -match '[?#\s]') {
+    throw "install: VIBE_ROUTER_BASE_URL must not contain a query string, fragment, or whitespace; give the bare release-asset base URL"
+}
+if ($BaseUrl -notmatch '^(?i)https?://[^/]') {
+    throw "install: VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/$Repo/releases/download/v$Version)"
+}
 $Archive = "vibe-router-$Version-$Target.zip"
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("vibe-router-install-" + [guid]::NewGuid())

@@ -12295,6 +12295,221 @@ id = "m"
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave104_healthcheck_installer_demo() {
+        // Wave 104 batch C (first-touch audit): the Docker
+        // HEALTHCHECK hardcoded port 20128, so a container
+        // started with an overridden --port (or a config
+        // port and no --port) reported unhealthy forever
+        // while serving fine; the installers accepted
+        // version spellings that are not release versions
+        // (`1.0.0-`, `1.0.0+`, `01.0.0`, and on Windows
+        // empty components) and mirror base URLs carrying
+        // a query/fragment, so the download failure then
+        // blamed unpublished assets; and demo.sh treated a
+        // directory as the binary (directories are +x) and
+        // died with a bare "Is a directory".
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+
+        // Docker: the healthcheck follows the configured
+        // bind, exercised through the real script with a
+        // stub curl that records the URL it was asked for.
+        let dockerfile = read("Dockerfile");
+        assert!(
+            dockerfile.contains("docker-healthcheck.sh"),
+            "Dockerfile ships the healthcheck script: {dockerfile}"
+        );
+        assert!(
+            !dockerfile.contains("127.0.0.1:20128/health/ready"),
+            "healthcheck must not hardcode the default port: {dockerfile}"
+        );
+        let dir = temp_dir("healthcheck-wave104");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let curl_stub = bin.join("curl");
+        std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let cmdline = dir.join("cmdline");
+        let config = dir.join("vibe-router.toml");
+        let run_healthcheck = |argv: &[&str], config_body: Option<&str>| -> (bool, String) {
+            let mut raw = Vec::new();
+            for arg in argv {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            std::fs::write(&cmdline, raw).unwrap();
+            match config_body {
+                Some(body) => std::fs::write(&config, body).unwrap(),
+                None => {
+                    std::fs::remove_file(&config).ok();
+                }
+            }
+            let out = std::process::Command::new("sh")
+                .arg(root.join("docker-healthcheck.sh"))
+                .env("PATH", &path_env)
+                .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", &config)
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        // Overridden --port wins over the config port.
+        let (ok, text) = run_healthcheck(
+            &[
+                "vibe-router",
+                "serve",
+                "--host",
+                "0.0.0.0",
+                "--port",
+                "8080",
+                "--config",
+                "/data/vibe-router.toml",
+            ],
+            Some("[server]\nport = 9090\n"),
+        );
+        assert!(
+            ok && text.contains("http://127.0.0.1:8080/health/ready"),
+            "{text}"
+        );
+        // Attached/equals short forms, IPv6 wildcard host.
+        let (ok, text) = run_healthcheck(
+            &[
+                "/usr/local/bin/vibe-router",
+                "serve",
+                "--host=::",
+                "-p=7070",
+            ],
+            None,
+        );
+        assert!(
+            ok && text.contains("http://[::1]:7070/health/ready"),
+            "{text}"
+        );
+        // No --port: the config [server] port is followed,
+        // ignoring comments and other sections' ports.
+        let (ok, text) = run_healthcheck(
+            &["vibe-router", "serve", "--config", "/data/vibe-router.toml"],
+            Some(
+                "# port = 1111\n[storage]\nport = 2222\n[server]\nhost = \"0.0.0.0\"\nport = 9_090 # mine\n",
+            ),
+        );
+        assert!(
+            ok && text.contains("http://127.0.0.1:9090/health/ready"),
+            "{text}"
+        );
+        // Dotted server.port spelling.
+        let (ok, text) = run_healthcheck(
+            &["vibe-router", "serve"],
+            Some("server.port = 6060\nserver.host = \"192.168.1.5\"\n"),
+        );
+        assert!(
+            ok && text.contains("http://192.168.1.5:6060/health/ready"),
+            "{text}"
+        );
+        // Nothing configured: the documented default.
+        let (ok, text) = run_healthcheck(&["vibe-router", "serve"], None);
+        assert!(
+            ok && text.contains("http://127.0.0.1:20128/health/ready"),
+            "{text}"
+        );
+        // A foreign PID 1 cmdline is not parsed for flags.
+        let (ok, text) = run_healthcheck(&["sleep", "--port", "1234"], None);
+        assert!(
+            ok && text.contains("http://127.0.0.1:20128/health/ready"),
+            "{text}"
+        );
+        // An invalid configured port fails the check by
+        // name instead of probing some other port green.
+        let (ok, text) =
+            run_healthcheck(&["vibe-router", "serve"], Some("[server]\nport = 99999\n"));
+        assert!(!ok && text.contains("port"), "invalid port named: {text}");
+
+        // Installers refuse non-release versions and
+        // query/fragment mirror bases before any download.
+        for (version, base) in [
+            ("1.0.0-", "http://127.0.0.1:9/x"),
+            ("1.0.0+", "http://127.0.0.1:9/x"),
+            ("01.0.0", "http://127.0.0.1:9/x"),
+            ("1.0.0-alpha..1", "http://127.0.0.1:9/x"),
+            ("1.0.0", "http://127.0.0.1:9/x?y=1"),
+            ("1.0.0", "http://127.0.0.1:9/x#frag"),
+            ("1.0.0", "notaurl"),
+            ("1.0.0", "https://"),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("VIBE_ROUTER_VERSION", version)
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "{version} {base}: {text}");
+            assert!(
+                !text.contains("Downloading"),
+                "refused before download ({version} {base}): {text}"
+            );
+            assert!(
+                text.contains("is not a release version") || text.contains("VIBE_ROUTER_BASE_URL"),
+                "named refusal ({version} {base}): {text}"
+            );
+        }
+        // install.ps1 parity (static only, no Windows here):
+        // the version regex refuses empty components and a
+        // trailing -/+, and the base URL check exists.
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("VIBE_ROUTER_BASE_URL must not contain"),
+            "ps1 refuses query/fragment bases: {install_ps1}"
+        );
+        assert!(
+            !install_ps1.contains("[0-9A-Za-z.+-]*$"),
+            "ps1 version regex must not accept empty components: {install_ps1}"
+        );
+
+        // demo.sh: a directory is not a binary.
+        let out = std::process::Command::new("bash")
+            .arg(root.join("examples/demo/demo.sh"))
+            .arg(&dir)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "directory refused: {text}");
+        assert!(
+            text.contains("binary not found"),
+            "named refusal, not a bare shell error: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn readme_quickstart_key_placeholder_is_paste_safe_wave98() {
         // Wave 98 batch C (first-touch audit): the README

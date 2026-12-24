@@ -12278,6 +12278,24 @@ fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
     }
 }
 
+/// 401 hints (wave 104 batch C, first-touch): a bare
+/// "Missing or invalid API key" told a stranger neither
+/// which header spelling nor which config field the
+/// surface wanted — worst on the admin API, where a
+/// valid inference key is simply the wrong kind of key.
+/// Each surface names its header and config field;
+/// never any key material.
+pub(crate) const INFERENCE_401_HINT: &str = "Missing or invalid API key: send \
+    Authorization: Bearer <key> (or x-api-key: <key>) matching server.api_keys";
+pub(crate) const READONLY_401_HINT: &str = "Missing or invalid API key: send \
+    Authorization: Bearer <key> (or x-api-key: <key>) matching \
+    server.api_keys or server.admin_keys";
+pub(crate) const ANTHROPIC_401_HINT: &str = "Missing or invalid API key: send \
+    x-api-key: <key> (or Authorization: Bearer <key>) matching server.api_keys";
+pub(crate) const ADMIN_401_HINT: &str = "Missing or invalid admin API key: send \
+    Authorization: Bearer <key> matching server.admin_keys (or \
+    server.api_keys when no admin keys are configured)";
+
 pub(crate) fn check_auth(
     state: &Arc<AppState>,
     headers: &axum::http::HeaderMap,
@@ -12298,7 +12316,7 @@ pub(crate) fn check_auth(
         None => {
             state.note_failed_auth("inference");
             Err(Box::new(error_response(&RouterError::Unauthorized(
-                "Missing or invalid API key".into(),
+                INFERENCE_401_HINT.into(),
             ))))
         }
     }
@@ -12365,13 +12383,13 @@ pub(crate) fn check_auth_readonly_surface(
     if admin_surface {
         Some(admin_error(
             StatusCode::UNAUTHORIZED,
-            "Missing or invalid API key",
+            ADMIN_401_HINT,
             "authentication_error",
             "invalid_api_key",
         ))
     } else {
         Some(error_response(&RouterError::Unauthorized(
-            "Missing or invalid API key".into(),
+            READONLY_401_HINT.into(),
         )))
     }
 }
@@ -12404,7 +12422,7 @@ pub(crate) fn check_auth_anthropic(
             Err(Box::new(anthropic_error(
                 StatusCode::UNAUTHORIZED,
                 "authentication_error",
-                "Missing or invalid API key",
+                ANTHROPIC_401_HINT,
             )))
         }
     }

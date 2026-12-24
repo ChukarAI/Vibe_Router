@@ -7665,6 +7665,62 @@ async fn unknown_api_requires_auth_and_surfaces_keep_their_envelopes() {
 }
 
 #[tokio::test]
+async fn unauthorized_hints_name_the_key_and_header_wave104() {
+    // Wave 104 batch C (first-touch audit): every 401
+    // said only "Missing or invalid API key". A stranger
+    // holding a valid inference key against the admin
+    // API (distinct admin_keys configured), or an
+    // Anthropic client that sent no x-api-key, got no
+    // hint which key or header the surface wanted. The
+    // hint names the header spelling and the config
+    // field, never any key material.
+    let mock = MockUpstream::json(200, "OK", OK_BODY).await;
+    let mut cfg = combo_cfg(&mock.url(), &mock.url());
+    cfg.server.api_keys = vec!["sk-inference".into()];
+    cfg.server.admin_keys = vec!["sk-admin".into()];
+    let (base, _state) = spawn_server(&cfg).await;
+    let c = client();
+
+    // Inference surface, no key.
+    let resp = c.get(format!("{base}/v1/models")).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("Authorization: Bearer"), "{message}");
+    assert!(message.contains("server.api_keys"), "{message}");
+
+    // Admin surface with the (valid) inference key: the
+    // hint must say an admin key is required, not imply
+    // the presented key is simply wrong.
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("authorization", concat!("Bearer ", "sk-", "inference"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("admin"), "{message}");
+    assert!(message.contains("server.admin_keys"), "{message}");
+    assert!(!message.contains("sk-inference"), "{message}");
+
+    // Anthropic surface, no key: x-api-key is the native
+    // spelling there.
+    let resp = c
+        .post(format!("{base}/v1/messages"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("x-api-key"), "{message}");
+    assert!(message.contains("server.api_keys"), "{message}");
+}
+
+#[tokio::test]
 async fn rate_ceiling_and_lookalike_404s_are_json_with_auth_first() {
     // Regression (audit): POST /api/rates accepted u64::MAX
     // (cost wrapped negative, budget gate disabled), and

@@ -115,7 +115,11 @@ mount yourself gets no such default: it must set
 `server.api_keys`, or the same explicit opt-in while the
 published port stays on loopback. The image `HEALTHCHECK` curls
 the unauthenticated readiness probe (`/health/ready`, see Health
-Probes below), so it keeps working when keys are set.
+Probes below), so it keeps working when keys are set; it follows
+the configured bind (`--port`/`--host` on the container command,
+else `server.port`/`server.host` in the config, else the
+20128 default), so overriding the container port does not leave
+a healthy gateway reporting unhealthy.
 
 **Platform floor for the prebuilt binaries:** Linux needs
 **glibc >= 2.39** (the binaries are built on ubuntu-24.04;
@@ -1189,7 +1193,7 @@ services:
     volumes:
       - vibe-router-data:/data
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:20128/health/ready"]
+      test: ["CMD", "/usr/local/bin/docker-healthcheck.sh"]
       interval: 30s
       timeout: 5s
       start_period: 10s

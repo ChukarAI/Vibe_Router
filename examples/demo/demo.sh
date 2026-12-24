@@ -177,7 +177,10 @@ sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:__BACKUP__\//" \
 chmod 600 "$CONFIG"
 DB="$TMP_DIR/vibe-router-demo.db"
 
-if [ ! -x "$BIN" ]; then
+# -f as well as -x (wave 104 batch C): a directory is
+# +x, so a directory passed as the binary reached the
+# validate beat and died with a bare "Is a directory".
+if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
     echo "error: vibe-router binary not found/executable: $BIN" >&2
     echo "build it first (cargo build --release) or pass its path:" >&2
     echo "  $0 /path/to/vibe-router" >&2

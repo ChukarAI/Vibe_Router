@@ -122,8 +122,23 @@ case "$version" in
       # shape above and reached the download, whose 404
       # then blamed unpublished assets; install.ps1's
       # regex refuses them by name (wave 103 batch C
-      # parity).
-      *[!0-9A-Za-z.+-]*|*..*|*.)
+      # parity). Wave 104 batch C: the same for a
+      # trailing prerelease/build separator (`1.0.0-`,
+      # `1.0.0+`), an empty first prerelease/build
+      # identifier (`1.0.0-.alpha`), a second build
+      # separator, and leading-zero core components
+      # (`01.0.0`, which no release tag or --version
+      # output ever spells that way).
+      *[!0-9A-Za-z.+-]*|*..*|*.|*-|*+|*+*+*)
+        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+    esac
+    core_version="${version%%[-+]*}"
+    case "$core_version" in
+      0[0-9]*.*|*.0[0-9]*.*|*.0[0-9]*)
+        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+    esac
+    case "${version#"$core_version"}" in
+      -.*|+.*)
         fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     ;;
@@ -144,6 +159,24 @@ while :; do
     *) break ;;
   esac
 done
+# A mirror base carrying a query string or fragment (or
+# no scheme/host at all) mangles every download path
+# (`$base/archive` lands after the query), and the
+# failure then blamed unpublished assets (wave 104
+# batch C, proof.sh parity). Refuse it by name before
+# any download; the pasted value is never printed (it
+# may carry a token). file:// stays valid: the release
+# rehearsal installs from a local dist directory.
+case "$base_url" in
+  *'?'*|*'#'*|*[[:space:]]*)
+    fail "VIBE_ROUTER_BASE_URL must not contain a query string, fragment, or whitespace; give the bare release-asset base URL" ;;
+esac
+base_url_lower="$(printf '%s' "$base_url" | tr '[:upper:]' '[:lower:]')"
+case "$base_url_lower" in
+  http://?*|https://?*|file://?*) ;;
+  *)
+    fail "VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+esac
 archive="vibe-router-${version}-${target}.tar.gz"
 
 tmp="$(mktemp -d)"

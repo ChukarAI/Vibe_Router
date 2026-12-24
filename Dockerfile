@@ -42,6 +42,7 @@ RUN apt-get update \
  && mkdir -p /data && chown vibe:vibe /data
 COPY --from=build /src/target/release/vibe-router /usr/local/bin/vibe-router
 COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --chmod=755 docker-healthcheck.sh /usr/local/bin/docker-healthcheck.sh
 COPY vibe-router.toml.example /data/vibe-router.toml.example
 USER vibe
 WORKDIR /data
@@ -53,8 +54,12 @@ EXPOSE 20128
 # gateway). Readiness = process + storage + not draining only:
 # a green HEALTHCHECK does NOT mean inference can serve (zero
 # providers configured, a catalog replay still pending, or dead
-# upstreams all stay green by design).
+# upstreams all stay green by design). The probe script follows
+# the configured bind (--port/--host on the server command line,
+# else server.port/server.host in the config, else the defaults)
+# instead of hardcoding 20128, so an overridden port does not
+# report unhealthy forever while serving fine (wave 104 batch C).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:20128/health/ready >/dev/null || exit 1
+  CMD ["/usr/local/bin/docker-healthcheck.sh"]
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "20128", "--config", "/data/vibe-router.toml"]

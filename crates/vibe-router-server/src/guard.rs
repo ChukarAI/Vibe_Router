@@ -42,7 +42,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 
-use crate::routes::{is_health_probe_path, surface_of, Surface};
+use crate::routes::{is_health_probe_path, surface_of, Surface, ADMIN_401_HINT};
 use crate::state::AppState;
 
 /// Strict Content-Security-Policy for the embedded dashboard. Scripts load only
@@ -191,7 +191,7 @@ pub(crate) fn admin_auth_failure(
             StatusCode::UNAUTHORIZED,
             Json(json!({
                 "error": {
-                    "message": "Missing or invalid API key",
+                    "message": ADMIN_401_HINT,
                     "type": "authentication_error",
                     "code": "invalid_api_key",
                 }
