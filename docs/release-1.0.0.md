@@ -86,7 +86,7 @@
 
 ## Release notes draft (user-facing, honest)
 
-Vibe Router 1.0.0 — one small binary (~14.9 MB, ~15 MiB RAM) that sits
+Vibe Router 1.0.0 — one small binary (~16.4 MB, ~15 MiB RAM) that sits
 between your AI tools and every model you can reach:
 
 - OpenAI + Anthropic + Responses client surfaces on one port, with

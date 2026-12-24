@@ -6,6 +6,78 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 100 batch D numbers/deploy**: binary
+  16,440,984 bytes (16.44 MB / 15.68 MiB, sha256
+  `9f6eb12b...c172d9`), 2723 tests listed (full run
+  2722 pass, 1 fail: sandbox UDP-loopback
+  environmental only), 100 waves, local models 61
+  entries (24 stated tier, 50 latency p50, 51
+  offer), Rust 253,221 lines (crates .rs), demo 12
+  beats exit 0 on the final binary. Local deploy
+  runs the wave-100 binary (sha256 verified,
+  wave-99 kept bak-pre-wave100): assignment 200
+  tier/ready/`observed_success` on all roles,
+  `offline_fallback_recommended` false,
+  `catalog_replay_pending` false, bounded
+  `daily-free` completion exact `OK` in 2.55 s.
+  External VM `vibe-router1` runs the same binary
+  (sha256 verified, wave-99 kept bak-pre-wave100,
+  auth on, no public address mapping; router down
+  on arrival, deploy restarted it; first upload to
+  VM /tmp degraded exec to 502 during decompress
+  and the VM restarted clearing /tmp, re-upload to
+  /root verified clean): assignment with key 200
+  tier ready `observed_success`, 401 without key,
+  groq completion exact `OK`.
+- **Wave 100 batch C first-touch**: Docker build and
+  runtime pinned to the same Debian suite
+  (`rust:1-slim-bookworm` + `debian:bookworm-slim`;
+  the floating `rust:1-slim` had moved to a newer
+  glibc than the runtime shipped); installer Next
+  line paste-runs with spaces in the path (quoted
+  sh / PowerShell call-operator) and labels the
+  dashboard port as the serve default; missing curl
+  and uncreatable install dir named with remedies;
+  README stops claiming the five-target dry run is
+  done (local rehearsal done, GitHub dispatch still
+  on the release checklist); `update --check` says
+  "no newer release" instead of "up to date" against
+  the asset-less old v0.1.0 and names a remedy on
+  network failure; dashboard onboarding snippet has
+  exactly one live path (Groq block commented);
+  locked dashboard disables the combo editor and
+  labels never-loaded combos locked, not stale;
+  combo stated-offer label on `/api/combos`, CLI
+  `combos`, and dashboard Combos (worst-case over
+  members, same shape as `/v1/models`).
+- **Wave 100 batch B load/assignment**: seeded
+  evidence snapshot arms error backoff instead of
+  rescanning a failing store every poll; daily-scan
+  gate queue bounded (obsolete distinct-day flights
+  drop instead of scanning serially later); payload
+  compute panic herd bounded (waiters stop
+  re-claiming after repeated panics); a landed
+  admin/models error never answers stale past the
+  wait bound; `/api/providers` list bounded by
+  permit + timeout; startup warm sequences evidence
+  before dashboard caches. Deploy-only: supervisor
+  treats assignment 401/403 as responsive (no
+  auth restart loop); watchdog clamps future state
+  stamps and a failed restart no longer consumes
+  the cooldown/streak.
+- **Wave 100 batch A quota/key**: specific
+  quota/account wording beats generic pacing in the
+  default error rules (a 429 naming
+  `insufficient_quota` cools at the quota floor, not
+  2 s; a 403 naming account suspension cools 30
+  min); typed numeric 401/403/429 on a 400/409/422
+  envelope marks/rotates pooled keys; mid-stream
+  read errors scrub the upstream URL; camelCase
+  credential fields scrubbed; colon stated waits
+  (`retry in 1:30` = 90 s); duplicate-credential
+  twins share success reset; stated wait beside a
+  choice error preserved.
+
 - **Wave 99 batch D numbers/deploy**: binary
   16,438,552 bytes (16.44 MB / 15.68 MiB, sha256
   `a19ced81...332a0`), 2716 tests listed (full run

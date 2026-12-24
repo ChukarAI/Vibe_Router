@@ -6813,10 +6813,6 @@ fn extract_error_message(body: &serde_json::Value, status: u16) -> String {
     vibe_router_core::error_detail(body, status)
 }
 
-/// Typed numeric `code`/`status` (nested or top-level)
-/// naming a verdict status other than a generic
-/// 400/409/422 envelope (see `classify_response`).
-
 /// Drop every trailing ` (code: TOKEN)` the shared detail
 /// builder appended, for the client-facing message.
 fn strip_appended_tokens(message: &str) -> String {
