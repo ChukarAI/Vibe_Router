@@ -1119,14 +1119,24 @@ pub(crate) const COLD_EVIDENCE_BOUND: Duration = STORAGE_WAITER_BOUND;
 /// stated grace so a transient busy store does not pull
 /// a healthy gateway out of rotation, while a store
 /// that stays down flips red once the grace expires.
-/// The ping's synchronous portion (stat + sqlite_master
-/// count, try-lock with async retry) stays on the
-/// claimer's task: it is already bounded and
-/// non-blocking by construction, so no blocking-pool
-/// hop is needed.
+/// Flight-owns-work (wave 105 batch B): the ping runs
+/// in a detached supervisor owned by the flight, not
+/// by the claimer. The claimer used to time the ping
+/// out and clear the flight, but the ping's
+/// blocking-pool task cannot be cancelled — queued
+/// behind a saturated pool it runs whenever it runs —
+/// so every probe past the verdict TTL claimed and
+/// queued another ping task behind the same
+/// saturation, an unbounded pile of stale pings ahead
+/// of fresh storage scans on recovery. Now a claimer
+/// timeout answers the standing verdict (recording the
+/// timeout as a failing verdict for the TTL/standing
+/// answers) but leaves the flight owning the ping; no
+/// second ping starts until the first lands and
+/// publishes its verdict.
 struct ReadinessCache {
-    inner: Mutex<ReadinessInner>,
-    done: tokio::sync::Notify,
+    inner: Arc<Mutex<ReadinessInner>>,
+    done: Arc<tokio::sync::Notify>,
 }
 
 struct ReadinessInner {
@@ -1134,8 +1144,11 @@ struct ReadinessInner {
     verdict: Option<(Instant, bool)>,
     /// Last successful ping, for the false-red grace.
     last_ok: Option<Instant>,
-    /// A claimer currently owns the ping.
-    flight: bool,
+    /// The flight that currently owns the ping, by id;
+    /// cleared only by that flight's landing (or its
+    /// supervisor dying), never by a claimer timeout.
+    flight: Option<u64>,
+    next_flight: u64,
 }
 
 /// How long a readiness verdict answers without a new
@@ -1158,12 +1171,13 @@ const READINESS_STANDING_MAX_AGE: Duration = READINESS_OK_GRACE;
 impl ReadinessCache {
     fn new() -> Self {
         Self {
-            inner: Mutex::new(ReadinessInner {
+            inner: Arc::new(Mutex::new(ReadinessInner {
                 verdict: None,
                 last_ok: None,
-                flight: false,
-            }),
-            done: tokio::sync::Notify::new(),
+                flight: None,
+                next_flight: 0,
+            })),
+            done: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -1185,17 +1199,22 @@ impl ReadinessCache {
 
     /// Storage-ready verdict, pinging at most once per
     /// TTL window however many probes arrive together.
-    /// `ping` runs only on the claimer, bounded by
-    /// `timeout`; waiters with a standing verdict answer
-    /// it immediately, cold waiters wait for the flight
-    /// (bounded by the same timeout plus slack).
-    async fn storage_ok<Fut>(&self, timeout: Duration, ping: impl FnOnce() -> Fut) -> bool
+    /// The flight owns the ping past any claimer bound
+    /// (wave 105 batch B); the claimer waits `timeout`
+    /// for the landing, waiters with a standing verdict
+    /// answer it immediately, cold waiters wait for the
+    /// flight (bounded by the same timeout plus slack).
+    async fn storage_ok<Fut>(
+        &self,
+        timeout: Duration,
+        ping: impl FnOnce() -> Fut + Send + 'static,
+    ) -> bool
     where
-        Fut: std::future::Future<Output = bool>,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
     {
         let waiter_deadline = Instant::now() + timeout + Duration::from_secs(1);
         let mut ping = Some(ping);
-        loop {
+        let flight_id = loop {
             let notified = self.done.notified();
             tokio::pin!(notified);
             {
@@ -1205,7 +1224,7 @@ impl ReadinessCache {
                         return Self::effective(&inner).unwrap_or(false);
                     }
                 }
-                if inner.flight {
+                if inner.flight.is_some() {
                     // Standing verdict answers only inside
                     // its age cap (wave 94 batch B); an
                     // older one is history, and the waiter
@@ -1223,46 +1242,93 @@ impl ReadinessCache {
                     }
                     notified.as_mut().enable();
                 } else {
-                    inner.flight = true;
-                    break;
+                    inner.next_flight = inner.next_flight.wrapping_add(1);
+                    let flight_id = inner.next_flight;
+                    inner.flight = Some(flight_id);
+                    break flight_id;
                 }
             }
             let remaining = waiter_deadline.saturating_duration_since(Instant::now());
             let _ = tokio::time::timeout(remaining, notified).await;
-        }
-        // Claimer: ping bounded, publish the verdict, wake
-        // cold waiters. The guard clears the flight if
-        // this future is dropped mid-ping.
-        struct FlightGuard<'a> {
-            cache: &'a ReadinessCache,
-            armed: bool,
-        }
-        impl Drop for FlightGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.cache.inner.lock().flight = false;
-                    self.cache.done.notify_waiters();
+        };
+        // Claimer: hand the ping to the flight's detached
+        // supervisor and wait for its landing only up to
+        // `timeout`. Timing out (or dropping this future)
+        // leaves the flight owning the ping.
+        let ping = ping.take().expect("claimer holds the ping");
+        let inner = self.inner.clone();
+        let done = self.done.clone();
+        tokio::spawn(async move {
+            struct FlightGuard {
+                inner: Arc<Mutex<ReadinessInner>>,
+                done: Arc<tokio::sync::Notify>,
+                flight_id: u64,
+                armed: bool,
+            }
+            impl Drop for FlightGuard {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let mut inner = self.inner.lock();
+                        if inner.flight == Some(self.flight_id) {
+                            inner.flight = None;
+                        }
+                        drop(inner);
+                        self.done.notify_waiters();
+                    }
                 }
             }
-        }
-        let mut guard = FlightGuard {
-            cache: self,
-            armed: true,
-        };
-        let ping = ping.take().expect("claimer holds the ping");
-        let ok = matches!(tokio::time::timeout(timeout, ping()).await, Ok(true));
-        let effective = {
-            let mut inner = self.inner.lock();
-            inner.flight = false;
-            inner.verdict = Some((Instant::now(), ok));
-            if ok {
-                inner.last_ok = Some(Instant::now());
+            let mut guard = FlightGuard {
+                inner: inner.clone(),
+                done: done.clone(),
+                flight_id,
+                armed: true,
+            };
+            // The ping itself spawns too, so a panicking
+            // ping publishes a failing verdict instead of
+            // wedging the flight.
+            let ok = matches!(tokio::spawn(ping()).await, Ok(true));
+            {
+                let mut inner = inner.lock();
+                if inner.flight == Some(flight_id) {
+                    inner.flight = None;
+                }
+                inner.verdict = Some((Instant::now(), ok));
+                if ok {
+                    inner.last_ok = Some(Instant::now());
+                }
             }
-            Self::effective(&inner).unwrap_or(false)
-        };
-        guard.armed = false;
-        self.done.notify_waiters();
-        effective
+            guard.armed = false;
+            done.notify_waiters();
+        });
+        let notified = self.done.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.inner.lock().flight != Some(flight_id) {
+            // The ping landed before the wait registered.
+            return Self::effective(&self.inner.lock()).unwrap_or(false);
+        }
+        match tokio::time::timeout(timeout, notified).await {
+            Ok(()) => Self::effective(&self.inner.lock()).unwrap_or(false),
+            Err(_) => {
+                // Claimer bound passed with the ping still
+                // owned by the flight: record the timeout
+                // as the standing failing verdict (the
+                // grace still forgives it exactly as
+                // before) so TTL/standing answers stay
+                // fast, but do not clear the flight — no
+                // second ping queues behind this one. Its
+                // landing overwrites the verdict.
+                let effective = {
+                    let mut inner = self.inner.lock();
+                    if inner.flight == Some(flight_id) {
+                        inner.verdict = Some((Instant::now(), false));
+                    }
+                    Self::effective(&inner).unwrap_or(false)
+                };
+                self.done.notify_waiters();
+                effective
+            }
+        }
     }
 }
 
@@ -1812,6 +1878,36 @@ pub(crate) const ASSIGNMENT_PAYLOAD_TTL: Duration = Duration::from_millis(400);
 /// segments are individually bounded.
 pub(crate) const PAYLOAD_FLIGHT_WAIT_BOUND: Duration = COLD_EVIDENCE_BOUND;
 
+/// Cap on one flight-owned payload compute itself (wave
+/// 105 batch B): the waiter bound only bounds who waits,
+/// never the compute, so a compute that hangs outright
+/// (its dedicated thread parked on a wedged lock, a
+/// segment awaiting a task queued behind a saturated
+/// blocking pool) held its flight forever — cold polls
+/// waited unbounded (no stale payload to answer), and
+/// warm polls answered the same stale payload at the
+/// wait bound forever, even after the cause healed,
+/// because no later poll could ever re-claim. The
+/// storage flights got this cap in wave 102 batch B
+/// ([`STORAGE_FLIGHT_CAP`]); the payload flights were
+/// the remaining uncapped flight. Past the cap the
+/// supervisor abandons the compute exactly like a
+/// panic (shared verdict, flight cleared, one re-claim)
+/// and counts it against the abandoned-pile bound, so
+/// wedged computes cannot pile one dedicated thread per
+/// cap window either. Generous beside every segment
+/// bound inside a compute (evidence 2s, credential
+/// deadline 2s, provider-list permit+list 10s+10s), so
+/// a merely slow compute under host load still lands.
+const PAYLOAD_FLIGHT_CAP: Duration = STORAGE_FLIGHT_CAP;
+/// Bound on cap-abandoned payload computes still
+/// running per flight (wave 105 batch B, mirroring
+/// [`MAX_ABANDONED_FLIGHT_SCANS`]): one recovery
+/// re-claim beside the first abandoned compute stays;
+/// at this bound no new claim starts until an abandoned
+/// compute actually completes.
+const MAX_ABANDONED_PAYLOAD_COMPUTES: usize = 2;
+
 /// Single-flight payload computation (assignment wave
 /// 93 batch B, TTL wave 94 batch B; models listing and
 /// flight-owns-work wave 96 batch B). Assignment and
@@ -2077,10 +2173,19 @@ struct PayloadFlight<T> {
     shared: Arc<PayloadFlightShared<T>>,
     ttl: Duration,
     wait_bound: Duration,
+    /// Supervisor cap on the flight-owned compute (wave
+    /// 105 batch B; see [`PAYLOAD_FLIGHT_CAP`]); a field
+    /// so tests can shrink it without waiting out the
+    /// production cap.
+    flight_cap: Duration,
 }
 
 struct PayloadFlightShared<T> {
     inner: Mutex<PayloadFlightInner<T>>,
+    /// Wakes cold callers blocked at the abandoned-pile
+    /// bound when an abandoned compute actually
+    /// completes (wave 105 batch B).
+    abandoned_done: tokio::sync::Notify,
 }
 
 struct PayloadFlightInner<T> {
@@ -2109,6 +2214,9 @@ struct PayloadFlightInner<T> {
     /// The 5s window still lets a later poll retry once
     /// the cause (e.g. a config swap) has landed.
     panic_verdict: Option<(Instant, u32)>,
+    /// Cap-abandoned computes still running (wave 105
+    /// batch B; see [`MAX_ABANDONED_PAYLOAD_COMPUTES`]).
+    abandoned: usize,
 }
 
 impl<T> PayloadFlight<T> {
@@ -2117,6 +2225,10 @@ impl<T> PayloadFlight<T> {
     }
 
     fn with_ttl_wait_bound(ttl: Duration, wait_bound: Duration) -> Self {
+        Self::with_ttl_wait_bound_cap(ttl, wait_bound, PAYLOAD_FLIGHT_CAP)
+    }
+
+    fn with_ttl_wait_bound_cap(ttl: Duration, wait_bound: Duration, flight_cap: Duration) -> Self {
         Self {
             shared: Arc::new(PayloadFlightShared {
                 inner: Mutex::new(PayloadFlightInner {
@@ -2124,10 +2236,13 @@ impl<T> PayloadFlight<T> {
                     next_id: 0,
                     last: None,
                     panic_verdict: None,
+                    abandoned: 0,
                 }),
+                abandoned_done: tokio::sync::Notify::new(),
             }),
             ttl,
             wait_bound,
+            flight_cap,
         }
     }
 
@@ -2200,6 +2315,11 @@ impl<T> PayloadFlight<T> {
                     tokio::sync::watch::Receiver<Option<T>>,
                     Option<T>,
                 ),
+                /// No flight, but cap-abandoned computes
+                /// still run at the pile bound (wave 105
+                /// batch B): claiming would spawn another
+                /// compute behind the same wedge.
+                Blocked(Option<T>),
             }
             let role = {
                 let mut inner = self.shared.inner.lock();
@@ -2225,6 +2345,9 @@ impl<T> PayloadFlight<T> {
                         Some((_, claimed_generation, receiver)) => {
                             Role::Waiter(*claimed_generation, receiver.clone(), stale)
                         }
+                        None if inner.abandoned >= MAX_ABANDONED_PAYLOAD_COMPUTES => {
+                            Role::Blocked(stale)
+                        }
                         None => {
                             inner.next_id = inner.next_id.wrapping_add(1);
                             let id = inner.next_id;
@@ -2237,6 +2360,32 @@ impl<T> PayloadFlight<T> {
             };
             let (claimed_generation, mut receiver, stale, claimed_this_pass) = match role {
                 Role::Cached(payload) => return payload,
+                Role::Blocked(stale) => {
+                    // At the abandoned bound no flight will
+                    // land for this poll: a standing payload
+                    // answers stale at once instead of
+                    // waiting out the bound for nothing.
+                    // Cold, there is no honest payload: wait
+                    // one cap window for an abandoned
+                    // compute to complete and free a claim,
+                    // then share the wedged verdict (the
+                    // panic shape a panicking compute
+                    // already answers) instead of hanging
+                    // behind computes that may never land.
+                    if let Some(stale_payload) = stale {
+                        return stale_payload;
+                    }
+                    let notified = self.shared.abandoned_done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if self.shared.inner.lock().abandoned < MAX_ABANDONED_PAYLOAD_COMPUTES {
+                        continue;
+                    }
+                    match tokio::time::timeout(self.flight_cap, notified).await {
+                        Ok(()) => continue,
+                        Err(_) => panic!("payload compute wedged"),
+                    }
+                }
                 Role::Waiter(claimed_generation, receiver, stale) => {
                     (claimed_generation, receiver, stale, false)
                 }
@@ -2251,6 +2400,7 @@ impl<T> PayloadFlight<T> {
                     let compute = compute.take().expect("claimer holds the compute");
                     let shared = self.shared.clone();
                     let generation = generation.clone();
+                    let flight_cap = self.flight_cap;
                     tokio::spawn(async move {
                         struct FlightGuard<T> {
                             shared: Arc<PayloadFlightShared<T>>,
@@ -2275,9 +2425,22 @@ impl<T> PayloadFlight<T> {
                         // The compute itself spawns too, so
                         // a panicking compute clears the
                         // flight (waiters re-claim) instead
-                        // of wedging it.
-                        match tokio::spawn(compute()).await {
-                            Ok(payload) => {
+                        // of wedging it. Wave 105 batch B:
+                        // the supervisor also caps the
+                        // compute itself
+                        // ([`PAYLOAD_FLIGHT_CAP`]) — waiter
+                        // bounds never bounded the compute,
+                        // so one hung compute held the
+                        // flight (and every cold poll, and
+                        // every warm poll's stale answer)
+                        // forever. Past the cap the compute
+                        // is abandoned exactly like a panic
+                        // below; its dedicated thread may
+                        // still run detached, counted
+                        // against the abandoned-pile bound.
+                        let mut handle = tokio::spawn(compute());
+                        match tokio::time::timeout(flight_cap, &mut handle).await {
+                            Ok(Ok(payload)) => {
                                 // Publish before clearing:
                                 // waiters hold receiver
                                 // clones and read the payload
@@ -2309,7 +2472,37 @@ impl<T> PayloadFlight<T> {
                                     inner.last = Some((Instant::now(), generation_now, payload));
                                 }
                             }
-                            Err(_) => {
+                            outcome => {
+                                if outcome.is_err() {
+                                    // Cap abandonment (wave
+                                    // 105 batch B): count the
+                                    // abandoned compute
+                                    // before publishing the
+                                    // verdict, so no re-claim
+                                    // slips past the pile
+                                    // bound. The watcher owns
+                                    // the handle until the
+                                    // compute actually
+                                    // completes, then counts
+                                    // it down and wakes
+                                    // blocked cold callers;
+                                    // its payload is discarded
+                                    // (it predates whatever
+                                    // healed the wedge).
+                                    tracing::warn!(
+                                        "payload compute exceeded {flight_cap:?}; \
+                                         abandoning wedged compute"
+                                    );
+                                    shared.inner.lock().abandoned += 1;
+                                    let watcher_shared = shared.clone();
+                                    tokio::spawn(async move {
+                                        let _ = handle.await;
+                                        let mut inner = watcher_shared.inner.lock();
+                                        inner.abandoned = inner.abandoned.saturating_sub(1);
+                                        drop(inner);
+                                        watcher_shared.abandoned_done.notify_waiters();
+                                    });
+                                }
                                 // Wave 100 batch B: record
                                 // the panic verdict so a herd
                                 // shares it after one re-claim
@@ -9733,6 +9926,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn readiness_hung_ping_flight_owns_work_no_pile_wave105() {
+        // Wave 105 batch B: the readiness claimer timed
+        // out its ping and cleared the flight, but the
+        // ping's blocking-pool task cannot be cancelled
+        // (queued behind a saturated pool / wedged
+        // connection mutex it runs whenever it runs).
+        // Every probe past the 1s verdict TTL claimed
+        // and queued another ping task behind the same
+        // saturation — an unbounded pile of stale pings
+        // that then occupied the pool ahead of fresh
+        // storage scans on recovery. The flight owns the
+        // ping past the claimer bound now: probes answer
+        // the standing verdict (or bounded false) and no
+        // second ping starts until the first lands.
+        let cache = Arc::new(ReadinessCache::new());
+        let pings = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let ping = {
+            let pings = pings.clone();
+            let released = released.clone();
+            move || {
+                let pings = pings.clone();
+                let released = released.clone();
+                async move {
+                    pings.fetch_add(1, Ordering::Relaxed);
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    true
+                }
+            }
+        };
+        // Claimer: ping hangs, probe answers bounded.
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.storage_ok(Duration::from_millis(50), ping.clone()),
+        )
+        .await
+        .expect("claimer answers bounded");
+        assert!(!ok, "hung ping answers not-ready");
+        assert_eq!(pings.load(Ordering::Relaxed), 1);
+        // Expire the verdict TTL: the next probe must
+        // not queue a second ping behind the hung one.
+        cache.inner.lock().verdict = Some((Instant::now() - Duration::from_secs(2), false));
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.storage_ok(Duration::from_millis(50), ping.clone()),
+        )
+        .await
+        .expect("second probe answers bounded");
+        assert!(!ok);
+        assert_eq!(
+            pings.load(Ordering::Relaxed),
+            1,
+            "hung ping piles no duplicate behind it"
+        );
+        // The ping lands: its verdict publishes and the
+        // next probe reads it without a new ping.
+        released.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let ok = cache.storage_ok(Duration::from_millis(50), ping).await;
+        assert!(ok, "landed ping verdict answers");
+        assert_eq!(pings.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn daily_cache_eviction_never_drops_active_flight_wave92() {
         // Wave 92 batch B: at 32 keys the daily-cache map
         // cleared wholesale, including caches with an
@@ -10240,6 +10499,172 @@ mod tests {
             "bounded computes under generation churn: {}",
             computes.load(Ordering::Relaxed)
         );
+    }
+
+    #[tokio::test]
+    async fn payload_flight_hung_compute_capped_and_pile_bounded_wave105() {
+        // Wave 105 batch B: the payload flight had no
+        // supervisor cap (the storage flights got one in
+        // wave 102), so a compute that hangs outright
+        // held the flight forever: cold polls waited
+        // unbounded, warm polls answered the same stale
+        // payload forever, and no poll could re-claim
+        // after the cause healed. Past the cap the
+        // compute is abandoned like a panic; abandoned
+        // computes pile at most
+        // MAX_ABANDONED_PAYLOAD_COMPUTES deep before new
+        // claims stop until one actually completes.
+        let flight = Arc::new(
+            PayloadFlight::<Arc<serde_json::Value>>::with_ttl_wait_bound_cap(
+                Duration::ZERO,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            ),
+        );
+        let computes = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let hanging = {
+            let computes = computes.clone();
+            let released = released.clone();
+            move || {
+                let computes = computes.clone();
+                let released = released.clone();
+                async move {
+                    computes.fetch_add(1, Ordering::Relaxed);
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Arc::new(serde_json::json!(1))
+                }
+            }
+        };
+        // Two cold claimers in sequence: each compute
+        // hangs, each caller is released by the cap
+        // (shared panic verdict), never wedged.
+        for round in 1..=2 {
+            let caller = {
+                let flight = flight.clone();
+                let hanging = hanging.clone();
+                tokio::spawn(async move { flight.get_or_compute(hanging).await })
+            };
+            let joined = tokio::time::timeout(Duration::from_secs(5), caller)
+                .await
+                .unwrap_or_else(|_| panic!("cold caller {round} wedged behind hung compute"));
+            assert!(joined.is_err(), "cap abandonment answers like a panic");
+            assert_eq!(computes.load(Ordering::Relaxed), round);
+        }
+        // At the abandoned bound a third caller starts
+        // no new compute, even one that would land
+        // instantly, and still answers bounded.
+        let third = {
+            let flight = flight.clone();
+            let computes = computes.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute(move || {
+                        let computes = computes.clone();
+                        async move {
+                            computes.fetch_add(1, Ordering::Relaxed);
+                            Arc::new(serde_json::json!(7))
+                        }
+                    })
+                    .await
+            })
+        };
+        let joined = tokio::time::timeout(Duration::from_secs(5), third)
+            .await
+            .expect("blocked cold caller answers bounded");
+        assert!(joined.is_err(), "no honest payload while computes wedge");
+        assert_eq!(
+            computes.load(Ordering::Relaxed),
+            2,
+            "abandoned computes pile no further duplicates"
+        );
+        // The wedged computes complete (cause healed):
+        // the next poll may claim again and lands fresh.
+        released.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(5),
+            flight.get_or_compute(|| async { Arc::new(serde_json::json!(9)) }),
+        )
+        .await
+        .expect("re-claim answers");
+        assert_eq!(*fresh, serde_json::json!(9));
+    }
+
+    #[tokio::test]
+    async fn payload_flight_hung_compute_stale_answers_and_recovers_wave105() {
+        // Wave 105 batch B, warm side: with a landed
+        // payload standing, polls answer it stale at the
+        // wait bound while a compute hangs — but the
+        // flight must still abandon at the cap so a
+        // later poll re-claims, and at the abandoned
+        // bound polls answer stale without spawning
+        // another wedged compute.
+        let flight = Arc::new(
+            PayloadFlight::<Arc<serde_json::Value>>::with_ttl_wait_bound_cap(
+                Duration::ZERO,
+                Duration::from_millis(20),
+                Duration::from_millis(100),
+            ),
+        );
+        let landed = flight
+            .get_or_compute(|| async { Arc::new(serde_json::json!(1)) })
+            .await;
+        assert_eq!(*landed, serde_json::json!(1));
+        let computes = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let hanging = {
+            let computes = computes.clone();
+            let released = released.clone();
+            move || {
+                let computes = computes.clone();
+                let released = released.clone();
+                async move {
+                    computes.fetch_add(1, Ordering::Relaxed);
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Arc::new(serde_json::json!(2))
+                }
+            }
+        };
+        for round in 1..=2 {
+            let stale = tokio::time::timeout(
+                Duration::from_secs(5),
+                flight.get_or_compute(hanging.clone()),
+            )
+            .await
+            .expect("warm poll answers bounded");
+            assert_eq!(*stale, serde_json::json!(1), "stale payload answers");
+            // Let the cap abandon this compute.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(computes.load(Ordering::Relaxed), round);
+        }
+        // Abandoned bound reached: stale answers with no
+        // new compute started.
+        let stale = tokio::time::timeout(
+            Duration::from_secs(5),
+            flight.get_or_compute(hanging.clone()),
+        )
+        .await
+        .expect("warm poll answers bounded at the abandoned bound");
+        assert_eq!(*stale, serde_json::json!(1));
+        assert_eq!(
+            computes.load(Ordering::Relaxed),
+            2,
+            "no third wedged compute spawns"
+        );
+        released.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fresh = tokio::time::timeout(
+            Duration::from_secs(5),
+            flight.get_or_compute(|| async { Arc::new(serde_json::json!(3)) }),
+        )
+        .await
+        .expect("re-claim answers after abandoned computes land");
+        assert_eq!(*fresh, serde_json::json!(3));
     }
 
     #[tokio::test]
