@@ -431,8 +431,8 @@ pub struct CommonArgs {
     #[arg(short, long, default_value = DEFAULT_CONFIG, global = true)]
     pub config: PathBuf,
 
-    /// Output raw JSON instead of human-readable text (commands
-    /// without a JSON form reject --json by name)
+    /// Output raw JSON where this command has a JSON form;
+    /// commands without one reject --json by name
     #[arg(long, global = true)]
     pub json: bool,
 }
@@ -8805,6 +8805,260 @@ mod tests {
                 "install.ps1 install-dir refusal: {install_ps1}"
             );
             std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn first_touch_wave109_healthcheck_toml_spellings() {
+        // Wave 109 batch C: valid TOML spellings the
+        // binary accepts made the Docker healthcheck
+        // probe the wrong port (or refuse the port as
+        // not-a-number) and report unhealthy forever:
+        // CRLF line endings (a Windows-edited config
+        // mounted into the container), a UTF-8 BOM,
+        // quoted keys / quoted [server] table, dotted
+        // keys with spaces, an inline server table, and
+        // TOML integer spellings (+9090, 0x2382, 0o21602,
+        // 0b10001110000010 are all port 9090).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave109-healthcheck");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let curl_stub = bin.join("curl");
+            std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let cmdline = dir.join("cmdline");
+            let mut raw = Vec::new();
+            for arg in ["vibe-router", "serve"] {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            std::fs::write(&cmdline, raw).unwrap();
+            let config = dir.join("vibe-router.toml");
+            for body in [
+                "[server]\r\nhost = \"127.0.0.1\"\r\nport = 9090\r\n",
+                "\u{feff}[server]\nhost = \"127.0.0.1\"\nport = 9090\n",
+                "[server]\n\"host\" = \"127.0.0.1\"\n\"port\" = 9090\n",
+                "[server]\n'host' = '127.0.0.1'\n'port' = 9090\n",
+                "[\"server\"]\nhost = \"127.0.0.1\"\nport = 9090\n",
+                "server . host = \"127.0.0.1\"\nserver . port = 9090\n",
+                "\"server\" . \"port\" = 9090\n\"server\" . \"host\" = \"127.0.0.1\"\n",
+                "server = { host = \"127.0.0.1\", port = 9090 }\n",
+                "server = { \"port\" = 9090, 'host' = '127.0.0.1' }\n",
+                "[server]\nhost = \"127.0.0.1\"\nport = +9090\n",
+                "[server]\nhost = \"127.0.0.1\"\nport = 0x2382\n",
+                "[server]\nhost = \"127.0.0.1\"\nport = 0o21602\n",
+                "[server]\nhost = \"127.0.0.1\"\nport = 0b10001110000010\n",
+                "[server]\nhost = \"127.0.0.1\"\nport = 9_090\n",
+            ] {
+                // Every spelling is one the binary itself
+                // accepts, so the probe must follow it.
+                AppConfig::parse_str(body)
+                    .unwrap_or_else(|e| panic!("binary accepts {body:?}: {e}"));
+                std::fs::write(&config, body).unwrap();
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("docker-healthcheck.sh"))
+                    .env("PATH", &path_env)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    out.status.success() && text.contains("http://127.0.0.1:9090/health/ready"),
+                    "{body:?}: {text}"
+                );
+            }
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn first_touch_wave109_installer_redaction_and_script_args() {
+        // Wave 109 batch C: (1) a mirror base URL with
+        // userinfo credentials was printed verbatim in
+        // the installers' download-failure message,
+        // where logs keep it (proof.sh already redacts
+        // its display base). (2) proof.sh refused a
+        // valid uppercase-scheme base URL as garbage,
+        // and an explicitly empty model argument was
+        // silently replaced with the default model.
+        // (3) demo.sh silently ignored an explicitly
+        // empty binary path and ran the whole demo on
+        // the default binary.
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave109-scripts");
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env(
+                    "VIBE_ROUTER_BASE_URL",
+                    "https://user:SECRETTOKEN@127.0.0.1:9/x",
+                )
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "download fails: {text}");
+            assert!(text.contains("download failed"), "named failure: {text}");
+            assert!(
+                !text.contains("SECRETTOKEN") && !text.contains("user:"),
+                "userinfo never printed: {text}"
+            );
+            // install.ps1 parity (static: no PowerShell
+            // here): the failure message uses a redacted
+            // display form, never the raw base URL.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                !install_ps1.contains("download failed from $BaseUrl"),
+                "install.ps1 must not print the raw base URL"
+            );
+            assert!(
+                install_ps1.contains("DisplayBaseUrl"),
+                "install.ps1 redacted display base: {install_ps1}"
+            );
+            // proof.sh: an uppercase scheme is a valid
+            // URL curl accepts; it must reach the proof
+            // (and fail on the dead port), not refuse as
+            // a garbage setup.
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", "HTTP://127.0.0.1:9")
+                .env("PROOF_TIMEOUT", "2")
+                .env_remove("VIBE_ROUTER_API_KEY")
+                .env_remove("VIBE_ROUTER_ADMIN_KEY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !text.contains("FAIL setup: VIBE_ROUTER_URL"),
+                "uppercase scheme accepted: {text}"
+            );
+            assert!(text.contains("== Vibe Router proof:"), "proof ran: {text}");
+            // proof.sh: an explicitly empty model refuses
+            // by name before any request instead of
+            // silently proving the default model.
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("")
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+                .env("PROOF_TIMEOUT", "2")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "empty model refused: {text}");
+            assert!(
+                text.contains("FAIL setup:") && text.contains("model"),
+                "named refusal: {text}"
+            );
+            assert!(
+                !text.contains("== Vibe Router proof:"),
+                "refused before any request: {text}"
+            );
+            // demo.sh: an explicitly empty binary path
+            // refuses by name instead of silently running
+            // the demo on the default binary.
+            let out = std::process::Command::new("bash")
+                .arg(root.join("examples/demo/demo.sh"))
+                .arg("")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "empty binary path refused: {text}");
+            assert!(text.contains("empty"), "named refusal: {text}");
+            assert!(
+                !text.contains("== 1. Validate"),
+                "refused before starting anything: {text}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn first_touch_wave109_json_help_is_honest_per_command() {
+        // Wave 109 batch C: commands with no JSON form
+        // (config validate, mcp, env *, alias set, ...)
+        // advertised `--json  Output raw JSON instead
+        // of human-readable text` in their own help and
+        // then rejected --json by name; only the
+        // parenthetical hinted some commands reject it,
+        // without saying this one does. The shared help
+        // must not promise JSON output on a command
+        // that refuses it.
+        use clap::CommandFactory as _;
+        let mut cmd = Cli::command();
+        let help = |cmd: &mut clap::Command, path: &[&str]| -> String {
+            let mut cur = cmd;
+            for name in path {
+                cur = cur
+                    .find_subcommand_mut(name)
+                    .unwrap_or_else(|| panic!("subcommand {name}"));
+            }
+            cur.render_help().to_string()
+        };
+        for path in [
+            &["config", "validate"][..],
+            &["mcp"][..],
+            &["env", "openai"][..],
+            &["alias", "set"][..],
+        ] {
+            let text = help(&mut cmd, path);
+            assert!(
+                !text.contains("Output raw JSON instead of human-readable text"),
+                "{path:?} help must not promise JSON it rejects: {text}"
+            );
+            assert!(
+                text.contains("--json"),
+                "{path:?} help still names --json: {text}"
+            );
         }
     }
 

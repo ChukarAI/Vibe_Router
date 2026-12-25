@@ -102,7 +102,7 @@ if [ -r "$config_file" ]; then
     # plainly falls back to the defaults below, and a
     # plainly invalid port fails the check by name.
     parsed="$(awk '
-        function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+        function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
         function unquote(s) {
             s = trim(s)
             if (s ~ /^"[^"]*"/) { sub(/^"/, "", s); sub(/".*$/, "", s); return s }
@@ -118,6 +118,11 @@ if [ -r "$config_file" ]; then
             out = ""
             for (i = 1; i <= length(s); i++) {
                 c = substr(s, i, 1)
+                if (in_dq && c == "\\") {
+                    out = out c substr(s, i + 1, 1)
+                    i++
+                    continue
+                }
                 if (c == "\"" && !in_sq) in_dq = !in_dq
                 else if (c == "\x27" && !in_dq) in_sq = !in_sq
                 else if (c == "#" && !in_dq && !in_sq) break
@@ -125,22 +130,128 @@ if [ -r "$config_file" ]; then
             }
             return out
         }
-        /^[ \t]*#/ { next }
-        /^[ \t]*\[/ {
-            line = trim($0)
-            in_server = (line ~ /^\[[ \t]*server[ \t]*\]/)
+        # Normalise a TOML key (wave 109 batch C): quoted
+        # parts (`"port"`, server . \x27host\x27) and
+        # spaces around the dots are spellings the binary
+        # accepts; reading only the bare spelling probed
+        # the default port and reported unhealthy
+        # forever. A dot inside quotes is part of the
+        # quoted name, not a separator.
+        function norm_key(s,   out, part, i, c, in_dq, in_sq) {
+            s = trim(s)
+            out = ""
+            part = ""
+            for (i = 1; i <= length(s) + 1; i++) {
+                c = (i <= length(s)) ? substr(s, i, 1) : "."
+                if (c == "\"" && !in_sq) in_dq = !in_dq
+                else if (c == "\x27" && !in_dq) in_sq = !in_sq
+                if (c == "." && !in_dq && !in_sq) {
+                    part = trim(part)
+                    if ((part ~ /^".*"$/) || (part ~ /^\x27.*\x27$/)) {
+                        part = substr(part, 2, length(part) - 2)
+                    }
+                    out = (out == "") ? part : out "." part
+                    part = ""
+                } else {
+                    part = part c
+                }
+            }
+            return out
+        }
+        # TOML integer spellings (wave 109 batch C):
+        # +9090, 0x2382, 0o21602, 0b10001110000010 and
+        # 9_090 are all port 9090 to the binary; the
+        # probe refused the first four as not-a-number.
+        # Anything unrecognised is returned untouched so
+        # the shell refuses it by name below.
+        function port_value(v,   s, sign, base, digits, i, c, n, d) {
+            s = trim(v)
+            gsub(/_/, "", s)
+            sign = 1
+            if (s ~ /^\+/) s = substr(s, 2)
+            else if (s ~ /^-/) { sign = -1; s = substr(s, 2) }
+            base = 10
+            digits = s
+            if (s ~ /^0x/) { base = 16; digits = substr(s, 3) }
+            else if (s ~ /^0o/) { base = 8; digits = substr(s, 3) }
+            else if (s ~ /^0b/) { base = 2; digits = substr(s, 3) }
+            if (digits == "") return v
+            n = 0
+            for (i = 1; i <= length(digits); i++) {
+                c = substr(digits, i, 1)
+                d = index("0123456789abcdef", tolower(c)) - 1
+                if (d < 0 || d >= base) return v
+                n = n * base + d
+                if (n > 999999) return n
+            }
+            return sign * n
+        }
+        # Inline server table (wave 109 batch C):
+        # server = { host = "...", port = 9090 } is a
+        # spelling the binary accepts; split its entries
+        # on top-level commas (quotes and nested
+        # brackets respected) and read host/port.
+        function inline_server(v,   inner, i, c, in_dq, in_sq, depth, entry, eq, k, val) {
+            inner = trim(v)
+            if (substr(inner, 1, 1) != "{") return
+            sub(/^\{/, "", inner)
+            sub(/\}[ \t\r]*$/, "", inner)
+            entry = ""
+            depth = 0
+            for (i = 1; i <= length(inner) + 1; i++) {
+                c = (i <= length(inner)) ? substr(inner, i, 1) : ","
+                if (in_dq && c == "\\") {
+                    entry = entry c substr(inner, i + 1, 1)
+                    i++
+                    continue
+                }
+                if (c == "\"" && !in_sq) in_dq = !in_dq
+                else if (c == "\x27" && !in_dq) in_sq = !in_sq
+                else if (!in_dq && !in_sq && (c == "{" || c == "[")) depth++
+                else if (!in_dq && !in_sq && (c == "}" || c == "]")) depth--
+                if (c == "," && !in_dq && !in_sq && depth == 0) {
+                    eq = index(entry, "=")
+                    if (eq > 0) {
+                        k = norm_key(substr(entry, 1, eq - 1))
+                        val = trim(substr(entry, eq + 1))
+                        if (k == "host") host = unquote(val)
+                        else if (k == "port") port = port_value(val)
+                    }
+                    entry = ""
+                } else {
+                    entry = entry c
+                }
+            }
+        }
+        NR == 1 {
+            # A UTF-8 BOM (wave 109 batch C) is accepted
+            # by the binary; left in place it hid the
+            # first table header from this probe.
+            if (substr($0, 1, 3) == "\357\273\277") $0 = substr($0, 4)
+        }
+        /^[ \t\r]*#/ { next }
+        /^[ \t\r]*\[/ {
+            line = trim(strip_comment($0))
+            seen_table = 1
+            in_server = 0
+            if (line !~ /^\[\[/) {
+                sub(/^\[/, "", line)
+                sub(/\].*$/, "", line)
+                in_server = (norm_key(line) == "server")
+            }
             next
         }
         {
             line = strip_comment($0)
             eq = index(line, "=")
             if (eq == 0) next
-            key = trim(substr(line, 1, eq - 1))
+            key = norm_key(substr(line, 1, eq - 1))
             value = trim(substr(line, eq + 1))
             if (in_server && key == "host") host = unquote(value)
-            else if (in_server && key == "port") port = value
-            else if (key == "server.host") host = unquote(value)
-            else if (key == "server.port") port = value
+            else if (in_server && key == "port") port = port_value(value)
+            else if (!seen_table && key == "server.host") host = unquote(value)
+            else if (!seen_table && key == "server.port") port = port_value(value)
+            else if (!seen_table && key == "server") inline_server(value)
         }
         END { printf "%s\n%s\n", host, port }
     ' "$config_file" 2>/dev/null)"

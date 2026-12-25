@@ -62,6 +62,14 @@ case "${1:-}" in
         exit 2
         ;;
 esac
+# An explicitly empty binary path (wave 109 batch C)
+# was silently replaced with the default binary and
+# the whole demo ran on a binary nobody named.
+if [ "$#" -eq 1 ] && [ -z "$1" ]; then
+    echo "error: binary path argument is empty; pass a path or omit the argument." >&2
+    usage >&2
+    exit 2
+fi
 
 # DEMO_KEEP_RUNNING: `=true` is the natural spelling a
 # stranger reaches for; it used to be silently ignored, so

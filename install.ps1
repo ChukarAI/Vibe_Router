@@ -91,6 +91,11 @@ if ($BaseUrl -match '[?#\s]') {
 if ($BaseUrl -notmatch '^(?i)https?://[^/]') {
     throw "install: VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/$Repo/releases/download/v$Version)"
 }
+# Display form with any userinfo redacted (wave 109
+# batch C, install.sh parity): a mirror base carrying
+# credentials was printed verbatim in the
+# download-failure message below, where logs keep it.
+$DisplayBaseUrl = $BaseUrl -replace '^(https?://)[^/@]+@', '$1***@'
 $Archive = "vibe-router-$Version-$Target.zip"
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("vibe-router-install-" + [guid]::NewGuid())
@@ -106,7 +111,7 @@ try {
         Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile (Join-Path $Tmp $Archive)
         Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
     } catch {
-        throw "install: download failed from $BaseUrl - release v$Version may not publish installer assets for $Target yet (the first release with them is 1.0.0). Build from source instead (see README Install). ($($_.Exception.Message))"
+        throw "install: download failed from $DisplayBaseUrl - release v$Version may not publish installer assets for $Target yet (the first release with them is 1.0.0). Build from source instead (see README Install). ($($_.Exception.Message))"
     }
 
     $expected = $null

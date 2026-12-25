@@ -80,6 +80,14 @@ case "${1:-}" in
     exit 2
     ;;
 esac
+# An explicitly empty model argument (wave 109 batch
+# C) was silently replaced with the default model, so
+# the proof ran against a model nobody named.
+if [ "$#" -eq 1 ] && [ -z "$1" ]; then
+  echo "FAIL setup: model argument is empty; name a model/combo or omit the argument" >&2
+  usage >&2
+  exit 2
+fi
 
 BASE="${VIBE_ROUTER_URL:-http://127.0.0.1:20128}"
 # A query or fragment on the base URL mangles every
@@ -105,7 +113,11 @@ case "$BASE" in
     echo "FAIL setup: VIBE_ROUTER_URL must not contain whitespace; give the bare base URL (e.g. http://127.0.0.1:20128)" >&2
     exit 1
     ;;
-  http://?*|https://?*) ;;
+  # URL schemes are case-insensitive (wave 109 batch
+  # C): HTTP://127.0.0.1:20128 is a valid base curl
+  # accepts, and refusing it as garbage named a defect
+  # that does not exist.
+  [Hh][Tt][Tt][Pp]://?*|[Hh][Tt][Tt][Pp][Ss]://?*) ;;
   *)
     echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
     exit 1

@@ -238,6 +238,24 @@ case "$base_url_lower" in
   *)
     fail "VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
 esac
+# Display form with any userinfo redacted (wave 109
+# batch C): a mirror base carrying credentials was
+# printed verbatim in the download-failure message
+# below, where logs keep it. Requests still use
+# base_url itself; only the printed form is redacted
+# (proof.sh display-base parity).
+display_base_url="$base_url"
+case "$base_url" in
+  *://*)
+    _rest="${base_url#*://}"
+    _authority="${_rest%%/*}"
+    _suffix="${_rest#"$_authority"}"
+    _hostpart="${_authority##*@}"
+    if [ "$_hostpart" != "$_authority" ]; then
+      display_base_url="${base_url%%://*}://***@${_hostpart}${_suffix}"
+    fi
+    ;;
+esac
 archive="vibe-router-${version}-${target}.tar.gz"
 
 tmp="$(mktemp -d)"
@@ -248,9 +266,9 @@ echo "Downloading Vibe Router ${version} (${target})..."
 # network problem: name that and the remedy instead of leaving a
 # bare curl 404 as the whole explanation (wave 99 batch C).
 curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" \
-  || fail "download failed: ${base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
+  || fail "download failed: ${display_base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
-  || fail "download failed: ${base_url}/checksums.txt — release v${version} may not publish installer assets yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
+  || fail "download failed: ${display_base_url}/checksums.txt — release v${version} may not publish installer assets yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 
 # Strip a trailing CR from the filename field: a
 # mirror-hosted checksums.txt with CRLF endings (the
