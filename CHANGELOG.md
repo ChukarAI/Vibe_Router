@@ -6,6 +6,22 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 109 numbers/deploy**: binary
+  16,914,776 bytes (16.91 MB / 16.13 MiB, sha256
+  `120864ba...0fcf`), 2829 tests listed (batch C
+  full run 2827 pass, sole real failure the
+  sandbox UDP-loopback environmental, one timing
+  flake isolated-pass), local models 60 entries
+  (23 stated tier: strong 7, standard 12, weak 4;
+  49 latency p50, 50 offer), Rust 264,774 lines
+  (crates .rs), demo 12 beats exit 0. Local deploy
+  runs the wave-109 binary (sha256 verified,
+  wave-108 kept bak-pre-wave109): assignment 200
+  in 7 ms, all roles ready `observed_success`.
+  Bounded `daily-free` honestly 429 quota in
+  2.73 s (free candidates exhausted/cooling, fast
+  bounded, no hang). External VM sync in the
+  wave-109 delta.
 - **Wave 108 batch D numbers/deploy**: binary
   16,900,888 bytes (16.90 MB / 16.12 MiB, sha256
   `fe26a8e6...1f3f`), 2818 tests listed (full run
