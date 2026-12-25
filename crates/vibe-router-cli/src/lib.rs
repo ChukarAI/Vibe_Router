@@ -8299,7 +8299,16 @@ fn run_mcp_loop(
                 continue;
             }
         };
+        // One leading UTF-8 BOM is ignored (wave 113
+        // batch C, strict_json parity): a Windows MCP
+        // client whose first line carries a BOM got a
+        // parse error for a well-formed ping. Exactly
+        // one strips; `trim` alone does not remove it
+        // (U+FEFF is not whitespace).
         let trimmed = line.trim();
+        let trimmed = trimmed
+            .strip_prefix('\u{feff}')
+            .map_or(trimmed, str::trim_start);
         if trimmed.is_empty() {
             continue;
         }
@@ -9633,6 +9642,203 @@ mod tests {
             );
             std::fs::remove_dir_all(&dir).ok();
         }
+    }
+
+    #[test]
+    fn first_touch_wave113_plus_port_proof_userinfo_and_mcp_bom() {
+        // Wave 113 batch C: (1) `--port +20128` is a
+        // spelling the binary serves (clap u16 accepts one
+        // leading `+`, like the leading-zero form), but
+        // the Docker entrypoint's valid_port refused it,
+        // so a fresh volume planted no default config and
+        // serve died on the missing explicit config, and
+        // the healthcheck exited 1 on the same command
+        // line, reporting a healthy gateway unhealthy
+        // forever. (2) proof.sh accepted userinfo in
+        // VIBE_ROUTER_URL: curl turned it into a Basic
+        // header the router refuses with a cryptic 400 at
+        // the assignment step, and the credential rode
+        // curl's argv. It now refuses by name at setup,
+        // value never printed. (3) An MCP client's first
+        // line carrying a UTF-8 BOM got a parse error for
+        // a well-formed ping.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave113");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for (name, body) in [
+                ("curl", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"),
+                ("vibe-router", "#!/bin/sh\nexit 0\n"),
+            ] {
+                let stub = bin.join(name);
+                std::fs::write(&stub, body).unwrap();
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+
+            // Entrypoint: +port plants the default (every
+            // flag spelling); ++, +0, and +65536 plant
+            // nothing, exactly as clap refuses them.
+            let script = std::fs::read_to_string(root.join("docker-entrypoint.sh")).unwrap();
+            let run_entry = |name: &str, argv: &[&str]| -> bool {
+                let case = dir.join(name);
+                std::fs::create_dir_all(&case).unwrap();
+                let cfg = case.join("vibe-router.toml");
+                let local = script.replace("/data/vibe-router.toml", &cfg.display().to_string());
+                let entry = case.join("entrypoint.sh");
+                std::fs::write(&entry, local).unwrap();
+                let argv: Vec<String> = argv
+                    .iter()
+                    .map(|a| a.replace("CONFIG", &cfg.display().to_string()))
+                    .collect();
+                let status = std::process::Command::new("sh")
+                    .arg(&entry)
+                    .args(&argv)
+                    .env("PATH", &path_env)
+                    .current_dir(&case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{name}: entrypoint failed");
+                cfg.exists()
+            };
+            for (name, argv) in [
+                (
+                    "plus-port",
+                    &[
+                        "serve", "--host", "0.0.0.0", "--port", "+20128", "--config", "CONFIG",
+                    ][..],
+                ),
+                (
+                    "plus-port-eq",
+                    &["serve", "--port=+20128", "--config", "CONFIG"][..],
+                ),
+                (
+                    "plus-port-short",
+                    &["serve", "-p+20128", "--config", "CONFIG"][..],
+                ),
+            ] {
+                assert!(run_entry(name, argv), "{name}: +port creates the default");
+            }
+            for (name, argv) in [
+                (
+                    "double-plus-port",
+                    &["serve", "--port", "++20128", "--config", "CONFIG"][..],
+                ),
+                (
+                    "plus-zero-port",
+                    &["serve", "--port", "+0", "--config", "CONFIG"][..],
+                ),
+                (
+                    "plus-big-port",
+                    &["serve", "--port", "+65536", "--config", "CONFIG"][..],
+                ),
+                (
+                    "bare-plus-port",
+                    &["serve", "--port", "+", "--config", "CONFIG"][..],
+                ),
+            ] {
+                assert!(
+                    !run_entry(name, argv),
+                    "{name}: refused port must not create"
+                );
+            }
+
+            // Healthcheck: cli_port=+20128 probes that
+            // port; a bare `+` or `++20128` still fails by
+            // name instead of probing the default.
+            let config = dir.join("hc.toml");
+            std::fs::write(&config, "[server]\nhost = \"127.0.0.1\"\nport = 20128\n").unwrap();
+            let run_healthcheck = |port: &str| -> (bool, String) {
+                let cmdline = dir.join("cmdline");
+                let mut raw = Vec::new();
+                for arg in ["vibe-router", "serve", "--port", port] {
+                    raw.extend_from_slice(arg.as_bytes());
+                    raw.push(0);
+                }
+                std::fs::write(&cmdline, raw).unwrap();
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("docker-healthcheck.sh"))
+                    .env("PATH", &path_env)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            let (ok, text) = run_healthcheck("+20299");
+            assert!(
+                ok && text.contains("http://127.0.0.1:20299/health/ready"),
+                "+port probes: {text}"
+            );
+            for port in ["+", "++20299", "+0", "+65536"] {
+                let (ok, text) = run_healthcheck(port);
+                assert!(!ok, "healthcheck port {port:?} refused: {text}");
+            }
+
+            // proof.sh: userinfo refuses at setup by name,
+            // the credential never printed, no proof run.
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", "http://user:secretpw@127.0.0.1:9")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "proof userinfo refused: {text}");
+            assert!(text.contains("userinfo"), "refusal names it: {text}");
+            assert!(
+                !text.contains("secretpw"),
+                "credential never printed: {text}"
+            );
+            assert!(
+                !text.contains("== Vibe Router proof"),
+                "refused before the proof run: {text}"
+            );
+
+            std::fs::remove_dir_all(&dir).ok();
+        }
+
+        // MCP: a BOM-prefixed first line answers like the
+        // bare line; a double BOM stays a parse error.
+        let mut session = McpSession::new(mcp_cli());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut input: Vec<u8> = Vec::new();
+        input.extend_from_slice(
+            "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n".as_bytes(),
+        );
+        input.extend_from_slice(
+            "\u{feff}\u{feff}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n".as_bytes(),
+        );
+        let mut output: Vec<u8> = Vec::new();
+        run_mcp_loop(&mut session, &rt, std::io::Cursor::new(input), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        assert_eq!(lines[0]["id"], 1, "BOM ping answered: {text}");
+        assert_eq!(lines[1]["error"]["code"], -32700, "double BOM: {text}");
     }
 
     #[test]

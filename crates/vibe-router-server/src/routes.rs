@@ -530,13 +530,28 @@ where
         .await
         .map_err(|_| StrictJsonError::Timeout(deadline))?
         .map_err(|_| StrictJsonError::TooLarge)?;
+    // One leading UTF-8 BOM is ignored (wave 113 batch
+    // C): RFC 8259 parsers may ignore it, Windows tooling
+    // (PowerShell 5.1 file output, curl.exe --data @file)
+    // commonly prepends it, and the config loader plus the
+    // SSE/NDJSON upstream decoders already strip it — but
+    // every JSON ingress surface answered a cryptic 400
+    // "expected value at line 1 column 1". Exactly one
+    // BOM strips; a second stays a parse error. The
+    // duplicate-key scan sees the same stripped bytes, so
+    // the BOM cannot bypass it.
+    let bytes: &[u8] = if bytes.starts_with(b"\xef\xbb\xbf") {
+        &bytes[3..]
+    } else {
+        &bytes
+    };
     // Parse first: syntax errors and trailing garbage keep
     // serde's exact verdict. Only a body serde accepted is
     // scanned for duplicate keys, so the scanner may assume
     // well-formed JSON and every other Value semantic is
     // unchanged.
-    let value: T = serde_json::from_slice(&bytes).map_err(StrictJsonError::Parse)?;
-    if let Some(key) = duplicate_json_key(&bytes) {
+    let value: T = serde_json::from_slice(bytes).map_err(StrictJsonError::Parse)?;
+    if let Some(key) = duplicate_json_key(bytes) {
         return Err(StrictJsonError::DuplicateKey(key));
     }
     Ok(value)
@@ -24200,6 +24215,57 @@ mod wave76_batch_b_tests {
         assert!(
             compressed < raw,
             "compression counted: {compressed} vs {raw}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave113_batch_c_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn first_touch_wave113_bom_json_body_parses() {
+        // Wave 113 batch C: a UTF-8 BOM before the JSON
+        // body (Windows tooling prepends it) answered a
+        // cryptic 400 "expected value at line 1 column 1"
+        // on every ingress surface — OpenAI, Anthropic,
+        // and admin all funnel through strict_json. One
+        // BOM now strips; the duplicate-key scan sees the
+        // same stripped bytes, and a second BOM stays a
+        // parse error.
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        cfg.server.auto_discover_proxies = false;
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let parse = |body: &'static [u8]| {
+            let state = state.clone();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap();
+                strict_json::<Value>(req, &state).await
+            }
+        };
+        let value = parse(b"\xef\xbb\xbf{\"model\":\"a/m\"}")
+            .await
+            .unwrap_or_else(|_| panic!("BOM body parses"));
+        assert_eq!(value["model"], "a/m");
+        // BOM + duplicate key: still refused by name, the
+        // BOM is not a scanner bypass.
+        match parse(b"\xef\xbb\xbf{\"model\":\"a\",\"model\":\"b\"}").await {
+            Err(StrictJsonError::DuplicateKey(key)) => assert_eq!(key, "model"),
+            _ => panic!("duplicate key refused by name"),
+        }
+        // A second BOM is not JSON whitespace: parse error.
+        assert!(
+            matches!(
+                parse(b"\xef\xbb\xbf\xef\xbb\xbf{\"model\":\"a/m\"}").await,
+                Err(StrictJsonError::Parse(_))
+            ),
+            "double BOM stays a parse error"
         );
     }
 }

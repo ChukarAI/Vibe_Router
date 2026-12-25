@@ -406,6 +406,13 @@ port="${cli_port:-$config_port}"
 port="$(printf '%s' "$port" | tr -d '_')"
 [ -n "$host" ] || host="127.0.0.1"
 [ -n "$port" ] || port="20128"
+# A CLI `--port +20128` is a spelling the binary serves
+# (clap u16, wave 113 batch C); refusing it reported a
+# healthy gateway unhealthy forever. Strip exactly one
+# leading `+` (a config port already normalises in awk
+# above). After the defaulting, so a bare `+` still
+# fails the digit check instead of probing the default.
+port="${port#+}"
 
 case "$port" in
     ''|*[!0-9]*)

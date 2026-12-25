@@ -62,12 +62,18 @@ seen_profile=0
 position=0
 
 valid_port() {
-    case "$1" in
+    # The binary's clap u16 parser accepts one leading
+    # `+` (`--port +20128` serves; wave 113 batch C):
+    # refusing it here planted no default config on a
+    # fresh volume and serve died on the missing
+    # explicit config. Exactly one `+` strips; a second
+    # one fails the digit check, as it does in clap.
+    _port=${1#+}
+    case "$_port" in
         '' | *[!0-9]*) return 1 ;;
     esac
     # Strip leading zeros (POSIX arithmetic reads them as
     # octal) and bound the length before comparing.
-    _port=$1
     while [ "${#_port}" -gt 1 ]; do
         case "$_port" in
             0*) _port=${_port#0} ;;

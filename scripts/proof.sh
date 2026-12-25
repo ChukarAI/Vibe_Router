@@ -135,6 +135,20 @@ case "$BASE" in
 esac
 authority="${BASE#*://}"
 authority="${authority%%/*}"
+# Embedded credentials (wave 113 batch C): curl turns
+# userinfo into an `Authorization: Basic` header, which
+# the router refuses with a cryptic 400 at the assignment
+# step (health passes unauthenticated first), and the
+# credential rides curl's argv where `ps` shows it.
+# Refuse by name at setup, like `env --endpoint`; the
+# value is never printed. Keys come from
+# VIBE_ROUTER_API_KEY, never the URL.
+case "$authority" in
+  *@*)
+    echo "FAIL setup: VIBE_ROUTER_URL must not embed credentials (userinfo); remove them and set VIBE_ROUTER_API_KEY instead" >&2
+    exit 1
+    ;;
+esac
 authority="${authority##*@}"
 host_part="$authority"
 port_part=""
@@ -244,8 +258,9 @@ TIMEOUT="${PROOF_TIMEOUT:-120}"
 # Display form of BASE with any userinfo redacted (wave
 # 92 batch C): a base URL pasted with credentials used
 # to print them in the proof header, where logs keep
-# them. Requests still use BASE itself; only the printed
-# form is redacted. (Query/fragment bases refuse above.)
+# them. Userinfo bases refuse at setup above (wave 113
+# batch C); this stays as defence in depth for the
+# printed form. (Query/fragment bases refuse above.)
 redact_base() {
   local rest authority suffix
   rest="${BASE%%#*}"
