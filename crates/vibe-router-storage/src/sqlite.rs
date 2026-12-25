@@ -541,6 +541,21 @@ const WRITER_CAPACITY: usize = 4096;
 /// not backpressure worth riding out on a response.
 const RECORD_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Layer bound for `flush()` (wave 107 batch B): both
+/// the bounded-queue send and the writer reply were
+/// awaited unbounded at the storage layer. Most
+/// callers were flight/wrapper-bounded, but the
+/// periodic portable snapshot awaited it bare, so one
+/// wedged writer parked that task forever and no
+/// snapshot ever retried. Past this bound the flush
+/// errors honestly instead of certifying completeness;
+/// an abandoned flush message leaves any dropped-row
+/// report pending for the first live flush (the
+/// writer's `is_closed` guard). Generous beside every
+/// caller bound (shutdown 10s, storage flight cap
+/// 60s) so a merely slow writer still lands.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Caller bound for catalog/evidence snapshot
 /// load/save/delete (wave 104 batch B). Every caller is
 /// a background loop or a non-fatal startup seed (the
@@ -1832,17 +1847,35 @@ impl SqliteStore {
     /// [`WriterHealth`]); [`Self::dropped_usage_rows`] keeps the
     /// cumulative count.
     pub async fn flush(&self) -> BackendResult<()> {
+        self.flush_bounded(FLUSH_TIMEOUT).await
+    }
+
+    /// [`Self::flush`] with the bound explicit (wave
+    /// 107 batch B), so the wedged-writer path is
+    /// testable without waiting out the layer bound.
+    /// The bound covers the queue send and the writer
+    /// reply together.
+    pub async fn flush_bounded(&self, bound: Duration) -> BackendResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Message::Flush(tx)).await.map_err(|_| {
-            BackendError::Unavailable(
-                "usage writer stopped; queued usage rows may not be committed".into(),
-            )
-        })?;
-        rx.await.map_err(|_| {
-            BackendError::Unavailable(
-                "usage writer stopped; queued usage rows may not be committed".into(),
-            )
-        })?
+        let send_and_wait = async {
+            self.tx.send(Message::Flush(tx)).await.map_err(|_| {
+                BackendError::Unavailable(
+                    "usage writer stopped; queued usage rows may not be committed".into(),
+                )
+            })?;
+            rx.await.map_err(|_| {
+                BackendError::Unavailable(
+                    "usage writer stopped; queued usage rows may not be committed".into(),
+                )
+            })?
+        };
+        match tokio::time::timeout(bound, send_and_wait).await {
+            Ok(result) => result,
+            Err(_) => Err(BackendError::Unavailable(format!(
+                "usage writer flush timed out after {bound:?} behind a wedged writer; \
+                 queued rows may not be committed"
+            ))),
+        }
     }
 
     /// Snapshot the in-memory database to disk via atomic write-to-temp +
@@ -4564,15 +4597,25 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_evidence_snapshot(&self) -> BackendResult<Option<EvidenceSnapshot>> {
-        // Same discipline as the catalog snapshot load:
-        // blocking pool, payload cap checked in SQL so an
-        // over-cap row is never materialized whole.
+        // Blocking pool, payload cap checked in SQL so an
+        // over-cap row is never materialized whole. Unlike
+        // the catalog snapshot, the evidence seed is
+        // best-effort (wave 107 batch B, live 10:15
+        // Tehran): a contended connection mutex skips the
+        // load promptly instead of queueing a blocking
+        // task behind a wedged scan/flush for the full
+        // snapshot bound and delaying startup beside the
+        // payload path. Cold evidence is the long-standing
+        // missing-seed behaviour.
         let conn = self.conn.clone();
         run_blocking_backend_bounded(
             "evidence snapshot load",
-            self.snapshot_storage_timeout,
+            self.snapshot_storage_timeout.min(Duration::from_secs(2)),
             move || {
-                let conn = conn.lock();
+                let Some(conn) = conn.try_lock() else {
+                    tracing::debug!("evidence snapshot load skipped: storage lock contended");
+                    return Ok(None);
+                };
                 let cap = MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES as i64;
                 let row = conn.query_row(
                     "SELECT saved_at,
@@ -4620,11 +4663,20 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let snapshot = snapshot.clone();
+        // Best-effort seed (wave 107 batch B): contended
+        // lock skips promptly, no queued blocking task
+        // and no late upsert holding the mutex beside
+        // the scans/flushes assignment already waits on;
+        // the next throttle window retries. The bound
+        // only covers blocking-pool queueing.
         run_blocking_backend_bounded(
             "evidence snapshot save",
-            self.snapshot_storage_timeout,
+            self.snapshot_storage_timeout.min(Duration::from_secs(2)),
             move || {
-                let conn = conn.lock();
+                let Some(conn) = conn.try_lock() else {
+                    tracing::debug!("evidence snapshot save skipped: storage lock contended");
+                    return Ok(());
+                };
                 conn.execute(
                     "INSERT INTO evidence_snapshot (id, saved_at, payload)
                  VALUES (1, ?1, ?2)
@@ -6710,22 +6762,10 @@ mod tests {
                     .await
                     .expect("catalog delete bounded"),
             ),
-            (
-                "evidence load",
-                tokio::time::timeout(Duration::from_secs(2), store.get_evidence_snapshot())
-                    .await
-                    .expect("evidence load bounded")
-                    .map(|_| ()),
-            ),
-            (
-                "evidence save",
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    store.save_evidence_snapshot(&evidence),
-                )
-                .await
-                .expect("evidence save bounded"),
-            ),
+            // Evidence load/save skip a contended lock
+            // instead of timing out since wave 107 batch
+            // B; covered by
+            // evidence_snapshot_save_load_skip_contended_lock_wave107.
         ] {
             let err = result.expect_err(&format!("{what} must time out behind the wedged lock"));
             assert!(
@@ -6746,6 +6786,75 @@ mod tests {
             .await
             .expect("evidence save recovers");
         assert!(store.get_evidence_snapshot().await.unwrap().is_some());
+    }
+
+    /// Wave 107 batch B (live 2026-12-25 10:15 Tehran:
+    /// assignment payload compute 7.777s/16.889s under
+    /// saturation, evidence snapshot save timed out
+    /// 10s behind a wedged storage lock): the evidence
+    /// seed save/load are best-effort, yet they queued
+    /// a blocking-pool task behind the connection
+    /// mutex for the full snapshot bound, then landed
+    /// a late upsert holding the mutex beside the
+    /// scans/flushes the payload was already waiting
+    /// on. A contended evidence save/load now skips
+    /// promptly (try-lock): no queued task, no late
+    /// write, the next throttle window / cold scan
+    /// covers it exactly as a missing seed always did.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn evidence_snapshot_save_load_skip_contended_lock_wave107() {
+        let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        let evidence = EvidenceSnapshot {
+            saved_at: 1,
+            payload: "{}".into(),
+        };
+        let started = std::time::Instant::now();
+        let saved = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.save_evidence_snapshot(&evidence),
+        )
+        .await
+        .expect("contended evidence save answers promptly");
+        assert!(
+            saved.is_ok(),
+            "contended evidence save skips, not errors: {saved:?}"
+        );
+        let loaded = tokio::time::timeout(Duration::from_secs(2), store.get_evidence_snapshot())
+            .await
+            .expect("contended evidence load answers promptly");
+        assert_eq!(
+            loaded.expect("contended evidence load skips"),
+            None,
+            "contended evidence load seeds nothing"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "skip is prompt, not the snapshot bound: {:?}",
+            started.elapsed()
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            store.get_evidence_snapshot().await.unwrap(),
+            None,
+            "skipped save queued no late upsert behind the wedge"
+        );
+        // Recovery: an uncontended save/load lands.
+        store
+            .save_evidence_snapshot(&evidence)
+            .await
+            .expect("evidence save recovers");
+        assert_eq!(store.get_evidence_snapshot().await.unwrap(), Some(evidence));
     }
 
     /// Wave 93 batch B: CRUD reads/writes take the
@@ -11379,6 +11488,53 @@ mod tests {
             "writer accepts again after the wedge clears"
         );
         store.flush().await.expect("final flush");
+    }
+
+    // Holding the connection mutex across the awaits is
+    // the point of the test: it wedges the writer.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn flush_bounded_when_writer_wedged_wave107() {
+        // Wave 107 batch B: `flush()` awaited both the
+        // bounded-queue send and the writer reply
+        // unbounded at the storage layer. Request-path
+        // callers were flight/wrapper-bounded, but the
+        // periodic portable snapshot awaited it bare:
+        // one wedged writer parked that task forever,
+        // so no snapshot ever retried (admin state
+        // included) even though the dirty flag stood.
+        // The flush is bounded at the layer now; past
+        // the bound it errors honestly instead of
+        // certifying completeness, and the abandoned
+        // flush message leaves any dropped-row report
+        // pending for the first live flush.
+        let store = SqliteStore::open(":memory:").await.unwrap();
+        let guard = store.conn.lock();
+        let mut filled = 0usize;
+        while store
+            .tx
+            .try_send(Message::Usage(Box::new(record("p/m1"))))
+            .is_ok()
+        {
+            filled += 1;
+            assert!(filled <= WRITER_CAPACITY + 1, "queue must be bounded");
+        }
+        assert!(filled >= WRITER_CAPACITY - 1, "queue filled: {filled}");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.flush_bounded(Duration::from_millis(200)),
+        )
+        .await
+        .expect("flush must answer within its bound, not hang");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let err = result.expect_err("wedged writer flush must error, not certify");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        drop(guard);
+        store
+            .flush()
+            .await
+            .expect("flush recovers once the wedge clears");
     }
 
     #[tokio::test]

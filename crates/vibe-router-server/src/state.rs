@@ -1134,9 +1134,24 @@ pub(crate) const COLD_EVIDENCE_BOUND: Duration = STORAGE_WAITER_BOUND;
 /// answers) but leaves the flight owning the ping; no
 /// second ping starts until the first lands and
 /// publishes its verdict.
+/// Flight cap (wave 107 batch B): this was the last
+/// uncapped flight (storage wave 102, payload wave
+/// 105). A ping wedged outright (stat/query parked on
+/// a hung filesystem) held the flight forever, so no
+/// fresh ping ever started and readiness stayed red
+/// after storage healed. Past [`STORAGE_FLIGHT_CAP`]
+/// the supervisor abandons the ping as a failing
+/// verdict, counted against the abandoned-pile bound
+/// ([`MAX_ABANDONED_FLIGHT_SCANS`]); a later probe
+/// re-pings, and the abandoned ping landing late
+/// discards its verdict instead of overwriting the
+/// recovery one.
 struct ReadinessCache {
     inner: Arc<Mutex<ReadinessInner>>,
     done: Arc<tokio::sync::Notify>,
+    /// Supervisor cap on the flight-owned ping; a
+    /// field so tests can shrink it.
+    flight_cap: Duration,
 }
 
 struct ReadinessInner {
@@ -1148,6 +1163,9 @@ struct ReadinessInner {
     /// cleared only by that flight's landing (or its
     /// supervisor dying), never by a claimer timeout.
     flight: Option<u64>,
+    /// Cap-abandoned pings still running (wave 107
+    /// batch B; see [`MAX_ABANDONED_FLIGHT_SCANS`]).
+    abandoned: usize,
     next_flight: u64,
 }
 
@@ -1175,9 +1193,11 @@ impl ReadinessCache {
                 verdict: None,
                 last_ok: None,
                 flight: None,
+                abandoned: 0,
                 next_flight: 0,
             })),
             done: Arc::new(tokio::sync::Notify::new()),
+            flight_cap: STORAGE_FLIGHT_CAP,
         }
     }
 
@@ -1224,7 +1244,7 @@ impl ReadinessCache {
                         return Self::effective(&inner).unwrap_or(false);
                     }
                 }
-                if inner.flight.is_some() {
+                if inner.flight.is_some() || inner.abandoned >= MAX_ABANDONED_FLIGHT_SCANS {
                     // Standing verdict answers only inside
                     // its age cap (wave 94 batch B); an
                     // older one is history, and the waiter
@@ -1258,6 +1278,7 @@ impl ReadinessCache {
         let ping = ping.take().expect("claimer holds the ping");
         let inner = self.inner.clone();
         let done = self.done.clone();
+        let flight_cap = self.flight_cap;
         tokio::spawn(async move {
             struct FlightGuard {
                 inner: Arc<Mutex<ReadinessInner>>,
@@ -1285,8 +1306,32 @@ impl ReadinessCache {
             };
             // The ping itself spawns too, so a panicking
             // ping publishes a failing verdict instead of
-            // wedging the flight.
-            let ok = matches!(tokio::spawn(ping()).await, Ok(true));
+            // wedging the flight. Wave 107 batch B: the
+            // supervisor also caps the ping itself; past
+            // the cap it is abandoned as a failing
+            // verdict (counted before publishing, watcher
+            // counts down on actual completion and
+            // discards the late verdict).
+            let mut handle = tokio::spawn(ping());
+            let ok = match tokio::time::timeout(flight_cap, &mut handle).await {
+                Ok(result) => matches!(result, Ok(true)),
+                Err(_) => {
+                    tracing::warn!(
+                        "readiness ping exceeded {flight_cap:?}; abandoning wedged ping"
+                    );
+                    inner.lock().abandoned += 1;
+                    let watcher_inner = inner.clone();
+                    let watcher_done = done.clone();
+                    tokio::spawn(async move {
+                        let _ = handle.await;
+                        let mut inner = watcher_inner.lock();
+                        inner.abandoned = inner.abandoned.saturating_sub(1);
+                        drop(inner);
+                        watcher_done.notify_waiters();
+                    });
+                    false
+                }
+            };
             {
                 let mut inner = inner.lock();
                 if inner.flight == Some(flight_id) {
@@ -5238,14 +5283,31 @@ impl AppState {
         }
         let backend = self.backend.clone();
         tokio::spawn(async move {
-            let mut proven_sorted: Vec<&String> = proven.iter().collect();
-            proven_sorted.sort();
-            let payload = serde_json::json!({
-                "v": 1,
-                "aggregates": &*aggregates,
-                "proven": proven_sorted,
+            // Serialization off the tokio worker (wave 107
+            // batch B, live 10:15 Tehran payload seconds
+            // under saturation): a catalog-sized evidence
+            // pair stringified inline stole a worker from
+            // the assignment/models polls it was spawned
+            // beside. Dedicated thread, once per throttle
+            // window.
+            let payload = match run_on_dedicated_thread("evidence-snapshot-serialize", move || {
+                let mut proven_sorted: Vec<&String> = proven.iter().collect();
+                proven_sorted.sort();
+                serde_json::json!({
+                    "v": 1,
+                    "aggregates": &*aggregates,
+                    "proven": proven_sorted,
+                })
+                .to_string()
             })
-            .to_string();
+            .await
+            {
+                Ok(payload) => payload,
+                Err(e) => {
+                    tracing::warn!("evidence snapshot save skipped: {e}");
+                    return;
+                }
+            };
             if payload.len() > vibe_router_storage::MAX_EVIDENCE_SNAPSHOT_PAYLOAD_BYTES {
                 tracing::debug!(
                     bytes = payload.len(),
@@ -9989,6 +10051,77 @@ mod tests {
         let ok = cache.storage_ok(Duration::from_millis(50), ping).await;
         assert!(ok, "landed ping verdict answers");
         assert_eq!(pings.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn readiness_wedged_ping_flight_cap_recovers_wave107() {
+        // Wave 107 batch B: the readiness flight was the
+        // last uncapped flight (storage wave 102, payload
+        // wave 105). A ping wedged outright (stat/query
+        // parked on a hung filesystem, blocking task
+        // queued behind a saturated pool that never
+        // drains) held the flight forever: every later
+        // probe answered the standing/bounded false and
+        // no fresh ping ever started, so readiness stayed
+        // red even after storage healed. Past the flight
+        // cap the supervisor abandons the ping as a
+        // failing verdict (counted against the abandoned
+        // pile bound) and a later probe re-pings.
+        let mut cache = ReadinessCache::new();
+        cache.flight_cap = Duration::from_millis(100);
+        let cache = Arc::new(cache);
+        let pings = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let wedged = {
+            let pings = pings.clone();
+            let released = released.clone();
+            move || {
+                let pings = pings.clone();
+                let released = released.clone();
+                async move {
+                    pings.fetch_add(1, Ordering::Relaxed);
+                    while !released.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    // The abandoned ping eventually lands
+                    // false; it must not overwrite the
+                    // recovery verdict below.
+                    false
+                }
+            }
+        };
+        let ok = cache.storage_ok(Duration::from_millis(50), wedged).await;
+        assert!(!ok, "wedged ping answers not-ready bounded");
+        // Let the flight cap abandon the wedged ping,
+        // then expire the verdict TTL.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        cache.inner.lock().verdict = Some((Instant::now() - Duration::from_secs(2), false));
+        let healthy = {
+            let pings = pings.clone();
+            move || {
+                let pings = pings.clone();
+                async move {
+                    pings.fetch_add(1, Ordering::Relaxed);
+                    true
+                }
+            }
+        };
+        let ok = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.storage_ok(Duration::from_secs(2), healthy),
+        )
+        .await
+        .expect("recovery probe answers bounded");
+        assert!(ok, "probe after cap abandonment re-pings and recovers");
+        assert_eq!(pings.load(Ordering::Relaxed), 2, "one recovery ping");
+        // The abandoned ping landing late must not
+        // overwrite the recovery verdict.
+        released.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            matches!(cache.inner.lock().verdict, Some((_, true))),
+            "late abandoned verdict discarded, recovery verdict stands"
+        );
     }
 
     #[tokio::test]

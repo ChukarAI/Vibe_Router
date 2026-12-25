@@ -150,6 +150,24 @@ const SECRET_VERDICT_TTL: Duration = Duration::from_secs(1);
 /// are pruned, and a still-full cache is cleared rather
 /// than growing with operator-authored paths without bound.
 const SECRET_VERDICT_CACHE_CAP: usize = 1024;
+/// Cap on one claimed verdict refresh (wave 107 batch
+/// B): a refresh wedged on a hung filesystem held its
+/// per-path claim forever, so the stale verdict (or
+/// cold unknown) stood for the process lifetime even
+/// after the filesystem healed and the secret rotated
+/// or was deleted. Past this cap a later caller
+/// re-claims; the abandoned read landing late
+/// discards its verdict. Generous beside the 1s TTL
+/// and 2s cold wait, so a merely slow filesystem
+/// still lands inside its claim.
+const SECRET_VERDICT_REFRESH_CAP: Duration = Duration::from_secs(60);
+/// Bound on cap-abandoned refresh reads still running
+/// per path (wave 107 batch B, mirroring the flight
+/// abandoned-pile bounds): at this bound no re-claim
+/// starts until an abandoned read actually completes,
+/// so a permanently wedged mount leaks at most this
+/// many threads per path, never one per cap window.
+const MAX_ABANDONED_SECRET_REFRESHES: usize = 2;
 
 /// One path's cached verdicts plus its refresh claim
 /// (wave 92 batch B). `verdict` is
@@ -160,16 +178,37 @@ const SECRET_VERDICT_CACHE_CAP: usize = 1024;
 /// per-path in-flight claim: exactly one caller re-reads
 /// the file at TTL expiry while concurrent callers serve
 /// the stale verdict (or wait bounded when none stands)
-/// instead of herding onto the same file read.
+/// instead of herding onto the same file read. The
+/// claim carries an id and its start (wave 107 batch
+/// B): past [`SECRET_VERDICT_REFRESH_CAP`] it is
+/// reclaimable, and only the current claim's landing
+/// may store a verdict or clear the claim.
 #[derive(Default)]
 struct SecretVerdictEntry {
     verdict: Option<(Instant, bool, bool)>,
-    refreshing: bool,
+    refreshing: Option<(u64, Instant)>,
+    /// Cap-abandoned refresh reads still running.
+    abandoned: usize,
+}
+
+impl SecretVerdictEntry {
+    /// A claim still inside its cap, or an expired
+    /// claim at the abandoned-pile bound: either way
+    /// no new read may start for this path.
+    fn claim_blocks(&self, cap: Duration) -> bool {
+        match self.refreshing {
+            Some((_, started)) => {
+                started.elapsed() < cap || self.abandoned >= MAX_ABANDONED_SECRET_REFRESHES
+            }
+            None => false,
+        }
+    }
 }
 
 struct SecretVerdictCache {
     entries: Mutex<HashMap<String, SecretVerdictEntry>>,
     done: Condvar,
+    next_claim: AtomicU64,
 }
 
 fn secret_verdict_cache() -> &'static SecretVerdictCache {
@@ -177,6 +216,7 @@ fn secret_verdict_cache() -> &'static SecretVerdictCache {
     CACHE.get_or_init(|| SecretVerdictCache {
         entries: Mutex::new(HashMap::new()),
         done: Condvar::new(),
+        next_claim: AtomicU64::new(0),
     })
 }
 
@@ -193,6 +233,7 @@ const SECRET_VERDICT_WAIT: Duration = Duration::from_secs(2);
 /// of the claim wedging the path forever.
 struct SecretVerdictClaimGuard {
     path: String,
+    claim_id: u64,
     armed: bool,
 }
 
@@ -202,7 +243,14 @@ impl Drop for SecretVerdictClaimGuard {
             {
                 let mut entries = secret_verdict_cache().entries.lock();
                 if let Some(entry) = entries.get_mut(&self.path) {
-                    entry.refreshing = false;
+                    if matches!(entry.refreshing, Some((id, _)) if id == self.claim_id) {
+                        entry.refreshing = None;
+                    } else {
+                        // Cap-abandoned claim dying: count
+                        // it down, never clear the
+                        // recovery claim beside it.
+                        entry.abandoned = entry.abandoned.saturating_sub(1);
+                    }
                 }
             }
             secret_verdict_cache().done.notify_all();
@@ -235,12 +283,14 @@ fn file_secret_resolvable(path: &str, header: bool) -> bool {
 /// pre-wave-93 behaviour, bounded by the reader).
 fn spawn_secret_verdict_refresh(
     path: String,
+    claim_id: u64,
     read: impl FnOnce() -> Option<String> + Send + 'static,
 ) {
     let claim_path = path.clone();
     let refresh = move || {
         let mut guard = SecretVerdictClaimGuard {
             path: path.clone(),
+            claim_id,
             armed: true,
         };
         let contents = read();
@@ -251,8 +301,15 @@ fn spawn_secret_verdict_refresh(
         {
             let mut entries = secret_verdict_cache().entries.lock();
             let entry = entries.entry(path).or_default();
-            entry.verdict = Some((Instant::now(), auth, header_verdict));
-            entry.refreshing = false;
+            if matches!(entry.refreshing, Some((id, _)) if id == claim_id) {
+                entry.verdict = Some((Instant::now(), auth, header_verdict));
+                entry.refreshing = None;
+            } else {
+                // Cap-abandoned read landing late: its
+                // verdict predates the recovery claim
+                // and must not overwrite it.
+                entry.abandoned = entry.abandoned.saturating_sub(1);
+            }
             drop(entries);
             secret_verdict_cache().done.notify_all();
         }
@@ -270,7 +327,9 @@ fn spawn_secret_verdict_refresh(
         // there is no read left to run inline.
         let mut entries = secret_verdict_cache().entries.lock();
         if let Some(entry) = entries.get_mut(&claim_path) {
-            entry.refreshing = false;
+            if matches!(entry.refreshing, Some((id, _)) if id == claim_id) {
+                entry.refreshing = None;
+            }
         }
         drop(entries);
         secret_verdict_cache().done.notify_all();
@@ -359,6 +418,20 @@ fn file_secret_resolvable_bounded(
     cold_wait: Duration,
     read: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> Option<bool> {
+    file_secret_resolvable_bounded_cap(path, header, cold_wait, SECRET_VERDICT_REFRESH_CAP, read)
+}
+
+/// [`file_secret_resolvable_bounded`] with the refresh
+/// claim cap injected (wave 107 batch B), so claim
+/// expiry/recovery is testable without waiting out
+/// the production cap.
+fn file_secret_resolvable_bounded_cap(
+    path: &str,
+    header: bool,
+    cold_wait: Duration,
+    claim_cap: Duration,
+    read: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<bool> {
     let pick = |auth: bool, header_verdict: bool| {
         if header {
             header_verdict
@@ -376,30 +449,40 @@ fn file_secret_resolvable_bounded(
                     if at.elapsed() < SECRET_VERDICT_TTL {
                         return Some(pick(auth, header_verdict));
                     }
-                    if entry.refreshing {
+                    if entry.claim_blocks(claim_cap) {
                         // Stale-while-revalidate: the
                         // background refresh owns the
                         // re-read; answer the standing
                         // verdict now, however old, rather
                         // than parking on the filesystem.
-                        // A wedged refresh keeps the stale
-                        // verdict standing (one leaked
-                        // thread per path, claim-held, no
-                        // herd) — stated trade against
-                        // parking every poll.
                         return Some(pick(auth, header_verdict));
                     }
-                    // Expired, unclaimed: claim the
-                    // background refresh and serve stale.
-                    cache.get_mut(path).expect("entry checked above").refreshing = true;
+                    // Expired, unclaimed (or the standing
+                    // claim wedged past its cap, wave 107
+                    // batch B): claim the background
+                    // refresh and serve stale. An expired
+                    // claim counts against the abandoned
+                    // pile bound before the new claim
+                    // publishes.
+                    let claim_id = secret_verdict_cache()
+                        .next_claim
+                        .fetch_add(1, Ordering::Relaxed);
+                    let entry = cache.get_mut(path).expect("entry checked above");
+                    if entry.refreshing.is_some() {
+                        entry.abandoned += 1;
+                    }
+                    entry.refreshing = Some((claim_id, Instant::now()));
                     let read = read.take().expect("claimer holds the read");
                     drop(cache);
-                    spawn_secret_verdict_refresh(path.to_string(), read);
+                    spawn_secret_verdict_refresh(path.to_string(), claim_id, read);
                     return Some(pick(auth, header_verdict));
                 }
-                if entry.refreshing {
+                if entry.claim_blocks(claim_cap) {
                     // Cold path, refresh reading: wait
-                    // bounded for its verdict.
+                    // bounded for its verdict. An expired
+                    // wedged claim below the abandoned
+                    // bound falls through to the re-claim
+                    // below instead (wave 107 batch B).
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return None;
@@ -411,13 +494,14 @@ fn file_secret_resolvable_bounded(
             None => {
                 if cache.len() >= SECRET_VERDICT_CACHE_CAP {
                     cache.retain(|_, entry| {
-                        entry.refreshing
+                        entry.refreshing.is_some()
+                            || entry.abandoned > 0
                             || entry
                                 .verdict
                                 .is_some_and(|(at, _, _)| at.elapsed() < SECRET_VERDICT_TTL)
                     });
                     if cache.len() >= SECRET_VERDICT_CACHE_CAP {
-                        cache.retain(|_, entry| entry.refreshing);
+                        cache.retain(|_, entry| entry.refreshing.is_some() || entry.abandoned > 0);
                     }
                     if cache.len() >= SECRET_VERDICT_CACHE_CAP {
                         if cold_wait.is_zero() {
@@ -446,11 +530,32 @@ fn file_secret_resolvable_bounded(
         }
         // Cold claim: background refresh, then this
         // caller waits bounded like every other cold
-        // caller (the loop re-checks the verdict).
-        cache.entry(path.to_string()).or_default().refreshing = true;
-        let read = read.take().expect("claimer holds the read");
+        // caller (the loop re-checks the verdict). A
+        // caller whose own claim already expired past
+        // the cap while it waited has no read left to
+        // re-claim with: it answers unknown at its
+        // bound like any cold waiter, and the next
+        // caller re-claims.
+        let Some(read) = read.take() else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let _ = secret_verdict_cache().done.wait_for(&mut cache, remaining);
+            continue;
+        };
+        let claim_id = secret_verdict_cache()
+            .next_claim
+            .fetch_add(1, Ordering::Relaxed);
+        let entry = cache.entry(path.to_string()).or_default();
+        if entry.refreshing.is_some() {
+            // Re-claiming over a cap-expired wedged
+            // claim: count it abandoned first.
+            entry.abandoned += 1;
+        }
+        entry.refreshing = Some((claim_id, Instant::now()));
         drop(cache);
-        spawn_secret_verdict_refresh(path.to_string(), read);
+        spawn_secret_verdict_refresh(path.to_string(), claim_id, read);
         cache = secret_verdict_cache().entries.lock();
     }
 }
@@ -2303,6 +2408,68 @@ mod tests {
             assert!(Instant::now() < deadline, "cold refresh lands");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn file_secret_wedged_refresh_claim_expires_and_recovers_wave107() {
+        // Wave 107 batch B: a secret-verdict refresh
+        // wedged on a hung filesystem held its per-path
+        // claim forever. The stale verdict (or cold
+        // unknown) stood for the process lifetime, even
+        // after the filesystem healed and the secret
+        // rotated/was deleted: assignment kept judging
+        // the pre-wedge verdict. Past the claim cap a
+        // later caller re-claims (counted against the
+        // abandoned-pile bound); the abandoned read
+        // landing late must not overwrite the recovery
+        // verdict.
+        let path = format!(
+            "/nonexistent/wave107-wedged-{}-{}.key",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let cold = file_secret_resolvable_bounded_cap(
+            &path,
+            false,
+            Duration::from_millis(50),
+            Duration::from_millis(100),
+            move || {
+                let _ = release_rx.recv();
+                // Abandoned read eventually lands false;
+                // it must not overwrite recovery below.
+                None
+            },
+        );
+        assert_eq!(cold, None, "cold bound answers unknown");
+        // Past the claim cap: a later caller re-claims
+        // instead of serving the wedged claim forever.
+        std::thread::sleep(Duration::from_millis(200));
+        let recovered = file_secret_resolvable_bounded_cap(
+            &path,
+            false,
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            || Some("sk-recovered-ok".to_string()),
+        );
+        assert_eq!(
+            recovered,
+            Some(true),
+            "expired wedged claim re-reads and recovers"
+        );
+        release_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let standing = file_secret_resolvable_bounded_cap(
+            &path,
+            false,
+            Duration::ZERO,
+            Duration::from_millis(100),
+            || panic!("fresh recovery verdict must not re-read"),
+        );
+        assert_eq!(standing, Some(true), "late abandoned verdict discarded");
     }
 
     #[test]

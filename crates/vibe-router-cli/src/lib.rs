@@ -2403,12 +2403,35 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                         "portable snapshot",
                         async {
                             if snap_state.sqlite.is_dirty() {
-                                if let Err(e) =
-                                    snap_state.backend.sync_to_disk(&snap_path).await
+                                // Bounded inside the 60s tick
+                                // (wave 107 batch B): the
+                                // flush is layer-bounded now,
+                                // but the snapshot backup IO
+                                // itself could park this task
+                                // forever on a wedged disk, so
+                                // no later tick ever retried.
+                                // A timed-out snapshot may
+                                // still land detached (the
+                                // periodic caller already
+                                // tolerates that); the dirty
+                                // flag decides the next tick.
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(50),
+                                    snap_state.backend.sync_to_disk(&snap_path),
+                                )
+                                .await
                                 {
-                                    tracing::warn!(
-                                        "periodic portable snapshot failed: {e}"
-                                    );
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(
+                                            "periodic portable snapshot failed: {e}"
+                                        );
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(
+                                            "periodic portable snapshot timed out after 50s; retrying next tick"
+                                        );
+                                    }
                                 }
                             }
                         },
