@@ -7726,13 +7726,17 @@ async fn post_content_numeric_client_status_auth_rate_marks_key_wave94() {
             550,
             600,
         ),
-        // Content-filter exempt: the request was
-        // refused, no key is at fault.
+        // Content beside an auth fault is not
+        // content-only (waves 98/100; wave 111 batch A
+        // extends it to this envelope): the dead key
+        // retires exactly as on a 401 envelope.
+        // Content stated alone marks nothing (core /
+        // rotation tests).
         (
             r#"data: {"error":{"code":400,"message":"content filter blocked this request; invalid api key"}}"#,
-            2,
-            0,
-            0,
+            1,
+            1500,
+            1800,
         ),
     ] {
         let health = Arc::new(HealthState::new(

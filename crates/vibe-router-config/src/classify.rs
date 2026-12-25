@@ -52,10 +52,9 @@ use std::time::Duration;
 
 use vibe_router_core::{
     floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
-    is_content_filter_wording, is_context_overflow_only_wording, is_context_overflow_wording,
-    is_dead_model_only_wording, is_invalid_model_wording, is_overloaded_wording,
-    is_permission_wording, is_rate_limit_wording, parse_stated_wait, CooldownScope,
-    ErrorClassifier, Fallback, Outcome, RetryHint,
+    is_context_overflow_only_wording, is_context_overflow_wording, is_dead_model_only_wording,
+    is_invalid_model_wording, is_overloaded_wording, is_permission_wording, is_rate_limit_wording,
+    parse_stated_wait, CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -350,20 +349,6 @@ impl ConfigClassifier {
                     .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
             );
         }
-        // Upstream 400 naming an invalid/unknown model or alias
-        // is the same candidate fault in 400 clothing (wave-32
-        // watch: daily-free died on a stale catalog alias,
-        // "Invalid model or alias: openai/gpt-6-luna:classic").
-        // The router chose this candidate, so the next member
-        // may serve; cool long like 404 so a gone model is
-        // not hammered every request. Narrow wording only —
-        // a generic 400 (bad params, …) stays a client error
-        // below.
-        if matches!(status, 400 | 409 | 422) && is_invalid_model_wording(lower) {
-            return Outcome::Fallback(
-                Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
-            );
-        }
         // Quota/billing/account wording on 400/409/422 is
         // the same candidate fault in client-error clothing
         // (wave 89 batch B): some gateways state an exhausted
@@ -372,7 +357,12 @@ impl ConfigClassifier {
         // daily-free chain on one dead member. Narrow wording
         // only — a generic 400/409/422 stays a client error
         // below, and an explicit operator status rule still
-        // wins (checked earlier).
+        // wins (checked earlier). Wave 111 batch A: judged
+        // before the dead-model arm below — quota/account
+        // wording beside a dead model keeps the account
+        // verdict (wave 110 on a pacing envelope), where
+        // the model-scope dead cooldown left siblings
+        // re-burning the exhausted allowance.
         if matches!(status, 400 | 409 | 422)
             && (ACCOUNT_BLOCKED_NEEDLES
                 .iter()
@@ -387,6 +377,20 @@ impl ConfigClassifier {
                 || is_provider_scope_wording(lower))
         {
             return self.quota_verdict(status, lower, prev_level);
+        }
+        // Upstream 400 naming an invalid/unknown model or alias
+        // is the same candidate fault in 400 clothing (wave-32
+        // watch: daily-free died on a stale catalog alias,
+        // "Invalid model or alias: openai/gpt-6-luna:classic").
+        // The router chose this candidate, so the next member
+        // may serve; cool long like 404 so a gone model is
+        // not hammered every request. Narrow wording only —
+        // a generic 400 (bad params, …) stays a client error
+        // below.
+        if matches!(status, 400 | 409 | 422) && is_invalid_model_wording(lower) {
+            return Outcome::Fallback(
+                Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
+            );
         }
         // Context-window overflow (400, or 413 from gateways
         // that phrase it as payload-too-large) is scoped to
@@ -417,8 +421,12 @@ impl ConfigClassifier {
         // only (shared core verdict); account/quota
         // wording above still wins when both are stated,
         // and an explicit operator rule was checked
-        // earlier.
-        if matches!(status, 400 | 409 | 422) && is_content_filter_wording(lower) {
+        // earlier. Wave 111 batch A: content stated
+        // alone — a rate/auth/overload fault beside it
+        // is not content-only (waves 98/100) and books
+        // its own verdict in the arms below, instead
+        // of failing over cooling and marking nothing.
+        if matches!(status, 400 | 409 | 422) && is_content_filter_only_wording(lower) {
             return Outcome::FailoverNoCooldown { status };
         }
         // Typed/text rate-limit, overload, and auth
@@ -591,6 +599,25 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "org_quota",
         "project_quota",
         "workspace_quota",
+        // Wave 111 batch A: hyphenated slug twins.
+        "free-allowance",
+        "free-token-allowance",
+        "free-tier-allowance",
+        "allowance-exhausted",
+        "allowance-reached",
+        "token-allowance-reached",
+        "token-allowance-exhausted",
+        "daily-allowance",
+        "insufficient-quota",
+        "resource-exhausted",
+        "account-quota",
+        "organization-quota",
+        "organisation-quota",
+        "org-quota",
+        "project-quota",
+        "workspace-quota",
+        "billing-error",
+        "payment-required",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -629,6 +656,13 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "rpm limit",
         "model tpm",
         "model rpm",
+        // Wave 111 batch A: hyphenated slug twins.
+        "model-quota",
+        "model-allowance",
+        "tokens-per-minute",
+        "requests-per-minute",
+        "tpm-limit",
+        "rpm-limit",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -650,6 +684,12 @@ fn is_billing_wording(lower: &str) -> bool {
         "requires more credits",
         "monthly spending limit",
         "used all available credits",
+        // Wave 111 batch A: hyphenated slug twins.
+        "billing-error",
+        "payment-required",
+        "requires-more-credits",
+        "monthly-spending-limit",
+        "used-all-available-credits",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2333,5 +2373,65 @@ mod tests {
         }]);
         let o = c.classify(401, "model not found: llama-x", 0);
         assert_eq!(fb(&o).cooldown, Some(Duration::from_millis(5_000)), "{o:?}");
+    }
+
+    #[test]
+    fn second_fault_beside_content_and_dead_model_wave111() {
+        // Wave 111 batch A: on a 400/409/422 envelope
+        // the builtin judged the content wording alone
+        // (failover cooling nothing) ahead of the
+        // rate/auth arms, and the dead-model wording
+        // alone (model-scope dead cooldown) ahead of
+        // the account/quota arms — the second stated
+        // fault booked nothing, siblings re-burned the
+        // exhausted allowance, and the limited/dead
+        // key kept winning selection, where the same
+        // detail on a pacing envelope (wave 110) and
+        // mid-stream books the second fault.
+        let c = classifier(default_error_rules());
+        let o = c.classify(400, "content policy violation: rate limit exceeded", 0);
+        assert!(
+            matches!(o, Outcome::Fallback(_)),
+            "content+rate paces: {o:?}"
+        );
+        let o = c.classify(422, "content policy violation: server overloaded", 0);
+        assert!(
+            matches!(o, Outcome::Fallback(_)),
+            "content+overload paces: {o:?}"
+        );
+        let o = c.classify(400, "content policy violation: invalid api key", 0);
+        assert!(
+            matches!(o, Outcome::FailoverNoCooldown { .. }),
+            "content+auth fails over: {o:?}"
+        );
+        // Content alone keeps its verdict.
+        let o = c.classify(400, "content policy violation", 0);
+        assert!(
+            matches!(o, Outcome::FailoverNoCooldown { .. }),
+            "content alone: {o:?}"
+        );
+        for detail in [
+            "model not found; insufficient_quota",
+            "unknown model; account suspended",
+            "invalid model; billing_error",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        // Dead model alone keeps its verdict.
+        let o = c.classify(400, "model not found: llama-x", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        // Hyphenated quota code scopes to the provider
+        // like its underscored twin.
+        let o = c.classify(429, "request failed (code: insufficient-quota)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
     }
 }

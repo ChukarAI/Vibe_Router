@@ -545,7 +545,14 @@ fn bounded_needle(lower: &str, needle: &str) -> bool {
         let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
         if before_ok && after_ok {
             let rest = &lower[end..];
-            let trimmed = rest.trim_start_matches([' ', '\t']);
+            // Wave 111 batch A: a hyphen parameter
+            // suffix (`content-filter-parameter`) is
+            // the client parameter error the spaced /
+            // underscored suffix already states.
+            let trimmed = rest
+                .trim_start_matches([' ', '\t'])
+                .strip_prefix('-')
+                .unwrap_or_else(|| rest.trim_start_matches([' ', '\t']));
             let parameter_continuation = trimmed.len() != rest.len() && {
                 let word: String = trimmed
                     .chars()
@@ -803,6 +810,9 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         // Machine codes (error.code, appended by the driver).
         "context_length_exceeded",
         "context_window_exceeded",
+        // Wave 111 batch A: hyphenated slug twins.
+        "context-length-exceeded",
+        "context-window-exceeded",
         // OpenAI / OpenRouter / vLLM: "This model's maximum
         // context length is N tokens. However, …".
         "maximum context length",
@@ -1781,7 +1791,13 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         &mut message_parts,
         &mut numeric_codes,
     );
-    let mut vocabulary = vocabulary_parts.join(" ").to_ascii_lowercase();
+    // Wave 111 batch A: a hyphenated slug token
+    // (`rate-limit-error`, `invalid-api-key`) is the
+    // underscored typed verdict it spells.
+    let mut vocabulary = vocabulary_parts
+        .join(" ")
+        .to_ascii_lowercase()
+        .replace('-', "_");
     // Wave 108 batch A: squashed camelCase typed
     // tokens (`RateLimitError`, `ResourceExhausted`)
     // state the same verdict as their underscored
@@ -1821,10 +1837,17 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     // wording is the message evidence, exactly as the
     // top-level-error normalizer treats it.
     let message = message_parts.join(" ").to_ascii_lowercase();
+    let combined = format!("{vocabulary} {message}");
     // Typed content-filter vocabulary is the 403
     // failover-without-cooldown verdict whatever generic
-    // numeric rides beside it (wave 90 batch A).
-    if is_content_filter_wording(&vocabulary) {
+    // numeric rides beside it (wave 90 batch A) —
+    // stated alone (wave 111 batch A): a quota/auth/
+    // rate/overload fault beside it is not
+    // content-only (waves 98/100), and judging the
+    // vocabulary alone left that fault's key unpaced
+    // and unretired where the pre-stream twin books
+    // it. Vocabulary and message judge together.
+    if is_content_filter_wording(&vocabulary) && is_content_filter_only_wording(&combined) {
         return (403, retry_after);
     }
     // Wave 110 batch A: a dead-model / context-overflow
@@ -1834,7 +1857,6 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     // key and cooled the provider as billing. Vocabulary
     // and message judge together, so a typed quota/auth
     // token beside the wording keeps its verdict.
-    let combined = format!("{vocabulary} {message}");
     // A numeric 404/410 already states the dead-candidate
     // verdict and a numeric 413 the overflow; those keep
     // their status below.
@@ -1924,7 +1946,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // a provider-fault cooldown (wave 90 batch
                 // A); a 400/409/422 keeps its own status,
                 // which the classifier judges the same way.
-                if code == 502 && is_content_filter_wording(&message) {
+                if code == 502 && is_content_filter_only_wording(&message) {
                     return (403, retry_after);
                 }
                 // A content-only verdict on a 429/402/5xx
@@ -1939,8 +1961,16 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // Wave 104 batch A: message-only rate/auth
                 // verdicts on a numeric candidate code,
                 // as pre-stream judges the detail text.
-                if matches!(code, 404 | 405 | 410 | 413 | 415 | 421 | 424 | 426 | 451)
-                    && !is_content_filter_wording(&message)
+                // Wave 111 batch A: a generic numeric
+                // (400/409/422) states no more than the
+                // candidate codes do — typed vocabulary
+                // already overrides it (wave 93), and
+                // the message verdict beside a content
+                // token was judged content alone.
+                if matches!(
+                    code,
+                    400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+                ) && !is_content_filter_only_wording(&combined)
                 {
                     if is_rate_limit_wording(&message) {
                         return (429, retry_after);
@@ -2005,9 +2035,11 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         400
     } else if vocabulary.contains("not_found") {
         404
-    } else if is_content_filter_wording(&message) {
+    } else if is_content_filter_only_wording(&message) {
         // Message-only content block: the same 403
-        // failover verdict as the typed spelling.
+        // failover verdict as the typed spelling. A
+        // second fault beside it (wave 111 batch A)
+        // falls to its own arm below.
         403
     } else if vocabulary.contains("invalid_request") || vocabulary.contains("invalid_argument") {
         400
@@ -3333,6 +3365,29 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "reached its spending limit",
     "requires more credits",
     "more credits are required",
+    // Wave 111 batch A: hyphenated slug twins of
+    // the spaced/underscored codes above.
+    "inference-blocked",
+    "account-blocked",
+    "account-suspended",
+    "account-disabled",
+    "account-deactivated",
+    "account-banned",
+    "organization-suspended",
+    "organisation-suspended",
+    "workspace-suspended",
+    "insufficient-credits",
+    "insufficient-credit",
+    "credits-exhausted",
+    "credit-exhausted",
+    "insufficient-balance",
+    "balance-exhausted",
+    "insufficient-funds",
+    "billing-disabled",
+    "credit-balance-too-low",
+    "monthly-spending-limit",
+    "spending-limit-reached",
+    "requires-more-credits",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -3409,6 +3464,24 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "monthly usage limit",
     "monthly_limit_reached",
     "monthly_limit_exceeded",
+    // Wave 111 batch A: hyphenated slug twins.
+    "quota-exceeded",
+    "quota-exhausted",
+    "insufficient-quota",
+    "resource-exhausted",
+    "free-allowance",
+    "free-token-allowance",
+    "allowance-exhausted",
+    "allowance-reached",
+    "daily-limit-reached",
+    "daily-quota",
+    "usage-limit-reached",
+    "quota-failure",
+    "usage-limit-exceeded",
+    "daily-limit-exceeded",
+    "monthly-limit-reached",
+    "monthly-limit-exceeded",
+    "monthly-usage-limit",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -3438,6 +3511,11 @@ fn is_model_scoped_wording(lower: &str) -> bool {
         "allowance exhausted for this model",
         "tokens per minute",
         "requests per minute",
+        // Wave 111 batch A: hyphenated slug twins.
+        "model-quota",
+        "model-allowance",
+        "tokens-per-minute",
+        "requests-per-minute",
     ];
     MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
 }
@@ -3511,6 +3589,13 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "ratelimitexceeded",
         "ratelimiterror",
         "toomanyrequests",
+        // Wave 111 batch A: hyphenated slug twins.
+        "rate-limit-exceeded",
+        "rate-limit-reached",
+        "rate-limit-hit",
+        "rate-limit-error",
+        "too-many-requests",
+        "throttling-exception",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3548,6 +3633,15 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "upstream_overloaded",
         "engine_overloaded",
         "temporarily_overloaded",
+        // Wave 111 batch A: hyphenated slug twins.
+        "overloaded-error",
+        "server-overloaded",
+        "model-overloaded",
+        "service-overloaded",
+        "provider-overloaded",
+        "upstream-overloaded",
+        "engine-overloaded",
+        "temporarily-overloaded",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3613,6 +3707,21 @@ pub fn is_auth_wording(text: &str) -> bool {
         "authorization_failed",
         "authentication required",
         "api key is invalid",
+        // Wave 111 batch A: hyphenated slug twins.
+        "incorrect-api-key",
+        "invalid-credentials",
+        "invalid-credential",
+        "missing-api-key",
+        "api-key-missing",
+        "expired-api-key",
+        "api-key-expired",
+        "invalid-access-token",
+        "access-token-expired",
+        "invalid-api-token",
+        "api-token-invalid",
+        "authorization-failed",
+        "invalid-api-key",
+        "api-key-invalid",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3635,6 +3744,10 @@ pub fn is_permission_wording(text: &str) -> bool {
         "accessdenied",
         // Wave 108 batch A: squashed typed token.
         "permissiondenied",
+        // Wave 111 batch A: hyphenated slug twins.
+        "permission-error",
+        "permission-denied",
+        "access-denied",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3721,6 +3834,14 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "model_not_found",
         "invalid_alias",
         "unknown_alias",
+        // Wave 111 batch A: hyphenated slug twins.
+        "invalid-model",
+        "unknown-model",
+        "model-not-found",
+        "invalid-alias",
+        "unknown-alias",
+        "model-decommissioned",
+        "deployment-not-found",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -3785,9 +3906,16 @@ pub fn bounded_phrase(lower: &str, phrase: &str) -> bool {
 /// parameter-shaped. A separator that ends the clause
 /// (`:`, `,`, quote, …) means the phrase stood alone.
 fn followed_by_parameter_word(rest: &str) -> bool {
-    let trimmed = rest.trim_start_matches([' ', '\t']);
-    // Only a plain space-separated continuation can qualify the
-    // phrase ("model parameter"); punctuation ends it.
+    // Wave 111 batch A: a hyphen continuation
+    // (`invalid-model-parameter`) qualifies the
+    // phrase exactly as the spaced form does.
+    let trimmed = rest
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('-')
+        .unwrap_or_else(|| rest.trim_start_matches([' ', '\t']));
+    // Only a plain space- or hyphen-separated continuation can
+    // qualify the phrase ("model parameter"); other
+    // punctuation ends it.
     if trimmed.len() == rest.len() {
         return false;
     }
@@ -4043,8 +4171,12 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
     if !matches!(
         status,
         400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
-    ) || is_content_filter_wording(detail)
+    ) || is_content_filter_only_wording(detail)
     {
+        // Wave 111 batch A: content wording beside a
+        // rate/auth/overload fault is not content-only
+        // (waves 98/100); the second fault stands for
+        // its status below, as mid-stream now judges.
         return status;
     }
     if is_rate_limit_wording(detail) {
@@ -4215,6 +4347,21 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "allowance_exhausted",
         "allowance_reached",
         "daily_allowance",
+        // Wave 111 batch A: hyphenated slug twins.
+        "insufficient-quota",
+        "free-allowance",
+        "free-token-allowance",
+        "free-tier-allowance",
+        "allowance-exhausted",
+        "allowance-reached",
+        "daily-allowance",
+        "billing-error",
+        "payment-required",
+        "resource-exhausted",
+        "credit-balance-too-low",
+        "monthly-spending-limit",
+        "spending-limit-reached",
+        "requires-more-credits",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -4304,6 +4451,40 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "spending limit reached",
         "requires more credits",
         "resourceexhausted",
+        // Wave 111 batch A: hyphenated slug twins.
+        "resource-exhausted",
+        "free-allowance",
+        "allowance-exhausted",
+        "allowance-reached",
+        "daily-limit-reached",
+        "usage-limit-reached",
+        "usage-limit-exceeded",
+        "daily-limit-exceeded",
+        "monthly-limit-reached",
+        "monthly-limit-exceeded",
+        "rate-limit",
+        "too-many-requests",
+        "insufficient-credits",
+        "insufficient-credit",
+        "credits-exhausted",
+        "credit-exhausted",
+        "insufficient-balance",
+        "balance-exhausted",
+        "insufficient-funds",
+        "payment-required",
+        "account-blocked",
+        "account-suspended",
+        "account-disabled",
+        "account-deactivated",
+        "account-banned",
+        "inference-blocked",
+        "organization-suspended",
+        "organisation-suspended",
+        "workspace-suspended",
+        "credit-balance-too-low",
+        "monthly-spending-limit",
+        "spending-limit-reached",
+        "requires-more-credits",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7025,5 +7206,130 @@ mod in_stream_error_status_tests {
                 "{echo}"
             );
         }
+    }
+
+    #[test]
+    fn content_verdict_beside_second_fault_and_hyphen_twins_wave111() {
+        // Wave 111 batch A: a content verdict beside a
+        // quota/auth/rate/overload fault is not
+        // content-only (waves 98/100) — but the
+        // in-stream typed-vocabulary early return, the
+        // message-content arm, and the pre-stream
+        // content guard still judged the content
+        // wording alone, so the second fault's key
+        // neither paced nor retired and the model
+        // cooled nothing (or as a generic fault),
+        // where the same detail on a 401/429 envelope
+        // books the second fault.
+        for (error, want) in [
+            (
+                json!({"type": "content_filter", "message": "insufficient_quota"}),
+                429,
+            ),
+            (
+                json!({"type": "content_filter", "message": "invalid api key"}),
+                401,
+            ),
+            (
+                json!({"type": "content_filter", "message": "rate limit exceeded"}),
+                429,
+            ),
+            (
+                json!({"type": "content_filter", "message": "server overloaded"}),
+                529,
+            ),
+            (
+                json!({"message": "content policy violation: quota exceeded"}),
+                429,
+            ),
+            (
+                json!({"message": "content policy violation: invalid api key"}),
+                401,
+            ),
+            (
+                json!({"code": 400, "type": "content_filter", "message": "rate limit exceeded"}),
+                429,
+            ),
+            (
+                json!({"code": 404, "type": "content_filter", "message": "rate limit exceeded"}),
+                429,
+            ),
+            // Content alone keeps its verdict.
+            (json!({"type": "content_filter", "message": "blocked"}), 403),
+            (json!({"message": "content policy violation"}), 403),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        for (status, detail, want) in [
+            (400, "content policy violation: rate limit exceeded", 429),
+            (400, "content policy violation: invalid api key", 401),
+            (404, "content_filter: server overloaded", 529),
+            (400, "content policy violation", 400),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(status, detail),
+                want,
+                "{status} {detail}"
+            );
+        }
+        // Hyphenated machine-code twins of the spaced /
+        // underscored verdicts (wave 109 brought the
+        // underscore forms): stated only as a slug
+        // code, each matched no needle and took the
+        // envelope verdict instead.
+        assert!(super::is_quota_wording(
+            "request failed (code: insufficient-quota)"
+        ));
+        assert!(super::is_quota_wording(
+            "request failed (code: quota-exceeded)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: insufficient-quota)"
+        ));
+        assert!(super::is_account_billing_wording(
+            "request failed (code: account-suspended)"
+        ));
+        assert!(super::is_account_billing_wording(
+            "request failed (code: insufficient-credits)"
+        ));
+        assert!(super::is_rate_limit_wording(
+            "request failed (code: rate-limit-exceeded)"
+        ));
+        assert!(super::is_rate_limit_wording(
+            "request failed (code: too-many-requests)"
+        ));
+        assert!(super::is_overloaded_wording(
+            "request failed (code: server-overloaded)"
+        ));
+        assert!(super::is_auth_wording(
+            "request failed (code: invalid-api-key)"
+        ));
+        assert!(super::is_permission_wording(
+            "request failed (code: permission-denied)"
+        ));
+        assert!(super::is_invalid_model_wording(
+            "request failed (code: model-not-found)"
+        ));
+        assert!(super::is_context_overflow_wording(
+            "request failed (code: context-length-exceeded)"
+        ));
+        for (error, want) in [
+            (json!({"type": "rate-limit-error"}), 429),
+            (json!({"type": "invalid-api-key"}), 401),
+            (json!({"type": "access-denied"}), 403),
+            (json!({"type": "context-length-exceeded"}), 400),
+            (json!({"type": "model-not-found"}), 400),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        // A hyphen parameter suffix is the client
+        // parameter error the underscore suffix already
+        // states, not the verdict it prefixes.
+        assert!(!super::is_invalid_model_wording(
+            "invalid-model-parameter is not supported"
+        ));
+        assert!(!super::is_content_filter_wording(
+            "content-filter-parameter is not supported"
+        ));
     }
 }

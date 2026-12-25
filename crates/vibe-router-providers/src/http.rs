@@ -52,16 +52,16 @@ use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
     is_auth_verdict_on_pacing_envelope, is_auth_wording, is_clear_account_wording,
-    is_content_filter_error, is_content_filter_only_wording, is_content_filter_wording,
-    is_context_overflow_only_wording, is_dead_model_only_wording, is_overloaded_wording,
-    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
-    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
-    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
-    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable,
-    typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
-    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
-    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    is_content_filter_error, is_content_filter_only_wording, is_context_overflow_only_wording,
+    is_dead_model_only_wording, is_overloaded_wording, is_permission_wording,
+    is_quota_account_wording, is_quota_wording, is_rate_limit_wording, key_cooldown_floor,
+    key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable, openai_choice_error,
+    openai_choice_error_finished, openai_choice_usable, read_canonical_usage, scrub_exact_secrets,
+    scrub_upstream_error_message, token_field_unreadable, typed_numeric_status, Auth,
+    ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
+    Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
+    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
+    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -2301,7 +2301,12 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
         // pacing there, but no key rotated or marked,
         // so siblings re-burned the limited key).
         400 | 404 | 405 | 408 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451 | 500..=599 => {
-            !is_content_filter_error(body) && is_rate_limit_wording(&detail)
+            // Wave 111 batch A: content beside the
+            // pacing fault is not content-only (waves
+            // 98/100); exempting any content-stating
+            // body left the limited key unpaced and
+            // unrotated on these envelopes.
+            !is_content_filter_only_wording(&detail) && is_rate_limit_wording(&detail)
         }
         _ => false,
     }
@@ -2475,10 +2480,12 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
             body,
             ..
         } => {
-            !is_content_filter_error(body) && {
-                let detail = error_detail(body, *status);
-                is_auth_wording(&detail) || is_permission_wording(&detail)
-            }
+            // Wave 111 batch A: as the pacing arm
+            // above, content beside the auth fault
+            // keeps the key verdict.
+            let detail = error_detail(body, *status);
+            !is_content_filter_only_wording(&detail)
+                && (is_auth_wording(&detail) || is_permission_wording(&detail))
         }
         _ => false,
     }
@@ -6213,7 +6220,7 @@ impl StreamCompletion {
                 | 426
                 | 451
                 | 500..=599
-                    if !is_content_filter_wording(&typed.detail)
+                    if !is_content_filter_only_wording(&typed.detail)
                         && is_rate_limit_wording(&typed.detail) =>
                 {
                     if is_quota_wording(&typed.detail) {
@@ -6236,7 +6243,7 @@ impl StreamCompletion {
                 | 426
                 | 451
                 | 500..=599
-                    if !is_content_filter_wording(&typed.detail)
+                    if !is_content_filter_only_wording(&typed.detail)
                         && (is_auth_wording(&typed.detail)
                             || is_permission_wording(&typed.detail)) =>
                 {
@@ -7318,6 +7325,37 @@ mod tests {
         )));
         assert!(is_rate_limited(&resp("too many requests")));
         assert!(!is_key_fault(&resp("too many requests")));
+    }
+
+    #[test]
+    fn content_beside_second_fault_rotates_and_marks_wave111() {
+        // Wave 111 batch A: on a candidate-fault /
+        // client-error envelope the rotation predicates
+        // exempted any body stating a content verdict,
+        // even with a rate/auth fault beside it — the
+        // tried key neither paced nor retired and
+        // siblings re-burned it, where the same detail
+        // on a 401/429 envelope (waves 98/100/106)
+        // books the second fault. Content alone still
+        // rotates and marks nothing.
+        let resp = |status: u16, message: &str| UpstreamResponse::Json {
+            status,
+            body: serde_json::json!({"error": {"type": "content_filter", "message": message}}),
+            usage: None,
+            retry_after: None,
+            dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
+            rotation_exhausted: false,
+        };
+        assert!(is_rate_limited(&resp(503, "rate limit exceeded")));
+        assert!(is_rate_limited(&resp(400, "rate limit exceeded")));
+        assert!(is_key_fault(&resp(503, "invalid api key")));
+        assert!(is_key_fault(&resp(400, "permission denied for this key")));
+        assert!(!is_rate_limited(&resp(503, "blocked")));
+        assert!(!is_key_fault(&resp(503, "blocked")));
+        assert!(!is_rate_limited(&resp(400, "blocked")));
+        assert!(!is_key_fault(&resp(400, "blocked")));
     }
 
     #[test]
