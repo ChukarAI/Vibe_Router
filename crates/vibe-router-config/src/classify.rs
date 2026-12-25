@@ -688,6 +688,28 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "allowance.depleted",
         "allowancedepleted",
         "paymentrequired",
+        // Wave 115 batch A: the exceeded-allowance and
+        // add-credits account states, as their
+        // exhausted twins above (the remaining wave-115
+        // account forms arrive via ACCOUNT_BLOCKED).
+        "allowance exceeded",
+        "allowance_exceeded",
+        "allowance-exceeded",
+        "allowance.exceeded",
+        "allowanceexceeded",
+        "add_credits",
+        "add-credits",
+        "add.credits",
+        "addcredits",
+        "add_a_payment_method",
+        "add-a-payment-method",
+        "add.a.payment.method",
+        "addapaymentmethod",
+        "add payment method",
+        "add_payment_method",
+        "add-payment-method",
+        "add.payment.method",
+        "addpaymentmethod",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -750,6 +772,11 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "requestsperminute",
         "tpmlimit",
         "rpmlimit",
+        // Wave 115 batch A: a stated per-model scope
+        // still wins over the exceeded-allowance
+        // provider reading.
+        "allowance exceeded for this model",
+        "allowance_exceeded_for_this_model",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -790,6 +817,24 @@ fn is_billing_wording(lower: &str) -> bool {
         "requiresmorecredits",
         "monthlyspendinglimit",
         "usedallavailablecredits",
+        // Wave 115 batch A: the underscore twins of
+        // the add-credits / spending phrases above.
+        "add_credits",
+        "add-credits",
+        "add.credits",
+        "addcredits",
+        "add_a_payment_method",
+        "add-a-payment-method",
+        "add.a.payment.method",
+        "addapaymentmethod",
+        "add payment method",
+        "add_payment_method",
+        "add-payment-method",
+        "add.payment.method",
+        "addpaymentmethod",
+        "requires_more_credits",
+        "monthly_spending_limit",
+        "used_all_available_credits",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2733,6 +2778,88 @@ mod tests {
                 Outcome::ContextOverflow { .. }
             ),
             "prompt_too_long fails over to a larger window"
+        );
+    }
+
+    #[test]
+    fn deferred_and_standard_typed_verdict_codes_wave115() {
+        // Wave 115 batch A: the deferred/standard
+        // typed codes core learned stated only as
+        // `error.code` on a 400 stopped the chain as
+        // a terminal client error (or cooled one
+        // model at the pacing scale while siblings
+        // re-burned the account), where their spaced
+        // twins book the account / quota / pacing /
+        // key / candidate verdict.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: subscription_expired)",
+            "request failed (code: trial_expired)",
+            "request failed (code: budget_exceeded)",
+            "request failed (code: out_of_credits)",
+            "request failed (code: monthly_spending_limit)",
+            "request failed (code: requires_more_credits)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        let o = c.classify(429, "request failed (code: allowance_exceeded)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        // A stated per-model scope stays model
+        // scope, as its exhausted twin does.
+        let o = c.classify(429, "allowance exceeded for this model", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        let o = c.classify(400, "request failed (code: usage_exceeded)", 0);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "usage quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: slow_down)",
+            "request failed (code: server_busy)",
+            "request failed (code: insufficient_capacity)",
+            "request failed (code: model_unavailable)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert!(
+                matches!(o, Outcome::Fallback(_)),
+                "{detail} paces instead of stopping the chain: {o:?}"
+            );
+        }
+        for detail in [
+            "request failed (code: invalid_subscription_key)",
+            "request failed (code: api_key_not_found)",
+            "request failed (code: insufficient_scope)",
+            "request failed (code: safety_violation)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+        let o = c.classify(400, "request failed (code: model_disabled)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "dead-candidate cooldown: {o:?}"
+        );
+        assert!(
+            matches!(
+                c.classify(400, "request failed (code: message_too_long)", 0),
+                Outcome::ContextOverflow { .. }
+            ),
+            "message_too_long fails over to a larger window"
         );
     }
 }
