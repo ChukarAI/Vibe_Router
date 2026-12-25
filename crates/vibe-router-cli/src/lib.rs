@@ -9399,6 +9399,243 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave112_healthcheck_escapes_and_script_refusals() {
+        // Wave 112 batch C: (1) TOML basic-string escapes
+        // and multiline strings are spellings the binary
+        // accepts (`host = "local\u0068ost"`, an escaped
+        // `"ho\u0073t"` key or `["serv\u0065r"]` table,
+        // `host = """127.0.0.1"""`), but the Docker
+        // healthcheck read them literally: it refused the
+        // escaped host as not-a-hostname (or probed the
+        // default bind) and reported a healthy gateway
+        // unhealthy forever. (2) Script refusals echoed
+        // operator values raw, so a newline/ESC in an
+        // unknown option, a demo env override, a binary
+        // path, or an installer version injected fake
+        // lines / escape sequences into the log (the
+        // proof.sh model and install-dir twins waves
+        // 110/111 refused). (3) The Docker entrypoint
+        // recognised the default config only under
+        // absolute spellings: `serve --config
+        // vibe-router.toml` from the image WORKDIR
+        // (/data) names the same file but planted
+        // nothing and serve died on the missing explicit
+        // config, while a trailing-slash spelling the
+        // binary cannot open planted the open default.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave112");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let curl_stub = bin.join("curl");
+            std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let cmdline = dir.join("cmdline");
+            let mut raw = Vec::new();
+            for arg in ["vibe-router", "serve"] {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            std::fs::write(&cmdline, raw).unwrap();
+            let config = dir.join("vibe-router.toml");
+            let run_healthcheck = |body: &str| -> (bool, String) {
+                std::fs::write(&config, body).unwrap();
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("docker-healthcheck.sh"))
+                    .env("PATH", &path_env)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            for body in [
+                "[server]\nhost = \"127.0.0.\\u0031\"\nport = 9090\n",
+                "[server]\n\"ho\\u0073t\" = \"127.0.0.1\"\n\"po\\u0072t\" = 9090\n",
+                "[\"serv\\u0065r\"]\nhost = \"127.0.0.1\"\nport = 9090\n",
+                "server = { host = \"127.0.0.\\u0031\", port = 9090 }\n",
+                "[server]\nhost = \"\"\"127.0.0.1\"\"\"\nport = 9090\n",
+                "[server]\nhost = '''127.0.0.1'''\nport = 9090\n",
+                "[server]\nhost = \"\"\"\n127.0.0.1\"\"\"\nport = 9090\n",
+                "[server]\nhost = '''\n127.0.0.1'''\nport = 9090\n",
+            ] {
+                AppConfig::parse_str(body)
+                    .unwrap_or_else(|e| panic!("binary accepts {body:?}: {e}"));
+                let (ok, text) = run_healthcheck(body);
+                assert!(
+                    ok && text.contains("http://127.0.0.1:9090/health/ready"),
+                    "{body:?}: {text}"
+                );
+            }
+            // A host that decodes to control characters is
+            // refused without echoing them into the log.
+            let (ok, text) =
+                run_healthcheck("[server]\nhost = \"127.0.0.\\u001b[31m\"\nport = 9090\n");
+            assert!(!ok, "control host refused: {text:?}");
+            assert!(
+                !text.contains('\u{1b}'),
+                "escape sequence never echoed: {text:?}"
+            );
+
+            // Script refusals never echo a control-carrying
+            // operator value.
+            let run_script =
+                |script: &str, args: &[&str], envs: &[(&str, &str)]| -> (bool, String) {
+                    let mut cmd = std::process::Command::new("bash");
+                    cmd.arg(root.join(script)).args(args);
+                    for (key, value) in envs {
+                        cmd.env(key, value);
+                    }
+                    for key in [
+                        "http_proxy",
+                        "https_proxy",
+                        "HTTP_PROXY",
+                        "HTTPS_PROXY",
+                        "all_proxy",
+                        "ALL_PROXY",
+                    ] {
+                        cmd.env_remove(key);
+                    }
+                    let out = cmd.output().unwrap();
+                    (
+                        out.status.success(),
+                        format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
+                        ),
+                    )
+                };
+            let (ok, text) = run_script("scripts/proof.sh", &["--x\nPASS fake"], &[]);
+            assert!(
+                !ok && !text.contains("\nPASS fake"),
+                "proof option: {text:?}"
+            );
+            let (ok, text) = run_script(
+                "scripts/proof.sh",
+                &[],
+                &[("PROOF_TIMEOUT", "1\nPASS fake")],
+            );
+            assert!(
+                !ok && !text.contains("\nPASS fake"),
+                "proof timeout: {text:?}"
+            );
+            let (ok, text) = run_script("examples/demo/demo.sh", &["--x\nFAKE"], &[]);
+            assert!(!ok && !text.contains("\nFAKE"), "demo option: {text:?}");
+            let (ok, text) = run_script(
+                "examples/demo/demo.sh",
+                &[],
+                &[("DEMO_KEEP_RUNNING", "x\nFAKE")],
+            );
+            assert!(
+                !ok && !text.contains("\nFAKE"),
+                "demo keep-running: {text:?}"
+            );
+            let (ok, text) = run_script(
+                "examples/demo/demo.sh",
+                &[],
+                &[("VIBE_DEMO_PORT", "x\nFAKE")],
+            );
+            assert!(!ok && !text.contains("\nFAKE"), "demo port: {text:?}");
+            let (ok, text) = run_script("examples/demo/demo.sh", &["/nope\nFAKE"], &[]);
+            assert!(
+                !ok && !text.contains("\nFAKE"),
+                "demo binary path: {text:?}"
+            );
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("VIBE_ROUTER_VERSION", "1.0\nFAKE")
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !out.status.success() && !text.contains("\nFAKE"),
+                "install version: {text:?}"
+            );
+            // install.ps1 parity (static: no PowerShell
+            // here): the version/architecture/staged-version
+            // echoes are control-guarded there too.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("control-carrying value"),
+                "install.ps1 control-guarded echoes: {install_ps1}"
+            );
+
+            // Entrypoint: a relative spelling naming the
+            // default file from the working directory
+            // plants it; a trailing-slash spelling the
+            // binary cannot open plants nothing.
+            let stub = bin.join("vibe-router");
+            std::fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let script = std::fs::read_to_string(root.join("docker-entrypoint.sh")).unwrap();
+            let run_entry = |name: &str, argv: &[&str]| -> bool {
+                let case = dir.join(name);
+                std::fs::create_dir_all(&case).unwrap();
+                let cfg = case.join("vibe-router.toml");
+                let local = script.replace("/data/vibe-router.toml", &cfg.display().to_string());
+                let entry = case.join("entrypoint.sh");
+                std::fs::write(&entry, local).unwrap();
+                let argv: Vec<String> = argv
+                    .iter()
+                    .map(|a| a.replace("CONFIG", &cfg.display().to_string()))
+                    .collect();
+                let status = std::process::Command::new("sh")
+                    .arg(&entry)
+                    .args(&argv)
+                    .env("PATH", &path_env)
+                    .current_dir(&case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{name}: entrypoint failed");
+                cfg.exists()
+            };
+            assert!(
+                run_entry(
+                    "relative-config",
+                    &["serve", "--config", "vibe-router.toml"]
+                ),
+                "relative default config creates"
+            );
+            assert!(
+                run_entry(
+                    "dot-relative-config",
+                    &["serve", "-c", "./vibe-router.toml"]
+                ),
+                "./ relative default config creates"
+            );
+            assert!(
+                !run_entry("slash-config", &["serve", "--config", "CONFIG/"]),
+                "trailing-slash config must not create"
+            );
+            assert!(
+                !run_entry("dot-slash-config", &["serve", "--config", "CONFIG/."]),
+                "trailing /. config must not create"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)

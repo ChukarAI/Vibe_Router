@@ -216,7 +216,13 @@ fi
 version="$(printf '%s' "$version" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
 # Refusals name the spelling the operator gave (wave
 # 111 batch C): a bare "v" was refused as version ''.
+# A control-carrying spelling is never echoed (wave
+# 112 batch C): a newline/ESC in the version injected
+# fake lines / escape sequences into the install log.
 version_shown="$version"
+case "$version_shown" in
+  *[[:cntrl:]]*) version_shown="(control-carrying value)" ;;
+esac
 # A capital V prefix is the same paste (install.ps1's
 # -replace already accepts it; wave 110 batch C).
 case "$version" in
@@ -387,6 +393,11 @@ staged_version="$("${tmp}/vibe-router-${version}-${target}/vibe-router" --versio
 staged_version="${staged_version##* }"
 staged_version="${staged_version#v}"
 if [ "$staged_version" != "$version" ]; then
+  # The staged token is mirror-controlled: never echo
+  # a control-carrying one (wave 112 batch C).
+  case "$staged_version" in
+    *[[:cntrl:]]*) staged_version="(control-carrying value)" ;;
+  esac
   fail "the downloaded binary reports version '$staged_version', which does not match the requested version '$version'. Nothing was installed; the release or mirror is serving the wrong archive"
 fi
 mkdir -p "$INSTALL_DIR" \

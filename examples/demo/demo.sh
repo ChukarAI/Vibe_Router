@@ -57,7 +57,17 @@ if [ "$#" -gt 1 ]; then
 fi
 case "${1:-}" in
     -*)
-        echo "error: unknown option '$1'." >&2
+        # Never echo a control-carrying value (wave 112
+        # batch C): a newline in the option injected
+        # fake lines into the demo log.
+        case "$1" in
+            *[[:cntrl:]]*)
+                echo "error: unknown option (control-carrying value)." >&2
+                ;;
+            *)
+                echo "error: unknown option '$1'." >&2
+                ;;
+        esac
         usage >&2
         exit 2
         ;;
@@ -81,7 +91,14 @@ case "${DEMO_KEEP_RUNNING:-}" in
     ''|0|false|FALSE|no|NO|off|OFF) DEMO_KEEP_RUNNING="" ;;
     1|true|TRUE|yes|YES|on|ON) DEMO_KEEP_RUNNING=1 ;;
     *)
-        echo "error: DEMO_KEEP_RUNNING must be 1 (or true/yes/on) to keep the demo running, got '${DEMO_KEEP_RUNNING}'." >&2
+        case "$DEMO_KEEP_RUNNING" in
+            *[[:cntrl:]]*)
+                echo "error: DEMO_KEEP_RUNNING must be 1 (or true/yes/on) to keep the demo running, got a control-carrying value." >&2
+                ;;
+            *)
+                echo "error: DEMO_KEEP_RUNNING must be 1 (or true/yes/on) to keep the demo running, got '${DEMO_KEEP_RUNNING}'." >&2
+                ;;
+        esac
         exit 2
         ;;
 esac
@@ -136,7 +153,14 @@ trap 'cleanup; exit 143' TERM
 validate_port() { # $1 = value, $2 = override env var; echoes canonical port
     case "$1" in
         '' | *[!0-9]*)
-            echo "error: $2 must be a port number (1-65535), got '$1'." >&2
+            case "$1" in
+                *[[:cntrl:]]*)
+                    echo "error: $2 must be a port number (1-65535), got a control-carrying value." >&2
+                    ;;
+                *)
+                    echo "error: $2 must be a port number (1-65535), got '$1'." >&2
+                    ;;
+            esac
             return 1
             ;;
     esac
@@ -203,7 +227,14 @@ esac
 # +x, so a directory passed as the binary reached the
 # validate beat and died with a bare "Is a directory".
 if [ ! -f "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "error: vibe-router binary not found/executable: $BIN" >&2
+    case "$BIN" in
+        *[[:cntrl:]]*)
+            echo "error: vibe-router binary not found/executable (control-carrying path)" >&2
+            ;;
+        *)
+            echo "error: vibe-router binary not found/executable: $BIN" >&2
+            ;;
+    esac
     echo "build it first (cargo build --release) or pass its path:" >&2
     echo "  $0 /path/to/vibe-router" >&2
     exit 1

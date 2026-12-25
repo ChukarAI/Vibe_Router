@@ -103,10 +103,121 @@ if [ -r "$config_file" ]; then
     # plainly invalid port fails the check by name.
     parsed="$(awk '
         function trim(s) { gsub(/^[ \t\r]+|[ \t\r]+$/, "", s); return s }
-        function unquote(s) {
+        # TOML basic-string escapes (wave 112 batch C):
+        # host = "local\u0068ost", an escaped "ho\u0073t"
+        # key, and a ["serv\u0065r"] table are spellings
+        # the binary accepts; reading them literally made
+        # the probe refuse the host (or miss the key) and
+        # report a healthy gateway unhealthy forever.
+        # Control escapes decode to a \001 sentinel: a
+        # host or key never legitimately carries one, and
+        # the sentinel fails the shell charset check
+        # without echoing raw control bytes into the log.
+        function hex_val(s,   n, i, d) {
+            n = 0
+            for (i = 1; i <= length(s); i++) {
+                d = index("0123456789abcdef", tolower(substr(s, i, 1))) - 1
+                if (d < 0) return -1
+                n = n * 16 + d
+            }
+            return n
+        }
+        function decode_basic(s,   out, i, c, e, hex, cp) {
+            out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c != "\\") { out = out c; continue }
+                e = substr(s, i + 1, 1)
+                i++
+                if (e == "u" || e == "U") {
+                    hex = substr(s, i + 1, (e == "u") ? 4 : 8)
+                    cp = hex_val(hex)
+                    if (cp < 0 || length(hex) < ((e == "u") ? 4 : 8)) {
+                        out = out "\001"
+                        continue
+                    }
+                    i += length(hex)
+                    if (cp < 32 || cp == 127) out = out "\001"
+                    else if (cp < 128) out = out sprintf("%c", cp)
+                    else if (cp < 2048)
+                        out = out sprintf("%c%c", 192 + int(cp / 64), 128 + (cp % 64))
+                    else if (cp < 65536)
+                        out = out sprintf("%c%c%c", 224 + int(cp / 4096), \
+                            128 + int((cp % 4096) / 64), 128 + (cp % 64))
+                    else
+                        out = out sprintf("%c%c%c%c", 240 + int(cp / 262144), \
+                            128 + int((cp % 262144) / 4096), \
+                            128 + int((cp % 4096) / 64), 128 + (cp % 64))
+                } else if (e == "\"" || e == "\\") out = out e
+                else out = out "\001"
+            }
+            return out
+        }
+        # Multiline strings (wave 112 batch C): the
+        # first newline is trimmed, a line-ending
+        # backslash joins lines, and any remaining
+        # newline is a control sentinel (a host value
+        # carrying one is invalid to the binary too).
+        function multiline_basic(s) {
+            if (substr(s, 1, 2) == "\r\n") s = substr(s, 3)
+            else if (substr(s, 1, 1) == "\n") s = substr(s, 2)
+            gsub(/\\[ \t]*\r?\n[ \t\r\n]*/, "", s)
+            gsub(/\r/, "\001", s)
+            gsub(/\n/, "\001", s)
+            return decode_basic(s)
+        }
+        function multiline_literal(s) {
+            if (substr(s, 1, 2) == "\r\n") s = substr(s, 3)
+            else if (substr(s, 1, 1) == "\n") s = substr(s, 2)
+            gsub(/\r/, "\001", s)
+            gsub(/\n/, "\001", s)
+            return s
+        }
+        function unquote(s,   rest, end, i, c) {
             s = trim(s)
-            if (s ~ /^"[^"]*"/) { sub(/^"/, "", s); sub(/".*$/, "", s); return s }
-            if (s ~ /^\x27[^\x27]*\x27/) { sub(/^\x27/, "", s); sub(/\x27.*$/, "", s); return s }
+            if (substr(s, 1, 3) == "\"\"\"") {
+                rest = substr(s, 4)
+                end = index(rest, "\"\"\"")
+                if (!end) return ""
+                return multiline_basic(substr(rest, 1, end - 1))
+            }
+            if (substr(s, 1, 3) == "\x27\x27\x27") {
+                rest = substr(s, 4)
+                end = index(rest, "\x27\x27\x27")
+                if (!end) return ""
+                return multiline_literal(substr(rest, 1, end - 1))
+            }
+            if (substr(s, 1, 1) == "\"") {
+                for (i = 2; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\") i++
+                    else if (c == "\"") return decode_basic(substr(s, 2, i - 2))
+                }
+                return ""
+            }
+            if (substr(s, 1, 1) == "\x27") {
+                end = index(substr(s, 2), "\x27")
+                if (!end) return ""
+                return substr(s, 2, end - 1)
+            }
+            return ""
+        }
+        # An unclosed multiline delimiter in a value:
+        # the string continues on following lines, which
+        # must be consumed as string content, never
+        # parsed as keys or table headers (a description
+        # quoting "[server]" must not hijack the probe).
+        function unclosed_delim(v,   dq, sq, nxt) {
+            dq = index(v, "\"\"\"")
+            while (dq > 1 && substr(v, dq - 1, 1) == "\\") {
+                nxt = index(substr(v, dq + 3), "\"\"\"")
+                dq = nxt ? dq + 3 + nxt - 1 : 0
+            }
+            if (dq && index(substr(v, dq + 3), "\"\"\"")) dq = 0
+            sq = index(v, "\x27\x27\x27")
+            if (sq && index(substr(v, sq + 3), "\x27\x27\x27")) sq = 0
+            if (dq && (!sq || dq < sq)) return "\"\"\""
+            if (sq) return "\x27\x27\x27"
             return ""
         }
         # A TOML comment starts at a # outside any string,
@@ -147,7 +258,9 @@ if [ -r "$config_file" ]; then
                 else if (c == "\x27" && !in_dq) in_sq = !in_sq
                 if (c == "." && !in_dq && !in_sq) {
                     part = trim(part)
-                    if ((part ~ /^".*"$/) || (part ~ /^\x27.*\x27$/)) {
+                    if (part ~ /^".*"$/) {
+                        part = decode_basic(substr(part, 2, length(part) - 2))
+                    } else if (part ~ /^\x27.*\x27$/) {
                         part = substr(part, 2, length(part) - 2)
                     }
                     out = (out == "") ? part : out "." part
@@ -229,6 +342,26 @@ if [ -r "$config_file" ]; then
             # first table header from this probe.
             if (substr($0, 1, 3) == "\357\273\277") $0 = substr($0, 4)
         }
+        pending_delim != "" {
+            # Multiline string content (wave 112 batch
+            # C): consume until the closing delimiter;
+            # only a host value is kept, the rest is
+            # discarded so quoted text cannot pose as
+            # keys or a [server] header.
+            end = index($0, pending_delim)
+            if (!end) {
+                pending_buf = pending_buf "\n" $0
+                next
+            }
+            content = pending_buf "\n" substr($0, 1, end - 1)
+            if (pending_target == "host")
+                host = (pending_delim == "\"\"\"") \
+                    ? multiline_basic(content) : multiline_literal(content)
+            pending_delim = ""
+            pending_buf = ""
+            pending_target = ""
+            next
+        }
         /^[ \t\r]*#/ { next }
         /^[ \t\r]*\[/ {
             line = trim(strip_comment($0))
@@ -247,6 +380,14 @@ if [ -r "$config_file" ]; then
             if (eq == 0) next
             key = norm_key(substr(line, 1, eq - 1))
             value = trim(substr(line, eq + 1))
+            delim = unclosed_delim(value)
+            if (delim != "") {
+                pending_delim = delim
+                pending_buf = substr(value, index(value, delim) + 3)
+                pending_target = ((in_server && key == "host") || \
+                    (!seen_table && key == "server.host")) ? "host" : ""
+                next
+            }
             if (in_server && key == "host") host = unquote(value)
             else if (in_server && key == "port") port = port_value(value)
             else if (!seen_table && key == "server.host") host = unquote(value)
@@ -268,7 +409,17 @@ port="$(printf '%s' "$port" | tr -d '_')"
 
 case "$port" in
     ''|*[!0-9]*)
-        echo "healthcheck: configured port '$port' is not a port number" >&2
+        # Never echo a control-carrying value (wave 112
+        # batch C): it would inject fake lines / escape
+        # sequences into the container log.
+        case "$port" in
+            *[[:cntrl:]]*)
+                echo "healthcheck: configured port (control-carrying value) is not a port number" >&2
+                ;;
+            *)
+                echo "healthcheck: configured port '$port' is not a port number" >&2
+                ;;
+        esac
         exit 1
         ;;
 esac
@@ -289,7 +440,14 @@ fi
 # or IP literal spelling, nothing else.
 case "$host" in
     ''|*[!A-Za-z0-9._:\[\]-]*)
-        echo "healthcheck: configured host '$host' is not a hostname or IP literal" >&2
+        case "$host" in
+            *[[:cntrl:]]*)
+                echo "healthcheck: configured host (control-carrying value) is not a hostname or IP literal" >&2
+                ;;
+            *)
+                echo "healthcheck: configured host '$host' is not a hostname or IP literal" >&2
+                ;;
+        esac
         exit 1
         ;;
 esac

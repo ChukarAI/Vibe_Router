@@ -72,6 +72,9 @@ $Target = "x86_64-pc-windows-msvc"
 # AMD64 machine, and warning "non-AMD64" there is
 # simply wrong (wave 105 batch C).
 $ProcessorArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+# Never echo a control-carrying environment value
+# (wave 112 batch C).
+if ($ProcessorArch -match '[\x00-\x1F\x7F]') { $ProcessorArch = "(control-carrying value)" }
 if ($ProcessorArch -and $ProcessorArch -ne "AMD64") {
     Write-Warning "install: this system reports processor architecture $ProcessorArch, but only an x86_64 (AMD64) Windows binary is published; it may run under emulation or not at all. Building from source is the supported path on non-AMD64 Windows (see README Install)."
 }
@@ -97,9 +100,13 @@ if (-not $Version) {
 # install.sh already refused.
 # Refusals name the spelling the operator gave (wave
 # 111 batch C, install.sh parity): a bare "v" was
-# refused as version ''.
+# refused as version ''. A control-carrying spelling
+# is never echoed (wave 112 batch C, install.sh
+# parity): it would inject fake lines / escape
+# sequences into the install log.
 $VersionShown = $Version.Trim()
 $Version = $VersionShown -replace '^v', ''
+if ($VersionShown -match '[\x00-\x1F\x7F]') { $VersionShown = "(control-carrying value)" }
 if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
     throw "install: VIBE_ROUTER_VERSION '$VersionShown' is not a release version (expected e.g. 1.0.0)"
 }
@@ -203,6 +210,9 @@ try {
     # install.sh parity): its own --version must agree.
     $stagedVersion = ("$stagedVersionOutput" -split '\s+')[-1] -replace '^v', ''
     if ($stagedVersion -ne $Version) {
+        # Mirror-controlled token: never echo a
+        # control-carrying one (wave 112 batch C).
+        if ($stagedVersion -match '[\x00-\x1F\x7F]') { $stagedVersion = "(control-carrying value)" }
         throw "install: the downloaded binary reports version '$stagedVersion', which does not match the requested version '$Version'. Nothing was installed; any existing install is untouched. The release or mirror is serving the wrong archive."
     }
     try {

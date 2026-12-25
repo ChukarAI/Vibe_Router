@@ -75,7 +75,17 @@ if [ "$#" -gt 1 ]; then
 fi
 case "${1:-}" in
   -*)
-    echo "FAIL setup: unknown option '$1'" >&2
+    # Never echo a control-carrying value (wave 112
+    # batch C): a newline in the option injected fake
+    # PASS lines into the proof log.
+    case "$1" in
+      *[[:cntrl:]]*)
+        echo "FAIL setup: unknown option (control-carrying value)" >&2
+        ;;
+      *)
+        echo "FAIL setup: unknown option '$1'" >&2
+        ;;
+    esac
     usage >&2
     exit 2
     ;;
@@ -282,7 +292,16 @@ done
 # error. Validate up front with a named setup error.
 case "$TIMEOUT" in
   ''|*[!0-9.]*|*.*.*|.*|*.)
-    echo "FAIL setup: PROOF_TIMEOUT must be a positive number of seconds (got '$TIMEOUT')" >&2
+    # Control-carrying values are never echoed (wave
+    # 112 batch C, unknown-option twin above).
+    case "$TIMEOUT" in
+      *[[:cntrl:]]*)
+        echo "FAIL setup: PROOF_TIMEOUT must be a positive number of seconds (got a control-carrying value)" >&2
+        ;;
+      *)
+        echo "FAIL setup: PROOF_TIMEOUT must be a positive number of seconds (got '$TIMEOUT')" >&2
+        ;;
+    esac
     exit 1
     ;;
 esac

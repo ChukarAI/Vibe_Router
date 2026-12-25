@@ -322,7 +322,28 @@ check_value() {
         config)
             [ "$seen_config" = 0 ] || is_serve=0
             seen_config=1
-            if [ "$(normalize_dotted_path "$2")" = "$(normalize_dotted_path "$config")" ]; then
+            # A trailing slash or `/.` after the file
+            # name is a spelling the binary cannot open
+            # (Not a directory), so it must not plant the
+            # open default (wave 112 batch C).
+            case "$2" in
+                */ | */.) is_serve=0 ;;
+            esac
+            # A relative spelling names the default file
+            # when it resolves there from the working
+            # directory (wave 112 batch C): the image
+            # WORKDIR is /data, so `--config
+            # vibe-router.toml` is the same file as the
+            # CMD's absolute path, but planted nothing
+            # and serve died on the missing explicit
+            # config. `..` segments stay uncollapsed
+            # (symlink caution in normalize_dotted_path).
+            _candidate=$2
+            case "$_candidate" in
+                /*) ;;
+                *) _candidate="$(pwd -P)/$_candidate" ;;
+            esac
+            if [ "$(normalize_dotted_path "$_candidate")" = "$(normalize_dotted_path "$config")" ]; then
                 want_default=1
             fi
             ;;
