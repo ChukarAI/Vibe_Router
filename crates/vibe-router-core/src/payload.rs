@@ -208,7 +208,17 @@ pub fn body_has_top_level_error(body: &Value) -> bool {
     match body.get("error") {
         Some(Value::Object(error)) => !error.is_empty(),
         Some(Value::String(error)) => !error.trim().is_empty(),
-        _ => false,
+        // Wave 108 batch A: `error` as an array and a
+        // non-empty `errors` container state the same
+        // top-level error; beside a usable payload
+        // they booked success and cached.
+        Some(Value::Array(errors)) => !errors.is_empty(),
+        _ => match body.get("errors") {
+            Some(Value::Array(errors)) => !errors.is_empty(),
+            Some(Value::Object(errors)) => !errors.is_empty(),
+            Some(Value::String(errors)) => !errors.trim().is_empty(),
+            _ => false,
+        },
     }
 }
 
@@ -1624,6 +1634,35 @@ mod tests {
             {"message": {"content": "real"}, "finish_reason": "stop"},
         ]});
         assert!(openai_body_usable(&mixed), "{mixed}");
+    }
+
+    #[test]
+    fn error_array_and_errors_container_top_level_wave108() {
+        // Wave 108 batch A: `error` as an array and a
+        // non-empty `errors` container beside a usable
+        // payload booked success (and cached), where
+        // the error-object twin fails over; an empty
+        // container states nothing and stays usable.
+        for body in [
+            json!({"error": [{"message": "overloaded"}],
+                "choices": [{"message": {"content": "partial"}, "finish_reason": "stop"}]}),
+            json!({"errors": [{"message": "overloaded"}],
+                "choices": [{"message": {"content": "partial"}, "finish_reason": "stop"}]}),
+            json!({"errors": {"message": "overloaded"},
+                "choices": [{"message": {"content": "partial"}, "finish_reason": "stop"}]}),
+        ] {
+            assert!(body_has_top_level_error(&body), "{body}");
+            assert!(!openai_body_usable(&body), "{body}");
+        }
+        for body in [
+            json!({"error": [],
+                "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}),
+            json!({"errors": [],
+                "choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]}),
+        ] {
+            assert!(!body_has_top_level_error(&body), "{body}");
+            assert!(openai_body_usable(&body), "{body}");
+        }
     }
 
     #[test]

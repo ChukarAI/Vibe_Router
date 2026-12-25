@@ -1897,20 +1897,35 @@ fn top_level_error_response(
         return None;
     }
     let mut body = body.clone();
-    match body.get("error") {
-        Some(serde_json::Value::Object(_)) => {}
+    // Wave 108 batch A: an `error` array keeps its
+    // stated verdict, and an `errors` container with
+    // no `error` field is judged on the whole body —
+    // normalizing either to a generic `api_error`
+    // read 502 and neither rotated nor marked a key.
+    let judge_whole_body = match body.get("error") {
+        Some(serde_json::Value::Object(_)) | Some(serde_json::Value::Array(_)) => false,
         Some(serde_json::Value::String(message)) => {
             let message = message.clone();
             body["error"] = serde_json::json!({"message": message});
+            false
         }
         _ => {
-            body["error"] = serde_json::json!({
-                "message": "upstream returned an error",
-                "type": "api_error",
-            });
+            if body.get("errors").is_some() {
+                true
+            } else {
+                body["error"] = serde_json::json!({
+                    "message": "upstream returned an error",
+                    "type": "api_error",
+                });
+                false
+            }
         }
-    }
-    let error = body.get("error").cloned().unwrap_or_default();
+    };
+    let error = if judge_whole_body {
+        body.clone()
+    } else {
+        body.get("error").cloned().unwrap_or_default()
+    };
     let (status, retry_after) = in_stream_error_status(&error);
     let retry_after = retry_after.max(stated_wait);
     if body.pointer("/error/code").is_none() {
@@ -4106,8 +4121,12 @@ impl StreamVerdict {
         }
         match body.get("error") {
             Some(error) => self.note_error(error),
-            // Bare `type: "error"` envelope: generic verdict.
-            None => self.note_error(&serde_json::json!({"type": "api_error"})),
+            // Bare `type: "error"` envelope or an
+            // `errors` container (wave 108 batch A):
+            // judge the whole body, whose typed
+            // verdict the collector reads; a bare
+            // envelope still reads generic.
+            None => self.note_error(body),
         }
         true
     }

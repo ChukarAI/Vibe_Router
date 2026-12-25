@@ -140,9 +140,9 @@ impl ObservedLimit {
         headers: impl IntoIterator<Item = (&'a str, &'a str)>,
         now_ms: u64,
     ) -> Option<Self> {
-        let mut limit_requests = None;
+        let mut limit_requests: Option<u64> = None;
         let mut remaining_requests: Option<u64> = None;
-        let mut limit_tokens = None;
+        let mut limit_tokens: Option<u64> = None;
         let mut remaining_tokens: Option<u64> = None;
         // Reset / retry-after values are parsed eagerly; a
         // garbage header must not poison a valid duplicate
@@ -172,8 +172,19 @@ impl ObservedLimit {
                 | "anthropic-ratelimit-requests-limit"
                 // Wave 104 batch A: window-first order.
                 | "x-ratelimit-requests-limit"
-                | "x-rate-limit-requests-limit" => {
-                    limit_requests = limit_requests.or_else(|| value.parse::<u64>().ok());
+                | "x-rate-limit-requests-limit"
+                // Wave 108 batch A: Cerebras-style
+                // window-suffixed spellings.
+                | "x-ratelimit-limit-requests-day"
+                | "x-ratelimit-limit-requests-minute" => {
+                    // Most constrained stated limit wins,
+                    // like remaining (wave 108 batch A:
+                    // input/output token limits state two
+                    // windows in one slot).
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        limit_requests =
+                            Some(limit_requests.map_or(parsed, |cur| cur.min(parsed)));
+                    }
                 }
                 "x-ratelimit-limit" | "x-rate-limit-limit" | "ratelimit-limit" => {
                     limit_generic = limit_generic.or_else(|| value.parse::<u64>().ok());
@@ -182,7 +193,9 @@ impl ObservedLimit {
                 | "x-rate-limit-remaining-requests"
                 | "anthropic-ratelimit-requests-remaining"
                 | "x-ratelimit-requests-remaining"
-                | "x-rate-limit-requests-remaining" => {
+                | "x-rate-limit-requests-remaining"
+                | "x-ratelimit-remaining-requests-day"
+                | "x-ratelimit-remaining-requests-minute" => {
                     // Most constrained stated remaining wins
                     // (wave 96 batch A), like the token
                     // windows below: a duplicate `0` beside a
@@ -203,8 +216,18 @@ impl ObservedLimit {
                 | "x-rate-limit-limit-tokens"
                 | "anthropic-ratelimit-tokens-limit"
                 | "x-ratelimit-tokens-limit"
-                | "x-rate-limit-tokens-limit" => {
-                    limit_tokens = limit_tokens.or_else(|| value.parse::<u64>().ok());
+                | "x-rate-limit-tokens-limit"
+                // Wave 108 batch A: Anthropic input/output
+                // token limits (remaining/reset already
+                // read them) and window-suffixed twins.
+                | "anthropic-ratelimit-input-tokens-limit"
+                | "anthropic-ratelimit-output-tokens-limit"
+                | "x-ratelimit-limit-tokens-minute"
+                | "x-ratelimit-limit-tokens-day" => {
+                    if let Ok(parsed) = value.parse::<u64>() {
+                        limit_tokens =
+                            Some(limit_tokens.map_or(parsed, |cur| cur.min(parsed)));
+                    }
                 }
                 "x-ratelimit-remaining-tokens"
                 | "x-rate-limit-remaining-tokens"
@@ -212,7 +235,9 @@ impl ObservedLimit {
                 | "anthropic-ratelimit-input-tokens-remaining"
                 | "anthropic-ratelimit-output-tokens-remaining"
                 | "x-ratelimit-tokens-remaining"
-                | "x-rate-limit-tokens-remaining" => {
+                | "x-rate-limit-tokens-remaining"
+                | "x-ratelimit-remaining-tokens-minute"
+                | "x-ratelimit-remaining-tokens-day" => {
                     // Most constrained stated token window.
                     if let Ok(parsed) = value.parse::<u64>() {
                         remaining_tokens =
@@ -227,7 +252,10 @@ impl ObservedLimit {
                 | "x-ratelimit-reset-after"
                 | "ratelimit-reset-after"
                 // Wave 103 batch A: hyphenated twin.
-                | "x-rate-limit-reset-after" => {
+                | "x-rate-limit-reset-after"
+                // Wave 108 batch A: window-suffixed twins.
+                | "x-ratelimit-reset-requests-day"
+                | "x-ratelimit-reset-requests-minute" => {
                     reset_ms = reset_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset" | "x-rate-limit-reset" | "ratelimit-reset" => {
@@ -239,7 +267,9 @@ impl ObservedLimit {
                 | "x-ratelimit-tokens-reset"
                 | "x-rate-limit-tokens-reset"
                 | "anthropic-ratelimit-input-tokens-reset"
-                | "anthropic-ratelimit-output-tokens-reset" => {
+                | "anthropic-ratelimit-output-tokens-reset"
+                | "x-ratelimit-reset-tokens-minute"
+                | "x-ratelimit-reset-tokens-day" => {
                     reset_tokens_ms = reset_tokens_ms.max(parse_reset_ms(value, now_ms));
                 }
                 // Wave 103 batch A: the `x-` prefixed
@@ -712,6 +742,36 @@ fn parse_reset_ms(raw: &str, now_ms: u64) -> Option<u64> {
 /// `"2h1m5s"`) into milliseconds. Returns `None` unless the whole string is
 /// one or more `<number><unit>` components.
 fn parse_duration_ms(v: &str) -> Option<u64> {
+    // Colon duration (wave 108 batch A): the TimeSpan
+    // spelling (`00:01:30`, `1:30`) states the same
+    // wait the message-text colon shape already reads.
+    let trimmed = v.trim();
+    if trimmed.contains(':')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+    {
+        let parts: Vec<&str> = trimmed.split(':').collect();
+        if (2..=3).contains(&parts.len()) && parts.iter().all(|part| !part.is_empty()) {
+            let mut total = 0.0f64;
+            let mut valid = true;
+            for (index, part) in parts.iter().enumerate() {
+                match part.parse::<f64>() {
+                    Ok(value) if value >= 0.0 => {
+                        if index > 0 && value >= 60.0 {
+                            valid = false;
+                        }
+                        total = total * 60.0 + value;
+                    }
+                    _ => valid = false,
+                }
+            }
+            if valid && total > 0.0 {
+                return Some((total * 1000.0).ceil() as u64);
+            }
+        }
+        return None;
+    }
     // ISO-8601 duration shape (wave 102 batch A):
     // `PT1M30S` states the same wait as `1m30s`.
     // Wave 103 batch A: the full shape too (`P1DT2H`,
@@ -822,6 +882,19 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
         // Tolerate spaces between components ("1m 30s").
         while i < bytes.len() && bytes[i] == b' ' {
             i += 1;
+        }
+        // Wave 108 batch A: a comma or `and` joins
+        // compound components (`1m, 30s`).
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+        } else if v[i..].starts_with("and ") {
+            i += 4;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
         }
     }
     if components == 0 {
@@ -1730,5 +1803,39 @@ mod tests {
         }
         // A plain delay-seconds value is unchanged.
         assert_eq!(parse_retry_after_ms("45", NOW), Some(45_000));
+    }
+
+    #[test]
+    fn window_suffixed_and_colon_duration_headers_wave108() {
+        // Wave 108 batch A: Cerebras-style window-suffixed
+        // headers (`-requests-day`, `-tokens-minute`) and
+        // the Anthropic input/output token limit spellings
+        // paced nothing, and a colon (TimeSpan) duration
+        // on Retry-After / a reset header stated no wait
+        // where the message-text colon shape already did.
+        let o = parse(vec![
+            ("x-ratelimit-limit-requests-day", "1000"),
+            ("x-ratelimit-remaining-requests-day", "0"),
+            ("x-ratelimit-reset-requests-day", "90"),
+            ("x-ratelimit-limit-tokens-minute", "60000"),
+            ("x-ratelimit-remaining-tokens-minute", "0"),
+            ("x-ratelimit-reset-tokens-minute", "45"),
+        ])
+        .expect("window-suffixed headers parse");
+        assert_eq!(o.limit_requests, Some(1000));
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.reset_after_ms, Some(90_000));
+        assert_eq!(o.limit_tokens, Some(60_000));
+        assert_eq!(o.remaining_tokens, Some(0));
+        assert_eq!(o.reset_tokens_after_ms, Some(45_000));
+        let o = parse(vec![
+            ("anthropic-ratelimit-input-tokens-limit", "50000"),
+            ("anthropic-ratelimit-output-tokens-limit", "10000"),
+        ])
+        .expect("anthropic token limit headers parse");
+        assert_eq!(o.limit_tokens, Some(10_000));
+        assert_eq!(parse_retry_after_ms("00:01:30", NOW), Some(90_000));
+        let o = parse(vec![("x-ratelimit-reset", "0:01:30")]).expect("colon reset parses");
+        assert_eq!(o.reset_after_ms, Some(90_000));
     }
 }

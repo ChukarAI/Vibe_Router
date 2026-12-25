@@ -568,6 +568,10 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         // state, as in core's clear-account list.
         "exceeded your current quota",
         "exceeded the current quota",
+        // Wave 108 batch A: squashed typed tokens
+        // state the same account verdict.
+        "insufficientquota",
+        "resourceexhausted",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -622,6 +626,11 @@ fn is_billing_wording(lower: &str) -> bool {
         "payment_required",
         "add credits",
         "add a payment method",
+        // Wave 108 batch A: credits/spending-limit
+        // account states on a client envelope.
+        "requires more credits",
+        "monthly spending limit",
+        "used all available credits",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2204,5 +2213,33 @@ mod tests {
         // the auth failover verdict, not a terminal 400.
         let o = c.classify(400, "the api key expired", 0);
         assert!(matches!(o, Outcome::FailoverNoCooldown { .. }), "{o:?}");
+    }
+
+    #[test]
+    fn real_wording_verdicts_wave108() {
+        // Wave 108 batch A: Google's invalid-key 400,
+        // DeepSeek's dead-model 400, and the xAI
+        // credits/spending-limit account state matched
+        // no needle: the first two stopped the chain as
+        // terminal client errors, the third cooled one
+        // model with no sibling skip.
+        let c = classifier(vec![]);
+        let o = c.classify(400, "API key not valid. Please pass a valid API key.", 0);
+        assert!(matches!(o, Outcome::FailoverNoCooldown { .. }), "{o:?}");
+        let o = c.classify(400, "Model Not Exist", 0);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "dead-candidate scale: {o:?}"
+        );
+        let o = c.classify(
+            403,
+            "Your team has either used all available credits or reached its monthly spending limit.",
+            0,
+        );
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(1500)),
+            "account scale: {o:?}"
+        );
     }
 }

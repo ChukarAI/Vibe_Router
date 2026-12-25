@@ -8441,3 +8441,37 @@ async fn candidate_fault_envelope_wording_rotates_and_marks_wave103() {
         }
     }
 }
+
+/// Wave 108 batch A: a 2xx body stating its error as
+/// an `error` array (or an `errors` container) beside
+/// a usable choice booked success on the first key —
+/// no rotation, no key mark, and the partial payload
+/// cached — where the error-object twin classifies
+/// 429 and rotates past the quota-dead key.
+#[tokio::test]
+async fn error_array_2xx_rotates_and_marks_wave108() {
+    for body in [
+        r#"{"error":[{"message":"no quota left","code":"insufficient_quota"}],"choices":[{"message":{"content":"partial"},"finish_reason":"stop"}]}"#,
+        r#"{"errors":[{"message":"no quota left","code":"insufficient_quota"}],"choices":[{"message":{"content":"partial"},"finish_reason":"stop"}]}"#,
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(200, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "rotates to the healthy key: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(2).await, 2, "{body}");
+        assert_eq!(
+            registry.provider("mock").unwrap().key_pool.healthy_keys(),
+            1,
+            "exactly the quota-dead key cools: {body}"
+        );
+    }
+}

@@ -157,6 +157,22 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "available again after ",
         "cooldown for ",
         "cooling down for ",
+        // Wave 108 batch A: back-off / retry-delay /
+        // wait-time / cooldown message spellings.
+        "back off for ",
+        "backoff for ",
+        "sleep for ",
+        "retry_delay:",
+        "retry_delay ",
+        "retry-delay:",
+        "retry-delay ",
+        "retry delay ",
+        "retry_after_seconds:",
+        "retry-after-seconds:",
+        "wait_time:",
+        "wait time:",
+        "cooldown:",
+        "cooldown ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -497,6 +513,10 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "request was flagged",
         "flagged as unsafe",
         "flagged as harmful",
+        // Wave 108 batch A: squashed camelCase typed
+        // tokens state the same verdict.
+        "contentfilter",
+        "contentpolicyviolation",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -551,6 +571,15 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
     fn push_fields<'a>(texts: &mut Vec<&'a str>, value: &'a serde_json::Value) {
         for field in [
             "message",
+            // Wave 108 batch A: message-field spellings
+            // and the JS-style `name` typed field.
+            "error_message",
+            "errorMessage",
+            "error_description",
+            "name",
+            "err_code",
+            "http_code",
+            "httpCode",
             "code",
             "type",
             "status",
@@ -648,6 +677,36 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             Some(errors @ serde_json::Value::Object(_)) => push_fields(texts, errors),
             _ => {}
         }
+        // Wave 108 batch A: a double-nested
+        // `error.error`, `error` as an array, and the
+        // GraphQL `extensions` container state the same
+        // verdict as the plain error object.
+        match value.get("error") {
+            Some(error @ serde_json::Value::Object(_)) => push_fields(texts, error),
+            Some(serde_json::Value::Array(errors)) => {
+                for error in errors {
+                    match error {
+                        serde_json::Value::Object(_) => push_fields(texts, error),
+                        serde_json::Value::String(text) => texts.push(text),
+                        _ => {}
+                    }
+                }
+            }
+            Some(serde_json::Value::String(text)) => texts.push(text),
+            _ => {}
+        }
+        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
+            push_fields(texts, extensions);
+        }
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                match entry {
+                    serde_json::Value::Object(_) => push_fields(texts, entry),
+                    serde_json::Value::String(text) => texts.push(text),
+                    _ => {}
+                }
+            }
+        }
     }
     if let Some(text) = body.as_str() {
         return is_content_filter_wording(text);
@@ -679,6 +738,15 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
         for choice in choices {
             match choice.get("error") {
                 Some(error @ serde_json::Value::Object(_)) => push_fields(&mut texts, error),
+                Some(serde_json::Value::Array(errors)) => {
+                    for error in errors {
+                        match error {
+                            serde_json::Value::Object(_) => push_fields(&mut texts, error),
+                            serde_json::Value::String(text) => texts.push(text),
+                            _ => {}
+                        }
+                    }
+                }
                 Some(serde_json::Value::String(text)) => texts.push(text),
                 _ => {}
             }
@@ -757,6 +825,36 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
     /// `<number><unit>` components.
     fn duration_string(raw: &str) -> Option<Duration> {
         let v = raw.trim();
+        // Colon duration (wave 108 batch A): the
+        // TimeSpan spelling (`00:01:30`, `1:30`) states
+        // the same wait the message-text colon shape
+        // already reads; in a `retryDelay` field it
+        // stated none.
+        if v.contains(':')
+            && v.bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+        {
+            let parts: Vec<&str> = v.split(':').collect();
+            if (2..=3).contains(&parts.len()) && parts.iter().all(|part| !part.is_empty()) {
+                let mut total = 0.0f64;
+                let mut valid = true;
+                for (index, part) in parts.iter().enumerate() {
+                    match part.parse::<f64>() {
+                        Ok(value) if value >= 0.0 => {
+                            if index > 0 && value >= 60.0 {
+                                valid = false;
+                            }
+                            total = total * 60.0 + value;
+                        }
+                        _ => valid = false,
+                    }
+                }
+                if valid && total > 0.0 {
+                    return clamped(total);
+                }
+            }
+            return None;
+        }
         // ISO-8601 duration shape (wave 102 batch A):
         // `PT1M30S` states the same wait as `1m30s`.
         // Wave 103 batch A: the full shape too
@@ -864,6 +962,20 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             while i < bytes.len() && bytes[i] == b' ' {
                 i += 1;
             }
+            // Wave 108 batch A: a comma or `and` joins
+            // compound components (`1m, 30s`), as the
+            // message-text compound already reads.
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+            } else if v[i..].starts_with("and ") {
+                i += 4;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+            }
         }
         if components == 0 {
             return None;
@@ -969,12 +1081,47 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         return best;
     }
     let mut containers: Vec<&serde_json::Value> = vec![body];
-    match body.get("error") {
-        Some(error @ serde_json::Value::Object(_)) => containers.push(error),
-        Some(serde_json::Value::String(text)) => {
-            consider(parse_stated_wait(text).and_then(|d| clamped(d.as_secs_f64())));
+    // Wave 108 batch A: a double-nested
+    // `error.error`, `error` as an array, and a
+    // top-level array of errors state their waits in
+    // the same fields as the plain error object.
+    let mut queue: Vec<&serde_json::Value> = vec![body];
+    let mut depth = 0;
+    while let Some(value) = queue.pop() {
+        depth += 1;
+        if depth > 64 {
+            break;
         }
-        _ => {}
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                if entry.is_object() {
+                    containers.push(entry);
+                    queue.push(entry);
+                } else if let Some(text) = entry.as_str() {
+                    consider(parse_stated_wait(text).and_then(|d| clamped(d.as_secs_f64())));
+                }
+            }
+        }
+        match value.get("error") {
+            Some(error @ serde_json::Value::Object(_)) => {
+                containers.push(error);
+                queue.push(error);
+            }
+            Some(serde_json::Value::Array(errors)) => {
+                for error in errors {
+                    if error.is_object() {
+                        containers.push(error);
+                        queue.push(error);
+                    } else if let Some(text) = error.as_str() {
+                        consider(parse_stated_wait(text).and_then(|d| clamped(d.as_secs_f64())));
+                    }
+                }
+            }
+            Some(serde_json::Value::String(text)) => {
+                consider(parse_stated_wait(text).and_then(|d| clamped(d.as_secs_f64())));
+            }
+            _ => {}
+        }
     }
     // A FastAPI-style `detail` object states the wait
     // in its own fields/message (wave 99 batch A); the
@@ -1044,6 +1191,15 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry-after",
             "x-retry-after",
             "retry-after-seconds",
+            // Wave 108 batch A: camelCase twins of the
+            // seconds fields above.
+            "waitSeconds",
+            "resetInSeconds",
+            "resetsInSeconds",
+            "delaySeconds",
+            "backoffSeconds",
+            "resetAfterSeconds",
+            "retryDelaySeconds",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -1066,6 +1222,19 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry-after-ms",
             "x-retry-after-ms",
             "reset_after_ms",
+            // Wave 108 batch A: camelCase twins of the
+            // millisecond fields above, and the millis
+            // spellings.
+            "waitMs",
+            "cooldownMs",
+            "retryInMs",
+            "resetInMs",
+            "retryDelayMs",
+            "delayMs",
+            "backoffMs",
+            "resetAfterMs",
+            "retry_after_millis",
+            "retryAfterMillis",
         ] {
             if let Some(value) = container.get(field) {
                 consider(millis_value(value, now_unix_secs));
@@ -1078,6 +1247,21 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "resetAt",
             "resetsAt",
             "retryAt",
+            // Wave 108 batch A: the available-at /
+            // next-retry instant spellings, and the
+            // epoch-millisecond field spellings (the
+            // instant reader judges magnitude).
+            "available_at",
+            "availableAt",
+            "next_retry_at",
+            "nextRetryAt",
+            "retry_time",
+            "reset_time",
+            "quota_reset_at",
+            "retry_at_ms",
+            "reset_at_ms",
+            "resets_at_ms",
+            "available_at_ms",
         ] {
             if let Some(value) = container.get(field) {
                 consider(instant_value(value, now_unix_secs));
@@ -1136,7 +1320,14 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         }
         // `message`, and the FastAPI-style `detail`
         // string beside it (wave 97 batch A).
-        for field in ["message", "detail"] {
+        for field in [
+            "message",
+            "detail",
+            // Wave 108 batch A: message-field spellings.
+            "error_message",
+            "errorMessage",
+            "error_description",
+        ] {
             if let Some(message) = container.get(field).and_then(serde_json::Value::as_str) {
                 consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
             }
@@ -1282,9 +1473,27 @@ fn numeric_code_value(value: &serde_json::Value) -> Option<u64> {
         serde_json::Value::Number(n) => n.as_u64().or_else(|| n.as_f64().and_then(integral)),
         serde_json::Value::String(s) => {
             let s = s.trim();
+            // Wave 108 batch A: a status string carrying
+            // its reason phrase (`429 Too Many
+            // Requests`, `HTTP 429`) states the same
+            // numeric verdict as the bare code.
+            let stripped = s
+                .strip_prefix("HTTP ")
+                .or_else(|| s.strip_prefix("http "))
+                .unwrap_or(s);
+            let head_len = stripped.bytes().take_while(|b| b.is_ascii_digit()).count();
+            let headed = (head_len > 0
+                && (stripped[head_len..].is_empty() && stripped.len() != s.len()
+                    || stripped[head_len..]
+                        .bytes()
+                        .next()
+                        .is_some_and(|b| matches!(b, b' ' | b'-' | b':' | b'\t'))))
+            .then(|| stripped[..head_len].parse::<u64>().ok())
+            .flatten();
             s.parse::<u64>()
                 .ok()
                 .or_else(|| s.parse::<f64>().ok().and_then(integral))
+                .or(headed)
         }
         _ => None,
     }
@@ -1342,8 +1551,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             messages.push(text.to_string());
             return;
         }
+        // Wave 108 batch A: a top-level array of
+        // errors states its verdict in its entries.
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                collect(entry, depth + 1, vocabulary, messages, numeric_codes);
+            }
+            return;
+        }
         for field in [
             "type",
+            // Wave 108 batch A: the JS-style `name`
+            // typed field and the remaining numeric
+            // field spellings.
+            "name",
+            "err_code",
+            "http_code",
+            "httpCode",
             "code",
             "status",
             "reason",
@@ -1383,13 +1607,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "statusCode",
             "http_status",
             "httpStatus",
+            "err_code",
+            "http_code",
+            "httpCode",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 numeric_codes.push(code);
             }
         }
-        if let Some(text) = value.get("message").and_then(serde_json::Value::as_str) {
-            messages.push(text.to_string());
+        for field in [
+            "message",
+            "error_message",
+            "errorMessage",
+            "error_description",
+        ] {
+            if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
+                messages.push(text.to_string());
+            }
         }
         match value.get("detail") {
             Some(serde_json::Value::String(text)) => messages.push(text.clone()),
@@ -1429,8 +1663,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             }
             _ => {}
         }
-        if let Some(nested @ serde_json::Value::Object(_)) = value.get("error") {
-            collect(nested, depth + 1, vocabulary, messages, numeric_codes);
+        match value.get("error") {
+            Some(nested @ serde_json::Value::Object(_)) => {
+                collect(nested, depth + 1, vocabulary, messages, numeric_codes);
+            }
+            // Wave 108 batch A: `error` as an array and
+            // the GraphQL `extensions` container state
+            // the verdict in their entries/fields.
+            Some(serde_json::Value::Array(errors)) => {
+                for entry in errors {
+                    collect(entry, depth + 1, vocabulary, messages, numeric_codes);
+                }
+            }
+            Some(serde_json::Value::String(text)) => messages.push(text.clone()),
+            _ => {}
+        }
+        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
+            collect(extensions, depth + 1, vocabulary, messages, numeric_codes);
         }
     }
     let mut vocabulary_parts: Vec<String> = Vec::new();
@@ -1443,7 +1692,37 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         &mut message_parts,
         &mut numeric_codes,
     );
-    let vocabulary = vocabulary_parts.join(" ").to_ascii_lowercase();
+    let mut vocabulary = vocabulary_parts.join(" ").to_ascii_lowercase();
+    // Wave 108 batch A: squashed camelCase typed
+    // tokens (`RateLimitError`, `ResourceExhausted`)
+    // state the same verdict as their underscored
+    // twins; canonicalize the known squashed forms so
+    // every vocabulary check below judges them alike.
+    for (squashed, canonical) in [
+        ("ratelimitexceeded", "rate_limit"),
+        ("ratelimiterror", "rate_limit_error"),
+        ("toomanyrequests", "too_many_requests"),
+        ("resourceexhausted", "resource_exhausted"),
+        ("insufficientquota", "insufficient_quota"),
+        ("quotaexceeded", "quota_exceeded"),
+        ("invalidapikey", "invalid_api_key"),
+        ("apikeyinvalid", "api_key_invalid"),
+        ("permissiondenied", "permission_denied"),
+        ("contextlengthexceeded", "context_length_exceeded"),
+        ("contextwindowexceeded", "context_window_exceeded"),
+        ("invalidmodel", "invalid_model"),
+        ("unknownmodel", "unknown_model"),
+        ("invalidalias", "invalid_alias"),
+        ("unknownalias", "unknown_alias"),
+        ("invalidrequest", "invalid_request"),
+        ("invalidargument", "invalid_argument"),
+        ("contentfilter", "content_filter"),
+        ("notfound", "not_found"),
+    ] {
+        if vocabulary.contains(squashed) {
+            vocabulary = vocabulary.replace(squashed, canonical);
+        }
+    }
     // A string-shaped error (the Ollama spelling, and some
     // OpenAI-shaped gateways) states no type/code: its own
     // wording is the message evidence, exactly as the
@@ -1832,6 +2111,26 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             spans.push((start, end));
         }
     }
+    // Current Google API keys (wave 108 batch A):
+    // the `AQ.` auth-key shape leaked bare beside the
+    // legacy `AIza` prefix the table already knows.
+    for (start, _) in text.match_indices("AQ.") {
+        if !boundary_before(start) {
+            continue;
+        }
+        let mut end = start;
+        while end < text.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'.'))
+        {
+            end += 1;
+        }
+        while end > start && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        if end - start >= 30 && !placeholder_word(&text[start..end]) {
+            spans.push((start, end));
+        }
+    }
     // PEM private-key blocks (wave 107 batch A): the
     // header, base64 body, and footer are one
     // credential; a field echo scrubbed only the first
@@ -1885,10 +2184,27 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 // Sanctum `123|secret` shape scrubbed
                 // only the short head), and so do the
                 // password punctuation bytes `@!#$*`
-                // (wave 106 batch A).
-                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%' | b'|' | b'@' | b'!' | b'#' | b'$' | b'*'))
+                // (wave 106 batch A) and `&^` (wave 108
+                // batch A: stopping there scrubbed only
+                // a short head, or nothing).
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%' | b'|' | b'@' | b'!' | b'#' | b'$' | b'*' | b'^'))
         {
             end += 1;
+        }
+        end
+    };
+    // Wave 108 batch A: a Bearer/Basic credential may
+    // carry `&`; the shared token scan must not, or a
+    // query/connection-string value would swallow the
+    // parameters after its `&` separator.
+    let bearer_token_end = |from: usize| {
+        let mut end = token_end(from);
+        while bytes.get(end) == Some(&b'&') {
+            let next = token_end(end + 1);
+            if next == end + 1 {
+                break;
+            }
+            end = next;
         }
         end
     };
@@ -1910,7 +2226,7 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             {
                 token_start += 1;
             }
-            let end = token_end(token_start);
+            let end = bearer_token_end(token_start);
             let token = &text[token_start..end];
             if token.len() >= 8 && !placeholder_word(token) {
                 spans.push((token_start, end));
@@ -2094,6 +2410,20 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "encryption-key",
         "signing_key",
         "signing-key",
+        // Wave 108 batch A: credential-id fields,
+        // signed-URL signature/credential parameters
+        // (`X-Amz-Signature`, `X-Amz-Credential`), and
+        // the Azure shared-access-signature name.
+        "private_key_id",
+        "api_key_id",
+        "secret_key_id",
+        "sharedaccesssignature",
+        "shared-access-signature",
+        "shared_access_signature",
+        "awsaccesskeyid",
+        "googleaccessid",
+        "-signature",
+        "-credential",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -2351,6 +2681,17 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("jwt", true),
         ("bearer", true),
         ("passphrase", true),
+        // Wave 108 batch A: signed-URL parameters
+        // (AWS `X-Amz-*`, Azure SAS `sig`) and the
+        // credential-id spellings in query form.
+        ("-signature", false),
+        ("-credential", false),
+        ("sig", true),
+        ("sharedaccesssignature", false),
+        ("awsaccesskeyid", false),
+        ("googleaccessid", false),
+        ("private_key_id", false),
+        ("api_key_id", false),
     ] {
         for (start, _) in lower.match_indices(name) {
             let value_start = start + name.len();
@@ -2361,9 +2702,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 start > 0 && matches!(bytes[start - 1], b'?' | b'&' | b';')
             } else {
                 boundary_before(start)
-                    || (name.starts_with('_')
+                    || (name.starts_with(['_', '-'])
                         && start > 0
-                        && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'))
+                        && (bytes[start - 1].is_ascii_alphanumeric()
+                            || matches!(bytes[start - 1], b'_' | b'-')))
             };
             if !before_ok {
                 continue;
@@ -2427,7 +2769,15 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         if end <= cursor {
             continue;
         }
-        let start = start.max(cursor);
+        // Wave 108 batch A: an overlapping span (a key
+        // prefix inside a query/Bearer value span)
+        // extends the one redaction; emitting a second
+        // `[redacted]` for the overlap garbled the
+        // message the classifier and client read.
+        if start < cursor {
+            cursor = end;
+            continue;
+        }
         out.push_str(&text[cursor..start]);
         out.push_str("[redacted]");
         cursor = end;
@@ -2505,6 +2855,14 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
             }
             out.push(encoded.trim_end_matches('=').to_string());
             out.push(encoded.replace('+', "-").replace('/', "_"));
+            // Wave 108 batch A: unpadded base64url.
+            out.push(
+                encoded
+                    .replace('+', "-")
+                    .replace('/', "_")
+                    .trim_end_matches('=')
+                    .to_string(),
+            );
             out.push(encoded);
         }
         out
@@ -2549,6 +2907,40 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
                 encoded = true;
             } else if want == b' ' && bytes.get(i) == Some(&b'+') {
                 i += 1;
+                j += 1;
+                encoded = true;
+            } else if bytes.get(i) == Some(&b'&') && bytes.get(i + 1) == Some(&b'#') {
+                // Wave 108 batch A: an HTML-entity echo
+                // (`&#107;`, `&#x6b;`) states one byte.
+                let hex_entity = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
+                let digits_start = if hex_entity { i + 3 } else { i + 2 };
+                let mut end = digits_start;
+                while bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric()) {
+                    end += 1;
+                }
+                if bytes.get(end) != Some(&b';') || end == digits_start {
+                    return None;
+                }
+                let digits = text.get(digits_start..end)?;
+                let code = u32::from_str_radix(digits, if hex_entity { 16 } else { 10 }).ok()?;
+                let ch = char::from_u32(code)?;
+                let rest = secret.get(j..)?;
+                if !rest.starts_with(ch) {
+                    return None;
+                }
+                i = end + 1;
+                j += ch.len_utf8();
+                encoded = true;
+            } else if bytes.get(i) == Some(&b'\\')
+                && bytes.get(i + 1) == Some(&b'x')
+                && bytes
+                    .get(i + 2)
+                    .zip(bytes.get(i + 3))
+                    .and_then(|(hi, lo)| Some(hex(*hi)? * 16 + hex(*lo)?))
+                    == Some(want)
+            {
+                // Wave 108 batch A: a `\xNN` escape echo.
+                i += 4;
                 j += 1;
                 encoded = true;
             } else if bytes.get(i) == Some(&b'\\') {
@@ -2618,7 +3010,9 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
         while start < out.len() {
             // Only a literal first byte or an escape
             // opener can begin an encoded spelling.
-            if bytes[start] == secret.as_bytes()[0] || matches!(bytes[start], b'%' | b'\\' | b'+') {
+            if bytes[start] == secret.as_bytes()[0]
+                || matches!(bytes[start], b'%' | b'\\' | b'+' | b'&')
+            {
                 if let Some(end) = encoded_match(&out, start, secret) {
                     spans.push((start, end));
                     start = end;
@@ -2722,6 +3116,16 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "project has been suspended",
     "project has been disabled",
     "project has been banned",
+    // Wave 108 batch A: the xAI credits/spending-
+    // limit account state and OpenRouter's
+    // more-credits refusal state the same account
+    // fault with no needle matching.
+    "used all available credits",
+    "monthly spending limit",
+    "spending limit reached",
+    "reached its spending limit",
+    "requires more credits",
+    "more credits are required",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -2764,6 +3168,11 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     // `insufficient_quota` code.
     "exceeded your current quota",
     "exceeded the current quota",
+    // Wave 108 batch A: squashed camelCase typed
+    // tokens (`ResourceExhausted`, `InsufficientQuota`).
+    "resourceexhausted",
+    "insufficientquota",
+    "quotaexceeded",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -2861,6 +3270,11 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "throttled",
         "throttlingexception",
         "throttling exception",
+        // Wave 108 batch A: squashed camelCase typed
+        // tokens.
+        "ratelimitexceeded",
+        "ratelimiterror",
+        "toomanyrequests",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -2887,6 +3301,8 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "overloaded. try",
         "overloaded, please",
         "overloaded. please",
+        // Wave 108 batch A: squashed typed token.
+        "overloadederror",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -2915,6 +3331,26 @@ pub fn is_auth_wording(text: &str) -> bool {
         "api key expired",
         "expired api key",
         "api_key_expired",
+        // Wave 108 batch A: Google's invalid-key
+        // sentence, the missing-key forms, the
+        // x-api-key / api-token / access-token
+        // spellings, the OAuth invalid-client code,
+        // and the squashed typed token.
+        "api key not valid",
+        "not a valid api key",
+        "invalid x-api-key",
+        "no api key provided",
+        "didn't provide an api key",
+        "did not provide an api key",
+        "no api key supplied",
+        "missing api key",
+        "api key is missing",
+        "invalid api token",
+        "api token invalid",
+        "invalid access token",
+        "access token expired",
+        "invalid_client",
+        "invalidapikey",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -2935,6 +3371,8 @@ pub fn is_permission_wording(text: &str) -> bool {
         "access denied",
         "access_denied",
         "accessdenied",
+        // Wave 108 batch A: squashed typed token.
+        "permissiondenied",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3000,6 +3438,14 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "deployment not found",
         "unknown deployment",
         "invalid deployment",
+        // Wave 108 batch A: DeepSeek / OpenRouter /
+        // Bedrock / Azure dead-model wording.
+        "model not exist",
+        "not a valid model",
+        "model identifier is invalid",
+        "invalid model identifier",
+        "deployment does not exist",
+        "deployment for this resource does not exist",
         // Machine codes (error.code, appended by the driver).
         "invalid_model",
         "unknown_model",
@@ -3007,7 +3453,28 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "invalid_alias",
         "unknown_alias",
     ];
-    PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower)
+    if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
+        return true;
+    }
+    // Wave 108 batch A: a machine code carrying an
+    // id/error suffix (`invalid_model_id`,
+    // `model_not_found_error`) states the same
+    // dead-model verdict; the bounded check refused
+    // it on the suffix underscore, where a parameter
+    // suffix (`invalid_model_parameter`) must still
+    // refuse.
+    const CODES: &[&str] = &[
+        "invalid_model",
+        "unknown_model",
+        "model_not_found",
+        "invalid_alias",
+        "unknown_alias",
+    ];
+    CODES.iter().any(|code| {
+        ["_id", "_error", "_exception", "_code"]
+            .iter()
+            .any(|suffix| bounded_phrase(lower, &format!("{code}{suffix}")))
+    })
 }
 
 /// Words that turn a model phrase into a parameter error:
@@ -3154,6 +3621,11 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "statusCode",
             "http_status",
             "httpStatus",
+            // Wave 108 batch A: remaining numeric
+            // field spellings.
+            "err_code",
+            "http_code",
+            "httpCode",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
@@ -3166,6 +3638,38 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
     fn nested(value: &serde_json::Value, depth: u32) -> Option<u16> {
         if depth > 4 {
             return None;
+        }
+        // Wave 108 batch A: a double-nested
+        // `error.error`, `error` as an array, the
+        // GraphQL `extensions` container, and a
+        // top-level array state the verdict in their
+        // entries/fields.
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
+                    return Some(code);
+                }
+            }
+        }
+        match value.get("error") {
+            Some(error @ serde_json::Value::Object(_)) => {
+                if let Some(code) = stated(error).or_else(|| nested(error, depth + 1)) {
+                    return Some(code);
+                }
+            }
+            Some(serde_json::Value::Array(errors)) => {
+                for entry in errors {
+                    if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
+                        return Some(code);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
+            if let Some(code) = stated(extensions).or_else(|| nested(extensions, depth + 1)) {
+                return Some(code);
+            }
         }
         match value.get("detail") {
             Some(detail @ serde_json::Value::Object(_)) => {
@@ -3408,6 +3912,15 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "credit balance too low",
         "exceeded your current quota",
         "exceeded the current quota",
+        // Wave 108 batch A: the credits/spending-limit
+        // account states every sibling shares, and the
+        // squashed typed token.
+        "used all available credits",
+        "monthly spending limit",
+        "spending limit reached",
+        "requires more credits",
+        "insufficientquota",
+        "resourceexhausted",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3483,6 +3996,13 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         // account state on an auth envelope.
         "credit balance is too low",
         "credit balance too low",
+        // Wave 108 batch A: credits/spending-limit
+        // account states and the squashed token.
+        "used all available credits",
+        "monthly spending limit",
+        "spending limit reached",
+        "requires more credits",
+        "resourceexhausted",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3575,9 +4095,29 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "httpStatus",
             "__type",
             "@type",
+            // Wave 108 batch A: the JS-style `name`
+            // typed field and the remaining numeric
+            // field spellings.
+            "name",
+            "err_code",
+            "http_code",
+            "httpCode",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(raw)) => {
+                    // Wave 108 batch A: a status string
+                    // carrying its reason phrase states
+                    // the numeric verdict as a token.
+                    if let Some(code) = numeric_code_value(&serde_json::Value::String(raw.clone()))
+                    {
+                        if (100..=999).contains(&code) && code != u64::from(status) {
+                            let token = code.to_string();
+                            if !tokens.contains(&token) {
+                                tokens.push(token);
+                            }
+                            continue;
+                        }
+                    }
                     if let Some(token) = bounded_token(raw) {
                         // A string numeric code restating
                         // the HTTP status adds nothing.
@@ -3666,11 +4206,62 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             }
             _ => {}
         }
+        // Wave 108 batch A: a double-nested
+        // `error.error`, `error` as an array, the
+        // GraphQL `extensions` container, and a
+        // top-level array state the typed verdict in
+        // their entries/fields.
+        match value.get("error") {
+            Some(error @ serde_json::Value::Object(_)) => {
+                push_tokens(tokens, error, status);
+            }
+            Some(serde_json::Value::Array(errors)) => {
+                for error in errors {
+                    if error.is_object() {
+                        push_tokens(tokens, error, status);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
+            push_tokens(tokens, extensions, status);
+        }
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                if entry.is_object() {
+                    push_tokens(tokens, entry, status);
+                }
+            }
+        }
+    }
+    /// The message a value states, under any of the
+    /// message-field spellings (wave 108 batch A:
+    /// `error_message` / `errorMessage` /
+    /// `error_description` beside `message`).
+    fn message_of(value: &serde_json::Value) -> Option<&str> {
+        [
+            "message",
+            "error_message",
+            "errorMessage",
+            "error_description",
+        ]
+        .iter()
+        .find_map(|field| value.get(field).and_then(serde_json::Value::as_str))
     }
     /// Secondary verdict text beside the message: a
     /// `detail` string or an `errors[]` entry message
     /// at either level (wave 105 batch A).
     fn push_secondary<'a>(texts: &mut Vec<&'a str>, value: &'a serde_json::Value) {
+        // Wave 108 batch A: a description/message
+        // spelling beside the primary message (the
+        // OAuth `error_description` beside a string
+        // `error` code) is secondary verdict text.
+        for field in ["error_description", "error_message", "errorMessage"] {
+            if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
+                texts.push(text);
+            }
+        }
         match value.get("detail") {
             Some(serde_json::Value::String(text)) => texts.push(text),
             // Wave 107 batch A: `detail` as an array
@@ -3680,9 +4271,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 for detail in details {
                     match detail {
                         serde_json::Value::Object(_) => {
-                            if let Some(text) =
-                                detail.get("message").and_then(serde_json::Value::as_str)
-                            {
+                            if let Some(text) = message_of(detail) {
                                 texts.push(text);
                             }
                             push_secondary(texts, detail);
@@ -3699,9 +4288,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 for error in errors {
                     match error {
                         serde_json::Value::Object(_) => {
-                            if let Some(text) =
-                                error.get("message").and_then(serde_json::Value::as_str)
-                            {
+                            if let Some(text) = message_of(error) {
                                 texts.push(text);
                             }
                             push_secondary(texts, error);
@@ -3712,12 +4299,51 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 }
             }
             Some(errors @ serde_json::Value::Object(_)) => {
-                if let Some(text) = errors.get("message").and_then(serde_json::Value::as_str) {
+                if let Some(text) = message_of(errors) {
                     texts.push(text);
                 }
                 push_secondary(texts, errors);
             }
             _ => {}
+        }
+        // Wave 108 batch A: nested/array error
+        // containers state secondary text the same way.
+        match value.get("error") {
+            Some(error @ serde_json::Value::Object(_)) => {
+                if let Some(text) = message_of(error) {
+                    texts.push(text);
+                }
+                push_secondary(texts, error);
+            }
+            Some(serde_json::Value::Array(errors)) => {
+                for error in errors {
+                    match error {
+                        serde_json::Value::Object(_) => {
+                            if let Some(text) = message_of(error) {
+                                texts.push(text);
+                            }
+                            push_secondary(texts, error);
+                        }
+                        serde_json::Value::String(text) => texts.push(text),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(entries) = value.as_array() {
+            for entry in entries {
+                match entry {
+                    serde_json::Value::Object(_) => {
+                        if let Some(text) = message_of(entry) {
+                            texts.push(text);
+                        }
+                        push_secondary(texts, entry);
+                    }
+                    serde_json::Value::String(text) => texts.push(text),
+                    _ => {}
+                }
+            }
         }
     }
     if let Some(text) = body.as_str() {
@@ -5473,6 +6099,303 @@ mod in_stream_error_status_tests {
             let scrubbed = super::scrub_exact_secrets(echo, &secret);
             assert!(!scrubbed.contains("k7"), "{echo} -> {scrubbed}");
             assert!(scrubbed.contains("[redacted]"), "{echo} -> {scrubbed}");
+        }
+    }
+
+    #[test]
+    fn envelope_error_array_nested_and_typed_spellings_wave108() {
+        // Wave 108 batch A: `error` as an array and a
+        // double-nested `error.error` state the same
+        // verdict as the plain error object, as do the
+        // GraphQL `extensions.code` container, the
+        // `http_code`/`httpCode` numeric spellings, a
+        // status string carrying its reason phrase, the
+        // JS-style `name` typed field, and the
+        // `error_message`/`error_description` message
+        // spellings. Each shape below read generic (502 /
+        // envelope / raw JSON for the client), so no key
+        // retired or paced and siblings re-burned it.
+        for (error, want) in [
+            (
+                json!({"error": [{"code": "insufficient_quota", "message": "nope"}]}),
+                429,
+            ),
+            (json!({"error": ["rate limit exceeded"]}), 429),
+            (
+                json!({"error": {"error": {"code": "invalid_api_key", "message": "nope"}}}),
+                401,
+            ),
+            (
+                json!({"errors": [{"message": "slow down", "extensions": {"code": 429}}]}),
+                429,
+            ),
+            (json!({"http_code": 401, "message": "nope"}), 401),
+            (
+                json!({"code": "429 Too Many Requests", "message": "nope"}),
+                429,
+            ),
+            (
+                json!({"name": "RateLimitError", "message": "slow down"}),
+                429,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        for (body, want) in [
+            (json!({"error": [{"status": 401}]}), Some(401)),
+            (json!({"error": {"error": {"http_code": 429}}}), Some(429)),
+            (
+                json!({"errors": [{"message": "x", "extensions": {"code": "429"}}]}),
+                Some(429),
+            ),
+            (json!({"error": {"httpCode": 403}}), Some(403)),
+            (json!({"error": {"code": "HTTP 429"}}), Some(429)),
+        ] {
+            assert_eq!(super::typed_numeric_status(&body), want, "{body}");
+        }
+        // The detail text is the nested/array message
+        // with its typed token, never raw JSON.
+        let detail = super::error_detail(
+            &json!({"error": {"error": {"message": "slow down", "code": "insufficient_quota"}}}),
+            400,
+        );
+        assert!(detail.contains("slow down"), "{detail}");
+        assert!(detail.contains("insufficient_quota"), "{detail}");
+        assert!(!detail.contains('{'), "{detail}");
+        let detail = super::error_detail(
+            &json!({"error": [{"message": "bad key", "code": "invalid_api_key"}]}),
+            400,
+        );
+        assert!(detail.contains("bad key"), "{detail}");
+        assert!(detail.contains("invalid_api_key"), "{detail}");
+        // Message-field spellings beside `message`.
+        for body in [
+            json!({"error_message": "insufficient quota for this account"}),
+            json!({"error": {"errorMessage": "insufficient quota for this account"}}),
+            json!({"error": "invalid_client", "error_description": "client authentication failed"}),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert!(!detail.contains('{'), "{body} -> {detail}");
+        }
+        let detail = super::error_detail(
+            &json!({"error": "invalid_client", "error_description": "client authentication failed"}),
+            400,
+        );
+        assert!(detail.contains("invalid_client"), "{detail}");
+        assert!(super::is_auth_wording(&detail), "{detail}");
+        // Stated waits ride the same containers.
+        for body in [
+            json!({"error": [{"message": "quota", "retry_after": 120}]}),
+            json!({"error": {"error": {"message": "quota", "retry_after": 120}}}),
+            json!({"error_message": "quota exceeded, retry in 2 minutes"}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, 1_795_780_800),
+                Some(Duration::from_secs(120)),
+                "{body}"
+            );
+        }
+        // Content verdicts in the same containers.
+        assert!(super::is_content_filter_error(
+            &json!({"error": [{"code": "content_filter", "message": "blocked"}]})
+        ));
+        assert!(super::is_content_filter_error(
+            &json!({"error": {"error": {"message": "content policy violation"}}})
+        ));
+        assert!(super::is_content_filter_error(
+            &json!({"errors": [{"message": "blocked", "extensions": {"code": "content_filter"}}]})
+        ));
+    }
+
+    #[test]
+    fn wording_real_shapes_wave108() {
+        // Wave 108 batch A: canonical provider wording
+        // and squashed camelCase typed tokens matched no
+        // needle. Google's invalid-key sentence and the
+        // missing-key forms read as a terminal 400 with
+        // no rotation; DeepSeek/OpenRouter/Bedrock
+        // dead-model wording stopped the chain; the xAI
+        // credits/spending-limit and OpenRouter
+        // more-credits account states cooled one model
+        // with no sibling skip.
+        for text in [
+            "API key not valid. Please pass a valid API key.",
+            "invalid x-api-key",
+            "No API key provided. You need to provide your API key.",
+            "You didn't provide an API key. You need to provide your API key.",
+            "missing api key",
+            "invalid api token",
+            "the access token expired",
+            "invalid_client",
+            "InvalidApiKey",
+        ] {
+            assert!(super::is_auth_wording(text), "{text}");
+        }
+        for text in [
+            "Model Not Exist",
+            "foo/bar is not a valid model ID",
+            "The provided model identifier is invalid.",
+            "The API deployment for this resource does not exist.",
+            "request failed (code: invalid_model_id)",
+            "request failed (code: model_not_found_error)",
+            "request failed (code: unknown_model_id)",
+        ] {
+            assert!(super::is_invalid_model_wording(text), "{text}");
+        }
+        // Narrowness: parameter errors stay client errors.
+        for text in [
+            "invalid model parameter",
+            "unknown model parameter",
+            "the model parameter is not supported",
+            "request failed (code: invalid_model_parameter)",
+        ] {
+            assert!(!super::is_invalid_model_wording(text), "{text}");
+        }
+        for text in [
+            "Your team has either used all available credits or reached its monthly spending limit.",
+            "This request requires more credits, or fewer max_tokens.",
+        ] {
+            assert!(super::is_account_billing_wording(text), "{text}");
+            assert!(super::is_clear_account_wording(text), "{text}");
+        }
+        // Squashed camelCase typed tokens state the same
+        // verdicts as their underscored twins.
+        assert!(super::is_quota_wording(
+            "ResourceExhausted: worker limit reached"
+        ));
+        assert!(super::is_quota_wording(
+            "request failed (code: InsufficientQuota)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: InsufficientQuota)"
+        ));
+        assert!(super::is_rate_limit_wording(
+            "request failed (code: RateLimitExceeded)"
+        ));
+        assert!(super::is_permission_wording(
+            "request failed (code: PermissionDenied)"
+        ));
+        assert!(super::is_overloaded_wording(
+            "request failed (code: OverloadedError)"
+        ));
+        assert!(super::is_content_filter_wording(
+            "request failed (code: ContentFilter)"
+        ));
+        for (error, want) in [
+            (json!({"type": "RateLimitError", "message": "slow"}), 429),
+            (json!({"code": "InvalidModel", "message": "gone"}), 400),
+            (
+                json!({"type": "ContextLengthExceeded", "message": "long"}),
+                400,
+            ),
+            (json!({"code": "NotFound", "message": "gone"}), 404),
+            (
+                json!({"code": "ResourceExhausted", "message": "quota"}),
+                429,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+    }
+
+    #[test]
+    fn scrub_signed_url_and_credential_shapes_wave108() {
+        // Wave 108 batch A: signed-URL parameters
+        // (`X-Amz-Signature`, Azure SAS `sig`,
+        // `SharedAccessSignature`), credential-id fields
+        // (`private_key_id`), the current Google `AQ.`
+        // key shape, and credential values carrying
+        // `&`/`^` leaked verbatim beside the presented
+        // secret the exact scrub knows.
+        for (input, want) in [
+            (
+                "GET https://b.s3.amazonaws.com/k?X-Amz-Credential=AKIAQWERTYUIOP123456%2F20261127&X-Amz-Signature=abc123signature456&x=1 failed",
+                "GET https://b.s3.amazonaws.com/k?X-Amz-Credential=[redacted]&X-Amz-Signature=[redacted]&x=1 failed",
+            ),
+            (
+                "GET https://acct.blob.core.windows.net/c?sv=2024-11-04&sig=abc123signature456&se=123 failed",
+                "GET https://acct.blob.core.windows.net/c?sv=2024-11-04&sig=[redacted]&se=123 failed",
+            ),
+            (
+                "Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=pol;SharedAccessSignature=abc123signature456",
+                "Endpoint=sb://x.servicebus.windows.net/;SharedAccessKeyName=pol;SharedAccessSignature=[redacted]",
+            ),
+            (
+                r#"{"private_key_id": "abc123secret456", "type": "service_account"}"#,
+                r#"{"private_key_id": "[redacted]", "type": "service_account"}"#,
+            ),
+            (
+                "api_key_id: abc123secret456",
+                "api_key_id: [redacted]",
+            ),
+            (
+                // Fixture assembled from fragments.
+                concat!(
+                    "rejected AQ",
+                    ".Ab8RN6Kx7k9Q2wErTyUiOpAsDfGhJkLzXcVbNm1234567890ab"
+                ),
+                "rejected [redacted]",
+            ),
+            (
+                "Authorization: Bearer abc&def123secret456",
+                "Authorization: Bearer [redacted]",
+            ),
+            ("password: abc^def123secret456", "password: [redacted]"),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+        // The exact presented secret echoed as unpadded
+        // base64url, HTML entities, or `\x` escapes is
+        // the same credential.
+        let secret = vec!["key??>>".to_string()];
+        let scrubbed = super::scrub_exact_secrets("bad a2V5Pz8-Pg key", &secret);
+        assert_eq!(scrubbed, "bad [redacted] key");
+        let secret = vec!["k7x9q2".to_string()];
+        for echo in ["bad &#107;7x9q2 key", "bad \\x6b7x9q2 key"] {
+            let scrubbed = super::scrub_exact_secrets(echo, &secret);
+            assert_eq!(scrubbed, "bad [redacted] key", "{echo}");
+        }
+    }
+
+    #[test]
+    fn stated_wait_field_dialects_wave108() {
+        // Wave 108 batch A: the camelCase millisecond /
+        // seconds field twins, the available-at instant
+        // spellings, colon (TimeSpan) and comma/and
+        // compound duration strings, and the back-off /
+        // retry-delay / wait-time message verbs stated
+        // no wait, so the key/model reopened inside the
+        // stated window. NOW is 2026-11-27T12:00:00Z.
+        const NOW: u64 = 1_795_780_800;
+        for body in [
+            json!({"error": {"retryInMs": 90_000}}),
+            json!({"error": {"cooldownMs": 90_000}}),
+            json!({"error": {"waitSeconds": 90}}),
+            json!({"error": {"resetInSeconds": 90}}),
+            json!({"error": {"available_at": NOW + 90}}),
+            json!({"error": {"nextRetryAt": NOW + 90}}),
+            json!({"error": {"retry_at_ms": (NOW + 90) * 1000}}),
+            json!({"error": {"details": [{"retryDelay": "00:01:30"}]}}),
+            json!({"error": {"retry_after": "1m, 30s"}}),
+            json!({"error": {"retry_after": "1m and 30s"}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(Duration::from_secs(90)),
+                "{body}"
+            );
+        }
+        for text in [
+            "rate limited, back off for 90 seconds",
+            "quota exceeded, retry_delay: 90",
+            "quota exceeded, wait_time: 90 seconds",
+            "quota exceeded, cooldown: 90 seconds",
+        ] {
+            assert_eq!(
+                parse_stated_wait(text),
+                Some(Duration::from_secs(90)),
+                "{text}"
+            );
         }
     }
 }
