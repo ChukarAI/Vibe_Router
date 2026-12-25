@@ -5611,8 +5611,16 @@ impl AppState {
                     // worker. The flight owns this work past
                     // any caller timeout (see FlightCache),
                     // so the scan is never duplicated.
+                    // Deadline from fetch start (wave 111
+                    // batch B): a scan queued behind a
+                    // saturated pool past the flight cap
+                    // is obsolete (the supervisor
+                    // abandoned it); it must not run late
+                    // holding the connection mutex beside
+                    // fresh scans.
+                    let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
                     sqlite.flush().await.map_err(|e| e.to_string())?;
-                    tokio::task::spawn_blocking(move || store.totals())
+                    tokio::task::spawn_blocking(move || store.totals_by(deadline))
                         .await
                         .map_err(|e| format!("usage totals scan task failed: {e}"))?
                         .map_err(|e| e.to_string())
@@ -5677,9 +5685,12 @@ impl AppState {
                         .await
                         .map_err(|_| "usage daily scan gate busy; serving degraded".to_string())?
                         .map_err(|_| "usage daily scan gate closed".to_string())?;
+                    // Deadline from fetch start, as
+                    // totals (wave 111 batch B).
+                    let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
                     sqlite.flush().await.map_err(|e| e.to_string())?;
                     tokio::task::spawn_blocking(move || {
-                        store.daily_usage(from, today_start_ts + 86_400)
+                        store.daily_usage_by(from, today_start_ts + 86_400, deadline)
                     })
                     .await
                     .map_err(|e| format!("usage daily scan task failed: {e}"))?

@@ -17043,7 +17043,7 @@ fn admin_store_deadline() -> Instant {
 /// its task queued: stores with no lock wait of their
 /// own (in-memory) inherit deadline-ignoring forms,
 /// so the queue check lives here for every store.
-fn before_admin_deadline(deadline: Instant, what: &str) -> Result<(), String> {
+fn before_store_deadline(deadline: Instant, what: &str) -> Result<(), String> {
     if Instant::now() >= deadline {
         return Err(format!(
             "{what} timed out waiting for the storage lock; nothing queued"
@@ -17068,6 +17068,40 @@ async fn store_call_bounded<T>(
             "{what} timed out after {caller_bound:?} behind a wedged storage lock \
              or saturated blocking pool"
         )),
+    }
+}
+
+/// One uncached usage scan (recent/export) on the
+/// blocking pool behind the one-scan gate permit
+/// (wave 91 batch B), caller-bounded at `bound`
+/// (wave 111 batch B): the deadline is taken at
+/// enqueue and checked inside the task, and the scan
+/// body receives it for its connection-lock wait, so
+/// a task queued behind a saturated pool past the
+/// bound runs no obsolete scan for a caller that
+/// already timed out. The permit rides inside the
+/// task either way, so no duplicate scan is admitted
+/// while this one is queued or running.
+async fn usage_scan_bounded<T, F>(
+    what: &'static str,
+    bound: std::time::Duration,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    body: F,
+) -> Result<T, String>
+where
+    F: FnOnce(Instant) -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    let deadline = Instant::now() + bound;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        before_store_deadline(deadline, what)?;
+        body(deadline)
+    });
+    match tokio::time::timeout(bound, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(format!("{what} scan task failed: {e}")),
+        Err(_) => Err(format!("{what} query timed out after {bound:?}")),
     }
 }
 
@@ -17097,7 +17131,7 @@ async fn store_list_providers_by(
 ) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
     let store = state.store.clone();
     let task = tokio::task::spawn_blocking(move || {
-        before_admin_deadline(deadline, "providers load")?;
+        before_store_deadline(deadline, "providers load")?;
         store.list_providers_by(deadline).map_err(|e| e.to_string())
     });
     store_call_bounded("provider list", deadline, task).await
@@ -17112,20 +17146,33 @@ async fn store_list_providers_by(
 /// mutex. The deadline (wave 110 batch B) is taken at
 /// enqueue, so the permit is held at most one bound
 /// from the poll that queued the list, not from
-/// whenever the pool starts it.
+/// whenever the pool starts it; the bound is the
+/// caller's own (wave 111 batch B: health's cold
+/// bound, not the admin bound it used to inherit).
 async fn store_list_providers_gated(
     state: &AppState,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    deadline: Instant,
 ) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
     let store = state.store.clone();
-    let deadline = admin_store_deadline();
-    tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        before_admin_deadline(deadline, "providers load")?;
+        before_store_deadline(deadline, "providers load")?;
         store.list_providers_by(deadline).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("provider list task failed: {e}"))?
+    });
+    // Caller bound at the same deadline (wave 111
+    // batch B): the health caller degrades at the
+    // cold bound, so its queued list must not run
+    // obsolete to the admin bound holding the permit
+    // the providers page waits on. The permit still
+    // rides the task; a caller timeout frees nothing
+    // until the queued task starts and skips.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(format!("provider list task failed: {e}")),
+        Err(_) => Err("provider list timed out".to_string()),
+    }
 }
 
 /// [`store_list_providers`] for the upsert; the provider
@@ -17149,7 +17196,7 @@ async fn store_upsert_provider_by(
         // its secrets) down with the task: catch it and
         // hand both back, the panic as the error.
         let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            before_admin_deadline(deadline, "provider save")?;
+            before_store_deadline(deadline, "provider save")?;
             store
                 .upsert_provider_by(&rp, deadline)
                 .map_err(|e| e.to_string())
@@ -17173,7 +17220,7 @@ async fn store_delete_provider_by(
     let store = state.store.clone();
     let id = id.to_string();
     let task = tokio::task::spawn_blocking(move || {
-        before_admin_deadline(deadline, "provider delete")?;
+        before_store_deadline(deadline, "provider delete")?;
         store
             .delete_provider_by(&id, deadline)
             .map_err(|e| e.to_string())
@@ -17193,7 +17240,7 @@ async fn store_list_combos_by(
 ) -> Result<Vec<vibe_router_storage::RuntimeCombo>, String> {
     let store = state.store.clone();
     let task = tokio::task::spawn_blocking(move || {
-        before_admin_deadline(deadline, "combos load")?;
+        before_store_deadline(deadline, "combos load")?;
         store.list_combos_by(deadline).map_err(|e| e.to_string())
     });
     store_call_bounded("combo list", deadline, task).await
@@ -17213,7 +17260,7 @@ async fn store_upsert_combo_by(
 ) -> Result<(), String> {
     let store = state.store.clone();
     let task = tokio::task::spawn_blocking(move || {
-        before_admin_deadline(deadline, "combo save")?;
+        before_store_deadline(deadline, "combo save")?;
         store
             .upsert_combo_by(&combo, deadline)
             .map_err(|e| e.to_string())
@@ -17233,7 +17280,7 @@ async fn store_delete_combo_by(
     let store = state.store.clone();
     let name = name.to_string();
     let task = tokio::task::spawn_blocking(move || {
-        before_admin_deadline(deadline, "combo delete")?;
+        before_store_deadline(deadline, "combo delete")?;
         store
             .delete_combo_by(&name, deadline)
             .map_err(|e| e.to_string())
@@ -17292,7 +17339,11 @@ pub async fn api_providers(
                 })?;
             let stored = tokio::time::timeout(
                 crate::state::STORAGE_READ_TIMEOUT,
-                store_list_providers_gated(&compute_state, Some(permit)),
+                store_list_providers_gated(
+                    &compute_state,
+                    Some(permit),
+                    Instant::now() + crate::state::STORAGE_READ_TIMEOUT,
+                ),
             )
             .await
             .map_err(|_| {
@@ -18833,30 +18884,24 @@ pub async fn api_usage_recent(
         return persistence_error(&e);
     }
     let store = state.store.clone();
-    let scan = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        if let Some(id) = &request_id {
-            store.recent_by_request_id(id, limit)
-        } else if let Some(id) = &trace_id {
-            store.recent_by_trace_id(id, limit)
-        } else if !tags.is_empty() {
-            store.recent_by_tags(&tags, limit)
-        } else {
-            store.recent(limit)
-        }
-    });
-    let rows = match tokio::time::timeout(crate::state::STORAGE_READ_TIMEOUT, scan).await {
-        Ok(Ok(rows)) => rows,
-        Ok(Err(e)) => Err(vibe_router_storage::StorageError::Backend(format!(
-            "usage recent scan task failed: {e}"
-        ))),
-        Err(_) => {
-            return persistence_error(&format!(
-                "usage recent query timed out after {:?}",
-                crate::state::STORAGE_READ_TIMEOUT
-            ))
-        }
-    };
+    let rows = usage_scan_bounded(
+        "usage recent",
+        crate::state::STORAGE_READ_TIMEOUT,
+        permit,
+        move |deadline| {
+            if let Some(id) = &request_id {
+                store.recent_by_request_id_by(id, limit, deadline)
+            } else if let Some(id) = &trace_id {
+                store.recent_by_trace_id_by(id, limit, deadline)
+            } else if !tags.is_empty() {
+                store.recent_by_tags_by(&tags, limit, deadline)
+            } else {
+                store.recent_by(limit, deadline)
+            }
+            .map_err(|e| e.to_string())
+        },
+    )
+    .await;
     match rows {
         Ok(rows) => {
             let data: Vec<Value> = rows
@@ -18923,7 +18968,7 @@ pub async fn api_usage_recent(
                 .collect();
             Json(Value::Array(data)).into_response()
         }
-        Err(e) => persistence_error(&e.to_string()),
+        Err(e) => persistence_error(&e),
     }
 }
 
@@ -19164,65 +19209,64 @@ pub async fn api_usage_export(
         return persistence_error(&e);
     }
     let store = state.store.clone();
-    let render = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        // One row past the cap states truncation honestly.
-        let mut rows = store
-            .export_range(from_ms, to_ms, limit + 1)
-            .map_err(|e| e.to_string())?;
-        let truncated = rows.len() > limit as usize;
-        rows.truncate(limit as usize);
-        // Retention-folded history inside the range is a
-        // different incompleteness from the row cap: state
-        // it on its own header (wave 54 audit).
-        let retention_truncated = store
-            .export_folded_in_range(from_ms, to_ms)
-            .map_err(|e| e.to_string())?;
-        let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
-        let (content_type, filename, body) = if format == "csv" {
-            let mut body = USAGE_EXPORT_FIELDS.join(",");
-            body.push('\n');
-            for value in &values {
-                let cells: Vec<String> = USAGE_EXPORT_FIELDS
-                    .iter()
-                    .map(|field| usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null)))
-                    .collect();
-                body.push_str(&cells.join(","));
+    let render = usage_scan_bounded(
+        "usage export",
+        crate::state::STORAGE_READ_TIMEOUT,
+        permit,
+        move |deadline| {
+            // One row past the cap states truncation honestly.
+            let mut rows = store
+                .export_range_by(from_ms, to_ms, limit + 1, deadline)
+                .map_err(|e| e.to_string())?;
+            let truncated = rows.len() > limit as usize;
+            rows.truncate(limit as usize);
+            // Retention-folded history inside the range is a
+            // different incompleteness from the row cap: state
+            // it on its own header (wave 54 audit).
+            let retention_truncated = store
+                .export_folded_in_range_by(from_ms, to_ms, deadline)
+                .map_err(|e| e.to_string())?;
+            let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
+            let (content_type, filename, body) = if format == "csv" {
+                let mut body = USAGE_EXPORT_FIELDS.join(",");
                 body.push('\n');
-            }
-            ("text/csv; charset=utf-8", "vibe-router-usage.csv", body)
-        } else {
-            let mut body = String::new();
-            for value in &values {
-                body.push_str(&value.to_string());
-                body.push('\n');
-            }
-            (
-                "application/x-ndjson; charset=utf-8",
-                "vibe-router-usage.jsonl",
+                for value in &values {
+                    let cells: Vec<String> = USAGE_EXPORT_FIELDS
+                        .iter()
+                        .map(|field| {
+                            usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null))
+                        })
+                        .collect();
+                    body.push_str(&cells.join(","));
+                    body.push('\n');
+                }
+                ("text/csv; charset=utf-8", "vibe-router-usage.csv", body)
+            } else {
+                let mut body = String::new();
+                for value in &values {
+                    body.push_str(&value.to_string());
+                    body.push('\n');
+                }
+                (
+                    "application/x-ndjson; charset=utf-8",
+                    "vibe-router-usage.jsonl",
+                    body,
+                )
+            };
+            Ok::<_, String>((
+                content_type,
+                filename,
                 body,
-            )
-        };
-        Ok::<_, String>((
-            content_type,
-            filename,
-            body,
-            values.len(),
-            truncated,
-            retention_truncated,
-        ))
-    });
+                values.len(),
+                truncated,
+                retention_truncated,
+            ))
+        },
+    );
     let (content_type, filename, body, row_count, truncated, retention_truncated) =
-        match tokio::time::timeout(crate::state::STORAGE_READ_TIMEOUT, render).await {
-            Ok(Ok(Ok(rendered))) => rendered,
-            Ok(Ok(Err(e))) => return persistence_error(&e),
-            Ok(Err(e)) => return persistence_error(&format!("usage export scan task failed: {e}")),
-            Err(_) => {
-                return persistence_error(&format!(
-                    "usage export query timed out after {:?}",
-                    crate::state::STORAGE_READ_TIMEOUT
-                ))
-            }
+        match render.await {
+            Ok(rendered) => rendered,
+            Err(e) => return persistence_error(&e),
         };
     let mut resp = Response::new(Body::from(body));
     let headers = resp.headers_mut();
@@ -19997,7 +20041,11 @@ pub async fn api_health(
             let stored = match state.try_provider_list_permit() {
                 Some(permit) => match tokio::time::timeout(
                     crate::state::COLD_EVIDENCE_BOUND,
-                    store_list_providers_gated(&state, Some(permit)),
+                    store_list_providers_gated(
+                        &state,
+                        Some(permit),
+                        Instant::now() + crate::state::COLD_EVIDENCE_BOUND,
+                    ),
                 )
                 .await
                 {
@@ -27686,6 +27734,123 @@ mod wave24_admin_tests {
             assert!(
                 state.store.list_combos().unwrap().is_empty(),
                 "pool-queued combo save landed no late write"
+            );
+        });
+    }
+
+    /// Wave 111 batch B: the uncached usage scans
+    /// (recent/export) were caller-bounded at the
+    /// storage read timeout, but their blocking-pool
+    /// task carried no deadline: queued behind a
+    /// saturated pool past the bound, the obsolete
+    /// scan still ran when the pool drained, holding
+    /// the one-scan gate permit and the connection
+    /// mutex beside fresh work for a caller that had
+    /// already timed out. The deadline is now taken
+    /// at enqueue and checked inside the task (the
+    /// wave-110 admin CRUD shape). One parked
+    /// blocking thread is the saturated pool in
+    /// miniature.
+    #[test]
+    fn usage_scan_queued_past_deadline_runs_nothing_wave111() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let state = state_from(EMPTY).await;
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let park = tokio::task::spawn_blocking(move || {
+                parked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            parked_rx.recv().unwrap();
+            let permit = state.try_usage_scan_permit().expect("scan permit");
+            let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let ran_body = ran.clone();
+            let result = usage_scan_bounded(
+                "usage recent",
+                std::time::Duration::from_millis(200),
+                permit,
+                move |_deadline| {
+                    ran_body.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, String>(())
+                },
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "pool-queued scan errors at its bound: {result:?}"
+            );
+            release_tx.send(()).unwrap();
+            park.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                !ran.load(std::sync::atomic::Ordering::SeqCst),
+                "pool-queued scan ran no obsolete work past its deadline"
+            );
+            // The permit came back with the skipped task:
+            // the next poll is admitted, not degraded.
+            assert!(
+                state.try_usage_scan_permit().is_ok(),
+                "scan permit returned after the skipped task"
+            );
+        });
+    }
+
+    /// Wave 111 batch B: the health rollup bounds its
+    /// gated stored-provider list at the cold-evidence
+    /// bound (2s), but the task's own lock deadline
+    /// was the admin bound (10s) taken inside the
+    /// helper: a list queued behind a saturated pool
+    /// ran obsolete up to 8s after health degraded,
+    /// holding the one-list permit the providers page
+    /// waits on. The caller now passes its deadline;
+    /// queue time counts against it and the caller
+    /// answers at it.
+    #[test]
+    fn gated_provider_list_deadline_counts_pool_queue_wave111() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let state = state_from(EMPTY).await;
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let park = tokio::task::spawn_blocking(move || {
+                parked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            parked_rx.recv().unwrap();
+            let permit = state.try_provider_list_permit().expect("list permit");
+            let deadline = Instant::now() + std::time::Duration::from_millis(200);
+            let listed = tokio::spawn({
+                let state = state.clone();
+                async move { store_list_providers_gated(&state, Some(permit), deadline).await }
+            });
+            // Past the caller's deadline, drain the pool:
+            // the queued list must error, not land late.
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            release_tx.send(()).unwrap();
+            park.await.unwrap();
+            let listed = tokio::time::timeout(std::time::Duration::from_secs(2), listed)
+                .await
+                .expect("gated list answers")
+                .expect("gated list task");
+            assert!(
+                listed.is_err(),
+                "pool-queued gated list errors past its deadline: {listed:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(
+                state.try_provider_list_permit().is_some(),
+                "list permit returned after the skipped task"
             );
         });
     }

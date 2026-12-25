@@ -485,6 +485,77 @@ pub trait UsageStore: Send + Sync {
         from_day_start_ts: i64,
         to_day_start_ts_exclusive: i64,
     ) -> StorageResult<Vec<DailyUsage>>;
+    /// Deadline forms of the usage scans above (wave
+    /// 111 batch B), as on [`ProviderStore`]: these run
+    /// on the blocking pool behind a caller bound, and
+    /// a task queued behind a saturated pool (or queued
+    /// on the connection mutex) past its deadline must
+    /// error with nothing queued instead of running an
+    /// obsolete scan for a caller that already gave up,
+    /// holding the one-scan gate and the connection
+    /// mutex beside fresh work. Stores with no lock to
+    /// wait on (in-memory) inherit the plain forms;
+    /// their caller still checks the deadline before
+    /// calling.
+    fn recent_by(
+        &self,
+        limit: u32,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.recent(limit)
+    }
+    fn recent_by_request_id_by(
+        &self,
+        request_id: &str,
+        limit: u32,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by_request_id(request_id, limit)
+    }
+    fn recent_by_trace_id_by(
+        &self,
+        trace_id: &str,
+        limit: u32,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by_trace_id(trace_id, limit)
+    }
+    fn recent_by_tags_by(
+        &self,
+        tags: &[String],
+        limit: u32,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by_tags(tags, limit)
+    }
+    fn export_range_by(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        limit: u32,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
+        self.export_range(from_ms, to_ms, limit)
+    }
+    fn export_folded_in_range_by(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<bool> {
+        self.export_folded_in_range(from_ms, to_ms)
+    }
+    fn totals_by(&self, _deadline: std::time::Instant) -> StorageResult<Totals> {
+        self.totals()
+    }
+    fn daily_usage_by(
+        &self,
+        from_day_start_ts: i64,
+        to_day_start_ts_exclusive: i64,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<DailyUsage>> {
+        self.daily_usage(from_day_start_ts, to_day_start_ts_exclusive)
+    }
 }
 
 /// Runtime-authored providers, keyed by id.

@@ -3769,11 +3769,15 @@ impl UsageStore for SqliteStore {
     }
 
     fn recent(&self, limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by(limit, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn recent_by(&self, limit: u32, deadline: Instant) -> StorageResult<Vec<StoredUsage>> {
         // A dead writer means queued rows may be missing from
         // what this reads: error, never stale success. (Drops
         // are reported by `flush`, which callers run first.)
         self.check_writer_alive().map_err(StorageError::from)?;
-        let conn = self.conn.lock();
+        let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -3795,8 +3799,21 @@ impl UsageStore for SqliteStore {
         request_id: &str,
         limit: u32,
     ) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by_request_id_by(
+            request_id,
+            limit,
+            Instant::now() + self.crud_storage_timeout,
+        )
+    }
+
+    fn recent_by_request_id_by(
+        &self,
+        request_id: &str,
+        limit: u32,
+        deadline: Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
-        let conn = self.conn.lock();
+        let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -3817,8 +3834,17 @@ impl UsageStore for SqliteStore {
     }
 
     fn recent_by_trace_id(&self, trace_id: &str, limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by_trace_id_by(trace_id, limit, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn recent_by_trace_id_by(
+        &self,
+        trace_id: &str,
+        limit: u32,
+        deadline: Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
-        let conn = self.conn.lock();
+        let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -3839,6 +3865,15 @@ impl UsageStore for SqliteStore {
     }
 
     fn recent_by_tags(&self, tags: &[String], limit: u32) -> StorageResult<Vec<StoredUsage>> {
+        self.recent_by_tags_by(tags, limit, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn recent_by_tags_by(
+        &self,
+        tags: &[String],
+        limit: u32,
+        deadline: Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
         if tags.is_empty() {
             return Ok(Vec::new());
@@ -3863,7 +3898,7 @@ impl UsageStore for SqliteStore {
                           HAVING COUNT(DISTINCT tag) = ?)
              ORDER BY id DESC LIMIT ?"
         );
-        let conn = self.conn.lock();
+        let conn = self.lock_conn_crud_by(deadline, "usage recent scan")?;
         let mut stmt = conn.prepare(&sql).map_err(sqlite_err)?;
         let mut params: Vec<rusqlite::types::Value> = tags
             .iter()
@@ -3883,6 +3918,21 @@ impl UsageStore for SqliteStore {
         to_ms: Option<i64>,
         limit: u32,
     ) -> StorageResult<Vec<StoredUsage>> {
+        self.export_range_by(
+            from_ms,
+            to_ms,
+            limit,
+            Instant::now() + self.crud_storage_timeout,
+        )
+    }
+
+    fn export_range_by(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        limit: u32,
+        deadline: Instant,
+    ) -> StorageResult<Vec<StoredUsage>> {
         self.check_writer_alive().map_err(StorageError::from)?;
         // Stored `ts` is epoch seconds and `ts_ms` reads
         // back as `ts * 1000`, so the inclusive ms range
@@ -3890,7 +3940,7 @@ impl UsageStore for SqliteStore {
         // down (a row is in range iff its stated ts_ms is).
         let from_secs = from_ms.map(|ms| ms.div_euclid(1000) + i64::from(ms.rem_euclid(1000) > 0));
         let to_secs = to_ms.map(|ms| ms.div_euclid(1000));
-        let conn = self.conn.lock();
+        let conn = self.lock_conn_crud_by(deadline, "usage export scan")?;
         let mut stmt = conn
             .prepare_cached(
                 "SELECT id, ts, requested_model, served_model, provider, combo,
@@ -3916,12 +3966,21 @@ impl UsageStore for SqliteStore {
         from_ms: Option<i64>,
         to_ms: Option<i64>,
     ) -> StorageResult<bool> {
+        self.export_folded_in_range_by(from_ms, to_ms, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn export_folded_in_range_by(
+        &self,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+        deadline: Instant,
+    ) -> StorageResult<bool> {
         self.check_writer_alive().map_err(StorageError::from)?;
         // Rollup `day` is the UTC day start in epoch
         // seconds; a folded day overlaps the inclusive ms
         // range when its [day, day+86400) interval touches
         // it. Day-granular on purpose (see the trait doc).
-        let conn = self.conn.lock();
+        let conn = self.lock_conn_crud_by(deadline, "usage export scan")?;
         let folded: bool = conn
             .query_row(
                 "SELECT EXISTS(
@@ -3938,8 +3997,13 @@ impl UsageStore for SqliteStore {
     }
 
     fn totals(&self) -> StorageResult<Totals> {
+        self.totals_by(Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn totals_by(&self, deadline: Instant) -> StorageResult<Totals> {
         self.check_writer_alive().map_err(StorageError::from)?;
-        totals_conn(&self.conn.lock()).map_err(StorageError::from)
+        let conn = self.lock_conn_crud_by(deadline, "usage totals scan")?;
+        totals_conn(&conn).map_err(StorageError::from)
     }
 
     fn daily_usage(
@@ -3947,13 +4011,23 @@ impl UsageStore for SqliteStore {
         from_day_start_ts: i64,
         to_day_start_ts_exclusive: i64,
     ) -> StorageResult<Vec<DailyUsage>> {
-        self.check_writer_alive().map_err(StorageError::from)?;
-        daily_usage_conn(
-            &self.conn.lock(),
+        self.daily_usage_by(
             from_day_start_ts,
             to_day_start_ts_exclusive,
+            Instant::now() + self.crud_storage_timeout,
         )
-        .map_err(StorageError::from)
+    }
+
+    fn daily_usage_by(
+        &self,
+        from_day_start_ts: i64,
+        to_day_start_ts_exclusive: i64,
+        deadline: Instant,
+    ) -> StorageResult<Vec<DailyUsage>> {
+        self.check_writer_alive().map_err(StorageError::from)?;
+        let conn = self.lock_conn_crud_by(deadline, "usage daily scan")?;
+        daily_usage_conn(&conn, from_day_start_ts, to_day_start_ts_exclusive)
+            .map_err(StorageError::from)
     }
 }
 
@@ -7324,6 +7398,62 @@ mod tests {
             store.save_alias("fast", "p/m").await.unwrap();
             assert_eq!(store.get_aliases().await.unwrap().len(), 1);
         });
+    }
+
+    /// Wave 111 batch B: the synchronous usage scans
+    /// (recent/export/totals/daily) took the
+    /// connection mutex unbounded, unlike the CRUD
+    /// path (wave 109/110). A scan task that started
+    /// before its caller bound but queued on the
+    /// mutex behind a wedged holder parked past the
+    /// bound and then ran obsolete, holding the
+    /// one-scan gate beside fresh work. The `*_by`
+    /// deadline forms bound the lock wait at the
+    /// caller's deadline, pool queue included.
+    #[test]
+    fn usage_scan_by_deadline_bounds_lock_wait_wave111() {
+        let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        for what in ["recent", "export", "totals", "daily"] {
+            let scan_store = store.clone();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+            let scan = std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                let is_err = match what {
+                    "recent" => scan_store.recent_by(10, deadline).is_err(),
+                    "export" => scan_store
+                        .export_range_by(None, None, 10, deadline)
+                        .is_err(),
+                    "totals" => scan_store.totals_by(deadline).is_err(),
+                    _ => scan_store.daily_usage_by(0, 86_400, deadline).is_err(),
+                };
+                let _ = done_tx.send(is_err);
+            });
+            let is_err = done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{what} scan answers at its lock deadline"));
+            assert!(is_err, "{what} scan errors behind the held lock");
+            scan.join().unwrap();
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // Recovery: the same scans land uncontended.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(store.recent_by(10, deadline).unwrap().is_empty());
+        assert!(store
+            .export_range_by(None, None, 10, deadline)
+            .unwrap()
+            .is_empty());
+        store.totals_by(deadline).unwrap();
+        store.daily_usage_by(0, 86_400, deadline).unwrap();
     }
 
     /// Wave 108 batch B: the periodic portable snapshot
