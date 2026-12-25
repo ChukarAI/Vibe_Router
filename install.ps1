@@ -28,8 +28,14 @@ $Target = "x86_64-pc-windows-msvc"
 # ARM64 Windows it may run under emulation, but that is
 # untested; say so before downloading instead of letting
 # a loader failure be the first sign (wave 89 batch C).
-if ($env:PROCESSOR_ARCHITECTURE -and $env:PROCESSOR_ARCHITECTURE -ne "AMD64") {
-    Write-Warning "install: this system reports PROCESSOR_ARCHITECTURE=$env:PROCESSOR_ARCHITECTURE, but only an x86_64 (AMD64) Windows binary is published; it may run under emulation or not at all. Building from source is the supported path on non-AMD64 Windows (see README Install)."
+# PROCESSOR_ARCHITEW6432 carries the real architecture
+# when a 32-bit PowerShell runs on 64-bit Windows
+# (WOW64): PROCESSOR_ARCHITECTURE then says x86 on an
+# AMD64 machine, and warning "non-AMD64" there is
+# simply wrong (wave 105 batch C).
+$ProcessorArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+if ($ProcessorArch -and $ProcessorArch -ne "AMD64") {
+    Write-Warning "install: this system reports processor architecture $ProcessorArch, but only an x86_64 (AMD64) Windows binary is published; it may run under emulation or not at all. Building from source is the supported path on non-AMD64 Windows (see README Install)."
 }
 
 $Version = $env:VIBE_ROUTER_VERSION
@@ -113,7 +119,15 @@ try {
         throw "install: checksum mismatch for $Archive (expected $expected, got $actual) - refusing to install"
     }
 
-    Expand-Archive -Path (Join-Path $Tmp $Archive) -DestinationPath $Tmp
+    # A corrupt archive whose checksum matches (both
+    # come from the same mirror) died with a raw
+    # Expand-Archive error (wave 105 batch C,
+    # install.sh parity). Name it; nothing installed.
+    try {
+        Expand-Archive -Path (Join-Path $Tmp $Archive) -DestinationPath $Tmp
+    } catch {
+        throw "install: could not unpack $Archive - the archive is corrupt or not a zip. Nothing was installed; any existing install is untouched. The release or mirror is serving a bad archive. ($($_.Exception.Message))"
+    }
     # Test-run the STAGED binary before installing (wave 89
     # batch C): copying first and testing after would
     # destroy a working existing install when the new

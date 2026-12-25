@@ -158,6 +158,17 @@ redact_base() {
 }
 DISPLAY_BASE="$(redact_base)"
 
+# The proof talks to the router the operator named; a
+# loopback router must never be reached through a proxy
+# from the environment (wave 105 batch C: with
+# http_proxy set and no no_proxy, every step failed
+# status=000 against a healthy loopback router, exactly
+# the wall demo.sh already guards). Only loopback
+# bypasses; a remote base still uses the proxy as the
+# environment intends.
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+export NO_PROXY="$no_proxy"
+
 for tool in curl python3; do
   command -v "$tool" >/dev/null 2>&1 || {
     echo "FAIL setup: $tool not on PATH" >&2

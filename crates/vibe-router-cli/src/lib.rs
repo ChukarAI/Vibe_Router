@@ -12510,6 +12510,271 @@ id = "m"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave105_proxy_musl_version_demo() {
+        // Wave 105 batch C (first-touch audit): a proxy in
+        // the environment with no no_proxy made proof.sh
+        // fail every step status=000 and the Docker
+        // HEALTHCHECK report a healthy gateway unhealthy
+        // (loopback targets must never be proxied; demo.sh
+        // already guarded this); install.sh accepted
+        // version spellings install.ps1 refuses (`1.0.0.4`,
+        // `1a.0.0`, `1.0.0-+build`, `vv1.0.0`) so the 404
+        // blamed unpublished assets, and on musl systems
+        // it downloaded before discovering the glibc binary
+        // cannot exec; demo.sh refused a bare `vibe-router`
+        // sitting executable on PATH as "not found"; and
+        // .dockerignore swept *.pem/*.key key material
+        // beside the clone into the build context.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let dir = temp_dir("first-touch-wave105");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run_text = |out: &std::process::Output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        };
+
+        // Installers refuse non-release versions before
+        // any download (install.ps1 regex parity).
+        for version in [
+            "1.0.0.4",
+            "1a.0.0",
+            "1.0.0-+build",
+            "vv1.0.0",
+            "1.0.0-alpha.+build",
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("VIBE_ROUTER_VERSION", version)
+                .env("VIBE_ROUTER_BASE_URL", "file:///nonexistent-dist")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .output()
+                .unwrap();
+            let text = run_text(&out);
+            assert!(!out.status.success(), "{version}: {text}");
+            assert!(
+                text.contains("is not a release version") && !text.contains("Downloading"),
+                "refused by name before download ({version}): {text}"
+            );
+        }
+
+        // musl is refused by name before any download.
+        stub("getconf", "#!/bin/sh\nexit 1\n");
+        stub(
+            "ldd",
+            "#!/bin/sh\necho 'musl libc (x86_64)'\necho 'Version 1.2.5'\n",
+        );
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("PATH", &path_env)
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", "file:///nonexistent-dist")
+            .output()
+            .unwrap();
+        let text = run_text(&out);
+        assert!(!out.status.success(), "musl refused: {text}");
+        assert!(
+            text.contains("musl") && !text.contains("Downloading"),
+            "musl named before download: {text}"
+        );
+        std::fs::remove_file(bin.join("getconf")).ok();
+        std::fs::remove_file(bin.join("ldd")).ok();
+
+        // The healthcheck probe never goes through a
+        // proxy: the stub curl records its arguments.
+        stub("curl", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+        let cmdline = dir.join("cmdline");
+        std::fs::write(
+            &cmdline,
+            b"vibe-router\0serve\0--port\0"
+                .iter()
+                .chain(b"20199\0")
+                .copied()
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(root.join("docker-healthcheck.sh"))
+            .env("PATH", &path_env)
+            .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+            .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", dir.join("absent.toml"))
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .output()
+            .unwrap();
+        let text = run_text(&out);
+        assert!(
+            out.status.success()
+                && text.contains("--noproxy")
+                && text.contains("20199/health/ready"),
+            "healthcheck bypasses proxy: {text}"
+        );
+
+        // proof.sh puts loopback in no_proxy before its
+        // first request: the stub curl records the
+        // environment it was called with and fails, so
+        // the proof fails fast but the recording proves
+        // the bypass was exported.
+        let record = dir.join("proof-no-proxy.txt");
+        stub(
+            "curl",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$no_proxy\" >> '{}'\nexit 7\n",
+                record.display()
+            ),
+        );
+        let out = std::process::Command::new("bash")
+            .arg(root.join("scripts/proof.sh"))
+            .arg("demo")
+            .env("PATH", &path_env)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:20199")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "stubbed proof fails: {}",
+            run_text(&out)
+        );
+        let recorded = std::fs::read_to_string(&record).unwrap_or_default();
+        assert!(
+            recorded.contains("127.0.0.1") && recorded.contains("localhost"),
+            "proof exports loopback no_proxy: {recorded}"
+        );
+        std::fs::remove_file(bin.join("curl")).ok();
+
+        // demo.sh resolves a bare binary name on PATH:
+        // the fake fails the validate beat, which proves
+        // resolution happened (not "binary not found").
+        stub("vibe-router", "#!/bin/sh\nexit 1\n");
+        let out = std::process::Command::new("bash")
+            .arg(root.join("examples/demo/demo.sh"))
+            .arg("vibe-router")
+            .env("PATH", &path_env)
+            .env("VIBE_DEMO_PORT", "29150")
+            .env("VIBE_DEMO_PRIMARY_PORT", "29151")
+            .env("VIBE_DEMO_BACKUP_PORT", "29152")
+            .env("VIBE_DEMO_PEER_PORT", "29153")
+            .output()
+            .unwrap();
+        let text = run_text(&out);
+        assert!(!out.status.success(), "fake binary fails demo: {text}");
+        assert!(
+            text.contains("Validate the demo config") && !text.contains("binary not found"),
+            "bare name resolved on PATH: {text}"
+        );
+
+        // A corrupt archive with a matching checksum is
+        // named, not a bare tar error (ps1 parity is
+        // static: no Windows here).
+        let dist = dir.join("dist");
+        std::fs::create_dir_all(&dist).unwrap();
+        let archive_name = format!(
+            "vibe-router-1.0.0-{}-{}.tar.gz",
+            if cfg!(target_arch = "aarch64") {
+                "aarch64"
+            } else {
+                "x86_64"
+            },
+            if cfg!(target_os = "macos") {
+                "apple-darwin"
+            } else {
+                "unknown-linux-gnu"
+            }
+        );
+        std::fs::write(dist.join(&archive_name), b"not a tarball").unwrap();
+        // sha256 of b"not a tarball", computed once here
+        // via the installer's own tools is overkill: use
+        // a fixed digest of the exact bytes above.
+        let digest = {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "sha256sum '{}' 2>/dev/null || shasum -a 256 '{}'",
+                    dist.join(&archive_name).display(),
+                    dist.join(&archive_name).display()
+                ))
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+        };
+        std::fs::write(
+            dist.join("checksums.txt"),
+            format!("{digest}  {archive_name}\n"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", format!("file://{}", dist.display()))
+            .env("VIBE_ROUTER_INSTALL_DIR", dir.join("install-here"))
+            .output()
+            .unwrap();
+        let text = run_text(&out);
+        assert!(!out.status.success(), "corrupt archive refused: {text}");
+        assert!(
+            text.contains("could not unpack") && text.contains("Nothing was installed"),
+            "corrupt archive named: {text}"
+        );
+        let install_ps1 = read("install.ps1");
+        for needle in ["PROCESSOR_ARCHITEW6432", "could not unpack"] {
+            assert!(install_ps1.contains(needle), "install.ps1: {needle}");
+        }
+
+        // env.sh warns at source time when its pinned
+        // MSVC directory does not exist on this machine.
+        let out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "source '{}'",
+                root.join("scripts/env.sh").display()
+            ))
+            .output()
+            .unwrap();
+        let text = run_text(&out);
+        assert!(
+            text.contains("env.sh: warning:") && text.contains("does not exist"),
+            "env.sh warns on a foreign machine: {text}"
+        );
+
+        // Key material beside the clone stays out of the
+        // Docker build context.
+        let dockerignore = read(".dockerignore");
+        for needle in ["*.pem", "**/*.pem", "*.key", "**/*.key"] {
+            assert!(dockerignore.contains(needle), ".dockerignore: {needle}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn readme_quickstart_key_placeholder_is_paste_safe_wave98() {
         // Wave 98 batch C (first-touch audit): the README

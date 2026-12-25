@@ -79,7 +79,19 @@ if [ "$os" = "Linux" ]; then
     glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $NF}')" || glibc_version=""
   fi
   if [ -z "$glibc_version" ] && command -v ldd >/dev/null 2>&1; then
-    glibc_version="$(ldd --version 2>/dev/null | head -n 1 | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\)[^0-9.]*$/\1/p')" || glibc_version=""
+    ldd_output="$(ldd --version 2>/dev/null)" || ldd_output=""
+    case "$ldd_output" in
+      # musl (Alpine and friends): the prebuilt binary is
+      # a glibc build and cannot exec there at all. This
+      # used to fall through as "could not determine the
+      # glibc version", download, and only fail at the
+      # staged test-run (wave 105 batch C). Refuse by
+      # name before any download.
+      *musl*)
+        fail "this prebuilt binary needs glibc >= 2.39 (built on ubuntu-24.04); this system uses musl libc, so it cannot run here. Build from source or use the Docker image instead (see README Install)"
+        ;;
+    esac
+    glibc_version="$(printf '%s\n' "$ldd_output" | head -n 1 | sed -n 's/.*\([0-9][0-9]*\.[0-9][0-9]*\)[^0-9.]*$/\1/p')" || glibc_version=""
   fi
   case "$glibc_version" in
     [0-9]*.[0-9]*)
@@ -106,7 +118,6 @@ if [ -z "$version" ]; then
   [ -n "$version" ] && [ "$version" != "$latest_url" ] \
     || fail "could not parse latest version from '$latest_url'"
 fi
-version="${version#v}"
 # A version pasted with surrounding spaces (or any
 # other stray character) used to reach curl verbatim,
 # and the malformed-URL failure then blamed unpublished
@@ -129,16 +140,26 @@ case "$version" in
       # separator, and leading-zero core components
       # (`01.0.0`, which no release tag or --version
       # output ever spells that way).
-      *[!0-9A-Za-z.+-]*|*..*|*.|*-|*+|*+*+*)
+      *[!0-9A-Za-z.+-]*|*..*|*.|*-|*+|*+*+*|*.+*)
         fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     core_version="${version%%[-+]*}"
+    # The core is exactly three numeric components
+    # (wave 105 batch C): `1.0.0.4` and `1a.0.0` passed
+    # the shape check above (a shell `[0-9]*` is a digit
+    # plus anything), reached the download, and the 404
+    # then blamed unpublished assets; install.ps1's
+    # regex refuses both by name.
     case "$core_version" in
+      *[!0-9.]*|*.*.*.*)
+        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
       0[0-9]*.*|*.0[0-9]*.*|*.0[0-9]*)
         fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     case "${version#"$core_version"}" in
-      -.*|+.*)
+      # An empty prerelease (`1.0.0-+build`) slipped past
+      # the checks above the same way (wave 105 batch C).
+      -.*|+.*|-+*)
         fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     ;;
@@ -212,7 +233,12 @@ fi
 [ "$actual" = "$expected" ] \
   || fail "checksum mismatch for ${archive} (expected ${expected}, got ${actual}) — refusing to install"
 
-tar -xzf "${tmp}/${archive}" -C "$tmp"
+# A corrupt archive whose checksum matches (both come
+# from the same mirror) died with a bare tar/gzip error
+# and no word on whether anything was installed (wave
+# 105 batch C). Name it like the layout error below.
+tar -xzf "${tmp}/${archive}" -C "$tmp" 2>/dev/null \
+  || fail "could not unpack ${archive}: the archive is corrupt or not a gzip tarball. Nothing was installed; the release or mirror is serving a bad archive"
 # A missing staged binary is an archive-layout error,
 # not a platform failure: name it before the test-run
 # below can blame glibc/macOS for a packaging error

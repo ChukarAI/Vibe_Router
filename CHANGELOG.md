@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 105 batch C first-touch**: a proxy in the
+  environment with no `no_proxy` no longer breaks
+  loopback first-touch paths — `scripts/proof.sh`
+  exports loopback `no_proxy` (like the demo) and the
+  Docker HEALTHCHECK probes with `--noproxy`, so a
+  healthy loopback router/container stops reporting
+  status=000/unhealthy; `install.sh` refuses the
+  version spellings `install.ps1` already refused
+  (`1.0.0.4`, `1a.0.0`, `1.0.0-+build`, `vv1.0.0`) by
+  name before download and refuses musl systems by
+  name instead of downloading a glibc binary that
+  cannot exec; `examples/demo/demo.sh` resolves a
+  bare `vibe-router` on PATH; 404 hints cover the
+  case slip (`/V1/models`, `/v1/Chat/Completions`),
+  the bare `/api` root, and the guessed
+  `/dashboard`; a corrupt installer archive with a
+  matching checksum is named instead of a bare
+  tar/Expand-Archive error, `install.ps1` reads the
+  real architecture under WOW64, and `scripts/env.sh`
+  warns at source time when its pinned MSVC directory
+  does not exist; `.dockerignore` excludes
+  `*.pem`/`*.key`/`*.p12` key material beside the
+  clone from the build context.
 - **Wave 104 batch D numbers/deploy**: binary
   16,635,448 bytes (16.64 MB / 15.87 MiB, sha256
   `5013bf3a...83b4ea`), 2767 tests listed (full run

@@ -36,6 +36,12 @@ portable_data/
 **/*.log
 *.zip
 **/*.zip
+*.pem
+**/*.pem
+*.key
+**/*.key
+*.p12
+**/*.p12
 9router-master/
 graphify-out/
 __pycache__/

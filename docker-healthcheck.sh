@@ -179,4 +179,9 @@ case "$host" in
         ;;
 esac
 
-exec curl -fsS "http://${host}:${port}/health/ready"
+# --noproxy: the probe target is this container's own
+# bind; a proxy from the container environment must
+# never see it (wave 105 batch C: http_proxy set with
+# no no_proxy made a healthy gateway report unhealthy
+# forever, the proxy refusing the loopback target).
+exec curl -fsS --noproxy '*' "http://${host}:${port}/health/ready"

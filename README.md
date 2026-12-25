@@ -125,7 +125,8 @@ a healthy gateway reporting unhealthy.
 **glibc >= 2.39** (the binaries are built on ubuntu-24.04;
 `install.sh` checks before downloading and refuses with the
 remedy named rather than installing a binary that cannot
-exec), macOS needs **macOS 15 or newer** (built on macOS 15
+exec; musl systems such as Alpine are refused by name the
+same way), macOS needs **macOS 15 or newer** (built on macOS 15
 runners), and Windows is **x86_64 (AMD64) only** (`install.ps1`
 warns on other architectures, where emulation is untested).
 Below the floor, build from source (Quick Start) or use the

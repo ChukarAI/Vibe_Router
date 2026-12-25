@@ -21365,10 +21365,17 @@ const KNOWN_ENDPOINTS: &[&str] = &[
 /// `/v1` / `/health` roots. Wave 103 batch C adds the
 /// doubled slash a trailing-slash base URL joins into
 /// (`/v1//chat/completions`) and the singular/plural
-/// slip (`/v1/chat/completion`, `/v1/model`). The hint
-/// only names the spelling — routing stays exact,
-/// nothing is served at the misspelling, and a genuinely
-/// unknown path earns no invented suggestion.
+/// slip (`/v1/chat/completion`, `/v1/model`). Wave 105
+/// batch C adds the case slip (`/V1/models`,
+/// `/v1/Chat/Completions`): matching runs on the
+/// lowercased spelling and the hint names the canonical
+/// endpoint, so a capitalised near-miss no longer earns
+/// a bare 404 while its lowercase twin earns the hint.
+/// The bare `/api` root and the guessed `/dashboard`
+/// name their real homes too. The hint only names the
+/// spelling — routing stays exact, nothing is served at
+/// the misspelling, and a genuinely unknown path earns
+/// no invented suggestion.
 fn endpoint_hint(path: &str) -> Option<String> {
     // Collapse repeated slashes first: every check below
     // then sees the spelling the client plainly meant.
@@ -21387,15 +21394,28 @@ fn endpoint_hint(path: &str) -> Option<String> {
     }
     let spelling_differs = collapsed != path;
     let path = collapsed.as_str();
-    let trimmed = path.trim_end_matches('/');
+    // Case slip (wave 105 batch C): judge the lowercased
+    // spelling against the (all-lowercase) known list, so
+    // the hint returned is always the canonical endpoint.
+    // Parameterised ids never reach here as known
+    // endpoints, so lowercasing cannot rename a model.
+    let lowered = path.trim_end_matches('/').to_ascii_lowercase();
+    let trimmed = lowered.as_str();
     match trimmed {
         "" => return None,
         "/v1" => return Some("/v1/models (or POST /v1/chat/completions)".to_string()),
+        "/api" => return Some("/api/status (dashboard at /)".to_string()),
+        "/dashboard" => return Some("/ (the dashboard)".to_string()),
         "/health" => return Some("/health/live (or /health/ready)".to_string()),
         "/v1/completions" => return Some("/v1/chat/completions".to_string()),
         _ => {}
     }
     if trimmed.len() < path.len() && KNOWN_ENDPOINTS.contains(&trimmed) {
+        return Some(trimmed.to_string());
+    }
+    // A pure case slip (`/v1/Models`): the lowercased
+    // spelling is a known endpoint the raw path is not.
+    if path.trim_end_matches('/') != trimmed && KNOWN_ENDPOINTS.contains(&trimmed) {
         return Some(trimmed.to_string());
     }
     let missing_v1 = format!("/v1{trimmed}");
@@ -29878,6 +29898,16 @@ mod wave77_batch_b_tests {
             ("POST", "/v1/message", "/v1/messages"),
             ("POST", "/v1/response", "/v1/responses"),
             ("GET", "/v1/model", "/v1/models"),
+            // Wave 105 batch C: the case slip earned a
+            // bare 404 while its lowercase twin earned
+            // the hint; the bare `/api` root and the
+            // guessed `/dashboard` named nothing either.
+            ("POST", "/V1/chat/completions", "/v1/chat/completions"),
+            ("POST", "/v1/Chat/Completions", "/v1/chat/completions"),
+            ("GET", "/v1/Models", "/v1/models"),
+            ("GET", "/API/status", "/api/status"),
+            ("GET", "/api", "/api/status"),
+            ("GET", "/dashboard", "/ (the dashboard)"),
         ] {
             let resp = request(state.clone(), method, path, &[], Value::Null).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");

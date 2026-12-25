@@ -16,3 +16,13 @@ export PATH="$MSVC/bin/Hostx64/x64:$PATH"
 export LIB="$MSVC/lib/x64;$SDK/Lib/10.0.26100.0/ucrt/x64;$SDK/Lib/10.0.26100.0/um/x64"
 export INCLUDE="$MSVC/include;$SDK/Include/10.0.26100.0/ucrt;$SDK/Include/10.0.26100.0/um;$SDK/Include/10.0.26100.0/shared"
 export RUST_MIN_STACK=16777216
+# Warn at source time when the pinned directories do not
+# exist on this machine (wave 105 batch C): silently
+# prepending nonexistent paths left the failure to surface
+# later as a linker error far from the cause.
+if [ ! -d "$MSVC/bin/Hostx64/x64" ]; then
+  echo "env.sh: warning: $MSVC/bin/Hostx64/x64 does not exist on this machine;" >&2
+  echo "env.sh: the pinned MSVC/SDK versions are machine-specific - edit VS/MSVC/SDK" >&2
+  echo "env.sh: and the versioned LIB/INCLUDE paths in scripts/env.sh to match your" >&2
+  echo "env.sh: installed Build Tools / SDK before building." >&2
+fi

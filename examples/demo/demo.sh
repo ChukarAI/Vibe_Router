@@ -177,6 +177,20 @@ sed -e "s/:20151\//:__PRIMARY__\//" -e "s/:20152\//:__BACKUP__\//" \
 chmod 600 "$CONFIG"
 DB="$TMP_DIR/vibe-router-demo.db"
 
+# A bare binary name (`demo.sh vibe-router`, the
+# installed spelling) resolves on PATH (wave 105 batch
+# C): it used to be judged as a relative path and
+# refused as "not found" while sitting executable on
+# PATH. Only a name with no slash resolves this way;
+# the default and explicit paths are judged as given.
+case "$BIN" in
+    */*) ;;
+    *)
+        if resolved="$(command -v "$BIN" 2>/dev/null)"; then
+            BIN="$resolved"
+        fi
+        ;;
+esac
 # -f as well as -x (wave 104 batch C): a directory is
 # +x, so a directory passed as the binary reached the
 # validate beat and died with a bare "Is a directory".
