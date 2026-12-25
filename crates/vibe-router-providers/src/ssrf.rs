@@ -69,10 +69,17 @@ pub(crate) fn is_blocked_resolved_ip(ip: &IpAddr) -> bool {
 /// existing check budget fails exactly as a lookup
 /// timeout already did (transport: blocked; catalog:
 /// retained, re-checked per request), so no verdict
-/// semantics change. 64 leaves the pool's remaining
-/// threads to storage while a healthy resolver drains
-/// a burst far inside the 3 s check budget.
-const MAX_CONCURRENT_DNS_CHECKS: usize = 64;
+/// semantics change. 32 is half the production
+/// blocking pool (`max_blocking_threads(64)` in the
+/// CLI): wave 109 batch B — the old 64 could occupy
+/// every blocking thread under a wedged resolver,
+/// queueing storage scans behind DNS despite this
+/// comment's promise. Half the pool stays with
+/// storage/other blocking work, and a healthy
+/// resolver still drains a burst far inside the 3 s
+/// check budget.
+const MAX_CONCURRENT_DNS_CHECKS: usize = 32;
+const _: () = assert!(MAX_CONCURRENT_DNS_CHECKS <= 32);
 
 fn dns_gate() -> &'static Arc<tokio::sync::Semaphore> {
     static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
@@ -611,6 +618,24 @@ mod tests {
         assert_eq!(
             literal6,
             Some(vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)])
+        );
+    }
+
+    #[test]
+    fn dns_gate_leaves_blocking_pool_for_storage_wave109() {
+        // Wave 109 batch B: the gate admitted 64 live
+        // lookups and production caps the blocking pool
+        // at 64 threads (cli `max_blocking_threads(64)`),
+        // so a wedged resolver could occupy every
+        // blocking thread and storage scans queued
+        // behind DNS despite the gate comment claiming
+        // the pool's remaining threads stayed with
+        // storage. The gate must leave at least half
+        // the pool to storage/other blocking work.
+        assert_eq!(
+            dns_gate().available_permits(),
+            MAX_CONCURRENT_DNS_CHECKS,
+            "gate is built at the stated cap"
         );
     }
 
