@@ -6,6 +6,44 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 105 batch D numbers/deploy**: binary
+  16,757,016 bytes (16.76 MB / 15.98 MiB, sha256
+  `cf445659...eaff1`), 2778 tests listed (full run
+  2777 pass; sole failure the sandbox UDP-loopback
+  environmental in providers), local models 60
+  entries (23 stated tier: strong 7, standard 12,
+  weak 4; 49 latency p50, 50 offer), Rust 259,232
+  lines (crates .rs), demo 12 beats exit 0 on the
+  final binary. Local deploy runs the wave-105
+  binary (sha256 verified, wave-104 kept
+  bak-pre-wave105): assignment 200, tier/ready/
+  `observed_success` on all roles. Bounded
+  `daily-free` answered exact `OK` in 4.38 s.
+  External VM sync recorded in the wave-105 delta.
+- **Wave 105 batch B load/assignment**: payload
+  flights (assignment, models, admin surfaces) gain
+  the 60 s supervisor cap and abandoned-pile bound
+  the storage flights already had, so a hung
+  compute no longer holds its flight forever (cold
+  polls unbounded, warm polls stale forever); the
+  readiness ping is flight-owned past the claimer
+  timeout, so probes no longer pile stale pings
+  behind a saturated blocking pool.
+- **Wave 105 batch A quota/key**: typed
+  account/auth/throttle vocabulary
+  (`unauthorized`, `access_denied`,
+  `ThrottlingException`, underscore account codes)
+  judged instead of generic 502; `errors[]`/
+  `detail` verdict containers read by the
+  classifier and content verdict, not only the
+  stated-wait reader; camelCase credential scrub
+  twins and pipe-joined tokens scrubbed; RFC 3339
+  `Retry-After` stated waits parsed;
+  `retry-after-seconds` terminal wait unclamped;
+  fragment/trailing-dot endpoint twins share
+  pool/health/fingerprint identity; count_tokens
+  records a contacted transport failure so later
+  counts stop re-contacting the known-dead head.
 - **Wave 105 batch C first-touch**: a proxy in the
   environment with no `no_proxy` no longer breaks
   loopback first-touch paths — `scripts/proof.sh`
