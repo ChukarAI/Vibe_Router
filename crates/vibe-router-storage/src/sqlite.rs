@@ -521,8 +521,25 @@ pub struct UsagePruneReport {
 }
 
 /// Bounded writer queue. The sync `append` path uses `try_send` so a response
-/// never blocks on disk; the async path applies backpressure via `send`.
+/// never blocks on disk; the async path applies bounded backpressure
+/// (see [`RECORD_ENQUEUE_TIMEOUT`]).
 const WRITER_CAPACITY: usize = 4096;
+
+/// Caller bound for the `record_usage` enqueue (wave
+/// 106 batch B): the send into the bounded writer
+/// queue was awaited unbounded, so a wedged writer
+/// (connection mutex held by an abandoned scan, an
+/// external write lock past the insert retries) filled
+/// the queue and every later non-streaming success
+/// response hung forever after the upstream had
+/// already answered, and deferred records piled to
+/// their bound behind it. Past this bound the row
+/// drops loudly (counted in [`WriterHealth`], surfaced
+/// by the next flush, cost reported unknown) instead
+/// of hanging the response. Five seconds of queue
+/// backlog at insert rate is already a wedged writer,
+/// not backpressure worth riding out on a response.
+const RECORD_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Caller bound for catalog/evidence snapshot
 /// load/save/delete (wave 104 batch B). Every caller is
@@ -1746,6 +1763,60 @@ impl SqliteStore {
     /// plus the skew allowance instead of mass-folding history.
     pub fn prune_expired_usage(&self) -> BackendResult<UsagePruneReport> {
         self.prune_expired_usage_guarded(now_secs())
+    }
+
+    /// [`StorageBackend::record_usage`] with an explicit
+    /// enqueue bound (see [`RECORD_ENQUEUE_TIMEOUT`]), so
+    /// tests can prove the wedged-writer path without
+    /// waiting out the production bound.
+    async fn record_usage_bounded(
+        &self,
+        stat: &UsageRecord,
+        bound: Duration,
+    ) -> BackendResult<Option<u64>> {
+        // Price before enqueueing so the stored cost matches the rates at
+        // the moment of the request, not whenever the writer gets to it.
+        // Both rate maps are in-memory snapshots: pricing never takes
+        // the connection mutex, so a dashboard scan or a writer insert
+        // cannot stall a response behind it. The only wait left is
+        // writer-queue backpressure, bounded by `bound` (wave 106
+        // batch B): blocking briefly beats dropping a billing
+        // row, but a wedged writer must not hang a response the
+        // upstream already answered. Returning Ok(cost) means
+        // the row was *accepted* into that queue: the writer
+        // retries a failing insert with bounded backoff and, if
+        // it still cannot commit, counts the drop, logs it at
+        // error level, and surfaces it on the next flush (which
+        // every spend/metrics/breakdown read performs first) —
+        // an accepted row is never lost silently. A row that
+        // misses the enqueue bound drops through the same
+        // accounting, so it is never lost silently either.
+        let persisted = self.persisted_rates_snapshot();
+        let declared = self.declared_rates.read().clone();
+        let (cost, unpriced) = Self::price(stat, &persisted, &declared);
+        let mut record = stat.clone();
+        record.cost_micros = cost;
+        record.unpriced = unpriced;
+        self.mark_dirty();
+        match tokio::time::timeout(bound, self.tx.send(Message::Usage(Box::new(record)))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                return Err(BackendError::Unavailable("usage writer stopped".into()));
+            }
+            Err(_) => {
+                self.writer_health.record_drop(format!(
+                    "usage record enqueue timed out after {bound:?} behind a wedged writer; dropping row"
+                ));
+                return Err(BackendError::Unavailable(format!(
+                    "usage record enqueue timed out after {bound:?} behind a wedged writer"
+                )));
+            }
+        }
+        // Unpriced is unknown, not $0: the caller must not emit
+        // a zero cost header or credit the budget with a
+        // fabricated figure. The stored row keeps cost 0 +
+        // unpriced flag, so aggregates stay a labelled floor.
+        Ok((!unpriced).then_some(cost))
     }
 
     /// Wait until every record queued so far is committed.
@@ -4180,35 +4251,8 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn record_usage(&self, stat: &UsageRecord) -> BackendResult<Option<u64>> {
-        // Price before enqueueing so the stored cost matches the rates at
-        // the moment of the request, not whenever the writer gets to it.
-        // Both rate maps are in-memory snapshots: pricing never takes
-        // the connection mutex, so a dashboard scan or a writer insert
-        // cannot stall a response behind it. The only wait left is
-        // writer-queue backpressure, which is deliberate — blocking
-        // briefly beats silently dropping a billing row. Returning
-        // Ok(cost) means the row was *accepted* into that queue:
-        // the writer retries a failing insert with bounded backoff
-        // and, if it still cannot commit, counts the drop, logs it
-        // at error level, and surfaces it on the next flush (which
-        // every spend/metrics/breakdown read performs first) —
-        // an accepted row is never lost silently.
-        let persisted = self.persisted_rates_snapshot();
-        let declared = self.declared_rates.read().clone();
-        let (cost, unpriced) = Self::price(stat, &persisted, &declared);
-        let mut record = stat.clone();
-        record.cost_micros = cost;
-        record.unpriced = unpriced;
-        self.mark_dirty();
-        self.tx
-            .send(Message::Usage(Box::new(record)))
+        self.record_usage_bounded(stat, RECORD_ENQUEUE_TIMEOUT)
             .await
-            .map_err(|_| BackendError::Unavailable("usage writer stopped".into()))?;
-        // Unpriced is unknown, not $0: the caller must not emit
-        // a zero cost header or credit the budget with a
-        // fabricated figure. The stored row keeps cost 0 +
-        // unpriced flag, so aggregates stay a labelled floor.
-        Ok((!unpriced).then_some(cost))
     }
 
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
@@ -11280,6 +11324,61 @@ mod tests {
             .flush()
             .await
             .expect("reported exactly once, then flush recovers");
+    }
+
+    // Holding the connection mutex across the awaits is
+    // the point of the test: it wedges the writer.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn record_usage_enqueue_bounded_when_writer_wedged_wave106() {
+        // Wave 106 batch B: `record_usage` awaited the
+        // bounded writer queue unbounded. A wedged writer
+        // (connection mutex held by an abandoned scan)
+        // filled the queue and every later non-streaming
+        // success response hung forever after the upstream
+        // had already answered. The enqueue is bounded
+        // now; past the bound the row drops loudly
+        // (counted, surfaced by the next flush) instead
+        // of hanging the response.
+        let store = SqliteStore::open(":memory:").await.unwrap();
+        let guard = store.conn.lock();
+        // Fill the writer queue behind the wedged writer.
+        let mut filled = 0usize;
+        while store
+            .tx
+            .try_send(Message::Usage(Box::new(record("p/m1"))))
+            .is_ok()
+        {
+            filled += 1;
+            assert!(filled <= WRITER_CAPACITY + 1, "queue must be bounded");
+        }
+        assert!(filled >= WRITER_CAPACITY - 1, "queue filled: {filled}");
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.record_usage_bounded(&record("p/m1"), Duration::from_millis(200)),
+        )
+        .await
+        .expect("record enqueue must answer within its bound, not hang");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let err = result.expect_err("wedged writer queue must error, not accept");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(store.dropped_usage_rows(), 1, "drop counted loudly");
+        drop(guard);
+        // The queued rows land; the first flush surfaces
+        // the dropped row exactly once, then recovers.
+        let err = store
+            .flush()
+            .await
+            .expect_err("flush surfaces the enqueue drop");
+        assert!(err.to_string().contains("dropped"), "{err}");
+        store.flush().await.expect("flush recovers after report");
+        assert_eq!(
+            store.record_usage(&record("p/m1")).await.unwrap(),
+            None,
+            "writer accepts again after the wedge clears"
+        );
+        store.flush().await.expect("final flush");
     }
 
     #[tokio::test]

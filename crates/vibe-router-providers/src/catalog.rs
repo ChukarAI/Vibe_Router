@@ -4503,11 +4503,14 @@ async fn catalog_url_is_safe(raw: &str) -> bool {
         return false;
     }
     let port = u.port_or_known_default().unwrap_or(443);
-    let lookup = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::lookup_host((host, port)),
-    )
-    .await;
+    // Wave 106 batch B: ride the shared DNS gate (see
+    // `ssrf::resolve_host_bounded`) so catalog
+    // prevalidation and per-send checks together cannot
+    // queue unbounded blocking-pool lookups behind a
+    // wedged resolver. Gate-full past the budget reads
+    // unresolvable below, exactly like a lookup timeout.
+    let lookup =
+        crate::ssrf::resolve_host_bounded(host, port, std::time::Duration::from_secs(3)).await;
     match lookup {
         // One shared range policy with the transport's per-request
         // check (crate::ssrf): the duplicate tables here drifted.
@@ -4516,7 +4519,7 @@ async fn catalog_url_is_safe(raw: &str) -> bool {
         // how Clash-style resolvers answer for public hostnames,
         // not routable targets. The literal check above already
         // applied the full table to an IP written in the URL.
-        Ok(Ok(addrs)) => !addrs
+        Some(addrs) => !addrs
             .into_iter()
             .any(|a| crate::ssrf::is_blocked_resolved_ip(&a.ip())),
         // Unresolvable here does NOT reject the entry: a transient DNS

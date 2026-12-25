@@ -523,18 +523,18 @@ impl HttpUpstream {
         let port = url.port_or_known_default().unwrap_or(443);
         // The safety check is charged against the request budget
         // like everything else; a slow resolver must not spend time
-        // the deadline does not have.
-        let lookup = tokio::time::timeout(
-            DNS_CHECK_TIMEOUT.min(budget),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await;
+        // the deadline does not have. Wave 106 batch B: the
+        // lookup also rides the shared DNS gate (see
+        // `ssrf::resolve_host_bounded`) — uncapped, a wedged
+        // resolver plus a send herd queued unbounded
+        // blocking-pool lookups behind callers that had
+        // already timed out and failed closed. Gate-full
+        // past the budget fails closed exactly like a
+        // lookup timeout already did.
+        let lookup =
+            crate::ssrf::resolve_host_bounded(host, port, DNS_CHECK_TIMEOUT.min(budget)).await;
         match lookup {
-            Ok(Ok(addrs)) => {
-                let addrs: Vec<_> = addrs.collect();
-                if addrs.is_empty() {
-                    return true;
-                }
+            Some(addrs) => {
                 if discovery_exempt {
                     !addrs
                         .iter()
@@ -547,8 +547,7 @@ impl HttpUpstream {
                 {
                     // The URL itself names an IP literal: the full
                     // table applies, fake-IP placeholders included.
-                    // (This check has no separate literal pre-check;
-                    // lookup_host just echoes the literal back, so
+                    // (The resolver echoes the literal back, so
                     // without this branch a literal 198.18.x base
                     // URL would ride the resolved exemption.)
                     addrs.iter().any(|a| crate::ssrf::is_blocked_ip(&a.ip()))

@@ -36,7 +36,9 @@
 //! milliseconds; closing it needs resolver pinning in the HTTP
 //! client, which reqwest does not expose.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 /// True when `ip`, written literally in a URL, must never be
 /// dialled for a runtime/feed-authored provider (see module
@@ -51,6 +53,94 @@ pub(crate) fn is_blocked_ip(ip: &IpAddr) -> bool {
 /// the documentation ranges) are allowed — see module docs.
 pub(crate) fn is_blocked_resolved_ip(ip: &IpAddr) -> bool {
     is_blocked(ip, true)
+}
+
+/// Concurrent SSRF DNS checks allowed to occupy the
+/// blocking pool (wave 106 batch B). Every send to a
+/// runtime/feed provider re-resolves its host, and
+/// `lookup_host` runs `getaddrinfo` on the blocking
+/// pool with no concurrency cap: a wedged resolver
+/// plus a request herd queued unbounded blocking
+/// tasks (each caller timed out and failed closed,
+/// but the queued lookups kept landing behind it,
+/// starving storage scans of the same pool long after
+/// the herd gave up). The gate bounds live lookups;
+/// a caller that cannot get a permit inside its
+/// existing check budget fails exactly as a lookup
+/// timeout already did (transport: blocked; catalog:
+/// retained, re-checked per request), so no verdict
+/// semantics change. 64 leaves the pool's remaining
+/// threads to storage while a healthy resolver drains
+/// a burst far inside the 3 s check budget.
+const MAX_CONCURRENT_DNS_CHECKS: usize = 64;
+
+fn dns_gate() -> &'static Arc<tokio::sync::Semaphore> {
+    static GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DNS_CHECKS)))
+}
+
+/// Resolve `host:port` for an SSRF check, bounded by
+/// `timeout` end to end (gate wait plus lookup) and by
+/// [`MAX_CONCURRENT_DNS_CHECKS`] live lookups. `None`
+/// is every failure shape the callers already treat
+/// as unresolvable: gate full past the budget, lookup
+/// error, lookup past the budget, empty answer. An IP
+/// literal answers itself with no lookup at all (the
+/// same answer `lookup_host` echoes back), so literal
+/// targets never queue behind a wedged resolver.
+pub(crate) async fn resolve_host_bounded(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Option<Vec<SocketAddr>> {
+    let literal = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok();
+    if let Some(ip) = literal {
+        return Some(vec![SocketAddr::new(ip, port)]);
+    }
+    resolve_with_gate(dns_gate().clone(), host, port, timeout, |host, port| {
+        use std::net::ToSocketAddrs;
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.collect())
+    })
+    .await
+}
+
+/// [`resolve_host_bounded`] with the gate and the
+/// blocking lookup injected, so tests can wedge the
+/// resolver deterministically. The permit rides
+/// inside the blocking task: a caller that times out
+/// abandons the wait, never the accounting, so the
+/// cap bounds lookups actually running (the wave-105
+/// flight-owns-work lesson), not just callers waiting.
+async fn resolve_with_gate<F>(
+    gate: Arc<tokio::sync::Semaphore>,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    lookup: F,
+) -> Option<Vec<SocketAddr>>
+where
+    F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = tokio::time::timeout_at(deadline, gate.acquire_owned())
+        .await
+        .ok()?
+        .ok()?;
+    let host = host.to_string();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        lookup(host, port)
+    });
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(addrs))) if !addrs.is_empty() => Some(addrs),
+        _ => None,
+    }
 }
 
 fn is_blocked(ip: &IpAddr, resolved: bool) -> bool {
@@ -380,5 +470,97 @@ mod tests {
         ] {
             assert!(!local(ip), "{ip} must not ride the discovery exemption");
         }
+    }
+
+    #[tokio::test]
+    async fn dns_check_gate_bounds_live_lookups_wave106() {
+        // Wave 106 batch B: per-send SSRF lookups had no
+        // concurrency cap, so a wedged resolver plus a
+        // herd queued unbounded blocking-pool tasks
+        // behind callers that had already timed out.
+        // With the gate saturated by one wedged lookup,
+        // a second check must fail inside its budget
+        // WITHOUT starting another lookup; once the
+        // wedged lookup lands, checks flow again. The
+        // permit rides the blocking task, so the first
+        // caller's own timeout cannot free the slot
+        // early either.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let wedged_lookup = {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_host: String, port: u16| {
+                entered.fetch_add(1, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(vec![SocketAddr::from(([203, 0, 113, 7], port))])
+            }
+        };
+        // First caller wedges in the resolver and times
+        // out; its lookup keeps the only permit.
+        let first = resolve_with_gate(
+            gate.clone(),
+            "wedged.example",
+            443,
+            Duration::from_millis(150),
+            wedged_lookup,
+        )
+        .await;
+        let entered_after_first = entered.load(Ordering::SeqCst);
+        // Second caller: gate full past its budget, and
+        // crucially no second lookup ever starts.
+        let second_entered = entered.clone();
+        let second = resolve_with_gate(
+            gate.clone(),
+            "queued.example",
+            443,
+            Duration::from_millis(150),
+            move |_host: String, port: u16| {
+                second_entered.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SocketAddr::from(([203, 0, 113, 8], port))])
+            },
+        )
+        .await;
+        let entered_after_second = entered.load(Ordering::SeqCst);
+        // Resolver recovers: the wedged lookup lands,
+        // the permit frees, checks flow again. Release
+        // before asserting so a failing run cannot wedge
+        // the test runtime's blocking-pool shutdown.
+        release.store(true, Ordering::SeqCst);
+        assert!(first.is_none(), "wedged lookup times out");
+        assert_eq!(entered_after_first, 1);
+        assert!(second.is_none(), "saturated gate fails inside budget");
+        assert_eq!(
+            entered_after_second, 1,
+            "no second lookup queued behind the wedged resolver"
+        );
+        let third = resolve_with_gate(
+            gate.clone(),
+            "recovered.example",
+            443,
+            Duration::from_secs(5),
+            |_host: String, port: u16| Ok(vec![SocketAddr::from(([203, 0, 113, 9], port))]),
+        )
+        .await;
+        assert_eq!(
+            third,
+            Some(vec![SocketAddr::from(([203, 0, 113, 9], 443))]),
+            "gate frees once the wedged lookup lands"
+        );
+        // IP literals never touch the gate or resolver.
+        let literal = resolve_host_bounded("198.18.0.7", 8443, Duration::from_millis(1)).await;
+        assert_eq!(
+            literal,
+            Some(vec![SocketAddr::from(([198, 18, 0, 7], 8443))])
+        );
+        let literal6 = resolve_host_bounded("[::1]", 443, Duration::from_millis(1)).await;
+        assert_eq!(
+            literal6,
+            Some(vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)])
+        );
     }
 }
