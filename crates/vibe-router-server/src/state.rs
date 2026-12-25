@@ -2229,7 +2229,9 @@ struct PayloadFlightShared<T> {
     inner: Mutex<PayloadFlightInner<T>>,
     /// Wakes cold callers blocked at the abandoned-pile
     /// bound when an abandoned compute actually
-    /// completes (wave 105 batch B).
+    /// completes (wave 105 batch B), and waiters
+    /// parked on a landed flight's slot clearing
+    /// (wave 114 batch B).
     abandoned_done: tokio::sync::Notify,
 }
 
@@ -2320,13 +2322,21 @@ impl<T> PayloadFlight<T> {
     ///   waiters) but does not TTL-cache the payload, so
     ///   the next poll recomputes from the new state.
     ///
-    /// A waiter loops at most once: after one re-claim
-    /// the flight it waits on was claimed at or after
-    /// its arrival, so accepting that payload is at
-    /// least as fresh as arrival, and continuous
-    /// generation churn (success records, key marks
-    /// under traffic) cannot multiply herd computations
-    /// without bound. Each pass parks on the flight's
+    /// A waiter accepts a landed payload whose flight
+    /// was claimed after its arrival (flight ids are
+    /// monotonic), so accepting it is at least as
+    /// fresh as arrival, and continuous generation
+    /// churn (success records, key marks under
+    /// traffic) cannot multiply herd computations
+    /// without bound. Re-waiting the SAME flight it
+    /// arrived behind never counts as that loop
+    /// (wave 114 batch B): the supervisor used to
+    /// publish the payload before clearing the slot,
+    /// so a waiter could spin both passes against the
+    /// landed-but-not-cleared flight while the
+    /// supervisor sat descheduled under load, and
+    /// accept the pre-change payload it had already
+    /// judged stale. Each pass parks on the flight's
     /// landing channel, never a busy spin.
     async fn get_or_compute_with_generation<Fut>(
         &self,
@@ -2339,7 +2349,11 @@ impl<T> PayloadFlight<T> {
     {
         let generation: Arc<dyn Fn() -> AssignmentGeneration + Send + Sync> = Arc::new(generation);
         let mut compute = Some(compute);
-        let mut waiter_loops = 0u32;
+        // The flight this poll first waited behind, if
+        // any (wave 114 batch B): only a flight claimed
+        // after it (a higher id) is at least as fresh
+        // as this poll's arrival.
+        let mut first_waited_flight: Option<u64> = None;
         // One wait bound per poll across loop passes
         // (wave 96 batch B): a generation loop must not
         // stack a second bound behind the first while a
@@ -2356,6 +2370,7 @@ impl<T> PayloadFlight<T> {
                     Option<T>,
                 ),
                 Waiter(
+                    u64,
                     AssignmentGeneration,
                     tokio::sync::watch::Receiver<Option<T>>,
                     Option<T>,
@@ -2387,8 +2402,8 @@ impl<T> PayloadFlight<T> {
                 match cached {
                     Some(payload) => Role::Cached(payload),
                     None => match &inner.flight {
-                        Some((_, claimed_generation, receiver)) => {
-                            Role::Waiter(*claimed_generation, receiver.clone(), stale)
+                        Some((flight_id, claimed_generation, receiver)) => {
+                            Role::Waiter(*flight_id, *claimed_generation, receiver.clone(), stale)
                         }
                         None if inner.abandoned >= MAX_ABANDONED_PAYLOAD_COMPUTES => {
                             Role::Blocked(stale)
@@ -2403,7 +2418,8 @@ impl<T> PayloadFlight<T> {
                     },
                 }
             };
-            let (claimed_generation, mut receiver, stale, claimed_this_pass) = match role {
+            let (flight_id, claimed_generation, mut receiver, stale, claimed_this_pass) = match role
+            {
                 Role::Cached(payload) => return payload,
                 Role::Blocked(stale) => {
                     // At the abandoned bound no flight will
@@ -2431,8 +2447,11 @@ impl<T> PayloadFlight<T> {
                         Err(_) => panic!("payload compute wedged"),
                     }
                 }
-                Role::Waiter(claimed_generation, receiver, stale) => {
-                    (claimed_generation, receiver, stale, false)
+                Role::Waiter(flight_id, claimed_generation, receiver, stale) => {
+                    if first_waited_flight.is_none() {
+                        first_waited_flight = Some(flight_id);
+                    }
+                    (flight_id, claimed_generation, receiver, stale, false)
                 }
                 Role::Claimer(id, sender, receiver, stale) => {
                     // Flight-owns-work (wave 96 batch B):
@@ -2459,6 +2478,11 @@ impl<T> PayloadFlight<T> {
                                     if matches!(&inner.flight, Some((id, _, _)) if *id == self.id) {
                                         inner.flight = None;
                                     }
+                                    drop(inner);
+                                    // Wake same-flight
+                                    // re-waiters (wave 114
+                                    // batch B).
+                                    self.shared.abandoned_done.notify_waiters();
                                 }
                             }
                         }
@@ -2486,12 +2510,21 @@ impl<T> PayloadFlight<T> {
                         let mut handle = tokio::spawn(compute());
                         match tokio::time::timeout(flight_cap, &mut handle).await {
                             Ok(Ok(payload)) => {
-                                // Publish before clearing:
-                                // waiters hold receiver
-                                // clones and read the payload
-                                // even after the flight slot
-                                // clears.
-                                let _ = sender.send(Some(payload.clone()));
+                                // Clear before publishing
+                                // (wave 114 batch B):
+                                // publishing first left a
+                                // landed-but-not-cleared
+                                // slot a newer-generation
+                                // waiter could re-wait and
+                                // accept as its generation
+                                // loop. Waiters hold
+                                // receiver clones and read
+                                // the payload after the
+                                // slot clears exactly as
+                                // before; a poll arriving in
+                                // between hits the TTL cache
+                                // set below or claims the
+                                // next flight.
                                 let mut inner = shared.inner.lock();
                                 if matches!(&inner.flight, Some((flight_id, _, _)) if *flight_id == id)
                                 {
@@ -2514,8 +2547,12 @@ impl<T> PayloadFlight<T> {
                                 // the next poll must
                                 // recompute.
                                 if generation() == generation_now {
-                                    inner.last = Some((Instant::now(), generation_now, payload));
+                                    inner.last =
+                                        Some((Instant::now(), generation_now, payload.clone()));
                                 }
+                                drop(inner);
+                                let _ = sender.send(Some(payload));
+                                shared.abandoned_done.notify_waiters();
                             }
                             outcome => {
                                 if outcome.is_err() {
@@ -2577,6 +2614,8 @@ impl<T> PayloadFlight<T> {
                                 {
                                     inner.flight = None;
                                 }
+                                drop(inner);
+                                shared.abandoned_done.notify_waiters();
                             }
                         }
                         // On panic the sender drops with
@@ -2584,7 +2623,7 @@ impl<T> PayloadFlight<T> {
                         // closed channel and re-claim.
                         guard.armed = false;
                     });
-                    (generation_now, receiver, stale, true)
+                    (id, generation_now, receiver, stale, true)
                 }
             };
             // Wait for the landing, bounded when a landed
@@ -2605,8 +2644,12 @@ impl<T> PayloadFlight<T> {
                     None => wait.await,
                 }
             };
+            // Clone out of the watch ref before the
+            // match: the ref is not Send across the
+            // slot-clear park below (wave 114 batch B).
+            let landed = landed.map(|value| value.as_ref().expect("wait_for matched Some").clone());
             match landed {
-                Ok(value) => {
+                Ok(payload) => {
                     // Compare against the generation at
                     // this waiter's arrival, not a landing
                     // re-read: a change that lands while
@@ -2616,11 +2659,16 @@ impl<T> PayloadFlight<T> {
                     // TTL-cached), while churn during a
                     // long cold compute must not send the
                     // whole herd through a second cold
-                    // wait. After one loop the flight was
-                    // claimed at or after arrival, so its
-                    // payload stands regardless.
-                    if claimed_generation == generation_now || waiter_loops >= 1 {
-                        return value.as_ref().expect("wait_for matched Some").clone();
+                    // wait. A flight claimed after this
+                    // poll first waited (higher id, wave
+                    // 114 batch B) stands regardless: it
+                    // computed from state at or after
+                    // arrival. The flight it arrived
+                    // behind never stands on a re-wait.
+                    if claimed_generation == generation_now
+                        || first_waited_flight.is_some_and(|first| flight_id > first)
+                    {
+                        return payload;
                     }
                     // The flight was claimed before a
                     // change this waiter already knows
@@ -2636,7 +2684,32 @@ impl<T> PayloadFlight<T> {
                             return stale_payload.clone();
                         }
                     }
-                    waiter_loops += 1;
+                    // Landed but the slot has not cleared
+                    // yet (wave 114 batch B): park until
+                    // the supervisor clears it instead of
+                    // spinning passes against the same
+                    // flight. The clear notifies; the
+                    // re-check under the lock covers a
+                    // clear that raced the registration.
+                    let notified = self.shared.abandoned_done.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let slot_still_ours = matches!(
+                        &self.shared.inner.lock().flight,
+                        Some((id, _, _)) if *id == flight_id
+                    );
+                    if slot_still_ours {
+                        match &stale {
+                            Some(stale_payload) => {
+                                let remaining =
+                                    wait_deadline.saturating_duration_since(Instant::now());
+                                if tokio::time::timeout(remaining, notified).await.is_err() {
+                                    return stale_payload.clone();
+                                }
+                            }
+                            None => notified.await,
+                        }
+                    }
                     continue;
                 }
                 // Compute died without a payload (panic):
@@ -9778,6 +9851,56 @@ mod tests {
             "waiter under a newer generation recomputes, never accepts stale"
         );
         assert_eq!(computes.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn payload_flight_waiter_same_flight_rewait_never_accepts_stale_wave114() {
+        // Wave 114 batch B: the supervisor published the
+        // landed payload on the flight channel before
+        // clearing the flight slot, so a waiter under a
+        // newer generation could wake, loop, find the
+        // SAME flight still occupying the slot, and
+        // count that re-wait as its one generation loop
+        // — accepting the pre-change payload it had
+        // already judged stale. Under CPU saturation
+        // the supervisor task can sit descheduled
+        // between publish and clear while the waiter
+        // spins both passes on another worker. The
+        // landed-but-not-cleared slot is staged
+        // directly here; the waiter must wait for the
+        // slot to clear and recompute, never accept.
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        sender
+            .send(Some(Arc::new(serde_json::json!({ "n": 1 }))))
+            .expect("stage landed payload");
+        flight.shared.inner.lock().flight = Some((41, (7, 0, 0, false), receiver));
+        let waiter = {
+            let flight = flight.clone();
+            tokio::spawn(async move {
+                flight
+                    .get_or_compute_with_generation(
+                        || (8, 0, 0, false),
+                        move || async move { Arc::new(serde_json::json!({ "n": 2 })) },
+                    )
+                    .await
+            })
+        };
+        // Give the waiter its passes against the staged
+        // slot, then simulate the supervisor finally
+        // clearing it.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        flight.shared.inner.lock().flight = None;
+        flight.shared.abandoned_done.notify_waiters();
+        drop(sender);
+        let waited = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter completes")
+            .expect("waiter task");
+        assert_eq!(
+            waited["n"], 2,
+            "re-waiting the same landed flight never counts as the generation loop"
+        );
     }
 
     #[tokio::test]
