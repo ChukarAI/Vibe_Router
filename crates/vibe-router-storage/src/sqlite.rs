@@ -567,10 +567,14 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 /// forever, no sync — and held startup before health
 /// could answer. Past the bound the caller degrades
 /// exactly as on a storage error (replay skipped, save
-/// retried next sync, cold evidence); the blocking
-/// task may still land detached, which every caller
-/// already tolerates (idempotent upsert/delete, a
-/// seed that simply arrives too late to use).
+/// retried next sync, cold evidence). Wave 108 batch
+/// B: the catalog task's lock wait is bounded inside
+/// the task at half this bound, so it errors before
+/// the caller gives up and never lands late — a late
+/// delete/save could erase or overwrite the newer
+/// snapshot the next sync wrote once the timeout
+/// broke the loop's sequence. Evidence skips a
+/// contended lock outright (wave 107).
 const SNAPSHOT_STORAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long a backup (portable hydration / disk snapshot) may
@@ -803,6 +807,14 @@ pub struct SqliteStore {
     /// flush can otherwise race the same target file; holding this lock
     /// for the backup+rename keeps each snapshot atomic and intact.
     snapshot_lock: Arc<Mutex<()>>,
+    /// One periodic portable snapshot at a time (wave
+    /// 108 batch B): claimed before the writer flush in
+    /// `sync_to_disk`, so a tick behind a wedged
+    /// in-flight snapshot skips instead of queueing a
+    /// flush message and a blocking task per tick. The
+    /// final shutdown snapshot does not claim; it
+    /// serializes on `snapshot_lock` as before.
+    snapshot_claimed: Arc<AtomicBool>,
     /// Persisted operator rates, cached in memory (loaded at open,
     /// write-through on `set_rate`) so pricing a response never scans
     /// the rates table under the connection mutex. Another process
@@ -1263,6 +1275,17 @@ fn rename_snapshot_into_place(tmp_path: &Path, disk_path: &Path) -> std::io::Res
     Ok(())
 }
 
+/// RAII release for the periodic-snapshot claim (wave
+/// 108 batch B; see `SqliteStore::snapshot_claimed`):
+/// frees the slot on every exit, panic included.
+struct SnapshotClaim(Arc<AtomicBool>);
+
+impl Drop for SnapshotClaim {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
 /// The cloneable pieces a portable snapshot needs, so the
 /// backup+fsync body can run on a blocking thread
 /// (`sync_to_disk`) without holding the whole store. The
@@ -1319,6 +1342,33 @@ where
              the detached task may still land"
         ))),
     }
+}
+
+/// Lock the connection for a catalog snapshot
+/// load/save/delete, waiting at most until `deadline`
+/// (wave 108 batch B; see [`SNAPSHOT_STORAGE_TIMEOUT`]).
+/// Past the deadline — wedged holder, or the blocking
+/// task itself queued in the pool past it — this
+/// errors instead of queueing: the write must never
+/// land after the caller timed out and the catalog
+/// loop moved on to a newer snapshot.
+fn lock_catalog_conn<'a>(
+    conn: &'a Mutex<rusqlite::Connection>,
+    deadline: Instant,
+    what: &'static str,
+) -> BackendResult<parking_lot::MutexGuard<'a, rusqlite::Connection>> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        return Err(BackendError::Unavailable(format!(
+            "{what} timed out waiting for the storage lock; nothing queued"
+        )));
+    }
+    conn.try_lock_for(wait).ok_or_else(|| {
+        BackendError::Unavailable(format!(
+            "{what} timed out waiting for the storage lock behind a wedged holder; \
+             nothing queued"
+        ))
+    })
 }
 
 impl SqliteStore {
@@ -1531,6 +1581,7 @@ impl SqliteStore {
             retention_days,
             prune_clock,
             snapshot_lock: Arc::new(Mutex::new(())),
+            snapshot_claimed: Arc::new(AtomicBool::new(false)),
             persisted_rates: Arc::new(RwLock::new(Arc::new(persisted_rates))),
             rates_write_lock: Arc::new(Mutex::new(())),
             declared_rates: RwLock::new(Arc::new(HashMap::new())),
@@ -4474,11 +4525,17 @@ impl StorageBackend for SqliteStore {
         // materializes under the connection mutex; keep that
         // read off the tokio worker like the other scans.
         let conn = self.conn.clone();
+        // Lock wait bounded inside the task at half the
+        // caller bound (wave 108 batch B): normal scan
+        // contention is waited out, a wedged holder
+        // errors before the caller gives up, and no
+        // queued reader lands late beside the scans.
+        let lock_deadline = Instant::now() + self.snapshot_storage_timeout / 2;
         run_blocking_backend_bounded(
             "catalog snapshot load",
             self.snapshot_storage_timeout,
             move || {
-                let conn = conn.lock();
+                let conn = lock_catalog_conn(&conn, lock_deadline, "catalog snapshot load")?;
                 // No row = no snapshot saved yet (a fresh database, or
                 // one written before snapshot persistence existed).
                 // Load-side payload cap: the byte length is checked in SQL
@@ -4542,11 +4599,14 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let snapshot = snapshot.clone();
+        // Bounded lock wait, no late upsert (wave 108
+        // batch B; see the load beside it).
+        let lock_deadline = Instant::now() + self.snapshot_storage_timeout / 2;
         run_blocking_backend_bounded(
             "catalog snapshot save",
             self.snapshot_storage_timeout,
             move || {
-                let conn = conn.lock();
+                let conn = lock_catalog_conn(&conn, lock_deadline, "catalog snapshot save")?;
                 conn.execute(
                     "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
                  VALUES (1, ?1, ?2, ?3, ?4)
@@ -4575,12 +4635,15 @@ impl StorageBackend for SqliteStore {
         // must not park an async worker behind a scan.
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
+        // Bounded lock wait, no late delete (wave 108
+        // batch B; see the load beside it).
+        let lock_deadline = Instant::now() + self.snapshot_storage_timeout / 2;
         run_blocking_backend_bounded(
             "catalog snapshot delete",
             self.snapshot_storage_timeout,
             move || {
                 let changed = {
-                    let conn = conn.lock();
+                    let conn = lock_catalog_conn(&conn, lock_deadline, "catalog snapshot delete")?;
                     conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
                         .map_err(|e| BackendError::Query(e.to_string()))?
                 };
@@ -4608,10 +4671,17 @@ impl StorageBackend for SqliteStore {
         // payload path. Cold evidence is the long-standing
         // missing-seed behaviour.
         let conn = self.conn.clone();
+        // Pool-queue deadline (wave 108 batch B): a
+        // task starting past the caller bound skips
+        // instead of landing late beside the scans.
+        let deadline = Instant::now() + self.snapshot_storage_timeout.min(Duration::from_secs(2));
         run_blocking_backend_bounded(
             "evidence snapshot load",
             self.snapshot_storage_timeout.min(Duration::from_secs(2)),
             move || {
+                if Instant::now() >= deadline {
+                    return Ok(None);
+                }
                 let Some(conn) = conn.try_lock() else {
                     tracing::debug!("evidence snapshot load skipped: storage lock contended");
                     return Ok(None);
@@ -4669,10 +4739,18 @@ impl StorageBackend for SqliteStore {
         // the scans/flushes assignment already waits on;
         // the next throttle window retries. The bound
         // only covers blocking-pool queueing.
+        // Pool-queue deadline (wave 108 batch B): a
+        // task starting past the caller bound skips
+        // instead of upserting a stale seed over a
+        // newer one saved meanwhile.
+        let deadline = Instant::now() + self.snapshot_storage_timeout.min(Duration::from_secs(2));
         run_blocking_backend_bounded(
             "evidence snapshot save",
             self.snapshot_storage_timeout.min(Duration::from_secs(2)),
             move || {
+                if Instant::now() >= deadline {
+                    return Ok(());
+                }
                 let Some(conn) = conn.try_lock() else {
                     tracing::debug!("evidence snapshot save skipped: storage lock contended");
                     return Ok(());
@@ -4695,16 +4773,39 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn sync_to_disk(&self, path: &str) -> BackendResult<()> {
+        // One periodic snapshot at a time (wave 108
+        // batch B): claim before flushing, so a tick
+        // behind a wedged in-flight snapshot skips
+        // promptly instead of queueing a flush message
+        // and a blocking task per tick, each obsolete
+        // snapshot later running a full backup serially
+        // beside assignment scans. Skipping is Ok: the
+        // in-flight snapshot owns the state, writes
+        // landing during it re-set the dirty flag, and
+        // the next tick retries exactly as after a
+        // failed snapshot.
+        if self
+            .snapshot_claimed
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            tracing::debug!("periodic portable snapshot skipped: one already in flight");
+            return Ok(());
+        }
+        let claim = SnapshotClaim(self.snapshot_claimed.clone());
         self.flush().await?;
         // Backup + fsync on the blocking pool (see
         // `run_blocking_backend`): the periodic portable snapshot
         // must not stall a tokio worker. If the caller drops this
         // future the snapshot still runs to completion detached —
         // harmless for the periodic caller, which is why the
-        // shutdown path uses `sync_to_disk_final` instead.
+        // shutdown path uses `sync_to_disk_final` instead. The
+        // claim rides inside the blocking task, so a dropped
+        // caller never frees the slot while its snapshot runs.
         let parts = self.snapshot_parts();
         let path = path.to_string();
         run_blocking_backend("portable snapshot", move || {
+            let _claim = claim;
             parts.flush_to_disk(Path::new(&path))
         })
         .await
@@ -6855,6 +6956,140 @@ mod tests {
             .await
             .expect("evidence save recovers");
         assert_eq!(store.get_evidence_snapshot().await.unwrap(), Some(evidence));
+    }
+
+    /// Wave 108 batch B: catalog snapshot save/delete
+    /// timed out at the caller bound (wave 104) but the
+    /// detached blocking task stayed queued on the
+    /// connection mutex and landed late. The catalog
+    /// loop is sequential only until a timeout breaks
+    /// the sequence: a late delete could erase the
+    /// newer snapshot the next sync saved, and a late
+    /// save could overwrite it with the stale payload
+    /// (resurrecting delisted providers on restart).
+    /// The lock wait is now bounded inside the task
+    /// (half the caller bound, so normal scan
+    /// contention is still waited out) and a wedged
+    /// lock errors without queueing a late write; the
+    /// loop retries next sync exactly as on any save
+    /// error. Load shares the discipline: no queued
+    /// reader materializing the payload beside the
+    /// scans after the caller gave up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn catalog_snapshot_no_late_write_behind_wedged_lock_wave108() {
+        let mut store = SqliteStore::open_sync(":memory:").unwrap();
+        store.snapshot_storage_timeout = Duration::from_millis(200);
+        let store = Arc::new(store);
+        let catalog = CatalogSnapshot {
+            url: "https://example.invalid/catalog.json".into(),
+            generated_at: None,
+            saved_at: 1,
+            payload: "{}".into(),
+        };
+        let wedge = |store: &Arc<SqliteStore>| {
+            let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let conn = store.conn.clone();
+            let holder = std::thread::spawn(move || {
+                let _guard = conn.lock();
+                held_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            held_rx.recv().unwrap();
+            (release_tx, holder)
+        };
+        // Save behind the wedge errors and queues nothing.
+        let (release_tx, holder) = wedge(&store);
+        let saved = tokio::time::timeout(
+            Duration::from_secs(2),
+            store.save_catalog_snapshot(&catalog),
+        )
+        .await
+        .expect("wedged catalog save answers at its bound");
+        assert!(saved.is_err(), "wedged catalog save errors: {saved:?}");
+        let loaded = tokio::time::timeout(Duration::from_secs(2), store.get_catalog_snapshot())
+            .await
+            .expect("wedged catalog load answers at its bound");
+        assert!(loaded.is_err(), "wedged catalog load errors: {loaded:?}");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            store.get_catalog_snapshot().await.unwrap(),
+            None,
+            "timed-out save queued no late upsert behind the wedge"
+        );
+        // Delete behind the wedge errors and queues nothing:
+        // the standing snapshot survives the release.
+        store
+            .save_catalog_snapshot(&catalog)
+            .await
+            .expect("catalog save lands uncontended");
+        let (release_tx, holder) = wedge(&store);
+        let deleted = tokio::time::timeout(Duration::from_secs(2), store.delete_catalog_snapshot())
+            .await
+            .expect("wedged catalog delete answers at its bound");
+        assert!(
+            deleted.is_err(),
+            "wedged catalog delete errors: {deleted:?}"
+        );
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            store.get_catalog_snapshot().await.unwrap(),
+            Some(catalog),
+            "timed-out delete queued no late delete behind the wedge"
+        );
+    }
+
+    /// Wave 108 batch B: the periodic portable snapshot
+    /// timed out at the caller (wave 107, 50s tick
+    /// bound) but each tick queued another blocking
+    /// task on the snapshot lock behind a wedged
+    /// backup/fsync, unbounded over a long wedge; when
+    /// the disk healed every queued obsolete snapshot
+    /// ran a full backup serially, holding the
+    /// connection mutex beside assignment scans. One
+    /// periodic snapshot now claims the slot before
+    /// flushing; a tick that finds it taken skips
+    /// promptly (the dirty flag decides the next tick,
+    /// exactly as a failed snapshot already did) and
+    /// queues nothing. The final shutdown snapshot
+    /// still waits on the snapshot lock as before.
+    // Holding the snapshot lock across the awaits is
+    // the point of the test: it wedges the in-flight
+    // snapshot the tick must skip behind.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn portable_snapshot_tick_skips_while_snapshot_in_flight_wave108() {
+        let (path, dir) = temp_db("portable-skip-wave108");
+        let store = Arc::new(SqliteStore::open(&path).await.unwrap());
+        let snap_path = dir.join("snap.db");
+        let snap_str = snap_path.to_string_lossy().into_owned();
+        // Claim the slot and hold the snapshot lock: a
+        // wedged in-flight snapshot. The tick must
+        // skip, not queue.
+        store.snapshot_claimed.store(true, Ordering::Relaxed);
+        let guard = store.snapshot_lock.lock();
+        let skipped = tokio::time::timeout(Duration::from_secs(2), store.sync_to_disk(&snap_str))
+            .await
+            .expect("tick behind an in-flight snapshot answers promptly");
+        assert!(skipped.is_ok(), "tick skips, not errors: {skipped:?}");
+        drop(guard);
+        store.snapshot_claimed.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !snap_path.exists(),
+            "skipped tick queued no late snapshot behind the wedge"
+        );
+        // Recovery: the next tick snapshots for real.
+        store
+            .sync_to_disk(&snap_str)
+            .await
+            .expect("snapshot recovers once the slot frees");
+        assert!(snap_path.exists(), "recovery snapshot landed");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// Wave 93 batch B: CRUD reads/writes take the

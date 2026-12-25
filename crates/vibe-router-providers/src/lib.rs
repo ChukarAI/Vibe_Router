@@ -33,6 +33,7 @@ mod http;
 pub use http::{default_client, HttpUpstream};
 
 pub(crate) mod ssrf;
+pub use ssrf::{resolve_host_bounded_detailed, DnsResolveError};
 
 pub mod pool;
 pub use pool::{

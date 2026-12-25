@@ -93,15 +93,44 @@ pub(crate) async fn resolve_host_bounded(
     port: u16,
     timeout: Duration,
 ) -> Option<Vec<SocketAddr>> {
+    resolve_host_bounded_detailed(host, port, timeout)
+        .await
+        .ok()
+}
+
+/// Why a gated resolution produced no usable answers
+/// (wave 108 batch B): the admin SSRF guard and the
+/// webhook pinned-client builder distinguish these
+/// verdicts in their errors/retries, where the
+/// transport and catalog checks collapse them into
+/// `None`. A saturated gate past the budget reads as
+/// [`DnsResolveError::Timeout`], the verdict a wedged
+/// lookup already produced at those callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsResolveError {
+    Timeout,
+    Lookup,
+    Empty,
+}
+
+/// [`resolve_host_bounded`] with the failure verdict
+/// kept (wave 108 batch B), for callers outside this
+/// crate whose errors distinguish it. Same gate, same
+/// budget, same literal shortcut.
+pub async fn resolve_host_bounded_detailed(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, DnsResolveError> {
     let literal = host
         .trim_start_matches('[')
         .trim_end_matches(']')
         .parse::<IpAddr>()
         .ok();
     if let Some(ip) = literal {
-        return Some(vec![SocketAddr::new(ip, port)]);
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    resolve_with_gate(dns_gate().clone(), host, port, timeout, |host, port| {
+    resolve_with_gate_detailed(dns_gate().clone(), host, port, timeout, |host, port| {
         use std::net::ToSocketAddrs;
         (host.as_str(), port)
             .to_socket_addrs()
@@ -117,6 +146,38 @@ pub(crate) async fn resolve_host_bounded(
 /// abandons the wait, never the accounting, so the
 /// cap bounds lookups actually running (the wave-105
 /// flight-owns-work lesson), not just callers waiting.
+async fn resolve_with_gate_detailed<F>(
+    gate: Arc<tokio::sync::Semaphore>,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    lookup: F,
+) -> Result<Vec<SocketAddr>, DnsResolveError>
+where
+    F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let permit = tokio::time::timeout_at(deadline, gate.acquire_owned())
+        .await
+        .map_err(|_| DnsResolveError::Timeout)?
+        .map_err(|_| DnsResolveError::Lookup)?;
+    let host = host.to_string();
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        lookup(host, port)
+    });
+    match tokio::time::timeout_at(deadline, task).await {
+        Ok(Ok(Ok(addrs))) if !addrs.is_empty() => Ok(addrs),
+        Ok(Ok(Ok(_))) => Err(DnsResolveError::Empty),
+        Ok(_) => Err(DnsResolveError::Lookup),
+        Err(_) => Err(DnsResolveError::Timeout),
+    }
+}
+
+/// [`resolve_with_gate_detailed`] collapsed to the
+/// transport/catalog `None` verdict; kept for the
+/// wave-106 gate test's original shape.
+#[cfg(test)]
 async fn resolve_with_gate<F>(
     gate: Arc<tokio::sync::Semaphore>,
     host: &str,
@@ -127,20 +188,9 @@ async fn resolve_with_gate<F>(
 where
     F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let permit = tokio::time::timeout_at(deadline, gate.acquire_owned())
+    resolve_with_gate_detailed(gate, host, port, timeout, lookup)
         .await
-        .ok()?
-        .ok()?;
-    let host = host.to_string();
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        lookup(host, port)
-    });
-    match tokio::time::timeout_at(deadline, task).await {
-        Ok(Ok(Ok(addrs))) if !addrs.is_empty() => Some(addrs),
-        _ => None,
-    }
+        .ok()
 }
 
 fn is_blocked(ip: &IpAddr, resolved: bool) -> bool {
@@ -562,5 +612,93 @@ mod tests {
             literal6,
             Some(vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443)])
         );
+    }
+
+    #[tokio::test]
+    async fn dns_detailed_verdicts_ride_the_gate_wave108() {
+        // Wave 108 batch B: the admin SSRF guard and the
+        // webhook pinned-client builder resolved through
+        // bare `lookup_host` with only a caller timeout —
+        // the wave-106 herd class the transport/catalog
+        // checks already gated. Serial admin mutations
+        // (or webhook retries) against a wedged resolver
+        // each abandoned a blocking getaddrinfo, piling
+        // queued lookups that starved storage scans of
+        // the same pool. Both now ride this gate through
+        // the detailed form, which keeps the verdicts
+        // those callers distinguish (timeout vs lookup
+        // failure vs empty answer) instead of collapsing
+        // them into the transport's `None`.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let entered = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let wedged = {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |_host: String, port: u16| {
+                entered.fetch_add(1, Ordering::SeqCst);
+                while !release.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(vec![SocketAddr::from(([203, 0, 113, 7], port))])
+            }
+        };
+        let first = resolve_with_gate_detailed(
+            gate.clone(),
+            "wedged.example",
+            443,
+            Duration::from_millis(150),
+            wedged,
+        )
+        .await;
+        let second_entered = entered.clone();
+        let second = resolve_with_gate_detailed(
+            gate.clone(),
+            "queued.example",
+            443,
+            Duration::from_millis(150),
+            move |_host: String, port: u16| {
+                second_entered.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SocketAddr::from(([203, 0, 113, 8], port))])
+            },
+        )
+        .await;
+        let entered_after_second = entered.load(Ordering::SeqCst);
+        release.store(true, Ordering::SeqCst);
+        assert_eq!(first, Err(DnsResolveError::Timeout));
+        assert_eq!(
+            second,
+            Err(DnsResolveError::Timeout),
+            "saturated gate reads as the timeout verdict callers already handle"
+        );
+        assert_eq!(
+            entered_after_second, 1,
+            "no second lookup queued behind the wedged resolver"
+        );
+        // Lookup failure and empty answer stay distinct.
+        let failed = resolve_with_gate_detailed(
+            gate.clone(),
+            "nx.example",
+            443,
+            Duration::from_secs(5),
+            |_host: String, _port: u16| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no such host",
+                ))
+            },
+        )
+        .await;
+        assert_eq!(failed, Err(DnsResolveError::Lookup));
+        let empty = resolve_with_gate_detailed(
+            gate.clone(),
+            "empty.example",
+            443,
+            Duration::from_secs(5),
+            |_host: String, _port: u16| Ok(Vec::new()),
+        )
+        .await;
+        assert_eq!(empty, Err(DnsResolveError::Empty));
     }
 }

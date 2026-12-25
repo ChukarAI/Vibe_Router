@@ -964,17 +964,27 @@ async fn build_pinned_client(
         Some(url::Host::Ipv4(_)) | Some(url::Host::Ipv6(_)) => {}
         Some(url::Host::Domain(host)) => {
             let port = url.port_or_known_default().unwrap_or(443);
-            let addrs: Vec<SocketAddr> = tokio::time::timeout(
+            // Gated resolution (wave 108 batch B): bare
+            // `lookup_host` abandoned one blocking
+            // getaddrinfo per retry against a wedged
+            // resolver, piling queued lookups beside
+            // storage scans — the wave-106 herd class.
+            // Same 3s budget and verdicts.
+            let addrs: Vec<SocketAddr> = vibe_router_providers::resolve_host_bounded_detailed(
+                host,
+                port,
                 Duration::from_secs(3),
-                tokio::net::lookup_host((host, port)),
             )
             .await
-            .map_err(|_| ResolutionFailure::Timeout.outcome())?
-            .map_err(|_| ResolutionFailure::Lookup.outcome())?
-            .collect();
-            if addrs.is_empty() {
-                return Err(ResolutionFailure::Empty.outcome());
-            }
+            .map_err(|e| {
+                use vibe_router_providers::DnsResolveError;
+                match e {
+                    DnsResolveError::Timeout => ResolutionFailure::Timeout,
+                    DnsResolveError::Lookup => ResolutionFailure::Lookup,
+                    DnsResolveError::Empty => ResolutionFailure::Empty,
+                }
+                .outcome()
+            })?;
             check_resolved_addrs(&addrs, allow_private)?;
             builder = builder.resolve_to_addrs(host, &addrs);
         }

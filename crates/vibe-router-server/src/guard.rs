@@ -628,13 +628,20 @@ pub async fn validate_upstream_url(raw: &str, allow_local: bool) -> Result<(), S
         ));
     }
     let port = u.port_or_known_default().unwrap_or(443);
-    let lookup = tokio::time::timeout(
+    // Gated resolution (wave 108 batch B): bare
+    // `lookup_host` queued one abandoned blocking
+    // getaddrinfo per serial admin mutation against a
+    // wedged resolver, starving storage scans of the
+    // same pool — the wave-106 herd class. Same 3s
+    // budget, same fail-closed verdicts.
+    let lookup = vibe_router_providers::resolve_host_bounded_detailed(
+        host,
+        port,
         std::time::Duration::from_secs(3),
-        tokio::net::lookup_host((host, port)),
     )
     .await;
     match lookup {
-        Ok(Ok(addrs)) => {
+        Ok(addrs) => {
             // Resolved answers: fake-IP placeholders allowed,
             // reachable non-public ranges blocked (module docs).
             // The literal check above already applied the full
