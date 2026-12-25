@@ -116,6 +116,34 @@ impl UpstreamErrorFields {
                 }
                 _ => {}
             }
+            // Wave 109 batch A: a double-nested
+            // `error.error`, `error` as an array, the
+            // GraphQL `extensions` container, and a
+            // top-level array state the fields in their
+            // entries, as every other reader judges.
+            match value.get("error") {
+                Some(error @ serde_json::Value::Object(_)) => {
+                    merge(fields, UpstreamErrorFields::from_error_value(error));
+                    containers(fields, error, depth + 1);
+                }
+                Some(serde_json::Value::Array(errors)) => {
+                    for entry in errors {
+                        merge(fields, UpstreamErrorFields::from_error_value(entry));
+                        containers(fields, entry, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
+                merge(fields, UpstreamErrorFields::from_error_value(extensions));
+                containers(fields, extensions, depth + 1);
+            }
+            if let Some(entries) = value.as_array() {
+                for entry in entries {
+                    merge(fields, UpstreamErrorFields::from_error_value(entry));
+                    containers(fields, entry, depth + 1);
+                }
+            }
         }
         let mut fields = match body.get("error") {
             Some(error) => Self::from_error_value(error),
@@ -146,6 +174,11 @@ impl UpstreamErrorFields {
             "statusCode",
             "http_status",
             "httpStatus",
+            // Wave 109 batch A: the remaining numeric
+            // field spellings.
+            "err_code",
+            "http_code",
+            "httpCode",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -183,12 +216,23 @@ impl UpstreamErrorFields {
             "httpStatus",
             "__type",
             "@type",
+            // Wave 109 batch A: the JS-style `name`
+            // typed field and Google's `reason`.
+            "name",
+            "reason",
         ]
         .iter()
         .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))
         .find_map(|t| {
             let t = t.rsplit('#').next().unwrap_or(t);
             let t = t.rsplit('/').next().unwrap_or(t);
+            // The generic envelope type states no
+            // verdict and must not shadow a typed
+            // `name`/`reason` beside it (wave 109
+            // batch A).
+            if t.eq_ignore_ascii_case("error") {
+                return None;
+            }
             bounded_token(t, 64, |c| {
                 c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
             })
@@ -951,5 +995,36 @@ mod tests {
         assert_eq!(err.status(), 403);
         assert_eq!(err.error_type(), "permission_error");
         assert_eq!(err.code(), "permission_denied");
+    }
+
+    #[test]
+    fn error_fields_container_and_spelling_parity_wave109() {
+        // Wave 109 batch A: the typed envelope fields
+        // lagged every other error reader — a code/type
+        // stated only in GraphQL `extensions`, an
+        // `error` array, or a double-nested `error.error`
+        // was destroyed terminally, as were the
+        // `err_code`/`http_code` numeric spellings and
+        // the JS-style `name` typed field.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "errors": [{"message": "slow", "extensions": {"code": "insufficient_quota", "type": "billing_error"}}]
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        assert_eq!(fields.err_type.as_deref(), Some("billing_error"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": [{"code": "invalid_api_key", "type": "authentication_error"}]
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+        assert_eq!(fields.err_type.as_deref(), Some("authentication_error"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"error": {"err_code": 429, "type": "error", "name": "RateLimitError"}}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("429"));
+        assert_eq!(fields.err_type.as_deref(), Some("RateLimitError"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"http_code": 401, "reason": "invalid_api_key"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("401"));
+        assert_eq!(fields.err_type.as_deref(), Some("invalid_api_key"));
     }
 }

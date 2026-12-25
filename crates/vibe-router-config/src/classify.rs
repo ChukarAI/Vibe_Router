@@ -572,6 +572,24 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         // state the same account verdict.
         "insufficientquota",
         "resourceexhausted",
+        // Wave 109 batch A: machine-code underscore
+        // twins of the allowance/account phrases
+        // above; stated only as a code, the verdict
+        // cooled one model and siblings re-burned it.
+        "free_allowance",
+        "free_token_allowance",
+        "free_tier_allowance",
+        "allowance_exhausted",
+        "allowance_reached",
+        "token_allowance_reached",
+        "token_allowance_exhausted",
+        "daily_allowance",
+        "account_quota",
+        "organization_quota",
+        "organisation_quota",
+        "org_quota",
+        "project_quota",
+        "workspace_quota",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -2241,5 +2259,33 @@ mod tests {
             fb(&o).cooldown >= Some(Duration::from_secs(1500)),
             "account scale: {o:?}"
         );
+    }
+
+    #[test]
+    fn machine_code_wording_verdicts_wave109() {
+        // Wave 109 batch A: machine-code quota/auth/
+        // dead-model wording on a client envelope (or a
+        // quota code on 429) took the generic verdict —
+        // terminal 400, or the short pacing backoff at
+        // model scope with siblings re-burning the
+        // account — where the spaced twin already
+        // classified quota/auth/dead-candidate.
+        let c = classifier(vec![]);
+        let o = c.classify(429, "request failed (code: quota_exhausted)", 0);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        let o = c.classify(429, "request failed (code: free_allowance)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        let o = c.classify(400, "request failed (code: incorrect_api_key)", 0);
+        assert!(matches!(o, Outcome::FailoverNoCooldown { .. }), "{o:?}");
+        let o = c.classify(400, "request failed (code: model_decommissioned)", 0);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "dead-candidate scale: {o:?}"
+        );
+        let o = c.classify(400, "request failed (code: server_overloaded)", 0);
+        assert!(matches!(o, Outcome::Fallback(_)), "{o:?}");
     }
 }

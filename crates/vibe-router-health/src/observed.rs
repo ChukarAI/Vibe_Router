@@ -68,6 +68,19 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+/// A limit/remaining count: an integer, or the
+/// integral-float spelling (`0.0`) some gateways state
+/// (wave 109 batch A: it parsed as no count, so an
+/// exhausted window read as window left).
+fn parse_count(value: &str) -> Option<u64> {
+    if let Ok(parsed) = value.parse::<u64>() {
+        return Some(parsed);
+    }
+    let parsed: f64 = value.parse().ok()?;
+    (parsed.is_finite() && parsed >= 0.0 && parsed.fract() == 0.0 && parsed <= u64::MAX as f64)
+        .then_some(parsed as u64)
+}
+
 impl ObservedLimit {
     /// Age of this observation at `now_ms` (saturating: a clock
     /// reading before `observed_at_ms` reports 0, never wraps).
@@ -181,13 +194,13 @@ impl ObservedLimit {
                     // like remaining (wave 108 batch A:
                     // input/output token limits state two
                     // windows in one slot).
-                    if let Ok(parsed) = value.parse::<u64>() {
+                    if let Some(parsed) = parse_count(value) {
                         limit_requests =
                             Some(limit_requests.map_or(parsed, |cur| cur.min(parsed)));
                     }
                 }
                 "x-ratelimit-limit" | "x-rate-limit-limit" | "ratelimit-limit" => {
-                    limit_generic = limit_generic.or_else(|| value.parse::<u64>().ok());
+                    limit_generic = limit_generic.or_else(|| parse_count(value));
                 }
                 "x-ratelimit-remaining-requests"
                 | "x-rate-limit-remaining-requests"
@@ -201,13 +214,13 @@ impl ObservedLimit {
                     // windows below: a duplicate `0` beside a
                     // stale positive is an exhausted window,
                     // and first-wins read it as window left.
-                    if let Ok(parsed) = value.parse::<u64>() {
+                    if let Some(parsed) = parse_count(value) {
                         remaining_requests =
                             Some(remaining_requests.map_or(parsed, |cur| cur.min(parsed)));
                     }
                 }
                 "x-ratelimit-remaining" | "x-rate-limit-remaining" | "ratelimit-remaining" => {
-                    if let Ok(parsed) = value.parse::<u64>() {
+                    if let Some(parsed) = parse_count(value) {
                         remaining_generic =
                             Some(remaining_generic.map_or(parsed, |cur| cur.min(parsed)));
                     }
@@ -224,7 +237,7 @@ impl ObservedLimit {
                 | "anthropic-ratelimit-output-tokens-limit"
                 | "x-ratelimit-limit-tokens-minute"
                 | "x-ratelimit-limit-tokens-day" => {
-                    if let Ok(parsed) = value.parse::<u64>() {
+                    if let Some(parsed) = parse_count(value) {
                         limit_tokens =
                             Some(limit_tokens.map_or(parsed, |cur| cur.min(parsed)));
                     }
@@ -239,7 +252,7 @@ impl ObservedLimit {
                 | "x-ratelimit-remaining-tokens-minute"
                 | "x-ratelimit-remaining-tokens-day" => {
                     // Most constrained stated token window.
-                    if let Ok(parsed) = value.parse::<u64>() {
+                    if let Some(parsed) = parse_count(value) {
                         remaining_tokens =
                             Some(remaining_tokens.map_or(parsed, |cur| cur.min(parsed)));
                     }
@@ -304,10 +317,10 @@ impl ObservedLimit {
                         match key.trim().to_ascii_lowercase().as_str() {
                             "limit" => {
                                 limit_generic =
-                                    limit_generic.or_else(|| raw.parse::<u64>().ok());
+                                    limit_generic.or_else(|| parse_count(raw));
                             }
                             "remaining" | "r" => {
-                                if let Ok(parsed) = raw.parse::<u64>() {
+                                if let Some(parsed) = parse_count(raw) {
                                     remaining_generic = Some(
                                         remaining_generic.map_or(parsed, |cur| cur.min(parsed)),
                                     );
@@ -413,6 +426,20 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     }
     if let Ok(secs) = v.parse::<u64>() {
         return Some(secs.saturating_mul(1000));
+    }
+    // Exponent delay-seconds (`1e2` — wave 109 batch
+    // A): the body/reset/ms readers already accept
+    // the spelling; here it stated no wait at all.
+    if v.bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+        && v.bytes().any(|b| matches!(b, b'e' | b'E'))
+    {
+        if let Ok(secs) = v.parse::<f64>() {
+            if secs.is_finite() && secs >= 0.0 {
+                return Some((secs * 1000.0).ceil() as u64);
+            }
+        }
+        return None;
     }
     if let Some(ms) = parse_fractional_seconds_ms(v) {
         return Some(ms);
@@ -1836,6 +1863,27 @@ mod tests {
         assert_eq!(o.limit_tokens, Some(10_000));
         assert_eq!(parse_retry_after_ms("00:01:30", NOW), Some(90_000));
         let o = parse(vec![("x-ratelimit-reset", "0:01:30")]).expect("colon reset parses");
+        assert_eq!(o.reset_after_ms, Some(90_000));
+    }
+
+    #[test]
+    fn retry_after_exponent_and_float_counts_wave109() {
+        // Wave 109 batch A: a `Retry-After` stated in
+        // exponent form (`1e2`, as the body/reset/ms
+        // readers already accept) stated no wait, and
+        // integral-float limit/remaining counts
+        // (`0.0`) paced nothing, so an exhausted window
+        // read as window left.
+        assert_eq!(parse_retry_after_ms("1e2", NOW), Some(100_000));
+        assert_eq!(parse_retry_after_ms("1.5e1", NOW), Some(15_000));
+        let o = parse(vec![
+            ("x-ratelimit-limit-requests", "100.0"),
+            ("x-ratelimit-remaining-requests", "0.0"),
+            ("x-ratelimit-reset-requests", "90"),
+        ])
+        .expect("float counts parse");
+        assert_eq!(o.limit_requests, Some(100));
+        assert_eq!(o.remaining_requests, Some(0));
         assert_eq!(o.reset_after_ms, Some(90_000));
     }
 }
