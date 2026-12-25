@@ -6,6 +6,47 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 112 numbers/deploy**: binary
+  17,024,504 bytes (17.02 MB / 16.24 MiB, sha256
+  `78c59765...47ce`), 2849 tests listed (batch C
+  full run 2847 pass, failures the sandbox
+  UDP-loopback environmental plus 1 timing flake
+  passing isolated), local models 62
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 51 latency p50, 52 offer), Rust 267,892
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-112 binary (sha256 verified,
+  wave-111 kept bak-pre-wave112): assignment 200
+  in 5 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.48 s.
+  External VM sync in the wave-112 delta.
+- **Wave 112 batch C first-touch**: Docker
+  healthcheck follows TOML-escaped and multiline
+  host/key/table spellings, multiline content
+  consumed and never parsed as keys; script
+  refusals never echo control-carrying operator
+  values (proof/demo/installer/healthcheck, ps1
+  parity); entrypoint recognises the relative
+  default-config spelling from the working
+  directory and refuses to plant for
+  trailing-slash spellings the binary cannot open.
+- **Wave 112 batch B load/assignment**: deadline
+  at fetch start for flight-owned backend scans
+  and the readiness ping, so no obsolete scan
+  runs past the flight cap holding the connection
+  mutex; costs pair shares one deadline; a DNS
+  lookup queued past its deadline never runs
+  holding the gate permit; a superseded
+  measured-stats feed skips instead of
+  overwriting newer stats.
+- **Wave 112 batch A quota/key**: dotted slug
+  twins of the quota/auth/billing/rate/overload/
+  permission/dead-model/overflow/content codes
+  across core needle lists, config scope/billing
+  lists, and in-stream vocabulary
+  canonicalization; per-model dotted scope still
+  wins; a dot parameter suffix is a client
+  parameter error.
 - **Wave 111 numbers/deploy**: binary
   16,993,144 bytes (16.99 MB / 16.21 MiB, sha256
   `01cb6293...3e9a`), 2843 tests listed (batch C
