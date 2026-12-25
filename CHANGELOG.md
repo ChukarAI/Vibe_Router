@@ -6,6 +6,45 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 114 numbers/deploy**: binary
+  17,090,424 bytes (17.09 MB / 16.30 MiB, sha256
+  `ceea0995...8c0c`), 2859 tests listed (batch C
+  full run 2858 pass, sole failure the sandbox
+  UDP-loopback environmental), local models 64
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 52 latency p50, 53 offer), Rust 269,780
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-114 binary (sha256 verified,
+  wave-113 kept bak-pre-wave114): assignment 200
+  in 5 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.48 s.
+  External VM sync in the wave-114 delta.
+- **Wave 114 batch C first-touch**: installer
+  mirror base URL authority (bad/oversized/+
+  port, port 0, empty or garbage host, unbalanced
+  or doubled bracket, `file://host`) refused by
+  name pre-download in install.sh and install.ps1
+  instead of curl verbatim blaming unpublished
+  assets; proof.sh host twin refused at setup.
+- **Wave 114 batch B load/assignment**: payload
+  flight waiter never accepts the pre-generation
+  payload it arrived behind by re-waiting the
+  landed-but-not-cleared flight. Deploy scripts:
+  lock-path directory no longer silences watchdog
+  or supervisor forever; supervisor never spawns
+  a second router beside a live pre-bind own pid.
+- **Wave 114 batch A quota/key**: standard typed
+  verdict codes the needle lists never learned
+  (bare `rate-limit`/`throttling_error` pacing,
+  `authorization_error` and OAuth
+  `invalid_token`/`token_expired` auth,
+  `insufficient_permissions` permission, bare
+  organisation/workspace/project/user blocked
+  forms and depleted credits/quota/allowance
+  account verdicts, `model_not_supported`,
+  `prompt_too_long`, `content_moderation`)
+  judged in every layer; typed allowance
+  verdicts book 429 in-stream.
 - **Wave 113 numbers/deploy**: binary
   17,038,456 bytes (17.04 MB / 16.25 MiB, sha256
   `96086c80...95dc`), 2855 tests listed (batch C
