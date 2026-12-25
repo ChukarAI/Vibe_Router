@@ -6,6 +6,43 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 113 numbers/deploy**: binary
+  17,038,456 bytes (17.04 MB / 16.25 MiB, sha256
+  `96086c80...95dc`), 2855 tests listed (batch C
+  full run 2853 pass, failures the sandbox
+  UDP-loopback environmental plus 1 timing flake
+  passing isolated), local models 64
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 52 latency p50, 53 offer), Rust 268,958
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-113 binary (sha256 verified,
+  wave-112 kept bak-pre-wave113): assignment 200
+  in 8 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.67 s.
+  External VM sync in the wave-113 delta.
+- **Wave 113 batch C first-touch**: Docker
+  entrypoint and healthcheck accept the
+  `--port +NNNNN` spelling the binary serves;
+  proof.sh refuses userinfo in `VIBE_ROUTER_URL`
+  by name at setup; one leading UTF-8 BOM is
+  ignored on every JSON ingress surface and on
+  MCP stdin lines, double BOM stays an error.
+- **Wave 113 batch B load/assignment**: final
+  shutdown snapshot bounds its flush and lock
+  waits at the snapshot deadline; an evidence
+  seed save that lands late never overwrites a
+  fresher standing row. Deploy scripts: FIFO
+  lock/log/pid targets no longer wedge watchdog
+  or supervisor.
+- **Wave 113 batch A quota/key**: squashed
+  camelCase typed twins of the quota/auth/
+  billing/rate/overload/permission/dead-model/
+  overflow/content codes judged in every layer;
+  candidate-scoped 406/407/414/417/431 fail
+  over instead of stopping the chain, 425 Too
+  Early cools transiently so a stated wait
+  floors it, and wording verdicts on those
+  envelopes rotate/pace/retire keys.
 - **Wave 112 numbers/deploy**: binary
   17,024,504 bytes (17.02 MB / 16.24 MiB, sha256
   `78c59765...47ce`), 2849 tests listed (batch C
