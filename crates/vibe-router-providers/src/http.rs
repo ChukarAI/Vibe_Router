@@ -53,15 +53,15 @@ use vibe_router_core::{
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
     is_auth_verdict_on_pacing_envelope, is_auth_wording, is_clear_account_wording,
     is_content_filter_error, is_content_filter_only_wording, is_content_filter_wording,
-    is_overloaded_wording, is_permission_wording, is_quota_account_wording, is_quota_wording,
-    is_rate_limit_wording, key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable,
-    openai_body_usable, openai_choice_error, openai_choice_error_finished, openai_choice_usable,
-    read_canonical_usage, scrub_exact_secrets, scrub_upstream_error_message,
-    token_field_unreadable, typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker,
-    ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound,
-    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
-    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
-    UpstreamResponse, Usage, WireFormat,
+    is_context_overflow_only_wording, is_dead_model_only_wording, is_overloaded_wording,
+    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
+    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
+    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
+    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable,
+    typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
+    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
+    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -2243,6 +2243,15 @@ fn percent_decode(value: &str) -> String {
 /// typed/text rate-limit verdict riding a 400/409/422 envelope is the
 /// same pacing fault (in-stream parity) and rotates/marks the same
 /// way; a generic 400 and a content-filter refusal do not.
+/// A candidate-scoped-only verdict (wave 110 batch A):
+/// dead model / context overflow stated alone, the
+/// content-filter exemption's sibling — every pooled
+/// key states it identically, so it rotates, retires,
+/// and paces no key whatever envelope carries it.
+fn is_candidate_scoped_only_detail(detail: &str) -> bool {
+    is_dead_model_only_wording(detail) || is_context_overflow_only_wording(detail)
+}
+
 fn is_rate_limited(resp: &UpstreamResponse) -> bool {
     let UpstreamResponse::Json { status, body, .. } = resp else {
         return false;
@@ -2253,7 +2262,7 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
     // pooled key for a refusal every key states
     // identically, whatever envelope or typed code
     // carries it.
-    if is_content_filter_only_wording(&detail) {
+    if is_content_filter_only_wording(&detail) || is_candidate_scoped_only_detail(&detail) {
         return false;
     }
     // A typed numeric verdict is the verdict the
@@ -2373,6 +2382,11 @@ fn stated_wait_in_body(body: &serde_json::Value) -> Option<Duration> {
 /// rotating through and retiring the whole pool on a
 /// refusal every key would state identically.
 fn is_key_fault(resp: &UpstreamResponse) -> bool {
+    // Wave 110 batch A: a candidate-scoped-only verdict
+    // retires no key on any envelope or typed code.
+    if is_candidate_scoped_only_detail(&response_detail(resp)) {
+        return false;
+    }
     // Typed numeric verdict on any envelope (wave 102
     // batch A), mirroring `is_rate_limited`: a typed
     // 401/403 wrapped in 503/408/404 is the dead-key
@@ -2515,8 +2529,11 @@ fn response_stated_wait(
 /// rotate on 402. Pooled sibling policy is unchanged.
 fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
     // A content-only verdict marks no key on any
-    // envelope (wave 97 batch A), 402 included.
-    if is_content_filter_only_wording(&response_detail(resp)) {
+    // envelope (wave 97 batch A), 402 included; a
+    // candidate-scoped-only verdict likewise (wave 110
+    // batch A: a dead model on 402 is not billing).
+    let detail = response_detail(resp);
+    if is_content_filter_only_wording(&detail) || is_candidate_scoped_only_detail(&detail) {
         return false;
     }
     if matches!(resp, UpstreamResponse::Json { status: 402, .. }) {
@@ -6081,6 +6098,10 @@ impl StreamCompletion {
                 outcome
             };
             let key_action = match typed.status {
+                // Wave 110 batch A: a candidate-scoped-only
+                // verdict marks no key on any envelope,
+                // pre-stream parity.
+                _ if is_candidate_scoped_only_detail(&typed.detail) => KeyAction::None,
                 // A content-only verdict retires no key
                 // (wave 90 batch A, pre-stream parity;
                 // wave 98 batch A: quota/auth wording

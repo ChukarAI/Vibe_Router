@@ -6339,6 +6339,83 @@ async fn content_filter_429_402_does_not_rotate_or_cool_keys_wave97() {
     }
 }
 
+/// Wave 110 batch A: a dead-model / context-overflow
+/// verdict riding a 401/403/429/402 envelope rotated
+/// through and retired/paced every pooled key (or marked
+/// the tried key at the account floor on 402) for a
+/// candidate fault every key states identically, where
+/// the content-filter sibling touches no key. Exactly
+/// one send, every key healthy; auth wording beside the
+/// dead model still rotates.
+#[tokio::test]
+async fn candidate_scoped_401_403_429_402_does_not_rotate_or_mark_keys_wave110() {
+    for (status, body) in [
+        (
+            401u16,
+            r#"{"error":{"message":"model not found: llama-x","code":"model_not_found"}}"#,
+        ),
+        (
+            403,
+            r#"{"error":{"message":"prompt is too long: 9000 tokens > 8000 maximum"}}"#,
+        ),
+        (
+            429,
+            r#"{"error":{"message":"unknown model: llama-x","code":"unknown_model"}}"#,
+        ),
+        (
+            402,
+            r#"{"error":{"message":"model not found: llama-x","code":"model_not_found"}}"#,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2", "k3"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+            "candidate-scoped {status} surfaces for failover: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(1).await, 1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            mock.request_count(),
+            1,
+            "candidate-scoped {status} must not rotate"
+        );
+        assert_eq!(
+            registry.provider("mock").unwrap().key_pool.healthy_keys(),
+            3,
+            "candidate-scoped {status} must not mark any key"
+        );
+    }
+    // Counter-test: auth wording beside the dead model
+    // is the key fault too and still rotates.
+    let mock = MockUpstream::sequence(vec![
+        crate::mock::Reply::Json(
+            401,
+            r#"{"error":{"message":"model not found; invalid api key"}}"#.into(),
+        ),
+        crate::mock::Reply::Json(200, OK_JSON.into()),
+    ])
+    .await;
+    let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+    let resp = HttpUpstream::new(registry.clone())
+        .execute(req("mock", false, Duration::from_secs(5)))
+        .await;
+    assert!(matches!(resp, UpstreamResponse::Json { status: 200, .. }));
+    assert_eq!(mock.wait_for_requests(2).await, 2, "auth+dead rotates");
+    assert_eq!(
+        registry.provider("mock").unwrap().key_pool.healthy_keys(),
+        1,
+        "auth+dead retires exactly the tried key"
+    );
+}
+
 /// Wave 98 batch A: content wording beside a quota or
 /// auth verdict on a 401/403 envelope is not a
 /// content-only verdict — the upstream stated the

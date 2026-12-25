@@ -36,16 +36,18 @@ pub mod upstream;
 
 pub use candidate::{Candidate, Resolution};
 pub use classify::{
-    body_stated_wait, body_stated_wait_at, error_detail, floor_fallback_cooldown,
-    in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
-    is_auth_verdict_on_pacing_envelope, is_auth_wording, is_clear_account_wording,
-    is_content_filter_error, is_content_filter_only_wording, is_content_filter_wording,
-    is_invalid_model_wording, is_overloaded_wording, is_permission_wording,
-    is_quota_account_billing_wording, is_quota_account_wording, is_quota_wording,
-    is_rate_limit_wording, key_cooldown_floor, key_cooldown_floor_for_status, parse_stated_wait,
-    pool_less_generic_auth_outcome, pre_stream_effective_status, scrub_exact_secrets,
-    scrub_upstream_error_message, typed_numeric_status, ErrorClassifier, RetryHint,
-    ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS, QUOTA_NEEDLES,
+    body_stated_wait, body_stated_wait_at, candidate_scoped_verdict_status, error_detail,
+    floor_fallback_cooldown, in_stream_error_detail, in_stream_error_status,
+    is_account_billing_wording, is_auth_verdict_on_pacing_envelope, is_auth_wording,
+    is_clear_account_wording, is_content_filter_error, is_content_filter_only_wording,
+    is_content_filter_wording, is_context_overflow_only_wording, is_context_overflow_wording,
+    is_dead_model_only_wording, is_invalid_model_wording, is_overloaded_wording,
+    is_permission_wording, is_quota_account_billing_wording, is_quota_account_wording,
+    is_quota_wording, is_rate_limit_wording, key_cooldown_floor, key_cooldown_floor_for_status,
+    parse_stated_wait, pool_less_generic_auth_outcome, pre_stream_effective_status,
+    scrub_exact_secrets, scrub_upstream_error_message, typed_numeric_status, ErrorClassifier,
+    RetryHint, ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS,
+    QUOTA_NEEDLES,
 };
 pub use client_deadline::{
     parse_client_deadline_ms, ClientDeadline, DeadlineSource, CLIENT_DEADLINE_DISABLED_MESSAGE,

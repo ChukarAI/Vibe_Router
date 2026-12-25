@@ -52,7 +52,8 @@ use std::time::Duration;
 
 use vibe_router_core::{
     floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
-    is_content_filter_wording, is_invalid_model_wording, is_overloaded_wording,
+    is_content_filter_wording, is_context_overflow_only_wording, is_context_overflow_wording,
+    is_dead_model_only_wording, is_invalid_model_wording, is_overloaded_wording,
     is_permission_wording, is_rate_limit_wording, parse_stated_wait, CooldownScope,
     ErrorClassifier, Fallback, Outcome, RetryHint,
 };
@@ -702,52 +703,50 @@ fn scope_for(status: u16, lower: &str) -> CooldownScope {
     }
 }
 
-/// Narrow context-overflow wording for an upstream 400/413
-/// (already lowercased, message plus `(code: …)` when the
-/// transport extracted one). Phrase-shaped like the
-/// invalid-model list, token-bounded the same way: a bare
-/// "too many tokens" or "capacity exceeded" is not enough
-/// (rate-limit and parameter errors say those too), and a
-/// parameter-shaped continuation ("context length exceeded
-/// parameter …") stays a client error.
-fn is_context_overflow_wording(lower: &str) -> bool {
-    const PHRASES: &[&str] = &[
-        // Machine codes (error.code, appended by the driver).
-        "context_length_exceeded",
-        "context_window_exceeded",
-        // OpenAI / OpenRouter / vLLM: "This model's maximum
-        // context length is N tokens. However, …".
-        "maximum context length",
-        "context length exceeded",
-        // OpenAI: "Your input exceeds the context window of
-        // this model. Please adjust your input and try again."
-        "exceeds the context window",
-        "exceed the context window",
-        "context window exceeded",
-        // Anthropic: "prompt is too long: N tokens > M maximum".
-        "prompt is too long",
-        // Gemini: "The input token count (N) exceeds the
-        // maximum number of tokens allowed (M)."
-        "exceeds the maximum number of tokens",
-        "maximum number of tokens allowed",
-        // OpenAI / Groq / vLLM remediation wording.
-        "reduce the length of the messages",
-        "reduce the length of the input",
-        // llama.cpp: "the request exceeds the available
-        // context size, try increasing it".
-        "exceeds the available context size",
-        "available context size exceeded",
-        // Bedrock: "Input is too long for requested model".
-        "input is too long for",
-    ];
-    PHRASES
-        .iter()
-        .any(|phrase| vibe_router_core::classify::bounded_phrase(lower, phrase))
-}
-
 impl ErrorClassifier for ConfigClassifier {
     fn classify(&self, status: u16, body_text: &str, prev_level: u32) -> Outcome {
         let lower = body_text.to_ascii_lowercase();
+
+        // Candidate-scoped-only verdict (wave 110 batch
+        // A): a dead model or context overflow stated
+        // alone books its candidate verdict on every
+        // envelope — judged at a default 401/403 status
+        // rule it failed over cooling nothing and
+        // re-burned an attempt every request, at 402 it
+        // cooled the provider as billing, at 429/503 it
+        // cooled the model for a request it serves
+        // smaller. An explicit operator rule (one not
+        // byte-identical to a default, as `verdict`
+        // judges scope) still wins; the default table
+        // does not override the stated verdict.
+        // A 404/410 envelope already books the
+        // dead-candidate verdict, overflow wording
+        // included (settled wave 43 semantics).
+        let dead_model = !matches!(status, 404 | 410) && is_dead_model_only_wording(&lower);
+        let overflow =
+            !dead_model && !matches!(status, 404 | 410) && is_context_overflow_only_wording(&lower);
+        if dead_model || overflow {
+            let text_plausible = matches!(status, 401 | 402 | 403 | 408 | 429) || status >= 500;
+            let operator_rule_matches = self.rules.iter().any(|rule| {
+                !self.defaults.iter().any(|d| d == rule)
+                    && match &rule.match_ {
+                        ErrorRuleMatch::Text(needle) => {
+                            text_plausible
+                                && !lower.is_empty()
+                                && lower.contains(&needle.to_ascii_lowercase())
+                        }
+                        ErrorRuleMatch::Status(s) => *s == status,
+                    }
+            });
+            if !operator_rule_matches {
+                if dead_model {
+                    return Outcome::Fallback(
+                        Fallback::new(status).with_cooldown(self.dead_candidate_cooldown()),
+                    );
+                }
+                return Outcome::ContextOverflow { status };
+            }
+        }
 
         // Text rules are gated to statuses where overload/quota
         // wording is plausible provider/account evidence. Without
@@ -2287,5 +2286,52 @@ mod tests {
         );
         let o = c.classify(400, "request failed (code: server_overloaded)", 0);
         assert!(matches!(o, Outcome::Fallback(_)), "{o:?}");
+    }
+
+    #[test]
+    fn candidate_scoped_verdict_on_quota_auth_envelopes_wave110() {
+        // Wave 110 batch A: with the default table, a
+        // dead-model verdict on 401/403 failed over
+        // cooling nothing (re-burning an attempt every
+        // request), on 402 cooled the provider as
+        // billing, and a context overflow on 429/402
+        // cooled the model/provider for a request the
+        // candidate serves at a smaller size. The
+        // candidate-scoped verdict stands on every
+        // envelope; an explicit operator rule still wins.
+        let c = classifier(default_error_rules());
+        for status in [401, 402, 403, 429, 503] {
+            let o = c.classify(status, "model not found: llama-x", 0);
+            assert!(
+                fb(&o).cooldown >= Some(Duration::from_secs(600)),
+                "{status} dead-candidate scale: {o:?}"
+            );
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Model,
+                "{status} model scope: {o:?}"
+            );
+            let o = c.classify(status, "prompt is too long: 9000 tokens > 8000 maximum", 0);
+            assert!(
+                matches!(o, Outcome::ContextOverflow { .. }),
+                "{status} overflow verdict: {o:?}"
+            );
+        }
+        // Quota wording beside the dead model keeps the
+        // quota verdict.
+        let o = c.classify(429, "model not found; insufficient_quota", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        // An explicit operator status rule still wins
+        // (a rule byte-identical to a default is the
+        // default verdict, as scope judging reads it).
+        let c = classifier(vec![ErrorRule {
+            match_: ErrorRuleMatch::Status(401),
+            fallback: true,
+            backoff: false,
+            cooldown_ms: Some(5_000),
+            failover_without_cooldown: false,
+        }]);
+        let o = c.classify(401, "model not found: llama-x", 0);
+        assert_eq!(fb(&o).cooldown, Some(Duration::from_millis(5_000)), "{o:?}");
     }
 }

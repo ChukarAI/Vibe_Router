@@ -789,6 +789,110 @@ pub fn is_content_filter_only_wording(text: &str) -> bool {
         && !is_overloaded_wording(text)
 }
 
+/// Narrow context-overflow wording (shared core verdict,
+/// wave 110 batch A; the phrase list lived in the config
+/// classifier, so no other layer could judge it).
+/// Phrase-shaped like the invalid-model list,
+/// token-bounded the same way: a bare "too many tokens"
+/// or "capacity exceeded" is not enough (rate-limit and
+/// parameter errors say those too), and a
+/// parameter-shaped continuation ("context length
+/// exceeded parameter …") stays a client error.
+pub fn is_context_overflow_wording(text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        // Machine codes (error.code, appended by the driver).
+        "context_length_exceeded",
+        "context_window_exceeded",
+        // OpenAI / OpenRouter / vLLM: "This model's maximum
+        // context length is N tokens. However, …".
+        "maximum context length",
+        "context length exceeded",
+        // OpenAI: "Your input exceeds the context window of
+        // this model. Please adjust your input and try again."
+        "exceeds the context window",
+        "exceed the context window",
+        "context window exceeded",
+        // Anthropic: "prompt is too long: N tokens > M maximum".
+        "prompt is too long",
+        // Gemini: "The input token count (N) exceeds the
+        // maximum number of tokens allowed (M)."
+        "exceeds the maximum number of tokens",
+        "maximum number of tokens allowed",
+        // OpenAI / Groq / vLLM remediation wording.
+        "reduce the length of the messages",
+        "reduce the length of the input",
+        // llama.cpp: "the request exceeds the available
+        // context size, try increasing it".
+        "exceeds the available context size",
+        "available context size exceeded",
+        // Bedrock: "Input is too long for requested model".
+        "input is too long for",
+    ];
+    let lower = text.to_ascii_lowercase();
+    PHRASES.iter().any(|phrase| bounded_phrase(&lower, phrase))
+}
+
+/// A candidate-scoped verdict (dead model, context
+/// overflow) stating no quota/account/auth/pacing fault
+/// beside it (wave 110 batch A), exactly as
+/// [`is_content_filter_only_wording`] judges the content
+/// verdict: every pooled key states it identically, so
+/// it rotates/retires/paces no key, cools no provider,
+/// and books the candidate verdict (dead-candidate
+/// cooldown, larger-window failover) whatever envelope
+/// carried it. A second stated fault keeps its own
+/// verdict.
+fn is_candidate_scoped_only(text: &str, candidate: bool) -> bool {
+    candidate
+        && !is_content_filter_wording(text)
+        && !is_quota_wording(text)
+        && !is_clear_account_wording(text)
+        && !is_account_billing_wording(text)
+        && !is_auth_wording(text)
+        && !is_permission_wording(text)
+        && !is_rate_limit_wording(text)
+        && !is_overloaded_wording(text)
+}
+
+/// Dead-model wording alone (wave 110 batch A): see
+/// [`is_candidate_scoped_only`].
+pub fn is_dead_model_only_wording(text: &str) -> bool {
+    is_candidate_scoped_only(text, is_invalid_model_wording(text))
+}
+
+/// Context-overflow wording alone (wave 110 batch A):
+/// see [`is_candidate_scoped_only`].
+pub fn is_context_overflow_only_wording(text: &str) -> bool {
+    is_candidate_scoped_only(text, is_context_overflow_wording(text))
+}
+
+/// The status a candidate-scoped-only verdict stands
+/// for (wave 110 batch A), when it overrides the stated
+/// envelope/typed status: content-only on a
+/// pacing/billing/provider envelope is the 403
+/// failover-without-cooldown verdict, dead-model-only
+/// and overflow-only are the 400 the classifier judges
+/// as dead-candidate / larger-window. Envelopes already
+/// stating the candidate verdict (404/410 dead catalog,
+/// 413 overflow) keep their status (`None`).
+pub fn candidate_scoped_verdict_status(status: u16, detail: &str) -> Option<u16> {
+    if (matches!(status, 402 | 404 | 408 | 410 | 429) || status >= 500)
+        && is_content_filter_only_wording(detail)
+    {
+        return Some(403);
+    }
+    if !matches!(status, 404 | 410) && is_dead_model_only_wording(detail) {
+        return Some(400);
+    }
+    // A 404/410 envelope already books the dead-candidate
+    // verdict, overflow wording included (settled wave 43
+    // semantics); a 413 already states the overflow.
+    if !matches!(status, 404 | 410 | 413) && is_context_overflow_only_wording(detail) {
+        return Some(400);
+    }
+    None
+}
+
 /// The longest wait an error body states in its own
 /// fields (wave 90 batch A), capped at one day — the
 /// error layer's advertised-wait ceiling, and the clamp
@@ -1722,6 +1826,24 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     // numeric rides beside it (wave 90 batch A).
     if is_content_filter_wording(&vocabulary) {
         return (403, retry_after);
+    }
+    // Wave 110 batch A: a dead-model / context-overflow
+    // verdict stated alone is the candidate-scoped 400
+    // whatever numeric envelope rides beside it — judged
+    // at a typed 401/402/429 it retired/paced the serving
+    // key and cooled the provider as billing. Vocabulary
+    // and message judge together, so a typed quota/auth
+    // token beside the wording keeps its verdict.
+    let combined = format!("{vocabulary} {message}");
+    // A numeric 404/410 already states the dead-candidate
+    // verdict and a numeric 413 the overflow; those keep
+    // their status below.
+    let stated_dead = numeric_codes.iter().any(|code| matches!(code, 404 | 410));
+    let stated_overflow = stated_dead || numeric_codes.contains(&413);
+    if (!stated_dead && is_dead_model_only_wording(&combined))
+        || (!stated_overflow && is_context_overflow_only_wording(&combined))
+    {
+        return (400, retry_after);
     }
     for (index, code) in numeric_codes.iter().enumerate() {
         let code = *code;
@@ -2906,10 +3028,13 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
             let encoded_opener = bytes.get(i) == Some(&want)
                 && match want {
                     b'&' => {
-                        text[i + 1..].starts_with("amp;")
-                            || text[i + 1..].starts_with("#38;")
-                            || text[i + 1..].starts_with("#x26;")
-                            || text[i + 1..].starts_with("#X26;")
+                        // Wave 110 batch A: uppercase and
+                        // semicolon-less entity spellings
+                        // state the same byte.
+                        let rest = text[i + 1..].to_ascii_lowercase();
+                        rest.starts_with("amp")
+                            || rest.starts_with("#38")
+                            || rest.starts_with("#x26")
                     }
                     b'%' => {
                         bytes
@@ -2939,40 +3064,64 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
                 j += 1;
                 encoded = true;
             } else if bytes.get(i) == Some(&b'&')
-                && ["amp;", "lt;", "gt;", "quot;", "apos;"]
+                && ["amp", "lt", "gt", "quot", "apos"]
                     .iter()
-                    .any(|entity| text[i + 1..].starts_with(entity))
+                    .any(|entity| text[i + 1..].to_ascii_lowercase().starts_with(entity))
             {
                 // Wave 109 batch A: a named HTML entity
                 // (`&amp;`) states one byte, as the
                 // numeric spelling below already does.
-                let (entity, ch) = [
-                    ("amp;", '&'),
-                    ("lt;", '<'),
-                    ("gt;", '>'),
-                    ("quot;", '"'),
-                    ("apos;", '\''),
+                // Wave 110 batch A: the uppercase
+                // (`&AMP;`) and legacy semicolon-less
+                // (`&amp`) spellings a browser decodes
+                // state it too (`&apos` has no legacy
+                // form and keeps its semicolon).
+                let lower_rest = text[i + 1..].to_ascii_lowercase();
+                let (len, ch) = [
+                    ("amp", '&', true),
+                    ("lt", '<', true),
+                    ("gt", '>', true),
+                    ("quot", '"', true),
+                    ("apos", '\'', false),
                 ]
                 .into_iter()
-                .find(|(entity, _)| text[i + 1..].starts_with(entity))
-                .expect("checked above");
+                .find_map(|(name, ch, legacy)| {
+                    if lower_rest.starts_with(&format!("{name};")) {
+                        Some((name.len() + 1, ch))
+                    } else if legacy && lower_rest.starts_with(name) {
+                        Some((name.len(), ch))
+                    } else {
+                        None
+                    }
+                })?;
                 let rest = secret.get(j..)?;
                 if !rest.starts_with(ch) {
                     return None;
                 }
-                i += 1 + entity.len();
+                i += 1 + len;
                 j += ch.len_utf8();
                 encoded = true;
             } else if bytes.get(i) == Some(&b'&') && bytes.get(i + 1) == Some(&b'#') {
                 // Wave 108 batch A: an HTML-entity echo
                 // (`&#107;`, `&#x6b;`) states one byte.
+                // Wave 110 batch A: the semicolon-less
+                // spelling decodes the same way, and the
+                // digit scan stops at the base's own
+                // digits (a following letter is the next
+                // secret byte, not part of the entity).
                 let hex_entity = matches!(bytes.get(i + 2), Some(b'x' | b'X'));
                 let digits_start = if hex_entity { i + 3 } else { i + 2 };
                 let mut end = digits_start;
-                while bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric()) {
+                while bytes.get(end).is_some_and(|b| {
+                    if hex_entity {
+                        b.is_ascii_hexdigit()
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                }) {
                     end += 1;
                 }
-                if bytes.get(end) != Some(&b';') || end == digits_start {
+                if end == digits_start {
                     return None;
                 }
                 let digits = text.get(digits_start..end)?;
@@ -2982,7 +3131,11 @@ pub fn scrub_exact_secrets(text: &str, secrets: &[String]) -> String {
                 if !rest.starts_with(ch) {
                     return None;
                 }
-                i = end + 1;
+                i = if bytes.get(end) == Some(&b';') {
+                    end + 1
+                } else {
+                    end
+                };
                 j += ch.len_utf8();
                 encoded = true;
             } else if bytes.get(i) == Some(&b'\\')
@@ -3239,6 +3392,23 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "daily_limit_reached",
     "daily_quota",
     "usage_limit_reached",
+    // Wave 110 batch A: the reached-your / exceeded
+    // spellings of the usage/daily/monthly allowance
+    // window state the same quota verdict as
+    // `usage limit reached` (a 429 "reached your usage
+    // limit" took the short pacing mark and siblings
+    // re-burned the exhausted allowance).
+    "reached your usage limit",
+    "reached the usage limit",
+    "usage limit exceeded",
+    "usage_limit_exceeded",
+    "daily limit exceeded",
+    "daily_limit_exceeded",
+    "monthly limit reached",
+    "monthly limit exceeded",
+    "monthly usage limit",
+    "monthly_limit_reached",
+    "monthly_limit_exceeded",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -3838,6 +4008,12 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
 }
 
 pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
+    // Wave 110 batch A: a candidate-scoped-only verdict
+    // (content / dead model / context overflow) stands
+    // for its own status on every envelope, as in-stream.
+    if let Some(verdict) = candidate_scoped_verdict_status(status, detail) {
+        return verdict;
+    }
     // A content-only verdict on a 429/402/5xx envelope
     // stands for the 403 failover-without-cooldown
     // verdict (wave 97 batch A): judged at its envelope
@@ -3960,6 +4136,13 @@ pub fn pool_less_generic_auth_outcome(
 ) -> Outcome {
     if matches!(status, 401 | 403)
         && !is_content_filter_only_wording(detail)
+        // Wave 110 batch A: a candidate-scoped-only
+        // verdict is not a credential fault — an overflow
+        // must not bench a healthy model on the account
+        // scale, and a dead model books its own
+        // dead-candidate verdict at the effective 400.
+        && !is_dead_model_only_wording(detail)
+        && !is_context_overflow_only_wording(detail)
         && matches!(outcome, Outcome::FailoverNoCooldown { .. })
     {
         Outcome::Fallback(
@@ -4057,6 +4240,13 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "allowance reached",
         "daily limit reached",
         "usage limit reached",
+        // Wave 110 batch A: the allowance-window
+        // spellings `is_quota_wording` learned.
+        "reached your usage limit",
+        "usage limit exceeded",
+        "daily limit exceeded",
+        "monthly limit reached",
+        "monthly limit exceeded",
         "rate limit",
         "rate_limit",
         "too many requests",
@@ -6745,6 +6935,95 @@ mod in_stream_error_status_tests {
         for echo in ["bad k7&amp;x&lt;9q2 key", "bad k7&#38;x&#60;9q2 key"] {
             let scrubbed = super::scrub_exact_secrets(echo, &secret);
             assert_eq!(scrubbed, "bad [redacted] key", "{echo}");
+        }
+    }
+
+    #[test]
+    fn candidate_scoped_verdict_on_quota_auth_envelopes_wave110() {
+        // Wave 110 batch A: a dead-model or
+        // context-overflow verdict stated alone on a
+        // 401/402/403/429/5xx envelope was judged at the
+        // envelope — every pooled key rotated and
+        // retired/paced for a candidate fault every key
+        // states identically (the content-filter
+        // exemption's sibling), a 402 cooled the whole
+        // provider as billing, and a 401 failed over
+        // cooling nothing so the dead model re-burned an
+        // attempt on every request. The candidate-scoped
+        // verdict is the 400 the classifier already
+        // judges (dead-candidate cooldown / larger-window
+        // failover); quota/auth/rate wording beside it
+        // keeps the envelope verdict.
+        for (status, detail, want) in [
+            (401, "model not found: llama-x", 400),
+            (403, "prompt is too long: 9000 tokens > 8000 maximum", 400),
+            (429, "unknown model: llama-x", 400),
+            (402, "model not found: llama-x", 400),
+            (503, "context_length_exceeded", 400),
+            (500, "invalid_model", 400),
+            // Envelopes already stating the candidate
+            // verdict keep their status.
+            (404, "model not found: llama-x", 404),
+            (413, "prompt is too long: 9000 tokens > 8000 maximum", 413),
+            (400, "model not found: llama-x", 400),
+            // A second stated fault keeps its verdict.
+            (429, "model not found; rate limit exceeded", 429),
+            (401, "invalid model; invalid api key", 401),
+            (402, "model not found; insufficient_quota", 402),
+            (403, "prompt is too long; permission denied", 403),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(status, detail),
+                want,
+                "{status} {detail}"
+            );
+        }
+        for (error, want) in [
+            (json!({"code": 401, "message": "model not found: x"}), 400),
+            (
+                json!({"code": 429, "message": "prompt is too long: 9 > 8"}),
+                400,
+            ),
+            (json!({"code": 402, "type": "invalid_model"}), 400),
+            (json!({"code": 503, "type": "context_length_exceeded"}), 400),
+            (
+                json!({"code": 429, "message": "model not found; rate limit exceeded"}),
+                429,
+            ),
+            (
+                json!({"code": 401, "type": "invalid_model", "message": "invalid api key"}),
+                401,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        // Usage/daily/monthly limit phrasings state the
+        // same allowance window as `usage limit reached`.
+        for text in [
+            "you have reached your usage limit",
+            "usage limit exceeded for this account",
+            "request failed (code: usage_limit_exceeded)",
+            "daily limit exceeded, try tomorrow",
+            "request failed (code: daily_limit_exceeded)",
+            "monthly limit reached for this key",
+            "monthly usage limit exceeded",
+        ] {
+            assert!(super::is_quota_wording(text), "{text}");
+        }
+        // Uppercase and semicolon-less HTML entities are
+        // the same echo a browser decodes.
+        let secret = vec!["k7&x<z9q2".to_string()];
+        for echo in [
+            "bad k7&AMP;x&LT;z9q2 key",
+            "bad k7&ampx&ltz9q2 key",
+            "bad k7&#38x&#60z9q2 key",
+            "bad k7&#x26x&#x3cz9q2 key",
+        ] {
+            assert_eq!(
+                super::scrub_exact_secrets(echo, &secret),
+                "bad [redacted] key",
+                "{echo}"
+            );
         }
     }
 }

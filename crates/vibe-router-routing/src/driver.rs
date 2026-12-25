@@ -1823,13 +1823,26 @@ where
                 // too (`pre_stream_effective_status`
                 // states the envelope set; every other
                 // status passes through unchanged).
-                let effective = if *status == 402 {
-                    *status
-                } else {
-                    vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
-                        vibe_router_core::pre_stream_effective_status(*status, &detail)
-                    })
-                };
+                // Wave 110 batch A: candidate-scoped-only
+                // verdict precedence, generating-walk
+                // parity (a dead model stated on 401/402
+                // records its dead-candidate verdict and
+                // estimates, instead of re-contacting the
+                // known-dead head on every count).
+                let typed_status = vibe_router_core::typed_numeric_status(body);
+                let effective = vibe_router_core::candidate_scoped_verdict_status(
+                    typed_status.unwrap_or(*status),
+                    &detail,
+                )
+                .unwrap_or_else(|| {
+                    if *status == 402 {
+                        *status
+                    } else {
+                        typed_status.unwrap_or_else(|| {
+                            vibe_router_core::pre_stream_effective_status(*status, &detail)
+                        })
+                    }
+                });
                 effective_status = Some(effective);
                 // Wave 94 batch A: a bare 402 and clear
                 // account/billing wording record too —
@@ -5263,7 +5276,14 @@ where
             // only re-burns a send before the failover the
             // verdict already decided. Generic rate-limit /
             // overload wording keeps the table's retry.
-            let retry_hint = if vibe_router_core::is_quota_account_billing_wording(&detail) {
+            // Wave 110 batch A: a dead-model / overflow
+            // verdict likewise never changes inside one
+            // request; retrying the same candidate only
+            // re-burns a send before the failover.
+            let retry_hint = if vibe_router_core::is_quota_account_billing_wording(&detail)
+                || vibe_router_core::is_dead_model_only_wording(&detail)
+                || vibe_router_core::is_context_overflow_only_wording(&detail)
+            {
                 None
             } else {
                 self.classifier.retry_for(status)
@@ -6770,13 +6790,27 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // Wave 103 batch A: the wording verdict
                 // governs on candidate-fault envelopes
                 // too, as the count path judges it.
-                let effective_status = if *status == 402 {
-                    *status
-                } else {
-                    vibe_router_core::typed_numeric_status(body).unwrap_or_else(|| {
-                        vibe_router_core::pre_stream_effective_status(*status, &message)
-                    })
-                };
+                // Wave 110 batch A: a candidate-scoped-only
+                // verdict (dead model / overflow / content
+                // on a pacing envelope) stands for its own
+                // status over a typed numeric code and the
+                // 402 envelope alike — judged at either it
+                // cooled the provider/keys for a candidate
+                // fault. Every other 402 keeps billing.
+                let typed_status = vibe_router_core::typed_numeric_status(body);
+                let effective_status = vibe_router_core::candidate_scoped_verdict_status(
+                    typed_status.unwrap_or(*status),
+                    &message,
+                )
+                .unwrap_or_else(|| {
+                    if *status == 402 {
+                        *status
+                    } else {
+                        typed_status.unwrap_or_else(|| {
+                            vibe_router_core::pre_stream_effective_status(*status, &message)
+                        })
+                    }
+                });
                 let fields = UpstreamErrorFields::from_body(body);
                 // The classifier keeps the appended tokens;
                 // the client message drops them once they
