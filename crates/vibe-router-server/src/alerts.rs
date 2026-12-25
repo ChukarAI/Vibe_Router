@@ -806,18 +806,18 @@ enum AttemptOutcome {
     Permanent(String),
 }
 
-/// Retry classification: 2xx delivered; 408/429/5xx and
+/// Retry classification: 2xx delivered; 408/425/429/5xx and
 /// transport errors retry; every other status (including
 /// 3xx — redirects are never followed, so a redirect is a
 /// misconfigured receiver, not a hop to chase) is permanent.
-/// A `Retry-After` hint is honoured only on 429/503, the
+/// A `Retry-After` hint is honoured only on 425/429/503, the
 /// statuses that state a wait (wave 57 audit).
 fn classify_status(status: u16, retry_after: Option<Duration>) -> AttemptOutcome {
     match status {
         200..=299 => AttemptOutcome::Delivered(status),
-        408 | 429 | 500..=599 => AttemptOutcome::Retryable(
+        408 | 425 | 429 | 500..=599 => AttemptOutcome::Retryable(
             format!("receiver answered {status}"),
-            retry_after.filter(|_| matches!(status, 429 | 503)),
+            retry_after.filter(|_| matches!(status, 425 | 429 | 503)),
         ),
         _ => AttemptOutcome::Permanent(format!("receiver answered {status}")),
     }

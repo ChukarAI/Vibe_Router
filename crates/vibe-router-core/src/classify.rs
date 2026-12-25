@@ -531,6 +531,15 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "safety.filter",
         "prohibited.content",
         "moderation.blocked",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens (`SafetyFilter`,
+        // `ContentFilterError`) state the same
+        // verdict as their underscored twins.
+        "contentpolicy",
+        "safetyfilter",
+        "prohibitedcontent",
+        "moderationblocked",
+        "contentfiltererror",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -853,6 +862,10 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "available context size exceeded",
         // Bedrock: "Input is too long for requested model".
         "input is too long for",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same verdict.
+        "contextlengthexceeded",
+        "contextwindowexceeded",
     ];
     let lower = text.to_ascii_lowercase();
     PHRASES.iter().any(|phrase| bounded_phrase(&lower, phrase))
@@ -902,7 +915,10 @@ pub fn is_context_overflow_only_wording(text: &str) -> bool {
 /// stating the candidate verdict (404/410 dead catalog,
 /// 413 overflow) keep their status (`None`).
 pub fn candidate_scoped_verdict_status(status: u16, detail: &str) -> Option<u16> {
-    if (matches!(status, 402 | 404 | 408 | 410 | 429) || status >= 500)
+    if (matches!(
+        status,
+        402 | 404 | 406 | 407 | 408 | 410 | 414 | 417 | 425 | 429 | 431
+    ) || status >= 500)
         && is_content_filter_only_wording(detail)
     {
         return Some(403);
@@ -1843,11 +1859,43 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         ("invalidrequest", "invalid_request"),
         ("invalidargument", "invalid_argument"),
         ("contentfilter", "content_filter"),
+        // Wave 113 batch A: before the bare
+        // `notfound` canonicalization below, which
+        // would otherwise rewrite these first.
+        ("modelnotfound", "model_not_found"),
+        ("deploymentnotfound", "deployment_not_found"),
         ("notfound", "not_found"),
         // Wave 109 batch A: Azure's authorization
         // verdict and Groq's decommissioned model.
         ("authorizationfailed", "authorization_failed"),
         ("modeldecommissioned", "model_decommissioned"),
+        // Wave 113 batch A: the remaining squashed
+        // typed verdicts canonicalize the same way
+        // (`AccountSuspended` read as a generic 502,
+        // `ModelNotFound` as a 404 dead catalog).
+        ("accountsuspended", "account_suspended"),
+        ("accountdisabled", "account_disabled"),
+        ("accountblocked", "account_blocked"),
+        ("accountdeactivated", "account_deactivated"),
+        ("accountbanned", "account_banned"),
+        ("insufficientcredits", "insufficient_credits"),
+        ("insufficientcredit", "insufficient_credit"),
+        ("creditsexhausted", "credits_exhausted"),
+        ("insufficientbalance", "insufficient_balance"),
+        ("insufficientfunds", "insufficient_funds"),
+        ("billingdisabled", "billing_disabled"),
+        ("billingerror", "billing_error"),
+        ("paymentrequired", "payment_required"),
+        ("allowanceexhausted", "allowance_exhausted"),
+        ("allowancereached", "allowance_reached"),
+        ("freeallowance", "free_allowance"),
+        ("safetyfilter", "safety_filter"),
+        ("permissionerror", "permission_error"),
+        ("missingapikey", "missing_api_key"),
+        ("expiredapikey", "expired_api_key"),
+        ("invalidcredentials", "invalid_credentials"),
+        ("ratelimitreached", "rate_limit_reached"),
+        ("serveroverloaded", "server_overloaded"),
     ] {
         if vocabulary.contains(squashed) {
             vocabulary = vocabulary.replace(squashed, canonical);
@@ -1925,7 +1973,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // entry instead of pacing/retiring.
                 if matches!(
                     code,
-                    400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+                    400 | 404
+                        | 405
+                        | 406
+                        | 407
+                        | 409
+                        | 410
+                        | 413
+                        | 414
+                        | 415
+                        | 417
+                        | 421
+                        | 422
+                        | 424
+                        | 425
+                        | 426
+                        | 431
+                        | 451
                 ) {
                     if vocabulary.contains("quota")
                         || vocabulary.contains("rate_limit")
@@ -1990,7 +2054,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                 // token was judged content alone.
                 if matches!(
                     code,
-                    400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+                    400 | 404
+                        | 405
+                        | 406
+                        | 407
+                        | 409
+                        | 410
+                        | 413
+                        | 414
+                        | 415
+                        | 417
+                        | 421
+                        | 422
+                        | 424
+                        | 425
+                        | 426
+                        | 431
+                        | 451
                 ) && !is_content_filter_only_wording(&combined)
                 {
                     if is_rate_limit_wording(&message) {
@@ -3435,6 +3515,29 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "monthly.spending.limit",
     "spending.limit.reached",
     "requires.more.credits",
+    // Wave 113 batch A: squashed camelCase typed
+    // tokens state the same account verdict.
+    "inferenceblocked",
+    "accountblocked",
+    "accountsuspended",
+    "accountdisabled",
+    "accountdeactivated",
+    "accountbanned",
+    "organizationsuspended",
+    "organisationsuspended",
+    "workspacesuspended",
+    "insufficientcredits",
+    "insufficientcredit",
+    "creditsexhausted",
+    "creditexhausted",
+    "insufficientbalance",
+    "balanceexhausted",
+    "insufficientfunds",
+    "billingdisabled",
+    "creditbalancetoolow",
+    "monthlyspendinglimit",
+    "spendinglimitreached",
+    "requiresmorecredits",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -3547,6 +3650,21 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "monthly.limit.reached",
     "monthly.limit.exceeded",
     "monthly.usage.limit",
+    // Wave 113 batch A: squashed camelCase typed
+    // tokens state the same quota verdict.
+    "quotaexhausted",
+    "freeallowance",
+    "freetokenallowance",
+    "allowanceexhausted",
+    "allowancereached",
+    "dailylimitreached",
+    "dailyquota",
+    "usagelimitreached",
+    "usagelimitexceeded",
+    "dailylimitexceeded",
+    "monthlylimitreached",
+    "monthlylimitexceeded",
+    "monthlyusagelimit",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -3588,6 +3706,12 @@ fn is_model_scoped_wording(lower: &str) -> bool {
         "model.allowance",
         "tokens.per.minute",
         "requests.per.minute",
+        // Wave 113 batch A: squashed per-model
+        // scope still wins over the account reading.
+        "modelquota",
+        "modelallowance",
+        "tokensperminute",
+        "requestsperminute",
     ];
     MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
 }
@@ -3676,6 +3800,10 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "rate.limit.error",
         "too.many.requests",
         "throttling.exception",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same pacing verdict.
+        "ratelimitreached",
+        "ratelimithit",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3731,6 +3859,15 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "upstream.overloaded",
         "engine.overloaded",
         "temporarily.overloaded",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same verdict.
+        "serveroverloaded",
+        "modeloverloaded",
+        "serviceoverloaded",
+        "provideroverloaded",
+        "upstreamoverloaded",
+        "engineoverloaded",
+        "temporarilyoverloaded",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3826,6 +3963,21 @@ pub fn is_auth_wording(text: &str) -> bool {
         "authorization.failed",
         "invalid.api.key",
         "api.key.invalid",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same auth verdict.
+        "incorrectapikey",
+        "invalidcredentials",
+        "invalidcredential",
+        "missingapikey",
+        "apikeymissing",
+        "expiredapikey",
+        "apikeyexpired",
+        "invalidaccesstoken",
+        "accesstokenexpired",
+        "invalidapitoken",
+        "apitokeninvalid",
+        "authorizationfailed",
+        "apikeynotvalid",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3856,6 +4008,9 @@ pub fn is_permission_wording(text: &str) -> bool {
         "permission.error",
         "permission.denied",
         "access.denied",
+        // Wave 113 batch A: the squashed class-name
+        // token states the same permission verdict.
+        "permissionerror",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -3958,6 +4113,17 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "unknown.alias",
         "model.decommissioned",
         "deployment.not.found",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same dead-model
+        // verdict (bounded, so a squashed parameter
+        // suffix still refuses).
+        "invalidmodel",
+        "unknownmodel",
+        "modelnotfound",
+        "invalidalias",
+        "unknownalias",
+        "modeldecommissioned",
+        "deploymentnotfound",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -4003,6 +4169,26 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
     ];
     DOTTED_CODES.iter().any(|code| {
         [".id", ".error", ".exception", ".code"]
+            .iter()
+            .any(|suffix| bounded_phrase(lower, &format!("{code}{suffix}")))
+    })
+    // Wave 113 batch A: the squashed code carrying
+    // a squashed suffix (`ModelNotFoundError`)
+    // states the same verdict; a squashed
+    // parameter suffix still refuses via the
+    // bounded check.
+    || [
+        "invalidmodel",
+        "unknownmodel",
+        "modelnotfound",
+        "invalidalias",
+        "unknownalias",
+        "modeldecommissioned",
+        "deploymentnotfound",
+    ]
+    .iter()
+    .any(|code| {
+        ["id", "error", "exception", "code"]
             .iter()
             .any(|suffix| bounded_phrase(lower, &format!("{code}{suffix}")))
     })
@@ -4291,7 +4477,10 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
     // every pooled key for a refusal every key states
     // identically. Quota/account wording beside it
     // keeps the envelope verdict.
-    if (matches!(status, 402 | 404 | 408 | 410 | 429) || status >= 500)
+    if (matches!(
+        status,
+        402 | 404 | 406 | 407 | 408 | 410 | 414 | 417 | 425 | 429 | 431
+    ) || status >= 500)
         && is_content_filter_only_wording(detail)
     {
         // Wave 104 batch A: a content-only verdict on a
@@ -4312,7 +4501,23 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
     // decision); 401/403/429 keep their own.
     if !matches!(
         status,
-        400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+        400 | 404
+            | 405
+            | 406
+            | 407
+            | 409
+            | 410
+            | 413
+            | 414
+            | 415
+            | 417
+            | 421
+            | 422
+            | 424
+            | 425
+            | 426
+            | 431
+            | 451
     ) || is_content_filter_only_wording(detail)
     {
         // Wave 111 batch A: content wording beside a
@@ -4519,6 +4724,20 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "monthly.spending.limit",
         "spending.limit.reached",
         "requires.more.credits",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same account state.
+        "freeallowance",
+        "freetokenallowance",
+        "freetierallowance",
+        "allowanceexhausted",
+        "allowancereached",
+        "dailyallowance",
+        "billingerror",
+        "paymentrequired",
+        "creditbalancetoolow",
+        "monthlyspendinglimit",
+        "spendinglimitreached",
+        "requiresmorecredits",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -4676,6 +4895,41 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "monthly.spending.limit",
         "spending.limit.reached",
         "requires.more.credits",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same account state
+        // on an auth envelope.
+        "freeallowance",
+        "allowanceexhausted",
+        "allowancereached",
+        "dailylimitreached",
+        "usagelimitreached",
+        "usagelimitexceeded",
+        "dailylimitexceeded",
+        "monthlylimitreached",
+        "monthlylimitexceeded",
+        "ratelimit",
+        "toomanyrequests",
+        "insufficientcredits",
+        "insufficientcredit",
+        "creditsexhausted",
+        "creditexhausted",
+        "insufficientbalance",
+        "balanceexhausted",
+        "insufficientfunds",
+        "paymentrequired",
+        "accountblocked",
+        "accountsuspended",
+        "accountdisabled",
+        "accountdeactivated",
+        "accountbanned",
+        "inferenceblocked",
+        "organizationsuspended",
+        "organisationsuspended",
+        "workspacesuspended",
+        "creditbalancetoolow",
+        "monthlyspendinglimit",
+        "spendinglimitreached",
+        "requiresmorecredits",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7637,6 +7891,127 @@ mod in_stream_error_status_tests {
         ));
         assert!(super::is_invalid_model_wording(
             "model not found. Parameter tuning cannot fix it"
+        ));
+    }
+
+    #[test]
+    fn squashed_camel_case_twins_and_candidate_statuses_wave113() {
+        // Wave 113 batch A: squashed camelCase typed
+        // tokens (`AccountSuspended`, `BillingError`,
+        // `ModelNotFound`, `PermissionError`) are the
+        // underscored verdicts they spell (wave 108
+        // canonicalized a subset in-stream and added
+        // a subset of squashed needles), but most
+        // matched no needle in any layer: pre-stream
+        // a 400 stating only the class name stayed a
+        // terminal client error, a 429
+        // `AllowanceExhausted` took the short pacing
+        // mark at model scope so siblings re-burned
+        // the exhausted allowance, and mid-stream
+        // `AccountSuspended` read as a generic 502
+        // (key neither paced nor retired) while
+        // `ModelNotFound` booked a 404 dead-catalog
+        // verdict instead of the candidate 400.
+        assert!(super::is_quota_wording(
+            "request failed (code: AllowanceExhausted)"
+        ));
+        assert!(super::is_quota_wording(
+            "request failed (code: DailyLimitExceeded)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: BillingError)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: PaymentRequired)"
+        ));
+        assert!(super::is_account_billing_wording(
+            "request failed (code: AccountSuspended)"
+        ));
+        assert!(super::is_account_billing_wording(
+            "request failed (code: InsufficientCredits)"
+        ));
+        assert!(super::is_rate_limit_wording(
+            "request failed (code: RateLimitReached)"
+        ));
+        assert!(super::is_overloaded_wording(
+            "request failed (code: ServerOverloaded)"
+        ));
+        assert!(super::is_auth_wording(
+            "request failed (code: AuthorizationFailed)"
+        ));
+        assert!(super::is_auth_wording(
+            "request failed (code: MissingApiKey)"
+        ));
+        assert!(super::is_permission_wording(
+            "request failed (code: PermissionError)"
+        ));
+        assert!(super::is_invalid_model_wording(
+            "request failed (code: ModelNotFound)"
+        ));
+        assert!(super::is_invalid_model_wording(
+            "request failed (code: ModelNotFoundError)"
+        ));
+        assert!(super::is_context_overflow_wording(
+            "request failed (code: ContextLengthExceeded)"
+        ));
+        assert!(super::is_content_filter_wording(
+            "request failed (code: SafetyFilter)"
+        ));
+        assert!(super::is_content_filter_wording(
+            "request failed (code: ContentFilterError)"
+        ));
+        // A stated per-model squashed scope still
+        // wins over the account reading.
+        assert!(!super::is_quota_wording(
+            "request failed (code: ModelQuotaExceeded)"
+        ));
+        assert!(!super::is_clear_account_wording(
+            "request failed (code: ModelQuotaExceeded)"
+        ));
+        // Content beside a squashed billing fault
+        // is not content-only (wave 111 parity).
+        assert!(!super::is_content_filter_only_wording(
+            "content filter: BillingError"
+        ));
+        // Candidate-scoped statuses the wave-92 set
+        // missed (406/407/414/417/425/431: endpoint
+        // format, proxy credentials, gateway size /
+        // expectation / header limits, and the
+        // explicitly retryable Too Early) stated a
+        // wording verdict no layer judged: the chain
+        // stopped terminally and no key rotated,
+        // paced, or retired.
+        for (status, detail, want) in [
+            (400, "request failed (code: RateLimitReached)", 429),
+            (407, "request failed: invalid api key", 401),
+            (425, "request failed: rate limit exceeded", 429),
+            (431, "request failed: server overloaded", 529),
+            (406, "request failed: permission denied", 403),
+            (425, "request failed: content policy violation", 403),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(status, detail),
+                want,
+                "{status} {detail}"
+            );
+        }
+        for (error, want) in [
+            (json!({"name": "AccountSuspended"}), 402),
+            (json!({"name": "InsufficientCredits"}), 402),
+            (json!({"name": "ModelNotFound"}), 400),
+            (json!({"name": "SafetyFilter"}), 403),
+            (json!({"code": 407, "message": "invalid api key"}), 401),
+            (json!({"code": 425, "message": "rate limit exceeded"}), 429),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        // A squashed parameter suffix stays the
+        // client parameter error it prefixes.
+        assert!(!super::is_invalid_model_wording(
+            "request failed (code: ModelNotFoundParameter)"
+        ));
+        assert!(!super::is_content_filter_wording(
+            "request failed (code: ContentFilterParameter)"
         ));
     }
 }

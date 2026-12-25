@@ -2300,7 +2300,26 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
         // candidate-scoped — the classifier judges it
         // pacing there, but no key rotated or marked,
         // so siblings re-burned the limited key).
-        400 | 404 | 405 | 408 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451 | 500..=599 => {
+        400
+        | 404
+        | 405
+        | 406
+        | 407
+        | 408
+        | 409
+        | 410
+        | 413
+        | 414
+        | 415
+        | 417
+        | 421
+        | 422
+        | 424
+        | 425
+        | 426
+        | 431
+        | 451
+        | 500..=599 => {
             // Wave 111 batch A: content beside the
             // pacing fault is not content-only (waves
             // 98/100); exempting any content-stating
@@ -2466,15 +2485,21 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 status @ (400
                 | 404
                 | 405
+                | 406
+                | 407
                 | 408
                 | 409
                 | 410
                 | 413
+                | 414
                 | 415
+                | 417
                 | 421
                 | 422
                 | 424
+                | 425
                 | 426
+                | 431
                 | 451
                 | 500..=599),
             body,
@@ -2566,15 +2591,21 @@ fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
             status: 400
                 | 404
                 | 405
+                | 406
+                | 407
                 | 408
                 | 409
                 | 410
                 | 413
+                | 414
                 | 415
+                | 417
                 | 421
                 | 422
                 | 424
+                | 425
                 | 426
+                | 431
                 | 451
                 | 500..=599,
             ..
@@ -6166,15 +6197,21 @@ impl StreamCompletion {
                 400
                 | 404
                 | 405
+                | 406
+                | 407
                 | 408
                 | 409
                 | 410
                 | 413
+                | 414
                 | 415
+                | 417
                 | 421
                 | 422
                 | 424
+                | 425
                 | 426
+                | 431
                 | 451
                 | 500..=599
                     if is_clear_account_wording(&typed.detail)
@@ -6209,15 +6246,21 @@ impl StreamCompletion {
                 400
                 | 404
                 | 405
+                | 406
+                | 407
                 | 408
                 | 409
                 | 410
                 | 413
+                | 414
                 | 415
+                | 417
                 | 421
                 | 422
                 | 424
+                | 425
                 | 426
+                | 431
                 | 451
                 | 500..=599
                     if !is_content_filter_only_wording(&typed.detail)
@@ -6232,15 +6275,21 @@ impl StreamCompletion {
                 400
                 | 404
                 | 405
+                | 406
+                | 407
                 | 408
                 | 409
                 | 410
                 | 413
+                | 414
                 | 415
+                | 417
                 | 421
                 | 422
                 | 424
+                | 425
                 | 426
+                | 431
                 | 451
                 | 500..=599
                     if !is_content_filter_only_wording(&typed.detail)

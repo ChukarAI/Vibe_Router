@@ -1870,7 +1870,7 @@ where
                     && vibe_router_core::is_invalid_model_wording(&detail);
                 let record = match effective {
                     401 | 403 => selected.provider_pool_empty || account_wording,
-                    402 | 404 | 408 | 410 | 429 | 529 => true,
+                    402 | 404 | 408 | 410 | 425 | 429 | 529 => true,
                     // Wave 96 batch A: the overloaded
                     // verdict stated on a 503 is the 529
                     // verdict in another envelope; a
@@ -5428,8 +5428,26 @@ where
         // join the sibling-skip set, transport parity.
         let clear_account = matches!(
             status,
-            400 | 402 | 404 | 405 | 408 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451 | 500
-                ..=599
+            400 | 402
+                | 404
+                | 405
+                | 406
+                | 407
+                | 408
+                | 409
+                | 410
+                | 413
+                | 414
+                | 415
+                | 417
+                | 421
+                | 422
+                | 424
+                | 425
+                | 426
+                | 431
+                | 451
+                | 500..=599
         ) && vibe_router_core::is_clear_account_wording(&detail);
         let quota_dead_reopen = match &outcome {
             Outcome::Fallback(f)

@@ -35,8 +35,9 @@
 //!      content-filter refusal is the same candidate-scoped
 //!      verdict as a content-filter 403: fail over without
 //!      cooling (wave 90 batch A). Candidate-scoped
-//!      upstream statuses (405/413/415/421/424/426/451,
-//!      wave 92 batch C) likewise fail over without
+//!      upstream statuses (405/406/407/413/414/415/417/
+//!      421/424/426/431/451, waves 92 batch C and 113
+//!      batch A) likewise fail over without
 //!      cooling: the router chose this candidate and its
 //!      endpoint/protocol/legal posture, so another member
 //!      may serve what this one refused, and the candidate
@@ -250,18 +251,22 @@ impl ConfigClassifier {
         // Generic wording keeps the envelope verdict
         // below; an explicit operator status rule was
         // checked earlier and still wins.
-        if matches!(status, 404 | 405 | 410 | 413 | 415 | 421 | 424 | 426 | 451)
-            && (ACCOUNT_BLOCKED_NEEDLES
-                .iter()
-                .any(|needle| lower.contains(needle))
-                || is_billing_wording(lower))
+        if matches!(
+            status,
+            404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
+        ) && (ACCOUNT_BLOCKED_NEEDLES
+            .iter()
+            .any(|needle| lower.contains(needle))
+            || is_billing_wording(lower))
         {
             return self.account_blocked_verdict(status, lower);
         }
-        if matches!(status, 404 | 405 | 410 | 413 | 415 | 421 | 424 | 426 | 451)
-            && (lower.contains("quota exceeded")
-                || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
-                || is_provider_scope_wording(lower))
+        if matches!(
+            status,
+            404 | 405 | 406 | 407 | 410 | 413 | 414 | 415 | 417 | 421 | 424 | 425 | 426 | 431 | 451
+        ) && (lower.contains("quota exceeded")
+            || QUOTA_NEEDLES.iter().any(|needle| lower.contains(needle))
+            || is_provider_scope_wording(lower))
         {
             return self.quota_verdict(status, lower, prev_level);
         }
@@ -276,7 +281,10 @@ impl ConfigClassifier {
         // envelopes join the content-only set; judged at
         // the envelope they booked a model cooldown for
         // a request-scoped refusal.
-        if (matches!(status, 402 | 404 | 408 | 410 | 429) || status >= 500)
+        if (matches!(
+            status,
+            402 | 404 | 406 | 407 | 408 | 410 | 414 | 417 | 425 | 429 | 431
+        ) || status >= 500)
             && is_content_filter_only_wording(lower)
         {
             return Outcome::FailoverNoCooldown { status };
@@ -446,12 +454,12 @@ impl ConfigClassifier {
         // without cooling the model (the key is the
         // fault, exactly as a 401/403); rate/overload
         // cools with backoff, as on 429/529.
-        if matches!(status, 400 | 409 | 422)
+        if matches!(status, 400 | 406 | 407 | 409 | 414 | 417 | 422 | 425 | 431)
             && (is_rate_limit_wording(lower) || is_overloaded_wording(lower))
         {
             return self.pacing_verdict(status, lower, prev_level);
         }
-        if matches!(status, 400 | 409 | 422)
+        if matches!(status, 400 | 406 | 407 | 409 | 414 | 417 | 422 | 425 | 431)
             && (is_auth_wording(lower) || is_permission_wording(lower))
         {
             return Outcome::FailoverNoCooldown { status };
@@ -484,7 +492,24 @@ impl ConfigClassifier {
         // larger-window verdict. Generic 400/409/422
         // wording above is unchanged and still stops the
         // chain.
-        if matches!(status, 405 | 413 | 415 | 421 | 424 | 426 | 451) {
+        // Wave 113 batch A: 425 Too Early is
+        // explicitly retryable — it cools
+        // transiently like 408 so a stated wait
+        // floors the cooldown instead of the
+        // candidate reopening inside it on the
+        // next request. Wording verdicts above
+        // (account/quota/content/pacing/auth)
+        // already booked their own verdict.
+        if status == 425 {
+            return Outcome::Fallback(
+                Fallback::new(status)
+                    .with_cooldown(self.capped(Duration::from_millis(self.transient_ms))),
+            );
+        }
+        if matches!(
+            status,
+            405 | 406 | 407 | 413 | 414 | 415 | 417 | 421 | 424 | 426 | 431 | 451
+        ) {
             return Outcome::FailoverNoCooldown { status };
         }
         if (400..500).contains(&status) && !matches!(status, 402 | 429) {
@@ -637,6 +662,24 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "workspace.quota",
         "billing.error",
         "payment.required",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same account verdict.
+        "freeallowance",
+        "freetokenallowance",
+        "freetierallowance",
+        "allowanceexhausted",
+        "allowancereached",
+        "tokenallowancereached",
+        "tokenallowanceexhausted",
+        "dailyallowance",
+        "accountquota",
+        "organizationquota",
+        "organisationquota",
+        "orgquota",
+        "projectquota",
+        "workspacequota",
+        "billingerror",
+        "paymentrequired",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -691,6 +734,14 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "requests.per.minute",
         "tpm.limit",
         "rpm.limit",
+        // Wave 113 batch A: squashed per-model
+        // scope still wins over the provider reading.
+        "modelquota",
+        "modelallowance",
+        "tokensperminute",
+        "requestsperminute",
+        "tpmlimit",
+        "rpmlimit",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -724,6 +775,13 @@ fn is_billing_wording(lower: &str) -> bool {
         "requires.more.credits",
         "monthly.spending.limit",
         "used.all.available.credits",
+        // Wave 113 batch A: squashed camelCase
+        // typed tokens state the same billing fault.
+        "billingerror",
+        "paymentrequired",
+        "requiresmorecredits",
+        "monthlyspendinglimit",
+        "usedallavailablecredits",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2501,5 +2559,104 @@ mod tests {
         // model scope, as its spaced twin does.
         let o = c.classify(429, "request failed (code: model.quota.exceeded)", 0);
         assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+    }
+
+    #[test]
+    fn squashed_camel_case_twins_and_candidate_statuses_wave113() {
+        // Wave 113 batch A: squashed camelCase typed
+        // tokens stated only as `error.code`/`name`
+        // matched no scope/billing needle, so an
+        // exhausted allowance cooled one model at
+        // the short pacing scale and a billing /
+        // dead-model / overflow / content / permission
+        // verdict on a 400 stopped the chain as a
+        // terminal client error, where the
+        // underscored twins book their verdicts.
+        let c = classifier(default_error_rules());
+        let o = c.classify(429, "request failed (code: AllowanceExhausted)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: BillingError)",
+            "request failed (code: PaymentRequired)",
+            "request failed (code: AccountSuspended)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        let o = c.classify(400, "request failed (code: ModelNotFound)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            matches!(
+                c.classify(400, "request failed (code: ContextLengthExceeded)", 0),
+                Outcome::ContextOverflow { .. }
+            ),
+            "squashed overflow fails over to a larger window"
+        );
+        for detail in [
+            "request failed (code: SafetyFilter)",
+            "request failed (code: PermissionError)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+        // A stated per-model squashed scope stays
+        // model scope, as its spaced twin does.
+        let o = c.classify(429, "request failed (code: ModelQuotaExceeded)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        // Candidate-scoped statuses the wave-92 set
+        // missed (406 endpoint format, 407 proxy
+        // credentials, 414/431 gateway size/header
+        // limits, 417 expectation) stopped the chain
+        // as terminal client errors while a healthy
+        // member sat behind the refusing candidate;
+        // 425 Too Early is explicitly retryable, so
+        // it cools transiently and a stated wait
+        // floors that cooldown instead of reopening
+        // inside it.
+        for status in [406, 407, 414, 417, 431] {
+            assert!(
+                matches!(
+                    c.classify(status, "candidate refused", 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{status} fails over without cooling"
+            );
+        }
+        let o = c.classify(425, "too early", 0);
+        assert_eq!(fb(&o).cooldown, Some(Duration::from_millis(30_000)));
+        let o = c.classify_with_retry_after(425, "too early", 0, Some(Duration::from_secs(120)));
+        assert_eq!(fb(&o).cooldown, Some(Duration::from_secs(120)));
+        // Wording verdicts on the new candidate
+        // envelopes book their own verdict, as on
+        // the wave-92/103 candidate set.
+        let o = c.classify(407, "insufficient_quota", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            matches!(
+                c.classify(425, "invalid api key", 0),
+                Outcome::FailoverNoCooldown { .. }
+            ),
+            "auth wording on 425 retires the key, not the model"
+        );
+        assert!(
+            matches!(
+                c.classify(425, "content policy violation", 0),
+                Outcome::FailoverNoCooldown { .. }
+            ),
+            "content-only on 425 cools nothing"
+        );
     }
 }
