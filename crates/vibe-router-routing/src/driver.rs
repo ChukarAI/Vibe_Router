@@ -557,6 +557,13 @@ fn terminal_rank(f: &TerminalFailure) -> i32 {
         401 | 403 => 4,
         402 => 3,
         504 | 408 => 2,
+        // Wave 106 batch A: a 529 overload is an
+        // explicit candidate refusal (Anthropic
+        // `overloaded_error`), ranked with the explicit
+        // 4xx refusals — ranked generic, a later
+        // 502/503 replaced it as the terminal verdict
+        // and masked the overload signal.
+        529 => 1,
         400..=428 | 430..=499 => 1,
         _ => 0,
     }

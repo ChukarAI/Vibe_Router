@@ -362,6 +362,25 @@ impl ObservedLimit {
 /// ("retry now"), not absent.
 pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
     let v = raw.trim();
+    // Wave 106 batch A: an epoch-shaped value (seconds
+    // or milliseconds by magnitude) is an instant, as
+    // the body `retry_after` field already reads it —
+    // taken as delay-seconds it advertised a wait of
+    // billions of seconds to the client. A plain
+    // decimal shape only; a past epoch is "retry now".
+    let plain_decimal = !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && v.matches('.').count() <= 1;
+    if plain_decimal {
+        if let Ok(n) = v.parse::<f64>() {
+            if n >= 1_000_000_000_000.0 {
+                return Some((n.ceil() as u64).saturating_sub(now_ms));
+            }
+            if n >= 1_000_000_000.0 {
+                return Some(((n * 1000.0).ceil() as u64).saturating_sub(now_ms));
+            }
+        }
+    }
     if let Ok(secs) = v.parse::<u64>() {
         return Some(secs.saturating_mul(1000));
     }
@@ -795,7 +814,10 @@ fn parse_duration_ms(v: &str) -> Option<u64> {
 /// Pure arithmetic (days-from-civil); no date crate.
 fn parse_rfc3339_ms(v: &str) -> Option<u64> {
     let b = v.as_bytes();
-    if b.len() < 20 {
+    // Wave 106 batch A: omitted seconds
+    // (`2026-11-27T12:01Z`, 17 bytes) states the
+    // same instant.
+    if b.len() < 17 {
         return None;
     }
     let num = |from: usize, len: usize| -> Option<i64> { v.get(from..from + len)?.parse().ok() };
@@ -805,15 +827,19 @@ fn parse_rfc3339_ms(v: &str) -> Option<u64> {
     }
     let month = num(5, 2)?;
     let day = num(8, 2)?;
-    if b.get(10) != Some(&b'T') && b.get(10) != Some(&b' ') {
+    if !matches!(b.get(10), Some(b'T') | Some(b't') | Some(b' ')) {
         return None;
     }
     let hour = num(11, 2)?;
-    if b.get(13) != Some(&b':') || b.get(16) != Some(&b':') {
+    if b.get(13) != Some(&b':') {
         return None;
     }
     let minute = num(14, 2)?;
-    let second = num(17, 2)?;
+    let (second, mut idx) = if b.get(16) == Some(&b':') {
+        (num(17, 2)?, 19)
+    } else {
+        (0, 16)
+    };
     // The day must exist in the month (leap years included): `days_from_civil`
     // would otherwise silently roll e.g. Feb 31 into Mar 3 and accept it.
     if !(1..=12).contains(&month)
@@ -825,7 +851,6 @@ fn parse_rfc3339_ms(v: &str) -> Option<u64> {
     {
         return None;
     }
-    let mut idx = 19;
     let mut frac_ms: i64 = 0;
     if b.get(idx) == Some(&b'.') {
         idx += 1;
@@ -853,14 +878,18 @@ fn parse_rfc3339_ms(v: &str) -> Option<u64> {
         }
         Some(sign @ (b'+' | b'-')) => {
             let oh = num(idx + 1, 2)?;
-            if b.get(idx + 3) != Some(&b':') {
-                return None;
-            }
-            let om = num(idx + 4, 2)?;
+            // Wave 106 batch A: `±HH:MM`, `±HHMM`, and
+            // `±HH` state the same offset.
+            let (om, len) = match b.get(idx + 3) {
+                Some(b':') => (num(idx + 4, 2)?, 6),
+                Some(c) if c.is_ascii_digit() => (num(idx + 3, 2)?, 5),
+                None => (0, 3),
+                _ => return None,
+            };
             if oh > 23 || om > 59 {
                 return None;
             }
-            idx += 6;
+            idx += len;
             let mag = (oh * 3600 + om * 60) * 1000;
             if *sign == b'+' {
                 mag
@@ -1628,5 +1657,39 @@ mod tests {
         assert_eq!(parse_retry_after_ms("2026-11-27T11:59:00Z", NOW), Some(0));
         // Garbage still states nothing.
         assert_eq!(parse_retry_after_ms("2026-13-27T12:01:05Z", NOW), None);
+    }
+
+    #[test]
+    fn retry_after_epoch_and_rfc3339_spellings_wave106() {
+        // Wave 106 batch A: an epoch-shaped `Retry-After`
+        // (seconds or milliseconds by magnitude, as the
+        // body `retry_after` field already reads) was
+        // taken as a delay of billions of seconds, and
+        // an RFC 3339 instant with a lowercase `t`/`z`,
+        // omitted seconds, or a colon-less offset stated
+        // no wait at all. NOW is 2026-11-27T12:00:00Z.
+        assert_eq!(
+            parse_retry_after_ms(&(NOW / 1000 + 60).to_string(), NOW),
+            Some(60_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms(&(NOW + 60_000).to_string(), NOW),
+            Some(60_000)
+        );
+        // A past epoch is "retry now", not a huge delay.
+        assert_eq!(
+            parse_retry_after_ms(&(NOW / 1000 - 60).to_string(), NOW),
+            Some(0)
+        );
+        for raw in [
+            "2026-11-27t12:01:00z",
+            "2026-11-27T12:01Z",
+            "2026-11-27T12:01:00+0000",
+            "2026-11-27T12:01:00+00",
+        ] {
+            assert_eq!(parse_retry_after_ms(raw, NOW), Some(60_000), "{raw}");
+        }
+        // A plain delay-seconds value is unchanged.
+        assert_eq!(parse_retry_after_ms("45", NOW), Some(45_000));
     }
 }

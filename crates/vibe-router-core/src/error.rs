@@ -51,24 +51,83 @@ pub struct UpstreamErrorFields {
 impl UpstreamErrorFields {
     /// Extract the bounded fields from an upstream error
     /// body (`{"error": {...}}`); anything else is empty.
+    /// Wave 106 batch A: the top level and the
+    /// `errors[]` / `detail` / `details` containers
+    /// state the same fields, exactly as every other
+    /// error reader judges them; the first bounded
+    /// statement of each field wins.
     pub fn from_body(body: &serde_json::Value) -> Self {
-        body.get("error")
-            .map_or_else(Self::default, Self::from_error_value)
+        fn merge(fields: &mut UpstreamErrorFields, other: UpstreamErrorFields) {
+            if fields.code.is_none() {
+                fields.code = other.code;
+            }
+            if fields.param.is_none() {
+                fields.param = other.param;
+            }
+            if fields.err_type.is_none() {
+                fields.err_type = other.err_type;
+            }
+        }
+        fn containers(fields: &mut UpstreamErrorFields, value: &serde_json::Value, depth: u32) {
+            if depth > 4 {
+                return;
+            }
+            if let Some(detail @ serde_json::Value::Object(_)) = value.get("detail") {
+                merge(fields, UpstreamErrorFields::from_error_value(detail));
+                containers(fields, detail, depth + 1);
+            }
+            match value.get("details") {
+                Some(serde_json::Value::Array(details)) => {
+                    for detail in details {
+                        merge(fields, UpstreamErrorFields::from_error_value(detail));
+                        containers(fields, detail, depth + 1);
+                    }
+                }
+                Some(detail @ serde_json::Value::Object(_)) => {
+                    merge(fields, UpstreamErrorFields::from_error_value(detail));
+                    containers(fields, detail, depth + 1);
+                }
+                _ => {}
+            }
+            if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
+                for entry in errors {
+                    merge(fields, UpstreamErrorFields::from_error_value(entry));
+                    containers(fields, entry, depth + 1);
+                }
+            }
+        }
+        let mut fields = match body.get("error") {
+            Some(error) => Self::from_error_value(error),
+            None => Self::default(),
+        };
+        merge(&mut fields, Self::from_error_value(body));
+        if let Some(error) = body.get("error") {
+            containers(&mut fields, error, 0);
+        }
+        containers(&mut fields, body, 0);
+        fields
     }
 
     /// Extract the bounded fields from the `error` value
     /// itself (the in-stream converters hold that shape).
     pub fn from_error_value(error: &serde_json::Value) -> Self {
-        let code = match error.get("code") {
-            Some(serde_json::Value::String(code)) => bounded_token(code, 64, |c| {
-                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-            })
-            .map(serde_json::Value::String),
-            Some(value @ serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
-                Some(value.clone())
-            }
-            _ => None,
-        };
+        // Wave 106 batch A: `error_code`/`errorCode` and
+        // `error_type`/`errorType`/`__type`/`@type` state
+        // the same code/type; a namespaced type states
+        // its verdict in the final segment.
+        let code =
+            ["code", "error_code", "errorCode"]
+                .iter()
+                .find_map(|key| match error.get(key) {
+                    Some(serde_json::Value::String(code)) => bounded_token(code, 64, |c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+                    })
+                    .map(serde_json::Value::String),
+                    Some(value @ serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
+                        Some(value.clone())
+                    }
+                    _ => None,
+                });
         let param = error
             .get("param")
             .and_then(serde_json::Value::as_str)
@@ -77,14 +136,23 @@ impl UpstreamErrorFields {
                     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-')
                 })
             });
-        let err_type = ["type", "status"]
-            .iter()
-            .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))
-            .find_map(|t| {
-                bounded_token(t, 64, |c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-                })
-            });
+        let err_type = [
+            "type",
+            "status",
+            "error_type",
+            "errorType",
+            "__type",
+            "@type",
+        ]
+        .iter()
+        .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))
+        .find_map(|t| {
+            let t = t.rsplit('#').next().unwrap_or(t);
+            let t = t.rsplit('/').next().unwrap_or(t);
+            bounded_token(t, 64, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+            })
+        });
         Self {
             code,
             param,
@@ -735,6 +803,44 @@ mod tests {
         ] {
             assert!(UpstreamErrorFields::from_body(&body).is_empty(), "{body}");
         }
+    }
+
+    #[test]
+    fn upstream_error_fields_containers_and_spellings_wave106() {
+        // Wave 106 batch A: terminal fidelity read only
+        // `error.code`/`type`/`status`, so a verdict
+        // stated at the top level, in `errors[]` /
+        // `detail`, or as `error_code` / `__type` lost
+        // its stated code/type on the terminal body and
+        // usage row, where every other reader judges
+        // those containers/spellings.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "code": "insufficient_quota", "type": "billing_error",
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        assert_eq!(fields.err_type.as_deref(), Some("billing_error"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"message": "Request failed"},
+            "errors": [{"code": "rate_limit_exceeded", "type": "rate_limit_error"}],
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("rate_limit_exceeded"));
+        assert_eq!(fields.err_type.as_deref(), Some("rate_limit_error"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"message": "Request failed", "error_code": "insufficient_balance"},
+        }));
+        assert_eq!(
+            fields.stated_code().as_deref(),
+            Some("insufficient_balance")
+        );
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "__type": "com.amazonaws.bedrock#ThrottlingException", "message": "slow down",
+        }));
+        assert_eq!(fields.err_type.as_deref(), Some("ThrottlingException"));
+        // Bounded shape still governs every spelling.
+        assert!(UpstreamErrorFields::from_body(&serde_json::json!({
+            "errors": [{"code": "<b>x</b>"}],
+        }))
+        .is_empty());
     }
 
     #[test]

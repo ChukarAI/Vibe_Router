@@ -2353,6 +2353,42 @@ fn adopt_standing_pool<'a>(
 /// format's suffix stay distinct. An unparseable URL
 /// compares as written.
 fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> String {
+    // Wave 106 batch A: percent-encoding normalization
+    // (RFC 3986): an encoded unreserved byte (`%76`
+    // for `v`, `%7E` for `~`) and percent hex case
+    // state the same wire target, but identity kept
+    // the spellings distinct and a retirement through
+    // one id was bypassed through the twin. An encoded
+    // reserved byte (`%2F`) stays encoded: it is not
+    // the separator it encodes.
+    fn normalize_percent(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut out = String::with_capacity(value.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let hex = &value[i + 1..i + 3];
+                let byte = u8::from_str_radix(hex, 16).unwrap_or(b'%');
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                    out.push(byte as char);
+                } else {
+                    out.push('%');
+                    out.push_str(&hex.to_ascii_uppercase());
+                }
+                i += 3;
+            } else {
+                // Copy the whole char, not one byte.
+                let ch_len = value[i..].chars().next().map_or(1, char::len_utf8);
+                out.push_str(&value[i..i + ch_len]);
+                i += ch_len;
+            }
+        }
+        out
+    }
     let Ok(url) = url::Url::parse(raw) else {
         return raw.to_string();
     };
@@ -2360,10 +2396,10 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
     out.push_str(url.scheme());
     out.push_str("://");
     if !url.username().is_empty() || url.password().is_some() {
-        out.push_str(url.username());
+        out.push_str(&normalize_percent(url.username()));
         if let Some(password) = url.password() {
             out.push(':');
-            out.push_str(password);
+            out.push_str(&normalize_percent(password));
         }
         out.push('@');
     }
@@ -2383,8 +2419,8 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
         out.push(':');
         out.push_str(&port.to_string());
     }
-    let path = url.path().trim_end_matches('/');
-    out.push_str(path);
+    let path = normalize_percent(url.path().trim_end_matches('/'));
+    out.push_str(&path);
     if path.ends_with("/v1") {
         match format {
             vibe_router_core::WireFormat::OpenAi => out.push_str("/chat/completions"),
@@ -2394,7 +2430,7 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
     }
     if let Some(query) = url.query() {
         out.push('?');
-        out.push_str(query);
+        out.push_str(&normalize_percent(query));
     }
     // Wave 105 batch A: a fragment is never sent on
     // the wire, so it states no endpoint identity; a
@@ -5348,6 +5384,53 @@ mod tests {
             base,
             fingerprint("https://api.example.test/v2/chat/completions"),
             "a real path move still purges"
+        );
+    }
+
+    #[test]
+    fn endpoint_percent_encoded_twin_identity_wave106() {
+        // Wave 106 batch A: a percent-encoded spelling
+        // of the same endpoint (`/%76%31` for `/v1`, a
+        // lowercase-hex triplet in the query) is the
+        // same wire target (RFC 3986 unreserved decoding
+        // and hex-case are normalization equivalences),
+        // but pool/health/fingerprint identity kept the
+        // spellings distinct, so a retirement recorded
+        // through one id was bypassed through the twin.
+        // An encoded reserved byte still states its own
+        // path (`%2F` is not a path separator), and a
+        // real query difference still purges.
+        let fingerprint = |base_url: &str| {
+            let mut p = provider("a", vec!["m"], false);
+            p.base_url = base_url.into();
+            p.auth.secret = "sk-a-key-1".into();
+            Registry::from_config(&cfg(vec![p], vec![])).identity_fingerprint()
+        };
+        let base = fingerprint("https://api.example.test/v1/chat/completions");
+        assert_eq!(
+            base,
+            fingerprint("https://api.example.test/%76%31/chat/completions"),
+            "percent-encoded unreserved path bytes state the same endpoint"
+        );
+        assert_eq!(
+            fingerprint("https://api.example.test/~tenant/v1/chat/completions"),
+            fingerprint("https://api.example.test/%7Etenant/v1/chat/completions"),
+            "an encoded tilde is the same path segment"
+        );
+        assert_eq!(
+            fingerprint("https://api.example.test/v1/chat/completions?tenant=a%2Fb"),
+            fingerprint("https://api.example.test/v1/chat/completions?tenant=a%2fb"),
+            "percent hex case states nothing"
+        );
+        assert_ne!(
+            base,
+            fingerprint("https://api.example.test/v1%2Fchat/completions"),
+            "an encoded slash is not a path separator"
+        );
+        assert_ne!(
+            base,
+            fingerprint("https://api.example.test/v1/chat/completions?tenant=b"),
+            "a query still states a different endpoint"
         );
     }
 

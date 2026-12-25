@@ -549,7 +549,19 @@ fn bounded_needle(lower: &str, needle: &str) -> bool {
 /// dead-key 403 into a content verdict.
 pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
     fn push_fields<'a>(texts: &mut Vec<&'a str>, value: &'a serde_json::Value) {
-        for field in ["message", "code", "type", "status", "reason"] {
+        for field in [
+            "message",
+            "code",
+            "type",
+            "status",
+            "reason",
+            "error_code",
+            "errorCode",
+            "error_type",
+            "errorType",
+            "__type",
+            "@type",
+        ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 texts.push(text);
             }
@@ -557,7 +569,16 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
         match value.get("details") {
             Some(serde_json::Value::Array(details)) => {
                 for detail in details {
-                    for field in ["message", "reason", "code", "type"] {
+                    for field in [
+                        "message",
+                        "reason",
+                        "code",
+                        "type",
+                        "error_code",
+                        "errorCode",
+                        "__type",
+                        "@type",
+                    ] {
                         if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
                             texts.push(text);
                         }
@@ -567,7 +588,16 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             // Wave 105 batch A: `details` as one object
             // states the same verdict as the array.
             Some(detail @ serde_json::Value::Object(_)) => {
-                for field in ["message", "reason", "code", "type"] {
+                for field in [
+                    "message",
+                    "reason",
+                    "code",
+                    "type",
+                    "error_code",
+                    "errorCode",
+                    "__type",
+                    "@type",
+                ] {
                     if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
                         texts.push(text);
                     }
@@ -1061,7 +1091,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
 /// in the month, leap years included.
 fn parse_rfc3339_epoch_secs(v: &str) -> Option<f64> {
     let b = v.as_bytes();
-    if b.len() < 20 {
+    // Wave 106 batch A: omitted seconds
+    // (`2026-11-27T12:01Z`, 17 bytes) states the
+    // same instant.
+    if b.len() < 17 {
         return None;
     }
     let num = |from: usize, len: usize| -> Option<i64> { v.get(from..from + len)?.parse().ok() };
@@ -1071,15 +1104,19 @@ fn parse_rfc3339_epoch_secs(v: &str) -> Option<f64> {
     }
     let month = num(5, 2)?;
     let day = num(8, 2)?;
-    if b.get(10) != Some(&b'T') && b.get(10) != Some(&b' ') {
+    if !matches!(b.get(10), Some(b'T') | Some(b't') | Some(b' ')) {
         return None;
     }
     let hour = num(11, 2)?;
-    if b.get(13) != Some(&b':') || b.get(16) != Some(&b':') {
+    if b.get(13) != Some(&b':') {
         return None;
     }
     let minute = num(14, 2)?;
-    let second = num(17, 2)?;
+    let (second, mut idx) = if b.get(16) == Some(&b':') {
+        (num(17, 2)?, 19)
+    } else {
+        (0, 16)
+    };
     let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
     let days_in_month = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -1096,7 +1133,6 @@ fn parse_rfc3339_epoch_secs(v: &str) -> Option<f64> {
     if day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    let mut idx = 19;
     let mut frac_secs = 0.0f64;
     if b.get(idx) == Some(&b'.') {
         idx += 1;
@@ -1121,14 +1157,18 @@ fn parse_rfc3339_epoch_secs(v: &str) -> Option<f64> {
         }
         Some(sign @ (b'+' | b'-')) => {
             let oh = num(idx + 1, 2)?;
-            if b.get(idx + 3) != Some(&b':') {
-                return None;
-            }
-            let om = num(idx + 4, 2)?;
+            // Wave 106 batch A: `±HH:MM`, `±HHMM`, and
+            // `±HH` state the same offset.
+            let (om, len) = match b.get(idx + 3) {
+                Some(b':') => (num(idx + 4, 2)?, 6),
+                Some(c) if c.is_ascii_digit() => (num(idx + 3, 2)?, 5),
+                None => (0, 3),
+                _ => return None,
+            };
             if oh > 23 || om > 59 {
                 return None;
             }
-            idx += 6;
+            idx += len;
             let mag = oh * 3600 + om * 60;
             if *sign == b'+' {
                 mag
@@ -1184,34 +1224,114 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     // and the error layer caps the advertised wait at one
     // day anyway).
     let retry_after = body_stated_wait(error);
-    let vocabulary = ["type", "code", "status"]
-        .iter()
-        .filter_map(|field| error.get(field).and_then(serde_json::Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
+    // Wave 106 batch A: the typed verdict may be stated
+    // only in a container (`errors[]`, a `detail`
+    // object, Google `details[]` reason/`@type`) or
+    // under a field spelling (`error_code`/`errorCode`,
+    // AWS `__type`) — the containers/spellings the
+    // detail, content, and stated-wait readers already
+    // judge. Collect vocabulary, messages, and numeric
+    // codes from all of them (bounded depth/count), so
+    // the mid-stream verdict matches the pre-stream
+    // twin instead of reading a generic 502.
+    fn collect(
+        value: &serde_json::Value,
+        depth: u32,
+        vocabulary: &mut Vec<String>,
+        messages: &mut Vec<String>,
+        numeric_codes: &mut Vec<u64>,
+    ) {
+        if depth > 4 || vocabulary.len() > 32 {
+            return;
+        }
+        if let Some(text) = value.as_str() {
+            messages.push(text.to_string());
+            return;
+        }
+        for field in [
+            "type",
+            "code",
+            "status",
+            "reason",
+            "error_code",
+            "errorCode",
+            "error_type",
+            "errorType",
+            "__type",
+            "@type",
+        ] {
+            if let Some(raw) = value.get(field).and_then(serde_json::Value::as_str) {
+                // `com.amazonaws...#ThrottlingException`
+                // and `type.googleapis.com/google.rpc.
+                // QuotaFailure` state the verdict in the
+                // final segment.
+                let token = raw.rsplit('#').next().unwrap_or(raw);
+                let token = token.rsplit('/').next().unwrap_or(token);
+                vocabulary.push(token.to_string());
+            }
+        }
+        for field in ["code", "status"] {
+            if let Some(code) = value.get(field).and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            }) {
+                numeric_codes.push(code);
+            }
+        }
+        if let Some(text) = value.get("message").and_then(serde_json::Value::as_str) {
+            messages.push(text.to_string());
+        }
+        match value.get("detail") {
+            Some(serde_json::Value::String(text)) => messages.push(text.clone()),
+            Some(detail @ serde_json::Value::Object(_)) => {
+                collect(detail, depth + 1, vocabulary, messages, numeric_codes);
+            }
+            _ => {}
+        }
+        match value.get("details") {
+            Some(serde_json::Value::Array(details)) => {
+                for detail in details {
+                    collect(detail, depth + 1, vocabulary, messages, numeric_codes);
+                }
+            }
+            Some(detail @ serde_json::Value::Object(_)) => {
+                collect(detail, depth + 1, vocabulary, messages, numeric_codes);
+            }
+            _ => {}
+        }
+        if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
+            for entry in errors {
+                collect(entry, depth + 1, vocabulary, messages, numeric_codes);
+            }
+        }
+        if let Some(nested @ serde_json::Value::Object(_)) = value.get("error") {
+            collect(nested, depth + 1, vocabulary, messages, numeric_codes);
+        }
+    }
+    let mut vocabulary_parts: Vec<String> = Vec::new();
+    let mut message_parts: Vec<String> = Vec::new();
+    let mut numeric_codes: Vec<u64> = Vec::new();
+    collect(
+        error,
+        0,
+        &mut vocabulary_parts,
+        &mut message_parts,
+        &mut numeric_codes,
+    );
+    let vocabulary = vocabulary_parts.join(" ").to_ascii_lowercase();
     // A string-shaped error (the Ollama spelling, and some
     // OpenAI-shaped gateways) states no type/code: its own
     // wording is the message evidence, exactly as the
     // top-level-error normalizer treats it.
-    let message = error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .or_else(|| error.as_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let message = message_parts.join(" ").to_ascii_lowercase();
     // Typed content-filter vocabulary is the 403
     // failover-without-cooldown verdict whatever generic
     // numeric rides beside it (wave 90 batch A).
     if is_content_filter_wording(&vocabulary) {
         return (403, retry_after);
     }
-    for field in ["code", "status"] {
-        let numeric = error.get(field).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-        });
-        if let Some(code) = numeric {
+    for code in numeric_codes {
+        {
             if (400..=599).contains(&code) {
                 // A generic client-error numeric does not
                 // override a typed quota/billing verdict
@@ -1246,7 +1366,8 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                         return (529, retry_after);
                     }
                     if vocabulary.contains("authentication")
-                        || vocabulary.contains("invalid_api_key")
+                        || (vocabulary.contains("invalid_api_key")
+                            || vocabulary.contains("api_key_invalid"))
                         || vocabulary.contains("unauthenticated")
                         || vocabulary.contains("unauthorized")
                     {
@@ -1319,6 +1440,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         529
     } else if vocabulary.contains("authentication")
         || vocabulary.contains("invalid_api_key")
+        || vocabulary.contains("api_key_invalid")
         || vocabulary.contains("unauthenticated")
         || vocabulary.contains("unauthorized")
     {
@@ -1574,8 +1696,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                 // tail (wave 102 batch A). A pipe joins
                 // the same way (wave 105 batch A: the
                 // Sanctum `123|secret` shape scrubbed
-                // only the short head).
-                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%' | b'|'))
+                // only the short head), and so do the
+                // password punctuation bytes `@!#$*`
+                // (wave 106 batch A).
+                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':' | b'%' | b'|' | b'@' | b'!' | b'#' | b'$' | b'*'))
         {
             end += 1;
         }
@@ -1750,6 +1874,23 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "secrettoken",
         "ocpapimsubscriptionkey",
         "xrapidapikey",
+        // Wave 106 batch A: the Azure credential names
+        // (`AccountKey` in a connection-string echo,
+        // `masterKey`, `sharedAccessKey`) and the plain
+        // `credentials` field, hyphenated and camelCase
+        // (lowercased here).
+        "accountkey",
+        "account-key",
+        "masterkey",
+        "master-key",
+        "servicekey",
+        "service-key",
+        "sharedaccesskey",
+        "shared-access-key",
+        "connectionstring",
+        "connection-string",
+        "credential",
+        "credentials",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -1949,6 +2090,18 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("privatetoken", false),
         ("subscriptionkey", false),
         ("secrettoken", false),
+        // Wave 106 batch A: Azure/credential names in
+        // query form, as in the field list above (a
+        // short query value states the credential too).
+        ("accountkey", false),
+        ("account-key", false),
+        ("masterkey", false),
+        ("master-key", false),
+        ("servicekey", false),
+        ("service-key", false),
+        ("sharedaccesskey", false),
+        ("shared-access-key", false),
+        ("credentials", false),
         // Wave 104 batch A: signed-URL query spellings.
         ("token", true),
         ("secret", true),
@@ -2193,6 +2346,12 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "daily limit reached",
     "daily quota",
     "usage limit reached",
+    // Wave 106 batch A: the Google `QuotaFailure`
+    // detail type (and its spaced/underscored twins)
+    // states the same quota verdict.
+    "quotafailure",
+    "quota_failure",
+    "quota failure",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -2361,6 +2520,26 @@ pub fn is_permission_wording(text: &str) -> bool {
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Auth/permission verdict stated on a pacing (429)
+/// envelope (wave 106 batch A): the upstream stated
+/// the credential fault in words, so the tried key
+/// retires on the auth scale exactly as a typed
+/// numeric 401 on the same envelope does, instead of
+/// taking the short hinted pacing mark and reopening
+/// inside the auth cooldown. Rate/quota/overload
+/// wording beside it keeps the pacing verdict (the
+/// upstream stated a window, not only a dead key),
+/// and a content-only verdict marks no key.
+pub fn is_auth_verdict_on_pacing_envelope(text: &str) -> bool {
+    (is_auth_wording(text) || is_permission_wording(text))
+        && !is_rate_limit_wording(text)
+        && !is_quota_wording(text)
+        && !is_clear_account_wording(text)
+        && !is_account_billing_wording(text)
+        && !is_overloaded_wording(text)
+        && !is_content_filter_only_wording(text)
 }
 
 /// Narrow invalid/unknown-model-or-alias wording for an upstream
@@ -2543,21 +2722,64 @@ fn named_model_gone(lower: &str) -> bool {
 /// HTTP 400 is the auth verdict, not a terminal bad
 /// request. Another generic 400/409/422 states nothing.
 pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
-    let error = body.get("error").unwrap_or(body);
-    for field in ["code", "status"] {
-        let value = error.get(field).or_else(|| body.get(field));
-        let code = match value {
-            Some(serde_json::Value::Number(n)) => n.as_u64(),
-            Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().ok(),
-            _ => None,
-        };
-        if let Some(code) = code {
-            if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
-                return u16::try_from(code).ok();
+    fn stated(value: &serde_json::Value) -> Option<u16> {
+        for field in ["code", "status"] {
+            let code = match value.get(field) {
+                Some(serde_json::Value::Number(n)) => n.as_u64(),
+                Some(serde_json::Value::String(text)) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            };
+            if let Some(code) = code {
+                if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
+                    return u16::try_from(code).ok();
+                }
             }
         }
+        None
     }
-    None
+    fn nested(value: &serde_json::Value, depth: u32) -> Option<u16> {
+        if depth > 4 {
+            return None;
+        }
+        if let Some(detail @ serde_json::Value::Object(_)) = value.get("detail") {
+            if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
+                return Some(code);
+            }
+        }
+        match value.get("details") {
+            Some(serde_json::Value::Array(details)) => {
+                for detail in details {
+                    if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
+                        return Some(code);
+                    }
+                }
+            }
+            Some(detail @ serde_json::Value::Object(_)) => {
+                if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
+                    return Some(code);
+                }
+            }
+            _ => {}
+        }
+        if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
+            for entry in errors {
+                if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
+                    return Some(code);
+                }
+            }
+        }
+        None
+    }
+    let error = body.get("error").unwrap_or(body);
+    // Direct fields first, exactly as before; then the
+    // containers (wave 106 batch A: an `errors[]` /
+    // `detail` numeric verdict stated only there was
+    // judged at the envelope, where the detail and
+    // in-stream readers already judge the container).
+    stated(error)
+        .or_else(|| stated(body))
+        .or_else(|| nested(error, 0))
+        .or_else(|| nested(body, 0))
 }
 
 pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
@@ -2855,6 +3077,14 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         }
     };
     fn bounded_token(raw: &str) -> Option<String> {
+        // Wave 106 batch A: AWS `__type`
+        // (`com.amazonaws...#ThrottlingException`) and
+        // Google `@type` (`type.googleapis.com/google.
+        // rpc.QuotaFailure`) state the verdict in the
+        // final segment; the whole value failed the
+        // token charset and was dropped.
+        let raw = raw.rsplit('#').next().unwrap_or(raw);
+        let raw = raw.rsplit('/').next().unwrap_or(raw);
         let token = raw.trim();
         // The generic envelope type states no verdict.
         if token.is_empty()
@@ -2869,7 +3099,18 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         Some(token.to_string())
     }
     fn push_tokens(tokens: &mut Vec<String>, value: &serde_json::Value, status: u16) {
-        for field in ["code", "type", "status"] {
+        for field in [
+            "code",
+            "type",
+            "status",
+            "reason",
+            "error_code",
+            "errorCode",
+            "error_type",
+            "errorType",
+            "__type",
+            "@type",
+        ] {
             match value.get(field) {
                 Some(serde_json::Value::String(raw)) => {
                     if let Some(token) = bounded_token(raw) {
@@ -2903,7 +3144,15 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             _ => Vec::new(),
         };
         for detail in detail_objects {
-            for field in ["reason", "code", "type"] {
+            for field in [
+                "reason",
+                "code",
+                "type",
+                "error_code",
+                "errorCode",
+                "__type",
+                "@type",
+            ] {
                 if let Some(token) = detail
                     .get(field)
                     .and_then(serde_json::Value::as_str)
@@ -4369,6 +4618,175 @@ mod in_stream_error_status_tests {
         }
         for clean in ["the apiToken header is required", "authKey is missing"] {
             assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
+    }
+
+    #[test]
+    fn envelope_typed_containers_and_field_spellings_wave106() {
+        // Wave 106 batch A: `error_detail` and the
+        // content verdict learned the `errors[]` /
+        // `detail` / `details` containers (wave 105),
+        // but the in-stream status verdict and the typed
+        // numeric reader never did — a quota/auth verdict
+        // stated only there read as a generic 502
+        // mid-stream, so no key retired/cooled on the
+        // account scale and siblings re-burned the dead
+        // account. The AWS `__type`, Google
+        // `details[].@type` / `reason`, and
+        // `error_code`/`errorCode` field spellings state
+        // the same typed verdict and were likewise
+        // dropped from the classifier detail.
+        for (error, want) in [
+            (
+                json!({"message": "Request failed", "errors": [{"code": "insufficient_quota"}]}),
+                429,
+            ),
+            (
+                json!({"message": "Request failed", "detail": {"type": "authentication_error"}}),
+                401,
+            ),
+            (
+                json!({"message": "Request failed", "details": [{"reason": "API_KEY_INVALID"}]}),
+                401,
+            ),
+            (
+                json!({"message": "Request failed", "details": [{"reason": "RATE_LIMIT_EXCEEDED"}]}),
+                429,
+            ),
+            (
+                json!({"message": "Request failed", "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure"}]}),
+                429,
+            ),
+            (
+                json!({"__type": "com.amazonaws.bedrock#ThrottlingException", "message": "Request failed"}),
+                429,
+            ),
+            (
+                json!({"__type": "com.amazonaws.bedrock#AccessDeniedException", "message": "Request failed"}),
+                403,
+            ),
+            (
+                json!({"error_code": "insufficient_balance", "message": "Request failed"}),
+                402,
+            ),
+            (
+                json!({"errorCode": "rate_limit_exceeded", "message": "Request failed"}),
+                429,
+            ),
+            (
+                json!({"message": "Request failed", "errors": [{"message": "invalid api key"}]}),
+                401,
+            ),
+        ] {
+            assert_eq!(super::in_stream_error_status(&error).0, want, "{error}");
+        }
+        // The typed numeric reader judges the same
+        // containers pre-stream.
+        assert_eq!(
+            super::typed_numeric_status(&json!({
+                "error": {"message": "Request failed"},
+                "errors": [{"code": 429, "message": "slow down"}],
+            })),
+            Some(429)
+        );
+        assert_eq!(
+            super::typed_numeric_status(&json!({
+                "error": {"message": "Request failed", "detail": {"code": 401}},
+            })),
+            Some(401)
+        );
+        // The classifier detail carries the field
+        // spellings as bounded tokens.
+        for (body, token) in [
+            (
+                json!({"__type": "com.amazonaws.bedrock#ThrottlingException", "message": "Request failed"}),
+                "ThrottlingException",
+            ),
+            (
+                json!({"error": {"message": "Request failed", "details": [{"@type": "type.googleapis.com/google.rpc.QuotaFailure"}]}}),
+                "QuotaFailure",
+            ),
+            (
+                json!({"error": {"message": "Request failed", "error_code": "insufficient_balance"}}),
+                "insufficient_balance",
+            ),
+        ] {
+            let detail = super::error_detail(&body, 400);
+            assert!(detail.contains(token), "{detail}");
+        }
+        assert!(super::is_content_filter_error(&json!({
+            "error": {"message": "Request failed", "error_code": "content_filter"},
+        })));
+        // A generic container verdict still reads generic.
+        assert_eq!(
+            super::in_stream_error_status(&json!({
+                "message": "Request failed",
+                "errors": [{"code": "validation_error"}],
+            }))
+            .0,
+            502
+        );
+    }
+
+    #[test]
+    fn scrub_account_key_connection_string_and_at_tail_wave106() {
+        // Wave 106 batch A: the Azure credential names
+        // (`AccountKey` in a connection-string echo,
+        // `masterKey`, `sharedAccessKey`) and the plain
+        // `credentials` field leaked the echoed value,
+        // and a credential value carrying `@` scrubbed
+        // only the head before it (or nothing, when the
+        // head was short), leaving the tail.
+        for (input, want) in [
+            (
+                "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=customsecret123;EndpointSuffix=core.windows.net",
+                "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=[redacted];EndpointSuffix=core.windows.net",
+            ),
+            ("masterKey: customsecret123", "masterKey: [redacted]"),
+            ("service-key: customsecret123", "service-key: [redacted]"),
+            ("sharedAccessKey: customsecret123", "sharedAccessKey: [redacted]"),
+            ("credentials: customsecret123", "credentials: [redacted]"),
+            ("password: hunter2@customsecret", "password: [redacted]"),
+            (
+                "Authorization: Bearer abc@customsecret123",
+                "Authorization: Bearer [redacted]",
+            ),
+            (
+                "see https://api.example.test/v1?accountKey=abc123&model=x",
+                "see https://api.example.test/v1?accountKey=[redacted]&model=x",
+            ),
+        ] {
+            assert_eq!(scrub_upstream_error_message(input), want, "{input}");
+        }
+        for clean in [
+            "the AccountKey header is required",
+            "credentials are missing",
+        ] {
+            assert_eq!(scrub_upstream_error_message(clean), clean, "{clean}");
+        }
+    }
+
+    #[test]
+    fn rfc3339_stated_wait_spellings_wave106() {
+        // Wave 106 batch A: an RFC 3339 reset stated
+        // with a lowercase `t`/`z`, omitted seconds, or
+        // a colon-less offset (`+0000` / `+00`) stated
+        // no wait, where the canonical spelling paced
+        // the key. 2026-11-27T12:00:00Z is epoch
+        // 1795780800; each spelling below is +60s.
+        for reset in [
+            "2026-11-27t12:01:00z",
+            "2026-11-27T12:01Z",
+            "2026-11-27T12:01:00+0000",
+            "2026-11-27T12:01:00+00",
+            "2026-11-27T13:01:00+0100",
+        ] {
+            let body = json!({"error": {"message": "quota exceeded", "reset_at": reset}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, 1_795_780_800),
+                Some(Duration::from_secs(60)),
+                "{reset}"
+            );
         }
     }
 }

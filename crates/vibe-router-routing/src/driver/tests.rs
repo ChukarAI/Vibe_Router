@@ -12791,3 +12791,53 @@ async fn member_cap_not_armed_by_metered_free_only_tail_wave93() {
         }
     }
 }
+
+#[test]
+fn terminal_rank_529_overload_not_masked_by_generic_wave106() {
+    // Wave 106 batch A (wave-105 deferred, clearly
+    // correct part): a 529 overload ranked with the
+    // generic 502/503 class, so a later generic
+    // failure replaced it as the terminal verdict and
+    // the client lost the explicit overload signal
+    // (the earliest stated wait was preserved, the
+    // status/detail were not). An explicit overload
+    // refusal outranks a generic failure and still
+    // yields to the actionable 429/auth/402/timeout
+    // verdicts.
+    fn failure(status: u16) -> super::TerminalFailure {
+        super::TerminalFailure {
+            status,
+            detail: format!("status {status}"),
+            malformed: false,
+            budget: false,
+            format_mismatch: false,
+            context_overflow: false,
+            retry_after: None,
+            upstream: vibe_router_core::UpstreamErrorFields::default(),
+        }
+    }
+    let winner = |statuses: &[u16]| {
+        let mut best = None;
+        let mut failures = 0;
+        let mut all_malformed = true;
+        let mut all_format = true;
+        for status in statuses {
+            super::record_failure(
+                &mut best,
+                &mut failures,
+                &mut all_malformed,
+                &mut all_format,
+                failure(*status),
+            );
+        }
+        best.expect("a winner").status
+    };
+    assert_eq!(winner(&[529, 502]), 529);
+    assert_eq!(winner(&[502, 529]), 529);
+    assert_eq!(winner(&[529, 503]), 529);
+    assert_eq!(winner(&[529, 429]), 429);
+    assert_eq!(winner(&[529, 401]), 401);
+    assert_eq!(winner(&[529, 504]), 504);
+    // Generic failures keep last-wins among themselves.
+    assert_eq!(winner(&[502, 503]), 503);
+}

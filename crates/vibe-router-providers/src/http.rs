@@ -51,16 +51,17 @@ use vibe_router_config::ConfigClassifier;
 use vibe_router_core::{
     anthropic_body_usable, body_has_top_level_error, body_stated_wait_at, error_detail,
     gemini_body_usable, in_stream_error_detail, in_stream_error_status, is_account_billing_wording,
-    is_auth_wording, is_clear_account_wording, is_content_filter_error,
-    is_content_filter_only_wording, is_content_filter_wording, is_overloaded_wording,
-    is_permission_wording, is_quota_account_wording, is_quota_wording, is_rate_limit_wording,
-    key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable,
-    openai_choice_error, openai_choice_error_finished, openai_choice_usable, read_canonical_usage,
-    scrub_exact_secrets, scrub_upstream_error_message, token_field_unreadable,
-    typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
-    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
-    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
-    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    is_auth_verdict_on_pacing_envelope, is_auth_wording, is_clear_account_wording,
+    is_content_filter_error, is_content_filter_only_wording, is_content_filter_wording,
+    is_overloaded_wording, is_permission_wording, is_quota_account_wording, is_quota_wording,
+    is_rate_limit_wording, key_cooldown_floor, key_cooldown_floor_for_status, ollama_body_usable,
+    openai_body_usable, openai_choice_error, openai_choice_error_finished, openai_choice_usable,
+    read_canonical_usage, scrub_exact_secrets, scrub_upstream_error_message,
+    token_field_unreadable, typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker,
+    ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart, Outcome, PostTerminalBound,
+    ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef, StreamEvent, TransportError,
+    TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation, UpstreamRequest,
+    UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -2240,7 +2241,10 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
         None => {}
     }
     match status {
-        429 => true,
+        // Wave 106 batch A: an auth/permission verdict
+        // stated only in words on the pacing envelope
+        // is the key fault below, not pacing.
+        429 => !is_auth_verdict_on_pacing_envelope(&detail),
         // Rate wording on a client-error envelope
         // (wave 93 batch A), a 408/5xx envelope
         // (wave 102 batch A), or a candidate-fault
@@ -2383,6 +2387,13 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 && !is_rate_limit_wording(&detail)
                 && !is_overloaded_wording(&detail))
         }
+        // Wave 106 batch A: auth/permission wording on
+        // the pacing envelope retires the key, exactly
+        // as a typed numeric 401 on it already does;
+        // rate/quota wording beside it keeps pacing.
+        UpstreamResponse::Json {
+            status: 429, body, ..
+        } => is_auth_verdict_on_pacing_envelope(&error_detail(body, 429)),
         // Auth/permission wording on a client-error
         // envelope (wave 93 batch A), a 408/5xx
         // envelope (wave 102 batch A), or a
@@ -6051,6 +6062,13 @@ impl StreamCompletion {
                     KeyAction::Hinted(typed.retry_after)
                 }
                 401 | 403 => KeyAction::Auth(typed.retry_after),
+                // Wave 106 batch A: an auth/permission
+                // verdict stated only in words on the
+                // pacing envelope retires the serving
+                // key, pre-stream parity.
+                429 if is_auth_verdict_on_pacing_envelope(&typed.detail) => {
+                    KeyAction::Auth(typed.retry_after)
+                }
                 // Quota/free-allowance wording honours the
                 // long stated wait and the quota/account
                 // floor (wave 92 batch A), mirroring the
@@ -7161,6 +7179,44 @@ mod tests {
             }
             other => panic!("expected JSON failure, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn auth_wording_on_429_envelope_is_key_fault_wave106() {
+        // Wave 106 batch A: an auth/permission verdict
+        // stated only in words on a 429 envelope took
+        // the pacing mark (short hinted cooldown, no
+        // auth transition), so the dead key reopened
+        // inside the auth cooldown and re-burned
+        // rotation — the mirror of overload wording on
+        // a 401 envelope taking the pacing mark (wave
+        // 101). Rate/quota wording beside it keeps the
+        // pacing verdict, exactly as typed numeric 401
+        // on a 429 envelope already retires.
+        let resp = |message: &str| UpstreamResponse::Json {
+            status: 429,
+            body: serde_json::json!({"error": {"message": message}}),
+            usage: None,
+            retry_after: None,
+            dropped_fields: Vec::new(),
+            served_format: None,
+            served_allow_ollama_client_options: false,
+            rotation_exhausted: false,
+        };
+        assert!(is_key_fault(&resp("invalid api key")));
+        assert!(!is_rate_limited(&resp("invalid api key")));
+        assert!(is_key_fault(&resp("permission denied for this key")));
+        assert!(!is_rate_limited(&resp("permission denied for this key")));
+        // Pacing/quota evidence beside the auth wording
+        // keeps the pacing verdict.
+        assert!(is_rate_limited(&resp(
+            "rate limit exceeded: invalid api key quota"
+        )));
+        assert!(!is_key_fault(&resp(
+            "rate limit exceeded: invalid api key quota"
+        )));
+        assert!(is_rate_limited(&resp("too many requests")));
+        assert!(!is_key_fault(&resp("too many requests")));
     }
 
     #[test]

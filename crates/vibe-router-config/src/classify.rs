@@ -559,6 +559,11 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "payment required",
         "payment_required",
         "add credits",
+        // Wave 106 batch A: the clear-account twin of
+        // "add credits" was missing here, so the
+        // verdict cooled one model at model scope and
+        // the sibling skip never engaged.
+        "add a payment method",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -2138,5 +2143,30 @@ mod tests {
             c.classify(404, "model not found", 0),
             Outcome::Fallback(_)
         ));
+    }
+
+    #[test]
+    fn add_a_payment_method_is_provider_scope_wave106() {
+        // Wave 106 batch A: "add a payment method" is
+        // clear-account wording (core) and billing
+        // wording (the 400 arm), but the provider-scope
+        // list carried only its "add credits" twin — on
+        // a 5xx envelope the verdict cooled one model at
+        // model scope, so the driver's sibling skip never
+        // engaged and every sibling re-burned an attempt
+        // on the same unpaid account.
+        let c = classifier(vec![]);
+        let o = c.classify(503, "please add a payment method to continue", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota-floored, not the transient window: {o:?}"
+        );
+        // The default table's 503 status rule carries
+        // the same provider scope from the wording.
+        let cfg = crate::schema::RouterConfig::default();
+        let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
+        let o = c.classify(503, "please add a payment method to continue", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
     }
 }
