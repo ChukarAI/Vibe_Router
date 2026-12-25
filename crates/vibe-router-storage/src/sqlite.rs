@@ -1332,6 +1332,15 @@ struct SnapshotParts {
     snapshot_lock: Arc<Mutex<()>>,
     portable_stamp: Arc<Mutex<Option<Option<DiskStamp>>>>,
     portable_path: Arc<Mutex<Option<PathBuf>>>,
+    /// Lock-wait deadline for the final shutdown
+    /// snapshot (wave 113 batch B): `Some` bounds the
+    /// snapshot-lock and connection-lock waits, so a
+    /// wedged periodic snapshot or abandoned scan
+    /// errors the inline final sync instead of
+    /// parking the worker past every caller bound.
+    /// `None` (periodic/direct) waits as before: the
+    /// periodic claim already single-flights it.
+    lock_deadline: Option<Instant>,
 }
 
 /// Run one synchronous storage scan/snapshot body on the
@@ -2062,6 +2071,7 @@ impl SqliteStore {
             snapshot_lock: self.snapshot_lock.clone(),
             portable_stamp: self.portable_stamp.clone(),
             portable_path: self.portable_path.clone(),
+            lock_deadline: None,
         }
     }
 }
@@ -2069,7 +2079,15 @@ impl SqliteStore {
 impl SnapshotParts {
     fn flush_to_disk(&self, disk_path: &Path) -> BackendResult<()> {
         // Serialize with any other in-flight snapshot (periodic + shutdown).
-        let _snapshot_guard = self.snapshot_lock.lock();
+        // The final shutdown snapshot bounds this wait
+        // (wave 113 batch B, see `lock_deadline`): a
+        // periodic snapshot wedged in backup/fsync
+        // must error the final sync at its bound, not
+        // park the inline worker forever.
+        let _snapshot_guard = match self.lock_deadline {
+            Some(deadline) => lock_bounded(&self.snapshot_lock, deadline, "final snapshot sync")?,
+            None => self.snapshot_lock.lock(),
+        };
         // Clear dirty BEFORE the backup, under the snapshot lock:
         // a mutation landing mid-flush re-sets it and survives for
         // the next flush, instead of being cleared by this flush's
@@ -2132,7 +2150,17 @@ impl SnapshotParts {
                 .busy_timeout(BUSY_TIMEOUT)
                 .map_err(|e| BackendError::Query(e.to_string()))?;
             {
-                let mem_conn = self.conn.lock();
+                // Same final-sync bound on the
+                // connection wait (wave 113 batch B):
+                // an abandoned scan holding the mutex
+                // errors the final snapshot at its
+                // deadline instead of parking it.
+                let mem_conn = match self.lock_deadline {
+                    Some(deadline) => {
+                        lock_conn_bounded(&self.conn, deadline, "final snapshot sync")?
+                    }
+                    None => self.conn.lock(),
+                };
                 let backup = rusqlite::backup::Backup::new(&mem_conn, &mut tmp_conn)
                     .map_err(|e| BackendError::Query(format!("flush backup init: {e}")))?;
                 run_backup_bounded(&backup, "flush to disk failed")?;
@@ -5049,17 +5077,34 @@ impl StorageBackend for SqliteStore {
                     tracing::debug!("evidence snapshot save skipped: storage lock contended");
                     return Ok(());
                 };
-                conn.execute(
-                    "INSERT INTO evidence_snapshot (id, saved_at, payload)
-                 VALUES (1, ?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET
-                    saved_at = ?1, payload = ?2",
-                    rusqlite::params![snapshot.saved_at, snapshot.payload],
-                )
-                .map_err(|e| BackendError::Query(e.to_string()))?;
-                // Portable mode: the seed must reach disk too,
-                // or a restart replays the older snapshot.
-                dirty.store(true, Ordering::Relaxed);
+                // Supersede guard (wave 113 batch B):
+                // the save spawns off the payload path
+                // and serializes on a dedicated thread
+                // before this upsert, so a save wedged
+                // in serialization past the throttle
+                // window could land after the next
+                // claim's fresher seed and overwrite it
+                // with the older payload — the pool
+                // deadline above only starts when this
+                // call starts, not when the claim was
+                // taken. An upsert older than the
+                // standing row skips whole; an equal
+                // stamp (the same claim retrying) lands.
+                let changed = conn
+                    .execute(
+                        "INSERT INTO evidence_snapshot (id, saved_at, payload)
+                     VALUES (1, ?1, ?2)
+                     ON CONFLICT(id) DO UPDATE SET
+                        saved_at = ?1, payload = ?2
+                     WHERE excluded.saved_at >= evidence_snapshot.saved_at",
+                        rusqlite::params![snapshot.saved_at, snapshot.payload],
+                    )
+                    .map_err(|e| BackendError::Query(e.to_string()))?;
+                if changed > 0 {
+                    // Portable mode: the seed must reach disk too,
+                    // or a restart replays the older snapshot.
+                    dirty.store(true, Ordering::Relaxed);
+                }
                 Ok(())
             },
         )
@@ -5106,13 +5151,31 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn sync_to_disk_final(&self, path: &str) -> BackendResult<()> {
-        self.flush().await?;
+        // One deadline for the flush and the inline
+        // lock waits (wave 113 batch B): the flush
+        // spent up to its own 60s bound and the
+        // inline section then waited on the snapshot
+        // and connection locks unbounded, so a wedged
+        // periodic snapshot or abandoned scan parked
+        // this worker forever — the caller's bounded
+        // shutdown phase could not fire its timer
+        // while the worker sat in synchronous code,
+        // the process never exited, and no shutdown
+        // failure was reported. Past the bound this
+        // errors and the caller reports it. The
+        // backup/FS section after the locks keeps
+        // its stall bound; a wedged filesystem there
+        // is the stated residual.
+        let deadline = Instant::now() + self.snapshot_storage_timeout;
+        self.flush_by(deadline).await?;
         // Inline on purpose: at shutdown the snapshot must land
         // before the process exits, and a detached blocking task
         // could be cut off by exit after the caller's timeout
         // fires. The server is already drained here, so blocking
         // this worker costs nothing.
-        self.flush_to_disk(path)
+        let mut parts = self.snapshot_parts();
+        parts.lock_deadline = Some(deadline);
+        parts.flush_to_disk(Path::new(path))
     }
 }
 
@@ -7252,6 +7315,50 @@ mod tests {
         assert_eq!(store.get_evidence_snapshot().await.unwrap(), Some(evidence));
     }
 
+    /// Wave 113 batch B: the evidence seed save spawns
+    /// off the payload path (serialize on a dedicated
+    /// thread, then this upsert), throttled to one
+    /// claim per minute. A save wedged in
+    /// serialization past the throttle window let the
+    /// next claim's fresher seed land first, and the
+    /// obsolete save then overwrote it with its older
+    /// payload — a restart seeded evidence older than
+    /// the freshest save the process had already made
+    /// (the wave-112 superseded measured-stats feed
+    /// shape, on the persisted seed). An upsert whose
+    /// `saved_at` predates the standing row now skips;
+    /// an equal stamp (the same claim retrying) still
+    /// lands.
+    #[tokio::test]
+    async fn evidence_snapshot_older_save_never_overwrites_newer_wave113() {
+        let store = SqliteStore::open_sync(":memory:").unwrap();
+        let newer = EvidenceSnapshot {
+            saved_at: 1_700_000_200,
+            payload: "{\"v\":1,\"proven\":[\"fresh\"]}".to_string(),
+        };
+        store.save_evidence_snapshot(&newer).await.unwrap();
+        let older = EvidenceSnapshot {
+            saved_at: 1_700_000_100,
+            payload: "{\"v\":1,\"proven\":[]}".to_string(),
+        };
+        store
+            .save_evidence_snapshot(&older)
+            .await
+            .expect("superseded save skips, not errors");
+        assert_eq!(
+            store.get_evidence_snapshot().await.unwrap(),
+            Some(newer.clone()),
+            "obsolete seed must not overwrite the fresher standing row"
+        );
+        // Equal stamp: the same claim's retry lands.
+        let retry = EvidenceSnapshot {
+            saved_at: newer.saved_at,
+            payload: "{\"v\":1,\"proven\":[\"retry\"]}".to_string(),
+        };
+        store.save_evidence_snapshot(&retry).await.unwrap();
+        assert_eq!(store.get_evidence_snapshot().await.unwrap(), Some(retry));
+    }
+
     /// Wave 108 batch B: catalog snapshot save/delete
     /// timed out at the caller bound (wave 104) but the
     /// detached blocking task stayed queued on the
@@ -7632,7 +7739,8 @@ mod tests {
     /// promptly (the dirty flag decides the next tick,
     /// exactly as a failed snapshot already did) and
     /// queues nothing. The final shutdown snapshot
-    /// still waits on the snapshot lock as before.
+    /// serializes on the snapshot lock with a bounded
+    /// wait (wave 113 batch B).
     // Holding the snapshot lock across the awaits is
     // the point of the test: it wedges the in-flight
     // snapshot the tick must skip behind.
@@ -7665,6 +7773,83 @@ mod tests {
             .await
             .expect("snapshot recovers once the slot frees");
         assert!(snap_path.exists(), "recovery snapshot landed");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Wave 113 batch B: the final shutdown snapshot
+    /// runs inline (a detached snapshot could be cut
+    /// off by exit), but its snapshot-lock and
+    /// connection-lock waits were unbounded — a
+    /// periodic snapshot wedged on disk IO holding
+    /// the snapshot lock, or an abandoned scan
+    /// holding the connection mutex, parked the
+    /// inline section forever and defeated the
+    /// caller's bounded shutdown phase (its timer
+    /// cannot fire while the worker is parked in
+    /// synchronous code), so the process never exited
+    /// and no shutdown failure was ever reported.
+    /// The lock waits now share the snapshot bound:
+    /// past it the final sync errors, the caller
+    /// reports the shutdown failure, and the process
+    /// exits. The backup/FS section after the locks
+    /// keeps its stall bound; a wedged filesystem
+    /// there is the stated residual.
+    // Holding the locks across the awaits is the
+    // point of the test: it wedges the final sync.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn final_snapshot_lock_waits_bounded_wave113() {
+        let (path, dir) = temp_db("portable-final-bound-wave113");
+        let mut store = SqliteStore::open(&path).await.unwrap();
+        store.snapshot_storage_timeout = Duration::from_millis(200);
+        let store = Arc::new(store);
+        let snap_path = dir.join("snap.db");
+        let snap_str = snap_path.to_string_lossy().into_owned();
+
+        // Snapshot lock wedged (a periodic snapshot
+        // stuck in backup/fsync): the final sync
+        // errors at the bound instead of parking.
+        let guard = store.snapshot_lock.lock();
+        let wedged = {
+            let store = store.clone();
+            let snap_str = snap_str.clone();
+            tokio::spawn(async move { store.sync_to_disk_final(&snap_str).await })
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), wedged)
+            .await
+            .expect("final sync answers at its lock bound, not forever")
+            .expect("final sync task");
+        assert!(
+            result.is_err(),
+            "wedged snapshot lock errors the final sync: {result:?}"
+        );
+        assert!(!snap_path.exists(), "no snapshot landed past the bound");
+        drop(guard);
+
+        // Connection mutex wedged (an abandoned scan):
+        // same bound, same verdict.
+        let conn_guard = store.conn.lock();
+        let wedged = {
+            let store = store.clone();
+            let snap_str = snap_str.clone();
+            tokio::spawn(async move { store.sync_to_disk_final(&snap_str).await })
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), wedged)
+            .await
+            .expect("final sync answers at its lock bound, not forever")
+            .expect("final sync task");
+        assert!(
+            result.is_err(),
+            "wedged connection lock errors the final sync: {result:?}"
+        );
+        drop(conn_guard);
+
+        // Recovery: uncontended, the final sync lands.
+        store
+            .sync_to_disk_final(&snap_str)
+            .await
+            .expect("final sync recovers once the locks free");
+        assert!(snap_path.exists(), "recovery final snapshot landed");
         std::fs::remove_dir_all(dir).ok();
     }
 

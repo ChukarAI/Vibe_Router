@@ -9206,9 +9206,19 @@ mod tests {
         assert_eq!(evidence.aggregates_state, "stale");
         drop(state);
         // Two hours old: aggregates (1h cap) no longer
-        // seed, proven (24h cap) still does.
+        // seed, proven (24h cap) still does. The aged
+        // row is simulated in a fresh store (wave 113
+        // batch B): an older save no longer overwrites
+        // a fresher standing row, so backdating over
+        // the row above would keep the fresh seed.
+        let cfg_old = AppConfig::parse_str(&format!(
+            "[storage]\nsqlite_path = \"{}\"\n[server]\n\
+             auto_discover_proxies = false\nauto_discover_local = false\n",
+            dir.join("router-old.db").display()
+        ))
+        .expect("fixture");
         {
-            let state = AppState::build(&cfg, None).await.unwrap();
+            let state = AppState::build(&cfg_old, None).await.unwrap();
             state
                 .backend
                 .save_evidence_snapshot(&vibe_router_storage::EvidenceSnapshot {
@@ -9218,7 +9228,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let state = AppState::build(&cfg, None).await.unwrap();
+        let state = AppState::build(&cfg_old, None).await.unwrap();
         assert!(!state.aggregates_cache.snapshot_seeded());
         assert!(state.proven_cache.snapshot_seeded());
         drop(state);
