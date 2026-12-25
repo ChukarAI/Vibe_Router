@@ -618,6 +618,25 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "workspace-quota",
         "billing-error",
         "payment-required",
+        // Wave 112 batch A: dotted slug twins.
+        "free.allowance",
+        "free.token.allowance",
+        "free.tier.allowance",
+        "allowance.exhausted",
+        "allowance.reached",
+        "token.allowance.reached",
+        "token.allowance.exhausted",
+        "daily.allowance",
+        "insufficient.quota",
+        "resource.exhausted",
+        "account.quota",
+        "organization.quota",
+        "organisation.quota",
+        "org.quota",
+        "project.quota",
+        "workspace.quota",
+        "billing.error",
+        "payment.required",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -663,6 +682,15 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "requests-per-minute",
         "tpm-limit",
         "rpm-limit",
+        // Wave 112 batch A: dotted slug twins, so a
+        // stated per-model scope still wins over
+        // the dotted provider reading.
+        "model.quota",
+        "model.allowance",
+        "tokens.per.minute",
+        "requests.per.minute",
+        "tpm.limit",
+        "rpm.limit",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -690,6 +718,12 @@ fn is_billing_wording(lower: &str) -> bool {
         "requires-more-credits",
         "monthly-spending-limit",
         "used-all-available-credits",
+        // Wave 112 batch A: dotted slug twins.
+        "billing.error",
+        "payment.required",
+        "requires.more.credits",
+        "monthly.spending.limit",
+        "used.all.available.credits",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2433,5 +2467,39 @@ mod tests {
             fb(&o).cooldown >= Some(Duration::from_secs(600)),
             "quota floor: {o:?}"
         );
+    }
+
+    #[test]
+    fn dotted_slug_twins_wave112() {
+        // Wave 112 batch A: dotted machine codes
+        // stated only as `error.code` matched no
+        // scope/billing needle, so an exhausted
+        // allowance cooled one model at the short
+        // pacing scale and siblings re-burned it,
+        // where the underscored/hyphenated twins
+        // book the provider quota verdict.
+        let c = classifier(default_error_rules());
+        let o = c.classify(429, "request failed (code: insufficient.quota)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: billing.error)",
+            "request failed (code: payment.required)",
+            "request failed (code: account.suspended)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        // A stated per-model dotted scope stays
+        // model scope, as its spaced twin does.
+        let o = c.classify(429, "request failed (code: model.quota.exceeded)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
     }
 }
