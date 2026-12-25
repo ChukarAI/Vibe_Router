@@ -6,6 +6,51 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 107 batch D numbers/deploy**: binary
+  16,853,176 bytes (16.85 MB / 16.07 MiB, sha256
+  `dc490368...56b2`), 2803 tests listed (full run:
+  sole failing target providers, the sandbox
+  UDP-loopback environmental), local models 60
+  entries (23 stated tier: strong 7, standard 12,
+  weak 4; 49 latency p50, 50 offer), Rust 261,991
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-107 binary (sha256 verified,
+  wave-106 kept bak-pre-wave107): assignment 200
+  in 4 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.17 s.
+  External VM sync in the wave-107 delta.
+- **Wave 107 batch C first-touch**: install.sh
+  refuses below-floor macOS (needs 15+) by name
+  before any download, like below-floor Linux;
+  older macOS previously downloaded first and the
+  failure blamed unpublished release assets.
+- **Wave 107 batch B load/assignment**: evidence
+  snapshot save/load skip a contended storage lock
+  instead of queueing 10 s behind it and landing a
+  late upsert (the 2026-12-25 10:15 Tehran
+  assignment timeout root); readiness flight and
+  secret-verdict refresh claim capped at 60 s with
+  abandoned bounds; storage `flush()` bounded at
+  the layer and the periodic portable snapshot
+  time-boxed. Deploy watchdog/supervisor
+  `systemctl`/`ss` calls bounded so wedged dbus
+  cannot hang the watchdog holding its flock.
+- **Wave 107 batch A quota/key**: `errors`-object
+  and `detail`-array envelope containers and
+  `status_code`/`http_status`/float typed codes
+  judged everywhere; Anthropic credit-balance and
+  OpenAI current-quota wording, has-been
+  suspended/disabled and expired-key wording
+  classified with sibling skip; stream-pump
+  408/5xx auth/rate verdicts mark the serving
+  key; a typed code merely restating the envelope
+  no longer masks the wording verdict; quoted,
+  ya29, PEM and access-key-id credential scrub
+  plus encoded exact-secret spellings;
+  `retry-after-ms` epoch/duration waits;
+  percent-encoded endpoint derivation and
+  empty-query twin identity.
+
 - **Wave 106 batch D numbers/deploy**: binary
   16,781,784 bytes (16.78 MB / 16.00 MiB, sha256
   `93d6e281...f2e6`), 2789 tests listed (full run:
