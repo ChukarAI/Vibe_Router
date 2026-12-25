@@ -1464,16 +1464,17 @@ impl Registry {
     }
 
     pub fn refresh_measured_stats(&self, stats: HashMap<String, MeasuredStats>) {
-        if self.try_claim_measured_stats_feed() {
-            self.refresh_measured_stats_claimed(stats);
+        if let Some(claim) = self.try_claim_measured_stats_feed() {
+            self.refresh_measured_stats_claimed(stats, claim);
         }
     }
 
     /// Atomically claim the one measured-stats feed slot
     /// for this interval (wave 92 batch B): stamps the
-    /// throttle under its lock and returns true only for
-    /// the claimer. The deferred feed used to check
-    /// [`Self::should_feed_measured_stats`] (advisory),
+    /// throttle under its lock and returns the claim
+    /// stamp only for the claimer. The deferred feed
+    /// used to check the advisory
+    /// [`Self::should_feed_measured_stats`],
     /// spawn, and only stamp after converting the whole
     /// aggregates map inside the spawned task — a herd of
     /// concurrent models/assignment polls all passed the
@@ -1482,22 +1483,47 @@ impl Registry {
     /// makes exactly one caller do that work; the trade
     /// is that a claimed feed whose task never runs
     /// (runtime shutdown) consumes the interval, which
-    /// the next interval heals.
-    pub fn try_claim_measured_stats_feed(&self) -> bool {
+    /// the next interval heals. The stamp rides to
+    /// [`Self::refresh_measured_stats_claimed`] so a
+    /// feed queued past the interval can tell it was
+    /// superseded (wave 112 batch B).
+    pub fn try_claim_measured_stats_feed(&self) -> Option<Instant> {
         let mut refreshed = self.measured_refreshed.write();
         if refreshed.is_some_and(|t| t.elapsed() < MEASURED_STATS_FEED_INTERVAL) {
-            return false;
+            return None;
         }
-        *refreshed = Some(Instant::now());
-        true
+        let claim = Instant::now();
+        *refreshed = Some(claim);
+        Some(claim)
     }
 
     /// Feed stats for a slot already claimed with
     /// [`Self::try_claim_measured_stats_feed`]: no second
     /// throttle check (the claim stamped it), just the
-    /// map swap and remerge.
-    pub fn refresh_measured_stats_claimed(&self, stats: HashMap<String, MeasuredStats>) {
-        *self.measured.write() = stats;
+    /// map swap and remerge — unless a newer claim has
+    /// stamped since (wave 112 batch B): the deferred
+    /// feed queues on the blocking pool, and queued
+    /// past the interval under saturation a newer claim
+    /// feeds fresh stats first; the obsolete task then
+    /// landed its older aggregates over them, plus a
+    /// remerge, regressing ordering until the next
+    /// interval. A superseded feed skips whole. The
+    /// stamp check and map swap hold the throttle lock
+    /// (the same lock order `measured_stats_fresh`
+    /// uses), so no newer claim can stamp between them
+    /// and be overwritten either.
+    pub fn refresh_measured_stats_claimed(
+        &self,
+        stats: HashMap<String, MeasuredStats>,
+        claim: Instant,
+    ) {
+        {
+            let refreshed = self.measured_refreshed.write();
+            if *refreshed != Some(claim) {
+                return;
+            }
+            *self.measured.write() = stats;
+        }
         self.remerge();
     }
 
@@ -5830,7 +5856,7 @@ mod tests {
                 let r = r.clone();
                 let wins = &wins;
                 scope.spawn(move || {
-                    if r.try_claim_measured_stats_feed() {
+                    if r.try_claim_measured_stats_feed().is_some() {
                         wins.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 });
@@ -5841,7 +5867,52 @@ mod tests {
         // After the interval the slot can be claimed again.
         *r.measured_refreshed.write() =
             Some(Instant::now() - MEASURED_STATS_FEED_INTERVAL - Duration::from_secs(1));
-        assert!(r.try_claim_measured_stats_feed());
+        assert!(r.try_claim_measured_stats_feed().is_some());
+    }
+
+    #[test]
+    fn superseded_measured_stats_feed_never_overwrites_wave112() {
+        // Wave 112 batch B: the deferred feed claims its
+        // slot, then queues on the blocking pool. Queued
+        // past the feed interval under saturation, a
+        // newer claim feeds fresh stats first — and the
+        // obsolete task then landed its older aggregates
+        // over them (plus a remerge), regressing
+        // ordering until the next interval. A claimed
+        // feed superseded by a newer claim must skip.
+        let r = Registry::from_config(&cfg(
+            vec![provider("a", vec!["deepseek-chat"], false)],
+            vec![],
+        ));
+        let stats = |samples: u64| {
+            HashMap::from([(
+                "a/deepseek-chat".to_string(),
+                MeasuredStats {
+                    success_rate: 0.99,
+                    latency_p50_ms: Some(50),
+                    samples,
+                    success_samples: samples,
+                    ttft_p50_ms: None,
+                    ttft_samples: 0,
+                    throughput_p50_tps_milli: None,
+                    throughput_samples: 0,
+                },
+            )])
+        };
+        // The deferred feed claims, then queues.
+        let claim = r.try_claim_measured_stats_feed().expect("first claim");
+        // The interval passes in the queue; a newer
+        // claim feeds fresh stats.
+        *r.measured_refreshed.write() =
+            Some(Instant::now() - MEASURED_STATS_FEED_INTERVAL - Duration::from_secs(1));
+        r.refresh_measured_stats(stats(99));
+        // The obsolete claimed feed lands late.
+        r.refresh_measured_stats_claimed(stats(10), claim);
+        assert_eq!(
+            r.measured_stats("a/deepseek-chat").unwrap().samples,
+            99,
+            "superseded feed does not overwrite the newer stats"
+        );
     }
 
     #[test]

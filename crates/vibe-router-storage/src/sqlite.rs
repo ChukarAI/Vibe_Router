@@ -556,6 +556,17 @@ const RECORD_ENQUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// 60s) so a merely slow writer still lands.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Deadline bound for the plain flight-owned backend
+/// scans (wave 112 batch B; see
+/// `StorageBackend::ping_by`): the `*_by` forms take
+/// the flight's fetch-start deadline, and the plain
+/// forms delegate at this bound so a direct caller
+/// queues no longer than a flight would. Matches the
+/// flush/flight-cap scale: a scan still queued behind
+/// a wedged holder at this bound is obsolete work,
+/// not backpressure worth riding out.
+const SCAN_STORAGE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Caller bound for catalog/evidence snapshot
 /// load/save/delete (wave 104 batch B). Every caller is
 /// a background loop or a non-fatal startup seed (the
@@ -2000,6 +2011,27 @@ impl SqliteStore {
         }
     }
 
+    /// Writer flush inside a scan's deadline (wave 112
+    /// batch B): the flush before a flight-owned scan
+    /// spends only the budget remaining to the fetch
+    /// deadline, so a flush landing at the flight cap
+    /// no longer starts the obsolete scan behind it —
+    /// the scan's lock wait sees the same deadline and
+    /// errors with nothing queued. An abandoned flush
+    /// message leaves any dropped-row report pending
+    /// for the first live flush, as on [`Self::flush`].
+    async fn flush_by(&self, deadline: Instant) -> BackendResult<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BackendError::Unavailable(
+                "usage writer flush timed out waiting for the storage lock; \
+                 nothing queued"
+                    .into(),
+            ));
+        }
+        self.flush_bounded(remaining.min(FLUSH_TIMEOUT)).await
+    }
+
     /// Snapshot the in-memory database to disk via atomic write-to-temp +
     /// rename. Checkpoints and closes the temp handle before replacing the
     /// target so Windows never hits a sharing violation and Unix never orphans
@@ -2287,10 +2319,11 @@ impl SqliteStore {
     async fn model_usage_aggregates(
         &self,
         window: Duration,
+        deadline: Instant,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
         let conn = self.conn.clone();
         run_blocking_backend("model usage aggregates scan", move || {
-            let conn = conn.lock();
+            let conn = lock_conn_bounded(&conn, deadline, "model usage aggregates scan")?;
             model_usage_aggregates_conn(&conn, window)
         })
         .await
@@ -2645,18 +2678,20 @@ impl SqliteStore {
         }
     }
 
-    async fn usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
+    async fn usage_metrics(&self, deadline: Instant) -> BackendResult<UsageMetricsSummary> {
         let conn = self.conn.clone();
         run_blocking_backend("usage metrics scan", move || {
-            usage_metrics_conn(&conn.lock())
+            let conn = lock_conn_bounded(&conn, deadline, "usage metrics scan")?;
+            usage_metrics_conn(&conn)
         })
         .await
     }
 
-    async fn cost_breakdown(&self) -> BackendResult<CostBreakdown> {
+    async fn cost_breakdown(&self, deadline: Instant) -> BackendResult<CostBreakdown> {
         let conn = self.conn.clone();
         run_blocking_backend("cost breakdown scan", move || {
-            cost_breakdown_conn(&conn.lock())
+            let conn = lock_conn_bounded(&conn, deadline, "cost breakdown scan")?;
+            cost_breakdown_conn(&conn)
         })
         .await
     }
@@ -4184,6 +4219,10 @@ impl StorageBackend for SqliteStore {
     /// wave 63 worker-exhaustion concern), and the route's
     /// 2 s timeout still bounds the probe.
     async fn ping(&self) -> BackendResult<()> {
+        self.ping_by(Instant::now() + SCAN_STORAGE_TIMEOUT).await
+    }
+
+    async fn ping_by(&self, deadline: Instant) -> BackendResult<()> {
         // The whole body is synchronous IO (path stat +
         // `sqlite_master` query + bounded lock retry), so
         // it runs on the blocking pool (wave 95 batch B):
@@ -4200,6 +4239,20 @@ impl StorageBackend for SqliteStore {
         let ping_conn = self.ping_conn.clone();
         let conn = self.conn.clone();
         run_blocking_backend("readiness ping", move || {
+            // Deadline at enqueue (wave 112 batch B): a
+            // ping queued behind a saturated pool past
+            // its flight deadline is obsolete — its
+            // verdict would be discarded by the watcher
+            // — so it skips the stat/query instead of
+            // holding a blocking thread beside fresh
+            // scans.
+            if Instant::now() >= deadline {
+                return Err(BackendError::Unavailable(
+                    "readiness ping timed out waiting for the storage lock; \
+                     nothing queued"
+                        .into(),
+                ));
+            }
             if !writer_health.alive.load(Ordering::Relaxed) {
                 return Err(BackendError::Unavailable(
                     "usage writer stopped; queued usage rows may not be committed".into(),
@@ -4265,7 +4318,7 @@ impl StorageBackend for SqliteStore {
                         Some(query(&conn))
                     })
                 };
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let deadline = (Instant::now() + Duration::from_millis(500)).min(deadline);
             loop {
                 if let Some(verdict) = attempt() {
                     return verdict;
@@ -4546,38 +4599,66 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_usage_metrics(&self) -> BackendResult<UsageMetricsSummary> {
-        self.flush().await?;
-        self.usage_metrics().await
+        self.get_usage_metrics_by(Instant::now() + SCAN_STORAGE_TIMEOUT)
+            .await
+    }
+
+    async fn get_usage_metrics_by(&self, deadline: Instant) -> BackendResult<UsageMetricsSummary> {
+        self.flush_by(deadline).await?;
+        self.usage_metrics(deadline).await
     }
 
     async fn get_model_usage_aggregates(
         &self,
         window: Duration,
     ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
+        self.get_model_usage_aggregates_by(window, Instant::now() + SCAN_STORAGE_TIMEOUT)
+            .await
+    }
+
+    async fn get_model_usage_aggregates_by(
+        &self,
+        window: Duration,
+        deadline: Instant,
+    ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
         // Flush first so a just-served request is already measured when a
         // client immediately re-reads the model list.
-        self.flush().await?;
-        self.model_usage_aggregates(window).await
+        self.flush_by(deadline).await?;
+        self.model_usage_aggregates(window, deadline).await
     }
 
     async fn get_proven_model_keys(&self) -> BackendResult<HashSet<String>> {
+        self.get_proven_model_keys_by(Instant::now() + SCAN_STORAGE_TIMEOUT)
+            .await
+    }
+
+    async fn get_proven_model_keys_by(&self, deadline: Instant) -> BackendResult<HashSet<String>> {
         // Flush first, like the aggregates: a just-served
         // request is proven history immediately.
-        self.flush().await?;
+        self.flush_by(deadline).await?;
         let conn = self.conn.clone();
         run_blocking_backend("proven model keys scan", move || {
-            let conn = conn.lock();
+            let conn = lock_conn_bounded(&conn, deadline, "proven model keys scan")?;
             proven_model_keys_conn(&conn)
         })
         .await
     }
 
     async fn get_spend_micros_since(&self, since_unix_secs: i64) -> BackendResult<u64> {
+        self.get_spend_micros_since_by(since_unix_secs, Instant::now() + SCAN_STORAGE_TIMEOUT)
+            .await
+    }
+
+    async fn get_spend_micros_since_by(
+        &self,
+        since_unix_secs: i64,
+        deadline: Instant,
+    ) -> BackendResult<u64> {
         // Flush first: the budget gate must see spend that was just
         // recorded, not spend still sitting in the writer queue —
         // and a dropped accepted row errors here instead of
         // under-reporting spend to the gate.
-        self.flush().await?;
+        self.flush_by(deadline).await?;
         // Wave 91 batch B: the scan holds the connection
         // mutex for its whole run like the dashboard scans;
         // run it on the blocking pool instead of stalling a
@@ -4586,7 +4667,7 @@ impl StorageBackend for SqliteStore {
         // cannot pile duplicate scans).
         let conn = self.conn.clone();
         run_blocking_backend("spend scan", move || {
-            let conn = conn.lock();
+            let conn = lock_conn_bounded(&conn, deadline, "spend scan")?;
             // `total()` is SQLite's float sum: it saturates (via
             // `saturating_u64`) instead of erroring with integer
             // overflow on absurd/corrupt cost rows, and is exact
@@ -4613,8 +4694,13 @@ impl StorageBackend for SqliteStore {
     }
 
     async fn get_cost_breakdown(&self) -> BackendResult<CostBreakdown> {
-        self.flush().await?;
-        self.cost_breakdown().await
+        self.get_cost_breakdown_by(Instant::now() + SCAN_STORAGE_TIMEOUT)
+            .await
+    }
+
+    async fn get_cost_breakdown_by(&self, deadline: Instant) -> BackendResult<CostBreakdown> {
+        self.flush_by(deadline).await?;
+        self.cost_breakdown(deadline).await
     }
 
     async fn set_rate(&self, model: &str, rates: Rates) -> BackendResult<()> {
@@ -7454,6 +7540,83 @@ mod tests {
             .is_empty());
         store.totals_by(deadline).unwrap();
         store.daily_usage_by(0, 86_400, deadline).unwrap();
+    }
+
+    /// Wave 112 batch B: the flight-owned backend scans
+    /// (aggregates, proven keys, spend, costs, metrics)
+    /// and the readiness ping were the remaining
+    /// unbounded connection-mutex waits. Their flight
+    /// supervisors abandon them at the 60s cap, but a
+    /// scan queued behind a saturated blocking pool or
+    /// a wedged lock holder past the cap still ran
+    /// obsolete when the pool drained, holding the
+    /// mutex beside the fresh re-claim scan. The `*_by`
+    /// deadline forms bound the flush and the lock wait
+    /// at the fetch-start deadline, pool queue included,
+    /// like the wave-111 synchronous scans.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn backend_scan_by_deadline_bounds_lock_wait_wave112() {
+        let store = Arc::new(SqliteStore::open_sync(":memory:").unwrap());
+        // A deadline already past starts no scan at all,
+        // ping included, even uncontended.
+        let past = Instant::now() - Duration::from_secs(1);
+        assert!(store.ping_by(past).await.is_err());
+        assert!(store
+            .get_model_usage_aggregates_by(Duration::from_secs(3600), past)
+            .await
+            .is_err());
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let conn = store.conn.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = conn.lock();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
+        for what in ["aggregates", "proven", "spend", "costs", "metrics"] {
+            let scan_store = store.clone();
+            let scan = tokio::spawn(async move {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                match what {
+                    "aggregates" => scan_store
+                        .get_model_usage_aggregates_by(Duration::from_secs(3600), deadline)
+                        .await
+                        .map(|_| ()),
+                    "proven" => scan_store
+                        .get_proven_model_keys_by(deadline)
+                        .await
+                        .map(|_| ()),
+                    "spend" => scan_store
+                        .get_spend_micros_since_by(0, deadline)
+                        .await
+                        .map(|_| ()),
+                    "costs" => scan_store.get_cost_breakdown_by(deadline).await.map(|_| ()),
+                    _ => scan_store.get_usage_metrics_by(deadline).await.map(|_| ()),
+                }
+                .is_err()
+            });
+            // Answer at the lock deadline, not whenever
+            // the holder releases: collect the verdict
+            // (or its absence) before releasing, so a
+            // failing run still unwedges the store.
+            let answered = tokio::time::timeout(Duration::from_secs(2), scan).await;
+            let is_err = matches!(answered, Ok(Ok(true)));
+            assert!(is_err, "{what} scan errors at its lock deadline");
+        }
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // Recovery: the same scans land uncontended.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        store.ping_by(deadline).await.unwrap();
+        store
+            .get_model_usage_aggregates_by(Duration::from_secs(3600), deadline)
+            .await
+            .unwrap();
+        store.get_proven_model_keys_by(deadline).await.unwrap();
+        store.get_spend_micros_since_by(0, deadline).await.unwrap();
+        store.get_cost_breakdown_by(deadline).await.unwrap();
+        store.get_usage_metrics_by(deadline).await.unwrap();
     }
 
     /// Wave 108 batch B: the periodic portable snapshot

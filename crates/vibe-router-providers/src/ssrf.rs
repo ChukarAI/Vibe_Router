@@ -164,13 +164,31 @@ where
     F: FnOnce(String, u16) -> std::io::Result<Vec<SocketAddr>> + Send + 'static,
 {
     let deadline = tokio::time::Instant::now() + timeout;
+    let task_deadline = std::time::Instant::now() + timeout;
     let permit = tokio::time::timeout_at(deadline, gate.acquire_owned())
         .await
         .map_err(|_| DnsResolveError::Timeout)?
         .map_err(|_| DnsResolveError::Lookup)?;
     let host = host.to_string();
+    // Deadline at enqueue (wave 112 batch B): the
+    // permit is acquired inside the budget, but the
+    // task itself can queue behind a saturated pool
+    // past it; starting the lookup then runs an
+    // obsolete getaddrinfo holding the permit beside
+    // fresh checks for a caller that already timed
+    // out. A task starting past the deadline skips
+    // the lookup and frees the permit at once (the
+    // caller reads its own timeout verdict either
+    // way). The deadline is taken at entry, so gate
+    // wait counts against it like pool queue does.
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if std::time::Instant::now() >= task_deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "dns check deadline passed in the blocking pool queue",
+            ));
+        }
         lookup(host, port)
     });
     match tokio::time::timeout_at(deadline, task).await {
@@ -725,5 +743,66 @@ mod tests {
         )
         .await;
         assert_eq!(empty, Err(DnsResolveError::Empty));
+    }
+
+    #[test]
+    fn dns_lookup_queued_past_deadline_never_runs_wave112() {
+        // Wave 112 batch B: the gate permit is acquired
+        // inside the caller's budget, but the blocking
+        // task then queued behind a saturated pool past
+        // the deadline and still ran its getaddrinfo
+        // obsolete, holding the permit beside fresh
+        // checks for a caller that already timed out.
+        // A task starting past the deadline must skip
+        // the lookup and free the permit at once.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Park the pool's only blocking thread.
+            let release = Arc::new(AtomicBool::new(false));
+            let parked = Arc::new(AtomicBool::new(false));
+            let park = {
+                let release = release.clone();
+                let parked = parked.clone();
+                tokio::task::spawn_blocking(move || {
+                    parked.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                })
+            };
+            while !parked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let entered = Arc::new(AtomicUsize::new(0));
+            let lookup_entered = entered.clone();
+            let verdict = resolve_with_gate_detailed(
+                Arc::new(tokio::sync::Semaphore::new(1)),
+                "queued.example",
+                443,
+                Duration::from_millis(150),
+                move |_host: String, port: u16| {
+                    lookup_entered.fetch_add(1, Ordering::SeqCst);
+                    Ok(vec![SocketAddr::from(([203, 0, 113, 8], port))])
+                },
+            )
+            .await;
+            // Pool drains after the caller gave up: the
+            // queued task starts now, past its deadline.
+            release.store(true, Ordering::SeqCst);
+            park.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(verdict, Err(DnsResolveError::Timeout));
+            assert_eq!(
+                entered.load(Ordering::SeqCst),
+                0,
+                "obsolete lookup never runs past its deadline"
+            );
+        });
     }
 }

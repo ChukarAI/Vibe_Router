@@ -3346,8 +3346,14 @@ impl DailyBudget {
             // abandoned as a refresh error (backoff
             // arms below); its blocking thread may
             // still run detached.
-            let mut handle =
-                tokio::spawn(async move { backend.get_spend_micros_since(day_start).await });
+            // Fetch-start deadline (wave 112 batch B):
+            // a spend scan queued past the flight cap
+            // skips instead of running obsolete beside
+            // the recovery re-claim.
+            let deadline = Instant::now() + flight_cap;
+            let mut handle = tokio::spawn(async move {
+                backend.get_spend_micros_since_by(day_start, deadline).await
+            });
             let spend_result = match tokio::time::timeout(flight_cap, &mut handle).await {
                 Ok(Ok(result)) => result.map_err(|e| e.to_string()),
                 Ok(Err(e)) => Err(format!("spend query task failed: {e}")),
@@ -4368,7 +4374,15 @@ impl AppState {
     pub async fn storage_ready(&self, timeout: Duration) -> bool {
         let backend = self.backend.clone();
         self.readiness_cache
-            .storage_ok(timeout, move || async move { backend.ping().await.is_ok() })
+            .storage_ok(timeout, move || async move {
+                // Ping deadline from claim (wave 112
+                // batch B): a ping queued behind a
+                // saturated pool past the flight cap
+                // skips its stat/query; the watcher
+                // would discard the verdict anyway.
+                let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
+                backend.ping_by(deadline).await.is_ok()
+            })
             .await
     }
 
@@ -4995,16 +5009,21 @@ impl AppState {
         // only for the refresh to discard it, and the
         // advisory check let a concurrent herd all convert
         // before any feed stamped the throttle.
-        if !self.registry.try_claim_measured_stats_feed() {
+        let Some(claim) = self.registry.try_claim_measured_stats_feed() else {
             return;
-        }
-        self.feed_measured_stats_claimed(aggregates);
+        };
+        self.feed_measured_stats_claimed(aggregates, claim);
     }
 
     /// Convert + feed for a slot already claimed with
     /// `try_claim_measured_stats_feed` (the deferred path
-    /// claims before spawning).
-    fn feed_measured_stats_claimed(&self, aggregates: &HashMap<String, ModelUsageAggregate>) {
+    /// claims before spawning; the claim stamp lets a
+    /// superseded queued feed skip, wave 112 batch B).
+    fn feed_measured_stats_claimed(
+        &self,
+        aggregates: &HashMap<String, ModelUsageAggregate>,
+        claim: Instant,
+    ) {
         self.registry.refresh_measured_stats_claimed(
             aggregates
                 .iter()
@@ -5024,6 +5043,7 @@ impl AppState {
                     )
                 })
                 .collect(),
+            claim,
         );
     }
 
@@ -5041,20 +5061,22 @@ impl AppState {
         self: &Arc<Self>,
         aggregates: Arc<HashMap<String, ModelUsageAggregate>>,
     ) {
-        if !self.registry.try_claim_measured_stats_feed() {
+        let Some(claim) = self.registry.try_claim_measured_stats_feed() else {
             return;
-        }
+        };
         let state = self.clone();
         // Blocking pool, not a tokio worker (wave 96
         // batch B): the conversion + registry remerge
         // (auto-combo regeneration) is synchronous CPU
         // that used to run on whichever worker the
         // spawned task landed on, competing with
-        // assignment/models/health under load. Queue
-        // delay here is harmless — ordering bookkeeping,
-        // slot already claimed.
+        // assignment/models/health under load. A task
+        // queued past the feed interval is superseded
+        // by the newer claim and skips (wave 112 batch
+        // B) instead of landing older aggregates over
+        // the fresh feed.
         tokio::task::spawn_blocking(move || {
-            state.feed_measured_stats_claimed(&aggregates);
+            state.feed_measured_stats_claimed(&aggregates, claim);
         });
     }
 
@@ -5093,8 +5115,17 @@ impl AppState {
                 format!("model aggregates query timed out after {timeout:?}"),
                 true,
                 move || async move {
+                    // Deadline from fetch start (wave 112
+                    // batch B), as totals/daily (wave
+                    // 111): a scan queued behind a
+                    // saturated pool past the flight cap
+                    // is obsolete (the supervisor
+                    // abandoned it); it must not run late
+                    // holding the connection mutex beside
+                    // the fresh re-claim scan.
+                    let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
                     backend
-                        .get_model_usage_aggregates(MODEL_AGGREGATE_WINDOW)
+                        .get_model_usage_aggregates_by(MODEL_AGGREGATE_WINDOW, deadline)
                         .await
                         .map(Arc::new)
                         .map_err(|e| e.to_string())
@@ -5145,8 +5176,11 @@ impl AppState {
                 format!("proven model keys query timed out after {timeout:?}"),
                 true,
                 move || async move {
+                    // Fetch-start deadline, as aggregates
+                    // (wave 112 batch B).
+                    let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
                     backend
-                        .get_proven_model_keys()
+                        .get_proven_model_keys_by(deadline)
                         .await
                         .map(Arc::new)
                         .map_err(|e| e.to_string())
@@ -5562,12 +5596,19 @@ impl AppState {
                 format!("costs query timed out after {timeout:?}"),
                 false,
                 move || async move {
+                    // One fetch-start deadline for the
+                    // pair (wave 112 batch B): the second
+                    // scan spends only the budget the
+                    // first left, so a breakdown landing
+                    // at the flight cap no longer starts
+                    // an obsolete metrics scan behind it.
+                    let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
                     let breakdown = backend
-                        .get_cost_breakdown()
+                        .get_cost_breakdown_by(deadline)
                         .await
                         .map_err(|e| e.to_string())?;
                     let metrics = backend
-                        .get_usage_metrics()
+                        .get_usage_metrics_by(deadline)
                         .await
                         .map_err(|e| e.to_string())?;
                     Ok((breakdown, metrics))

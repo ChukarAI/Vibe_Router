@@ -5,7 +5,7 @@
 //! adding a backend is a new module rather than a change to any caller.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
@@ -249,6 +249,77 @@ pub trait StorageBackend: Send + Sync {
         Ok(())
     }
 
+    // -- deadline forms ----------------------------------------------------
+    /// Deadline forms of the flight-owned scans above
+    /// (wave 112 batch B), as on the synchronous store's
+    /// `*_by` forms (wave 111 batch B): aggregates,
+    /// proven keys, spend, costs/metrics, and the
+    /// readiness ping run in detached flight supervisors
+    /// that abandon them at the flight cap, but the
+    /// scans themselves took the connection mutex (and
+    /// the writer flush before it) unbounded — a scan
+    /// queued behind a saturated blocking pool or a
+    /// wedged lock holder past the cap still ran
+    /// obsolete when the pool drained, holding the
+    /// connection mutex beside the fresh re-claim scan
+    /// that replaced it. The deadline is taken at fetch
+    /// start (flight cap), so queue time counts against
+    /// it: past the deadline the call errors with
+    /// nothing queued instead of scanning for a flight
+    /// that already gave up. The defaults judge the
+    /// deadline at entry and delegate; a backend whose
+    /// scan queues (SQLite) overrides to bound its
+    /// flush and lock wait at the same deadline, and
+    /// its plain forms delegate here at the flight-cap
+    /// bound, so no caller queues unbounded either.
+    async fn ping_by(&self, deadline: Instant) -> BackendResult<()> {
+        check_scan_deadline(deadline, "readiness ping")?;
+        self.ping().await
+    }
+
+    /// [`Self::get_usage_metrics`] by `deadline` (see
+    /// [`Self::ping_by`]).
+    async fn get_usage_metrics_by(&self, deadline: Instant) -> BackendResult<UsageMetricsSummary> {
+        check_scan_deadline(deadline, "usage metrics scan")?;
+        self.get_usage_metrics().await
+    }
+
+    /// [`Self::get_model_usage_aggregates`] by
+    /// `deadline` (see [`Self::ping_by`]).
+    async fn get_model_usage_aggregates_by(
+        &self,
+        window: Duration,
+        deadline: Instant,
+    ) -> BackendResult<HashMap<String, ModelUsageAggregate>> {
+        check_scan_deadline(deadline, "model usage aggregates scan")?;
+        self.get_model_usage_aggregates(window).await
+    }
+
+    /// [`Self::get_proven_model_keys`] by `deadline`
+    /// (see [`Self::ping_by`]).
+    async fn get_proven_model_keys_by(&self, deadline: Instant) -> BackendResult<HashSet<String>> {
+        check_scan_deadline(deadline, "proven model keys scan")?;
+        self.get_proven_model_keys().await
+    }
+
+    /// [`Self::get_spend_micros_since`] by `deadline`
+    /// (see [`Self::ping_by`]).
+    async fn get_spend_micros_since_by(
+        &self,
+        since_unix_secs: i64,
+        deadline: Instant,
+    ) -> BackendResult<u64> {
+        check_scan_deadline(deadline, "spend scan")?;
+        self.get_spend_micros_since(since_unix_secs).await
+    }
+
+    /// [`Self::get_cost_breakdown`] by `deadline` (see
+    /// [`Self::ping_by`]).
+    async fn get_cost_breakdown_by(&self, deadline: Instant) -> BackendResult<CostBreakdown> {
+        check_scan_deadline(deadline, "cost breakdown scan")?;
+        self.get_cost_breakdown().await
+    }
+
     /// Sync in-memory state to disk (for RAM-first zero-wear portable mode).
     /// Errors if queued usage rows could not be committed, so a
     /// snapshot never silently certifies completeness. The
@@ -268,4 +339,17 @@ pub trait StorageBackend: Send + Sync {
     async fn sync_to_disk_final(&self, path: &str) -> BackendResult<()> {
         self.sync_to_disk(path).await
     }
+}
+
+/// Entry deadline check for the `*_by` scan defaults
+/// (wave 112 batch B): a fetch that starts past its
+/// flight deadline errors with nothing queued, in the
+/// same words the SQLite lock bound uses.
+fn check_scan_deadline(deadline: Instant, what: &'static str) -> BackendResult<()> {
+    if Instant::now() >= deadline {
+        return Err(BackendError::Unavailable(format!(
+            "{what} timed out waiting for the storage lock; nothing queued"
+        )));
+    }
+    Ok(())
 }
