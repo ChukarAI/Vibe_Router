@@ -109,6 +109,22 @@ if [ -r "$config_file" ]; then
             if (s ~ /^\x27[^\x27]*\x27/) { sub(/^\x27/, "", s); sub(/\x27.*$/, "", s); return s }
             return ""
         }
+        # A TOML comment starts at a # outside any string,
+        # glued to the value or not (`port=20198#x` is
+        # valid TOML the binary accepts; wave 108 batch C:
+        # requiring whitespace before the # read the port
+        # as `20198#x` and reported unhealthy forever).
+        function strip_comment(s,   out, i, c, in_dq, in_sq) {
+            out = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == "\"" && !in_sq) in_dq = !in_dq
+                else if (c == "\x27" && !in_dq) in_sq = !in_sq
+                else if (c == "#" && !in_dq && !in_sq) break
+                out = out c
+            }
+            return out
+        }
         /^[ \t]*#/ { next }
         /^[ \t]*\[/ {
             line = trim($0)
@@ -116,8 +132,7 @@ if [ -r "$config_file" ]; then
             next
         }
         {
-            line = $0
-            sub(/[ \t]#.*$/, "", line)
+            line = strip_comment($0)
             eq = index(line, "=")
             if (eq == 0) next
             key = trim(substr(line, 1, eq - 1))

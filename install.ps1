@@ -23,6 +23,13 @@ $Repo = "ChukarAI/Vibe_Router"
 $InstallDir = if ($env:VIBE_ROUTER_INSTALL_DIR) { $env:VIBE_ROUTER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
               else { throw "install: LOCALAPPDATA is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install" }
+# An install dir naming an existing file downloaded
+# first, then died in New-Item with a misleading
+# "(permission?)" guess (wave 108 batch C, install.sh
+# parity). Refuse by name before any download.
+if ((Test-Path $InstallDir) -and -not (Test-Path $InstallDir -PathType Container)) {
+    throw "install: install directory $InstallDir exists and is not a directory; set VIBE_ROUTER_INSTALL_DIR to a directory"
+}
 $Target = "x86_64-pc-windows-msvc"
 # Only an x86_64 (AMD64) Windows binary is published. On
 # ARM64 Windows it may run under emulation, but that is

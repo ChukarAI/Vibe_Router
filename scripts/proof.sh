@@ -94,6 +94,74 @@ case "$BASE" in
     exit 1
     ;;
 esac
+# A garbage base (no scheme, wrong scheme, embedded
+# whitespace, bad port) reached curl verbatim and every
+# step failed status=000 with no setup error naming the
+# defect (wave 108 batch C, install.sh base parity).
+# Refuse it by name before the first request; the pasted
+# value is never printed (it may carry credentials).
+case "$BASE" in
+  *[[:space:]]*|*[[:cntrl:]]*)
+    echo "FAIL setup: VIBE_ROUTER_URL must not contain whitespace; give the bare base URL (e.g. http://127.0.0.1:20128)" >&2
+    exit 1
+    ;;
+  http://?*|https://?*) ;;
+  *)
+    echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+    exit 1
+    ;;
+esac
+authority="${BASE#*://}"
+authority="${authority%%/*}"
+authority="${authority##*@}"
+host_part="$authority"
+port_part=""
+case "$authority" in
+  \[*\]:*)
+    host_part="${authority%:*}"
+    port_part="${authority##*:}"
+    ;;
+  \[*\]) ;;
+  *:*)
+    host_part="${authority%:*}"
+    port_part="${authority##*:}"
+    case "$host_part" in
+      *:*)
+        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+case "$authority" in
+  *:)
+    echo "FAIL setup: VIBE_ROUTER_URL port is not a port number; expected e.g. http://127.0.0.1:20128" >&2
+    exit 1
+    ;;
+esac
+if [ -z "$host_part" ] || [ "$host_part" = "[]" ]; then
+  echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+  exit 1
+fi
+if [ -n "$port_part" ]; then
+  case "$port_part" in
+    *[!0-9]*)
+      echo "FAIL setup: VIBE_ROUTER_URL port is not a port number; expected e.g. http://127.0.0.1:20128" >&2
+      exit 1
+      ;;
+  esac
+  port_num="$port_part"
+  while [ "${#port_num}" -gt 1 ]; do
+    case "$port_num" in
+      0*) port_num="${port_num#0}" ;;
+      *) break ;;
+    esac
+  done
+  if [ "${#port_num}" -gt 5 ] || [ "$port_num" -lt 1 ] || [ "$port_num" -gt 65535 ]; then
+    echo "FAIL setup: VIBE_ROUTER_URL port is outside 1-65535; expected e.g. http://127.0.0.1:20128" >&2
+    exit 1
+  fi
+fi
 # A pasted base URL often carries trailing slashes
 # and/or one trailing `/v1` (the OpenAI base-URL
 # spelling); both mangle every request path

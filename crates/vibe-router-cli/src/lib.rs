@@ -822,10 +822,36 @@ fn non_blocking_stderr() -> Option<NonBlockingLogWriter> {
     spawned.ok().map(|_| writer)
 }
 
+/// The serve log filter from `RUST_LOG`, plus a warning
+/// when the operator set a value that does not parse
+/// (wave 108 batch C): a typo'd filter used to fall
+/// back to the default silently, so the operator who
+/// asked for debug/trace got info with no hint why.
+/// The value itself is never echoed.
+fn parse_log_filter(raw: Option<&str>) -> (EnvFilter, Option<&'static str>) {
+    let default = || EnvFilter::new("info,vibe_router_server=info,vibe_router_routing=info");
+    match raw {
+        None => (default(), None),
+        Some(value) if value.trim().is_empty() => (default(), None),
+        Some(value) => match EnvFilter::try_new(value) {
+            Ok(filter) => (filter, None),
+            Err(_) => (
+                default(),
+                Some(
+                    "warning: RUST_LOG is not a valid log filter; \
+                     using the default info filter instead",
+                ),
+            ),
+        },
+    }
+}
+
 fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        EnvFilter::new("info,vibe_router_server=info,vibe_router_routing=info")
-    });
+    let raw = std::env::var("RUST_LOG").ok();
+    let (filter, warning) = parse_log_filter(raw.as_deref());
+    if let Some(warning) = warning {
+        warn_line(warning);
+    }
     // Logs to stderr, banner to stdout (wave 83 batch C:
     // the fmt subscriber defaulted to stdout, so `serve >
     // banner.txt` captured every log line and ARCHITECTURE's
@@ -1534,6 +1560,37 @@ fn localhost_bind_addrs(host: &str, port: u16) -> Option<Vec<std::net::SocketAdd
 /// 92 batch B). Generous for a slow resolver, finite so
 /// startup cannot hang on one.
 const BIND_DNS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run a blocking job on a side thread, giving up after
+/// `timeout` (wave 108 batch C): `config validate`
+/// resolved the bind host synchronously with no bound,
+/// so a wedged resolver hung validate forever while
+/// serve bounded the same lookup at `BIND_DNS_TIMEOUT`.
+/// The abandoned thread may finish later; its result is
+/// discarded, exactly as serve discards a timed-out
+/// `lookup_host`.
+fn run_bounded<T: Send + 'static>(
+    timeout: std::time::Duration,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // The job rides in a take-once slot so a spawn
+    // failure can recover and run it inline instead of
+    // reporting a timeout that never happened.
+    let slot = Arc::new(std::sync::Mutex::new(Some(job)));
+    let thread_slot = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("vibe-bind-lookup".to_string())
+        .spawn(move || {
+            if let Some(job) = thread_slot.lock().ok().and_then(|mut g| g.take()) {
+                let _ = tx.send(job());
+            }
+        });
+    match spawned {
+        Ok(_) => rx.recv_timeout(timeout).ok(),
+        Err(_) => slot.lock().ok().and_then(|mut g| g.take()).map(|job| job()),
+    }
+}
 
 /// Bind every resolved address (wave 92 batch B).
 /// `AddrInUse` on ANY address fails startup: another
@@ -4136,7 +4193,7 @@ fn validate_serve_startable(
     let host_lc = host.trim_end_matches('.').to_ascii_lowercase();
     if host_lc == "invalid" || host_lc.ends_with(".invalid") {
         anyhow::bail!(
-            "cannot resolve bind host `{}`: `.invalid` is a reserved TLD that              never resolves; serve would fail to start — fix server.host",
+            "cannot resolve bind host `{}`: `.invalid` is a reserved TLD that never resolves; serve would fail to start — fix server.host",
             sanitize_terminal(host)
         );
     }
@@ -4145,16 +4202,34 @@ fn validate_serve_startable(
     } else if let Some(addrs) = localhost_bind_addrs(host, cfg.server.port) {
         addrs
     } else {
-        (host, cfg.server.port)
-            .to_socket_addrs()
-            .map_err(|e| {
-                anyhow::anyhow!(
+        // Bounded like serve (wave 108 batch C): the
+        // synchronous lookup had no bound, so a wedged
+        // resolver hung validate forever while serve
+        // gave up at BIND_DNS_TIMEOUT.
+        let owned_host = host.to_string();
+        let port = cfg.server.port;
+        let resolved = run_bounded(BIND_DNS_TIMEOUT, move || {
+            (owned_host.as_str(), port)
+                .to_socket_addrs()
+                .map(|addrs| addrs.collect::<Vec<_>>())
+        });
+        match resolved {
+            Some(Ok(addrs)) => addrs,
+            Some(Err(e)) => {
+                anyhow::bail!(
                     "cannot resolve bind host `{}`: {e}; serve would fail to start — \
                      fix server.host",
                     sanitize_terminal(host)
                 )
-            })?
-            .collect()
+            }
+            None => {
+                anyhow::bail!(
+                    "cannot resolve bind host `{}`: DNS lookup timed out after \
+                     {BIND_DNS_TIMEOUT:?}; serve would fail to start — fix server.host",
+                    sanitize_terminal(host)
+                )
+            }
+        }
     };
     if addrs.is_empty() {
         anyhow::bail!(
@@ -8540,6 +8615,197 @@ mod tests {
         assert_eq!(parse_version_triple("v1.0.0.1"), None);
         assert_eq!(parse_version_triple("latest"), None);
         assert_eq!(parse_version_triple(""), None);
+    }
+
+    #[test]
+    fn validate_bind_lookup_is_bounded_like_serve_wave108() {
+        // Wave 108 batch C (batch B lead): serve bounds
+        // bind-host DNS at BIND_DNS_TIMEOUT, but
+        // `config validate` resolved synchronously with
+        // no bound, so a wedged resolver hung validate
+        // forever. The bounded runner must give up at
+        // the timeout, and a fast job still returns.
+        let started = std::time::Instant::now();
+        let slow: Option<Vec<std::net::SocketAddr>> =
+            run_bounded(std::time::Duration::from_millis(50), move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                Vec::new()
+            });
+        assert!(slow.is_none(), "wedged lookup must time out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "gave up promptly: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            run_bounded(std::time::Duration::from_secs(5), || 42),
+            Some(42)
+        );
+        // The `.invalid` refusal names the remedy in one
+        // clean sentence (no collapsed-continuation gap).
+        let cfg = AppConfig::parse_str("[server]\nhost = \"x.invalid\"\n").unwrap();
+        let err = validate_serve_startable(&cfg, |_| None).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("reserved TLD that never resolves"), "{text}");
+    }
+
+    #[test]
+    fn invalid_rust_log_warns_instead_of_silent_fallback_wave108() {
+        // Wave 108 batch C: `RUST_LOG=!!!garbage!!!`
+        // serve fell back to the info default silently.
+        let (_, warning) = parse_log_filter(Some("!!!garbage!!!"));
+        let warning = warning.expect("invalid RUST_LOG must warn");
+        assert!(warning.contains("RUST_LOG"), "{warning}");
+        assert!(!warning.contains("garbage"), "value not echoed: {warning}");
+        assert!(parse_log_filter(Some("debug")).1.is_none());
+        assert!(parse_log_filter(Some("vibe_router_server=trace"))
+            .1
+            .is_none());
+        assert!(parse_log_filter(None).1.is_none());
+    }
+
+    #[test]
+    fn proof_sh_refuses_garbage_base_url_wave108() {
+        // Wave 108 batch C: a garbage VIBE_ROUTER_URL
+        // (no scheme, wrong scheme, bad port, embedded
+        // space) reached curl verbatim and every step
+        // failed status=000 with no setup error naming
+        // the defect, unlike the query/fragment refusal.
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            for base in [
+                "garbage",
+                "127.0.0.1:20128",
+                "//127.0.0.1:20128",
+                "ftp://127.0.0.1:9",
+                "http://",
+                "http://127.0.0.1:abc",
+                "http://127.0.0.1:99999",
+                "http://127.0.0.1:20128/a b",
+            ] {
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .env("VIBE_ROUTER_URL", base)
+                    .env("PROOF_TIMEOUT", "2")
+                    .env_remove("VIBE_ROUTER_API_KEY")
+                    .env_remove("VIBE_ROUTER_ADMIN_KEY")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                assert!(!out.status.success(), "proof.sh {base} must refuse");
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    text.contains("FAIL setup: VIBE_ROUTER_URL"),
+                    "{base}: named setup error: {text}"
+                );
+                assert!(
+                    !text.contains("== Vibe Router proof:"),
+                    "{base}: refused before the first request: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_touch_wave108_healthcheck_comment_and_install_dir() {
+        // Wave 108 batch C: (1) a TOML comment glued to
+        // the port (`port=20198#x`, valid TOML the binary
+        // accepts) made the Docker healthcheck read the
+        // port as `20198#x` and report unhealthy forever.
+        // (2) install.sh with VIBE_ROUTER_INSTALL_DIR
+        // naming an existing file downloaded first, then
+        // died with a raw mkdir error and a misleading
+        // "(permission?)" guess.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave108");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let curl_stub = bin.join("curl");
+            std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let cmdline = dir.join("cmdline");
+            let mut raw = Vec::new();
+            for arg in ["vibe-router", "serve"] {
+                raw.extend_from_slice(arg.as_bytes());
+                raw.push(0);
+            }
+            std::fs::write(&cmdline, raw).unwrap();
+            let config = dir.join("vibe-router.toml");
+            for body in [
+                "[server]\nhost=\"127.0.0.1\"\nport=9090#x\n",
+                "server.port=9090#x\nserver.host=\"127.0.0.1\"\n",
+                "[server]\nhost=\"127.0.0.1\"#x\nport=9090\n",
+            ] {
+                std::fs::write(&config, body).unwrap();
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("docker-healthcheck.sh"))
+                    .env("PATH", &path_env)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                    .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", &config)
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    out.status.success() && text.contains("http://127.0.0.1:9090/health/ready"),
+                    "{body:?}: {text}"
+                );
+            }
+            // Install dir naming an existing file refuses
+            // by name before any download.
+            let afile = dir.join("afile");
+            std::fs::write(&afile, "x").unwrap();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", "file:///nonexistent-mirror")
+                .env("VIBE_ROUTER_INSTALL_DIR", &afile)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!out.status.success(), "install dir file refused: {text}");
+            assert!(
+                text.contains("is not a directory") && text.contains("VIBE_ROUTER_INSTALL_DIR"),
+                "named refusal: {text}"
+            );
+            assert!(
+                !text.contains("Downloading"),
+                "refused before any download: {text}"
+            );
+            // install.ps1 parity (static: no PowerShell
+            // here): the same refusal before download.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("exists and is not a directory"),
+                "install.ps1 install-dir refusal: {install_ps1}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]

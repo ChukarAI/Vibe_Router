@@ -21422,6 +21422,16 @@ fn endpoint_hint(path: &str) -> Option<String> {
     if KNOWN_ENDPOINTS.contains(&missing_v1.as_str()) {
         return Some(missing_v1);
     }
+    // Missing `/api` prefix (wave 108 batch C): the
+    // Prometheus scrape spelling `/metrics` and its
+    // siblings (`/status`, `/providers`, …) earned a
+    // bare 404 while the missing-`/v1` twin earned the
+    // hint. `/assignment` resolves to `/v1/assignment`
+    // above first, which is the client spelling.
+    let missing_api = format!("/api{trimmed}");
+    if KNOWN_ENDPOINTS.contains(&missing_api.as_str()) {
+        return Some(missing_api);
+    }
     if let Some(rest) = trimmed.strip_prefix("/api") {
         if KNOWN_ENDPOINTS.contains(&rest) {
             return Some(rest.to_string());
@@ -29908,6 +29918,18 @@ mod wave77_batch_b_tests {
             ("GET", "/API/status", "/api/status"),
             ("GET", "/api", "/api/status"),
             ("GET", "/dashboard", "/ (the dashboard)"),
+            // Wave 108 batch C: the missing-`/api` prefix
+            // earned a bare 404 while the missing-`/v1`
+            // twin earned the hint. `/metrics` is the
+            // classic Prometheus scrape spelling (the
+            // README states there is no top-level
+            // `/metrics` on purpose), so the hint must
+            // name its real admin home.
+            ("GET", "/metrics", "/api/metrics"),
+            ("GET", "/status", "/api/status"),
+            ("GET", "/providers", "/api/providers"),
+            ("GET", "/usage/recent", "/api/usage/recent"),
+            ("GET", "/connect", "/api/connect"),
         ] {
             let resp = request(state.clone(), method, path, &[], Value::Null).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");

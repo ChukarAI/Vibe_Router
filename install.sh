@@ -50,6 +50,13 @@ elif [ -n "${HOME:-}" ]; then
 else
   fail "HOME is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install"
 fi
+# An install dir naming an existing file (or a broken
+# symlink) downloaded first, then died with a raw mkdir
+# error and a misleading "(permission?)" guess (wave
+# 108 batch C). Refuse by name before any download.
+if { [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; } && [ ! -d "$INSTALL_DIR" ]; then
+  fail "install directory ${INSTALL_DIR} exists and is not a directory; set VIBE_ROUTER_INSTALL_DIR to a directory"
+fi
 
 os="$(uname -s)"
 arch="$(uname -m)"
