@@ -6,6 +6,58 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 108 batch D numbers/deploy**: binary
+  16,900,888 bytes (16.90 MB / 16.12 MiB, sha256
+  `fe26a8e6...1f3f`), 2818 tests listed (full run
+  2817 pass, sole failure the sandbox UDP-loopback
+  environmental), local models 60 entries (23
+  stated tier: strong 7, standard 12, weak 4; 49
+  latency p50, 50 offer), Rust 263,829 lines
+  (crates .rs), demo 12 beats exit 0. Local deploy
+  runs the wave-108 binary (sha256 verified,
+  wave-107 kept bak-pre-wave108): assignment 200
+  in 5 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.49 s.
+  External VM sync in the wave-108 delta.
+- **Wave 108 batch C first-touch**: `config
+  validate` bind-host DNS bounded like serve
+  (10 s, named remedy) instead of an unbounded
+  synchronous lookup; invalid `RUST_LOG` warns and
+  names the fallback instead of silently using
+  info; proof.sh refuses a garbage base URL by
+  name before any request; Docker healthcheck
+  reads glued TOML comments; installers refuse
+  an install-dir that is a file before download;
+  404 hints cover missing-`/api` spellings.
+- **Wave 108 batch B load/assignment**: catalog
+  snapshot save/load/delete no longer queue a
+  detached write behind a wedged storage lock and
+  land it late over a newer snapshot (lock wait
+  bounded inside the task); portable snapshot
+  ticks single-flight instead of piling up behind
+  a wedged backup; admin-guard and webhook DNS
+  ride the shared bounded resolver gate; deploy
+  watchdog/supervisor `bounded()` now kills after
+  TERM (`timeout -k 2`) so a TERM-ignoring client
+  cannot hold the flock forever.
+- **Wave 108 batch A quota/key**: `error`-array,
+  double-nested `error.error`, GraphQL
+  `extensions.code` and top-level error-array
+  envelopes judged everywhere; `http_code`/
+  `httpCode`/`err_code`, reason-phrase status
+  strings and JS-style `name` typed verdicts;
+  Google invalid/missing-key, DeepSeek/OpenRouter/
+  Bedrock invalid-model, xAI/OpenRouter credit
+  wording and squashed camelCase typed tokens
+  classified with sibling skip; signed-URL, SAS,
+  credential-id and `AQ.` credential scrub plus
+  encoded exact-secret spellings; camelCase and
+  available-at stated waits, colon TimeSpan and
+  compound durations, window-suffixed rate
+  headers; a 2xx `error: [...]`/`errors` verdict
+  beside a usable choice now fails over and marks
+  the tried key instead of booking cached success.
+
 - **Wave 107 batch D numbers/deploy**: binary
   16,853,176 bytes (16.85 MB / 16.07 MiB, sha256
   `dc490368...56b2`), 2803 tests listed (full run:
