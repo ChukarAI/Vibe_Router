@@ -4466,6 +4466,26 @@ fn keyless_id_matches_slug(id: &str, slug: &str) -> bool {
 }
 
 fn normalize_radar_base_url(base_url: &str) -> String {
+    // Wave 107 batch A: judge the percent-normalized
+    // path, as endpoint identity and the transport
+    // derivation do — a feed stating `/%76%31` is the
+    // bare `/v1` base, and the encoded spelling
+    // registered as a second provider beside its twin.
+    if let Ok(mut url) = url::Url::parse(base_url.trim()) {
+        let path = crate::normalize_percent_encoding(url.path().trim_end_matches('/'));
+        let path = if path.ends_with("/v1") {
+            format!("{path}/chat/completions")
+        } else {
+            path
+        };
+        url.set_path(&path);
+        // An empty query states nothing, as in
+        // identity; a stated query rides along.
+        if url.query().is_some_and(|query| query.is_empty()) {
+            url.set_query(None);
+        }
+        return url.to_string().trim_end_matches('/').to_string();
+    }
     let trimmed = base_url.trim_end_matches('/');
     if trimmed.ends_with("/v1") {
         format!("{trimmed}/chat/completions")

@@ -5917,6 +5917,61 @@ fn count_tokens_url_derivation_is_stated_shape_only() {
     assert_eq!(count_tokens_url("not a url"), None);
 }
 
+#[test]
+fn percent_encoded_endpoint_derivation_wave107() {
+    // Wave 107 batch A: identity converged the
+    // percent-encoded twin in wave 106, but chat/side/
+    // count derivation judged the raw path, so
+    // `/%76%31` posted to the bare encoded base instead
+    // of deriving `/v1/chat/completions`, and side/count
+    // refused locally for the same endpoint the plain
+    // spelling serves.
+    use crate::http::{
+        chat_endpoint_url, count_tokens_url, credential_named_header, side_endpoint_url,
+    };
+    use vibe_router_core::{UpstreamOperation, WireFormat};
+    assert_eq!(
+        chat_endpoint_url("https://x.test/%76%31", WireFormat::OpenAi),
+        "https://x.test/v1/chat/completions"
+    );
+    assert_eq!(
+        chat_endpoint_url("https://x.test/%76%31", WireFormat::Anthropic),
+        "https://x.test/v1/messages"
+    );
+    assert_eq!(
+        side_endpoint_url(
+            "https://x.test/v1/%63hat/completions",
+            UpstreamOperation::Embeddings
+        )
+        .as_deref(),
+        Some("https://x.test/v1/embeddings")
+    );
+    assert_eq!(
+        count_tokens_url("https://x.test/v1/%6Dessages").as_deref(),
+        Some("https://x.test/v1/messages/count_tokens")
+    );
+    // An encoded slash is not a separator: no derivation.
+    assert_eq!(
+        chat_endpoint_url("https://x.test/v1%2Fchat", WireFormat::OpenAi),
+        "https://x.test/v1%2Fchat"
+    );
+    // Wave 106's Azure/camelCase credential header
+    // names state a presented credential exactly as
+    // `x-api-key` does; their literal values were not
+    // exact-scrubbed on an upstream echo.
+    for name in [
+        "accountKey",
+        "masterKey",
+        "connectionString",
+        "subscriptionKey",
+        "apiToken",
+        "oauthToken",
+    ] {
+        assert!(credential_named_header(name), "{name}");
+    }
+    assert!(!credential_named_header("anthropic-version"));
+}
+
 // ------------------------------------- wave 71 batch B: trace context
 
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-0123456789abcdef-01";
@@ -7662,6 +7717,83 @@ async fn post_content_numeric_client_status_auth_rate_marks_key_wave94() {
     }
 }
 
+/// Wave 107 batch A: an auth/rate verdict stated only
+/// in message wording on a numeric 408/5xx in-stream
+/// envelope marks the serving key exactly as the
+/// pre-stream twin does (wave 102 batch A added those
+/// envelopes to the rotation loop; the pump arms still
+/// stopped at the candidate-fault set, so the dead or
+/// limited key kept winning selection after a stream).
+#[tokio::test]
+async fn post_content_timeout_5xx_auth_rate_marks_key_wave107() {
+    use vibe_router_health::HealthState;
+    for (error_chunk, min_cd, max_cd) in [
+        (
+            r#"data: {"error":{"code":503,"message":"invalid api key provided"}}"#,
+            1500u64,
+            1800u64,
+        ),
+        (
+            r#"data: {"error":{"code":408,"message":"permission denied for this key"}}"#,
+            1500,
+            1800,
+        ),
+        (
+            r#"data: {"error":{"code":500,"message":"rate limit exceeded, slow down","retry_after":120}}"#,
+            100,
+            140,
+        ),
+        (
+            r#"data: {"error":{"code":408,"message":"too many requests","retry_after":120}}"#,
+            100,
+            140,
+        ),
+    ] {
+        let health = Arc::new(HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(7200),
+        ));
+        let mock = MockUpstream::sse(vec![
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n".into(),
+            format!("{error_chunk}\n\n"),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let upstream = HttpUpstream::new(registry.clone()).with_health(health.clone());
+        let resp = upstream
+            .execute(req("mock", true, Duration::from_secs(5)))
+            .await;
+        let UpstreamResponse::Stream { mut events, .. } = resp else {
+            panic!("expected Stream, got {resp:?}");
+        };
+        loop {
+            match events.recv().await {
+                Some(StreamEvent::Chunk(_)) => {}
+                Some(StreamEvent::Done) => break,
+                other => panic!("expected Done after error chunk, got {other:?}"),
+            }
+        }
+        for _ in 0..200 {
+            if health
+                .snapshot()
+                .iter()
+                .any(|m| m.model == "mock/m1" && m.last_error.is_some())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "{error_chunk}: serving key mark");
+        let cooldown = pool.earliest_cooldown().expect("serving key cooling");
+        assert!(
+            cooldown > Duration::from_secs(min_cd) && cooldown <= Duration::from_secs(max_cd),
+            "{error_chunk}: cooldown {cooldown:?} outside ({min_cd}, {max_cd}]"
+        );
+    }
+}
+
 /// Wave 93 batch A finding 4: a bare pooled 402 (no
 /// wording) marks the tried key at the account floor,
 /// honouring a longer stated wait, and still does not
@@ -7971,6 +8103,60 @@ async fn session_signature_literal_headers_scrubbed_wave96() {
 /// hinted). A bare 402 still never rotates (owner
 /// decision), typed code or not; a generic 503 still
 /// neither rotates nor marks.
+#[tokio::test]
+async fn redundant_typed_code_wording_verdict_wave107() {
+    // Wave 107 batch A: a typed code merely restating
+    // the envelope status governed over the wording
+    // verdict beside it, where the same envelope
+    // without the redundant code rotates and marks:
+    // 503 + `code: 503` + invalid-key wording neither
+    // retired nor rotated, and 429 + `code: 429` +
+    // auth wording took the pacing mark instead of
+    // retiring (wave 106).
+    for (status, body, min_cd, max_cd) in [
+        (
+            503u16,
+            r#"{"error":{"message":"invalid api key provided","code":503}}"#,
+            1500u64,
+            1800u64,
+        ),
+        (
+            429,
+            r#"{"error":{"message":"invalid api key provided","code":429}}"#,
+            1500,
+            1800,
+        ),
+        (
+            408,
+            r#"{"error":{"message":"rate limit exceeded, slow down","code":408,"retry_after":120}}"#,
+            100,
+            140,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        assert!(
+            matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+            "{status} {body} rotates to the healthy key: {resp:?}"
+        );
+        assert_eq!(mock.wait_for_requests(2).await, 2, "{status} {body}");
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        assert_eq!(pool.healthy_keys(), 1, "{status} {body}: tried key marked");
+        let cooldown = pool.earliest_cooldown().expect("tried key cooling");
+        assert!(
+            cooldown > Duration::from_secs(min_cd) && cooldown <= Duration::from_secs(max_cd),
+            "{status} {body}: cooldown {cooldown:?} outside ({min_cd}, {max_cd}]"
+        );
+    }
+}
+
 #[tokio::test]
 async fn typed_verdict_on_odd_envelope_rotates_and_marks_wave102() {
     // (status, body, rotates, cooldown range secs after)

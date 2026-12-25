@@ -2352,43 +2352,44 @@ fn adopt_standing_pool<'a>(
 /// path and the other
 /// format's suffix stay distinct. An unparseable URL
 /// compares as written.
-fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> String {
-    // Wave 106 batch A: percent-encoding normalization
-    // (RFC 3986): an encoded unreserved byte (`%76`
-    // for `v`, `%7E` for `~`) and percent hex case
-    // state the same wire target, but identity kept
-    // the spellings distinct and a retirement through
-    // one id was bypassed through the twin. An encoded
-    // reserved byte (`%2F`) stays encoded: it is not
-    // the separator it encodes.
-    fn normalize_percent(value: &str) -> String {
-        let bytes = value.as_bytes();
-        let mut out = String::with_capacity(value.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && bytes[i + 1].is_ascii_hexdigit()
-                && bytes[i + 2].is_ascii_hexdigit()
-            {
-                let hex = &value[i + 1..i + 3];
-                let byte = u8::from_str_radix(hex, 16).unwrap_or(b'%');
-                if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-                    out.push(byte as char);
-                } else {
-                    out.push('%');
-                    out.push_str(&hex.to_ascii_uppercase());
-                }
-                i += 3;
+/// Percent-encoding normalization (RFC 3986, wave
+/// 106 batch A): an encoded unreserved byte (`%76`
+/// for `v`, `%7E` for `~`) decodes and percent hex
+/// case uppercases; an encoded reserved byte (`%2F`)
+/// stays encoded: it is not the separator it encodes.
+/// Shared by endpoint identity and the transport's
+/// endpoint derivation (wave 107 batch A: identity
+/// converged the twin, derivation still judged the
+/// raw spelling).
+pub(crate) fn normalize_percent_encoding(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            let hex = &value[i + 1..i + 3];
+            let byte = u8::from_str_radix(hex, 16).unwrap_or(b'%');
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+                out.push(byte as char);
             } else {
-                // Copy the whole char, not one byte.
-                let ch_len = value[i..].chars().next().map_or(1, char::len_utf8);
-                out.push_str(&value[i..i + ch_len]);
-                i += ch_len;
+                out.push('%');
+                out.push_str(&hex.to_ascii_uppercase());
             }
+            i += 3;
+        } else {
+            // Copy the whole char, not one byte.
+            let ch_len = value[i..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
         }
-        out
     }
+    out
+}
+fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> String {
     let Ok(url) = url::Url::parse(raw) else {
         return raw.to_string();
     };
@@ -2396,10 +2397,10 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
     out.push_str(url.scheme());
     out.push_str("://");
     if !url.username().is_empty() || url.password().is_some() {
-        out.push_str(&normalize_percent(url.username()));
+        out.push_str(&normalize_percent_encoding(url.username()));
         if let Some(password) = url.password() {
             out.push(':');
-            out.push_str(&normalize_percent(password));
+            out.push_str(&normalize_percent_encoding(password));
         }
         out.push('@');
     }
@@ -2419,7 +2420,7 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
         out.push(':');
         out.push_str(&port.to_string());
     }
-    let path = normalize_percent(url.path().trim_end_matches('/'));
+    let path = normalize_percent_encoding(url.path().trim_end_matches('/'));
     out.push_str(&path);
     if path.ends_with("/v1") {
         match format {
@@ -2428,9 +2429,11 @@ fn normalized_base_url(raw: &str, format: vibe_router_core::WireFormat) -> Strin
             vibe_router_core::WireFormat::Gemini | vibe_router_core::WireFormat::Ollama => {}
         }
     }
-    if let Some(query) = url.query() {
+    // Wave 107 batch A: a bare trailing `?` states
+    // an empty query, the same endpoint as no query.
+    if let Some(query) = url.query().filter(|query| !query.is_empty()) {
         out.push('?');
-        out.push_str(&normalize_percent(query));
+        out.push_str(&normalize_percent_encoding(query));
     }
     // Wave 105 batch A: a fragment is never sent on
     // the wire, so it states no endpoint identity; a
@@ -5431,6 +5434,14 @@ mod tests {
             base,
             fingerprint("https://api.example.test/v1/chat/completions?tenant=b"),
             "a query still states a different endpoint"
+        );
+        // Wave 107 batch A: a bare trailing `?` states
+        // an empty query, the same endpoint as no query
+        // (the fragment twin closed in wave 105).
+        assert_eq!(
+            base,
+            fingerprint("https://api.example.test/v1/chat/completions?"),
+            "an empty query states nothing"
         );
     }
 

@@ -434,7 +434,7 @@ impl HttpUpstream {
         for name in ["retry-after-ms", "x-retry-after-ms"] {
             for value in headers.get_all(name) {
                 if let Ok(raw) = value.to_str() {
-                    if let Some(ms) = parse_retry_after_ms_value(raw) {
+                    if let Some(ms) = parse_retry_after_ms_value(raw, now_ms()) {
                         header_wait = header_wait.max(Some(Duration::from_millis(ms)));
                     }
                 }
@@ -2036,7 +2036,7 @@ fn unusable_json_response(format: WireFormat, body: &serde_json::Value) -> Upstr
 /// (wave 93 batch A finding 8): segment match on `-`/`_`
 /// so `x-api-key`/`proxy-authorization` count and a
 /// `monkey` header does not.
-fn credential_named_header(name: &str) -> bool {
+pub(crate) fn credential_named_header(name: &str) -> bool {
     // Wave 96 batch A: session/signature/hmac/jwt/passwd/
     // bearer segments and separator-less compounds
     // (`accesstoken`, `sessionid`) state a credential
@@ -2071,6 +2071,26 @@ fn credential_named_header(name: &str) -> bool {
             | "authkey"
             | "xapikey"
             | "personalaccesstoken"
+            // Wave 107 batch A: the Azure/camelCase
+            // credential names wave 106 added to the
+            // shape scrubber, and the OAuth/API-token
+            // compounds beside them.
+            | "accountkey"
+            | "masterkey"
+            | "servicekey"
+            | "sharedaccesskey"
+            | "connectionstring"
+            | "subscriptionkey"
+            | "apitoken"
+            | "xapitoken"
+            | "privatetoken"
+            | "secrettoken"
+            | "ocpapimsubscriptionkey"
+            | "xrapidapikey"
+            | "oauthtoken"
+            | "accesskeyid"
+            | "encryptionkey"
+            | "signingkey"
     ) {
         return true;
     }
@@ -2231,13 +2251,17 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
     // fault below, not pacing. A 402 envelope never
     // rotates (owner decision), typed code or not.
     match typed_numeric_status(body) {
-        Some(429) => return *status != 402,
+        Some(429) if *status != 429 => return *status != 402,
         // Any other typed verdict (auth, overload,
-        // billing, a plain 5xx) governs over the
-        // envelope: it is not pacing, whatever the
-        // envelope states.
-        Some(_) => return false,
-        None => {}
+        // billing, a plain 5xx) governs over a
+        // contradicting envelope: it is not pacing,
+        // whatever the envelope states. A typed code
+        // merely restating the envelope status states
+        // nothing new (wave 107 batch A): the wording
+        // verdict beside it judges exactly as the
+        // same envelope without the redundant code.
+        Some(typed) if typed != *status => return false,
+        _ => {}
     }
     match status {
         // Wave 106 batch A: an auth/permission verdict
@@ -2344,15 +2368,18 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
     // clear-account mark below.
     if let UpstreamResponse::Json { status, body, .. } = resp {
         match typed_numeric_status(body) {
-            Some(401 | 403) => {
+            Some(typed @ (401 | 403)) if typed != *status => {
                 return *status != 402
                     && !is_content_filter_only_wording(&error_detail(body, *status));
             }
             // Any other typed verdict (pacing, overload,
-            // billing, a plain 5xx) governs over the
-            // envelope: no key retires for it.
-            Some(_) => return false,
-            None => {}
+            // billing, a plain 5xx) governs over a
+            // contradicting envelope: no key retires
+            // for it. A redundant typed code restating
+            // the envelope falls through to the wording
+            // verdict below (wave 107 batch A).
+            Some(typed) if typed != *status => return false,
+            _ => {}
         }
     }
     match resp {
@@ -6125,8 +6152,27 @@ impl StreamCompletion {
                 // retired.
                 // Wave 103 batch A: candidate-fault
                 // envelopes join the 400/409/422 arms
-                // below, pre-stream parity.
-                400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+                // below, pre-stream parity. Wave 107
+                // batch A: the 408/5xx envelopes the
+                // rotation loop joined in wave 102 join
+                // too — a gateway wrapping the downstream
+                // auth/rate verdict in a 503/408 stated it
+                // mid-stream and the serving key was
+                // neither retired nor paced.
+                400
+                | 404
+                | 405
+                | 408
+                | 409
+                | 410
+                | 413
+                | 415
+                | 421
+                | 422
+                | 424
+                | 426
+                | 451
+                | 500..=599
                     if !is_content_filter_wording(&typed.detail)
                         && is_rate_limit_wording(&typed.detail) =>
                 {
@@ -6136,7 +6182,20 @@ impl StreamCompletion {
                         KeyAction::Hinted(typed.retry_after)
                     }
                 }
-                400 | 404 | 405 | 409 | 410 | 413 | 415 | 421 | 422 | 424 | 426 | 451
+                400
+                | 404
+                | 405
+                | 408
+                | 409
+                | 410
+                | 413
+                | 415
+                | 421
+                | 422
+                | 424
+                | 426
+                | 451
+                | 500..=599
                     if !is_content_filter_wording(&typed.detail)
                         && (is_auth_wording(&typed.detail)
                             || is_permission_wording(&typed.detail)) =>
@@ -6340,7 +6399,10 @@ pub(crate) fn chat_endpoint_url(base_url: &str, format: WireFormat) -> String {
     let Ok(mut url) = url::Url::parse(base_url.trim()) else {
         return base_url.to_string();
     };
-    let path = url.path().trim_end_matches('/').to_string();
+    // Wave 107 batch A: judge the percent-normalized
+    // path, as identity does — `/%76%31` is the bare
+    // `/v1` base and derives the same endpoint.
+    let path = crate::normalize_percent_encoding(url.path().trim_end_matches('/'));
     if !path.ends_with("/v1") {
         return base_url.to_string();
     }
@@ -6360,7 +6422,7 @@ pub(crate) fn chat_endpoint_url(base_url: &str, format: WireFormat) -> String {
 pub(crate) fn side_endpoint_url(base_url: &str, operation: UpstreamOperation) -> Option<String> {
     let suffix = operation.path_suffix()?;
     let mut url = url::Url::parse(base_url.trim()).ok()?;
-    let path = url.path().trim_end_matches('/').to_string();
+    let path = crate::normalize_percent_encoding(url.path().trim_end_matches('/'));
     let prefix = if let Some(prefix) = path.strip_suffix("/chat/completions") {
         prefix.to_string()
     } else if path.ends_with("/v1") {
@@ -6382,7 +6444,7 @@ pub(crate) fn side_endpoint_url(base_url: &str, operation: UpstreamOperation) ->
 /// string on the configured endpoint is preserved.
 pub(crate) fn count_tokens_url(base_url: &str) -> Option<String> {
     let mut url = url::Url::parse(base_url.trim()).ok()?;
-    let path = url.path().trim_end_matches('/').to_string();
+    let path = crate::normalize_percent_encoding(url.path().trim_end_matches('/'));
     let prefix = if let Some(prefix) = path.strip_suffix("/messages") {
         prefix.to_string()
     } else if let Some(prefix) = path.strip_suffix("/chat/completions") {

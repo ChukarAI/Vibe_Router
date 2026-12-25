@@ -252,7 +252,7 @@ impl ObservedLimit {
                 // the same stated wait, longest wins
                 // across both spellings.
                 "retry-after-ms" | "x-retry-after-ms" => {
-                    retry_ms = retry_ms.max(parse_retry_after_ms_value(value));
+                    retry_ms = retry_ms.max(parse_retry_after_ms_value(value, now_ms));
                 }
                 // Combined standard header (wave 103
                 // batch A): `RateLimit: limit=100,
@@ -413,10 +413,31 @@ pub fn parse_retry_after_ms(raw: &str, now_ms: u64) -> Option<u64> {
 }
 
 /// A `retry-after-ms` value: milliseconds, fractional
-/// ceiled so the wait never under-runs.
-pub fn parse_retry_after_ms_value(raw: &str) -> Option<u64> {
-    let n: f64 = raw.trim().parse().ok()?;
-    (n.is_finite() && n >= 0.0).then(|| n.ceil() as u64)
+/// ceiled so the wait never under-runs. Wave 107
+/// batch A: an epoch-shaped value (seconds or
+/// milliseconds by magnitude, as the body
+/// `retry_after_ms` field already reads it) is an
+/// instant, not a duration of billions of seconds,
+/// and a duration-suffixed spelling (`60s`,
+/// `60000ms`) states the same wait.
+pub fn parse_retry_after_ms_value(raw: &str, now_ms: u64) -> Option<u64> {
+    let v = raw.trim();
+    let n: f64 = match v.parse() {
+        Ok(n) => n,
+        Err(_) => return parse_duration_ms(v),
+    };
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    if (1_000_000_000.0..100_000_000_000_000.0).contains(&n) {
+        let epoch_ms = if n >= 1_000_000_000_000.0 {
+            n.ceil() as u64
+        } else {
+            (n * 1000.0).ceil() as u64
+        };
+        return Some(epoch_ms.saturating_sub(now_ms));
+    }
+    Some(n.ceil() as u64)
 }
 
 /// Month number from its English abbreviation.
@@ -1026,6 +1047,24 @@ mod tests {
         // a past date is "retry now".
         let o = parse(vec![("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT")]).unwrap();
         assert_eq!(o.retry_after_ms, Some(0));
+    }
+
+    #[test]
+    fn retry_after_ms_epoch_and_duration_wave107() {
+        // Wave 107 batch A: an epoch-shaped
+        // `retry-after-ms` (the millisecond twin of the
+        // wave-106 epoch `Retry-After`) read as a
+        // duration of billions of seconds, and a
+        // duration-suffixed value stated no wait.
+        // NOW is 1_795_780_800_000; +60s in both
+        // epoch spellings.
+        for value in ["1795780860000", "1795780860", "60000ms", "60s"] {
+            let o = parse(vec![("retry-after-ms", value)]).unwrap();
+            assert_eq!(o.retry_after_ms, Some(60_000), "{value}");
+        }
+        // A plain millisecond duration is unchanged.
+        let o = parse(vec![("retry-after-ms", "45000")]).unwrap();
+        assert_eq!(o.retry_after_ms, Some(45_000));
     }
 
     #[test]

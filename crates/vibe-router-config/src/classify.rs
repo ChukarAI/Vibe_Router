@@ -564,6 +564,10 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         // verdict cooled one model at model scope and
         // the sibling skip never engaged.
         "add a payment method",
+        // Wave 107 batch A: the current-quota account
+        // state, as in core's clear-account list.
+        "exceeded your current quota",
+        "exceeded the current quota",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -2168,5 +2172,37 @@ mod tests {
         let c = ConfigClassifier::new(&cfg.limits, &cfg.strategy, cfg.error_rules.clone());
         let o = c.classify(503, "please add a payment method to continue", 0);
         assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+    }
+
+    #[test]
+    fn credit_balance_and_current_quota_verdicts_wave107() {
+        // Wave 107 batch A: Anthropic's credit-balance
+        // 400 and OpenAI's current-quota message stated
+        // without the typed code matched no account/quota
+        // needle, so the first stopped the chain as a
+        // terminal client error and the second cooled
+        // one model at model scope with siblings
+        // re-burning the same dead account.
+        let c = classifier(vec![]);
+        let o = c.classify(
+            400,
+            "Your credit balance is too low to access the Anthropic API.",
+            0,
+        );
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(1500)),
+            "account scale: {o:?}"
+        );
+        let o = c.classify(
+            503,
+            "You exceeded your current quota, please check your plan and billing details.",
+            0,
+        );
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        // Expired-key wording on a client envelope is
+        // the auth failover verdict, not a terminal 400.
+        let o = c.classify(400, "the api key expired", 0);
+        assert!(matches!(o, Outcome::FailoverNoCooldown { .. }), "{o:?}");
     }
 }

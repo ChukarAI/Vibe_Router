@@ -72,9 +72,21 @@ impl UpstreamErrorFields {
             if depth > 4 {
                 return;
             }
-            if let Some(detail @ serde_json::Value::Object(_)) = value.get("detail") {
-                merge(fields, UpstreamErrorFields::from_error_value(detail));
-                containers(fields, detail, depth + 1);
+            match value.get("detail") {
+                Some(detail @ serde_json::Value::Object(_)) => {
+                    merge(fields, UpstreamErrorFields::from_error_value(detail));
+                    containers(fields, detail, depth + 1);
+                }
+                // Wave 107 batch A: `detail` as an
+                // array states the fields in its
+                // entries.
+                Some(serde_json::Value::Array(details)) => {
+                    for detail in details {
+                        merge(fields, UpstreamErrorFields::from_error_value(detail));
+                        containers(fields, detail, depth + 1);
+                    }
+                }
+                _ => {}
             }
             match value.get("details") {
                 Some(serde_json::Value::Array(details)) => {
@@ -89,11 +101,20 @@ impl UpstreamErrorFields {
                 }
                 _ => {}
             }
-            if let Some(errors) = value.get("errors").and_then(serde_json::Value::as_array) {
-                for entry in errors {
-                    merge(fields, UpstreamErrorFields::from_error_value(entry));
-                    containers(fields, entry, depth + 1);
+            match value.get("errors") {
+                Some(serde_json::Value::Array(errors)) => {
+                    for entry in errors {
+                        merge(fields, UpstreamErrorFields::from_error_value(entry));
+                        containers(fields, entry, depth + 1);
+                    }
                 }
+                // Wave 107 batch A: `errors` as one
+                // object is the same container.
+                Some(errors @ serde_json::Value::Object(_)) => {
+                    merge(fields, UpstreamErrorFields::from_error_value(errors));
+                    containers(fields, errors, depth + 1);
+                }
+                _ => {}
             }
         }
         let mut fields = match body.get("error") {
@@ -115,19 +136,34 @@ impl UpstreamErrorFields {
         // `error_type`/`errorType`/`__type`/`@type` state
         // the same code/type; a namespaced type states
         // its verdict in the final segment.
-        let code =
-            ["code", "error_code", "errorCode"]
-                .iter()
-                .find_map(|key| match error.get(key) {
-                    Some(serde_json::Value::String(code)) => bounded_token(code, 64, |c| {
-                        c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
-                    })
-                    .map(serde_json::Value::String),
-                    Some(value @ serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
-                        Some(value.clone())
-                    }
-                    _ => None,
-                });
+        let code = [
+            "code",
+            "error_code",
+            "errorCode",
+            // Wave 107 batch A: the status-field
+            // spellings state the same code.
+            "status_code",
+            "statusCode",
+            "http_status",
+            "httpStatus",
+        ]
+        .iter()
+        .find_map(|key| match error.get(key) {
+            Some(serde_json::Value::String(code)) => bounded_token(code, 64, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')
+            })
+            .map(serde_json::Value::String),
+            Some(value @ serde_json::Value::Number(n)) if n.is_i64() || n.is_u64() => {
+                Some(value.clone())
+            }
+            // A float code (`429.0`) states the
+            // integer code.
+            Some(serde_json::Value::Number(n)) => n
+                .as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0 && (0.0..=9999.0).contains(f))
+                .map(|f| serde_json::Value::from(f as u64)),
+            _ => None,
+        });
         let param = error
             .get("param")
             .and_then(serde_json::Value::as_str)
@@ -141,6 +177,10 @@ impl UpstreamErrorFields {
             "status",
             "error_type",
             "errorType",
+            "status_code",
+            "statusCode",
+            "http_status",
+            "httpStatus",
             "__type",
             "@type",
         ]
@@ -841,6 +881,28 @@ mod tests {
             "errors": [{"code": "<b>x</b>"}],
         }))
         .is_empty());
+    }
+
+    #[test]
+    fn upstream_error_fields_object_array_containers_wave107() {
+        // Wave 107 batch A: `errors` as one object,
+        // `detail` as an array, and a numeric verdict
+        // stated as `status_code` / a float code lost
+        // the stated code/type terminally, where the
+        // classifier readers judge those shapes.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "errors": {"code": "insufficient_quota", "type": "billing_error"},
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        assert_eq!(fields.err_type.as_deref(), Some("billing_error"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "detail": [{"code": "rate_limit_exceeded"}],
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("rate_limit_exceeded"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"message": "nope", "status_code": 429.0},
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("429"));
     }
 
     #[test]
