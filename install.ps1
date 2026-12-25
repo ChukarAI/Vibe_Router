@@ -133,6 +133,42 @@ if ($BaseUrl -match '[?#\s\x00-\x1F\x7F]') {
 if ($BaseUrl -notmatch '^(?i)https?://[^/]') {
     throw "install: VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/$Repo/releases/download/v$Version)"
 }
+# A garbage authority (bad/oversized port, empty host,
+# unbalanced bracket) passed the scheme check above,
+# reached the download verbatim, and the failure then
+# blamed unpublished release assets (wave 114 batch C,
+# install.sh parity). Judge the authority here, before
+# any download; the pasted value is never printed (it
+# may carry credentials). Userinfo mirrors stay valid,
+# as do bracketed IPv6, a trailing-dot host, and an
+# empty port (the scheme default).
+$Authority = (($BaseUrl -replace '^(?i)https?://', '') -split '/')[0]
+$HostPort = $Authority -replace '^.*@', ''
+$AuthorityOk = $false
+$BasePort = $null
+if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
+    if ($Matches[1] -match ':' -and $Matches[1] -notmatch ':::') {
+        $AuthorityOk = $true
+        $BasePort = $Matches[2]
+    }
+} elseif ($HostPort -match '^([A-Za-z0-9._-]+)(?::([0-9]*))?$') {
+    $BaseHost = $Matches[1]
+    if ($BaseHost -notmatch '^\.' -and $BaseHost -notmatch '\.\.' -and
+        $BaseHost -notmatch '^-' -and $BaseHost -notmatch '-$' -and
+        $BaseHost -notmatch '\.-' -and $BaseHost -notmatch '-\.') {
+        $AuthorityOk = $true
+        $BasePort = $Matches[2]
+    }
+}
+if ($AuthorityOk -and $BasePort) {
+    $PortDigits = $BasePort.TrimStart('0')
+    if (-not $PortDigits -or $PortDigits.Length -gt 5 -or [int]$PortDigits -gt 65535) {
+        $AuthorityOk = $false
+    }
+}
+if (-not $AuthorityOk) {
+    throw "install: VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/$Repo/releases/download/v$Version)"
+}
 # Display form with any userinfo redacted (wave 109
 # batch C, install.sh parity): a mirror base carrying
 # credentials was printed verbatim in the

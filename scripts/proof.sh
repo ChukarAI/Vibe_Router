@@ -198,6 +198,34 @@ if [ -n "$port_part" ]; then
     exit 1
   fi
 fi
+# A garbage host (`exa<mple`, `[::1]]`, `..`) passed
+# the checks above, reached curl verbatim, and every
+# step failed status=000 with no setup error naming
+# the defect (wave 114 batch C, install.sh authority
+# parity). Judge the host shape here; the pasted
+# value is never printed. A trailing-dot host and
+# underscore LAN names stay valid.
+case "$host_part" in
+  \[*\])
+    host_inner="${host_part#\[}"
+    host_inner="${host_inner%\]}"
+    case "$host_inner" in
+      ''|*[!0-9A-Fa-f:.]*|*:::*)
+        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+        exit 1
+        ;;
+      *:*) ;;
+      *)
+        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  *\[*|*\]*|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
+    echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+    exit 1
+    ;;
+esac
 # A pasted base URL often carries trailing slashes
 # and/or one trailing `/v1` (the OpenAI base-URL
 # spelling); both mangle every request path

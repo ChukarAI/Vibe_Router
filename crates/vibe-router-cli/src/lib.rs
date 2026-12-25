@@ -9842,6 +9842,138 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave114_installer_and_proof_base_authority() {
+        // Wave 114 batch C: the installer mirror base
+        // URL was judged only by scheme/query/whitespace
+        // (wave 104), so a garbage authority
+        // (`http://127.0.0.1:99999/dist`, `:abc`, `+8080`,
+        // an empty host, an unbalanced `[::1`, a
+        // `file://host` base curl rejects) reached curl
+        // verbatim and the failure blamed unpublished
+        // release assets instead of the pasted base.
+        // proof.sh had the twin gap in the host itself
+        // (`exa<mple`, `[::1]]`, `..` passed setup and
+        // every step failed status=000). Both now refuse
+        // a malformed authority by name before any
+        // request/download, value never printed; valid
+        // spellings (userinfo mirror, bracketed IPv6,
+        // trailing-dot host, file://localhost) still
+        // reach the download/proof stage.
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave114");
+            std::fs::create_dir_all(&dir).unwrap();
+            let run_install = |base_url: &str| -> (bool, String) {
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("install.sh"))
+                    .env("VIBE_ROUTER_VERSION", "1.0.0")
+                    .env("VIBE_ROUTER_BASE_URL", base_url)
+                    .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                    .env("HOME", &dir)
+                    .current_dir(&dir)
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            for base in [
+                "http://127.0.0.1:99999/dist",
+                "http://127.0.0.1:abc/dist",
+                "http://127.0.0.1:+8080/dist",
+                "http://127.0.0.1:0/dist",
+                "http://:8080/dist",
+                "http://@/dist",
+                "https://[::1/dist",
+                "https://[::1]]:8080/dist",
+                "http://exa<mple/dist",
+                "http://../dist",
+                "file://host/dist",
+                "http://user:secretpw@127.0.0.1:99999/dist",
+            ] {
+                let (ok, text) = run_install(base);
+                assert!(!ok, "{base} refused: {text}");
+                assert!(
+                    text.contains("VIBE_ROUTER_BASE_URL") && !text.contains("Downloading"),
+                    "{base} named pre-download refusal: {text}"
+                );
+                assert!(
+                    !text.contains("secretpw"),
+                    "credential never printed: {text}"
+                );
+            }
+            // Valid authorities still reach the download
+            // stage (and fail there, nothing listening /
+            // no such file): the refusal above must not
+            // eat spellings curl accepts.
+            for base in [
+                "http://127.0.0.1:9/dist",
+                "http://[::1]:9/dist",
+                "http://user:secretpw@127.0.0.1:9/dist",
+                "file://localhost/nonexistent-dist",
+                "file:///nonexistent-dist",
+            ] {
+                let (ok, text) = run_install(base);
+                assert!(!ok, "{base} download fails: {text}");
+                assert!(
+                    text.contains("Downloading"),
+                    "{base} reaches download: {text}"
+                );
+            }
+            // proof.sh host twin: malformed host refuses
+            // at setup, before the proof header.
+            for url in [
+                "http://exa<mple:9",
+                "http://[::1]]:9",
+                "http://..:9",
+                "http://.:9",
+            ] {
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .env("VIBE_ROUTER_URL", url)
+                    .env("PROOF_TIMEOUT", "1")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(!out.status.success(), "{url} refused: {text}");
+                assert!(
+                    text.contains("FAIL setup: VIBE_ROUTER_URL")
+                        && !text.contains("== Vibe Router proof"),
+                    "{url} named setup refusal: {text}"
+                );
+            }
+            // install.ps1 parity (static: no PowerShell
+            // here): the authority refusal exists there.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("malformed authority"),
+                "install.ps1 authority refusal: {install_ps1}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)

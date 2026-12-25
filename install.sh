@@ -300,6 +300,102 @@ case "$base_url_lower" in
   *)
     fail "VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
 esac
+# A garbage authority (bad/oversized port, empty host,
+# unbalanced bracket, `file://host`) passed the scheme
+# check above, reached curl verbatim, and the download
+# failure then blamed unpublished release assets
+# (wave 114 batch C, proof.sh wave-108 parity). Judge
+# the authority here, before any download; the pasted
+# value is never printed (it may carry credentials).
+# Userinfo mirrors stay valid, as do bracketed IPv6, a
+# trailing-dot host, and an empty port (the scheme
+# default, which curl accepts).
+base_authority="${base_url#*://}"
+base_authority="${base_authority%%/*}"
+case "$base_url_lower" in
+  file://*)
+    # curl accepts only an empty or localhost file
+    # authority (`file:///dist`, `file://localhost/dist`).
+    authority_lower="$(printf '%s' "$base_authority" | tr '[:upper:]' '[:lower:]')"
+    case "$authority_lower" in
+      ''|localhost) ;;
+      *)
+        fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+    esac
+    ;;
+  *)
+    host_port="${base_authority##*@}"
+    base_host=""
+    base_port=""
+    case "$host_port" in
+      \[*)
+        # Bracketed IPv6: inner is up to the FIRST `]`,
+        # and only an optional `:port` may follow it
+        # (`[::1]]:8080` is malformed, not `[::1]`).
+        host_inner="${host_port#\[}"
+        case "$host_inner" in
+          *\]*)
+            host_rest="${host_inner#*\]}"
+            host_inner="${host_inner%%\]*}"
+            ;;
+          *)
+            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+        esac
+        case "$host_rest" in
+          '') ;;
+          :*) base_port="${host_rest#:}" ;;
+          *)
+            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+        esac
+        base_host="[$host_inner]"
+        ;;
+      *\[*|*\]*)
+        fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+      *:*)
+        base_host="${host_port%%:*}"
+        base_port="${host_port##*:}"
+        case "$base_host" in
+          *:*)
+            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+        esac
+        ;;
+      *)
+        base_host="$host_port"
+        ;;
+    esac
+    case "$base_host" in
+      \[*\])
+        host_inner="${base_host#\[}"
+        host_inner="${host_inner%\]}"
+        case "$host_inner" in
+          ''|*[!0-9A-Fa-f:.]*|*:::*)
+            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+          *:*) ;;
+          *)
+            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+        esac
+        ;;
+      ''|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
+        fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+    esac
+    if [ -n "$base_port" ]; then
+      case "$base_port" in
+        *[!0-9]*)
+          fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+      esac
+      port_num="$base_port"
+      while [ "${#port_num}" -gt 1 ]; do
+        case "$port_num" in
+          0*) port_num="${port_num#0}" ;;
+          *) break ;;
+        esac
+      done
+      if [ "${#port_num}" -gt 5 ] || [ "$port_num" -lt 1 ] || [ "$port_num" -gt 65535 ]; then
+        fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
+      fi
+    fi
+    ;;
+esac
 # Display form with any userinfo redacted (wave 109
 # batch C): a mirror base carrying credentials was
 # printed verbatim in the download-failure message
