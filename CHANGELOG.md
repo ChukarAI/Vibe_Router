@@ -6,6 +6,43 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 110 numbers/deploy**: binary
+  16,972,248 bytes (16.97 MB / 16.18 MiB, sha256
+  `d3bc0d45...5958`), 2836 tests listed (batch C
+  full run 2835 pass, sole failure the sandbox
+  UDP-loopback environmental), local models 62
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 51 latency p50, 52 offer), Rust 265,828
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-110 binary (sha256 verified,
+  wave-109 kept bak-pre-wave110): assignment 200
+  in 6 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.42 s.
+  External VM sync in the wave-110 delta.
+- **Wave 110 batch C first-touch**: `--endpoint`
+  path prefix ending in `/v1` stripped exactly
+  once (env/admin/live) instead of two or three
+  times losing the reverse-proxy prefix; 404 hint
+  for percent-encoded and dot-segment spellings;
+  proof.sh refuses whitespace/control model before
+  any request; installers expand `~/` install dir,
+  strip trailing separator, absolutize relative
+  dir, install.sh accepts capital `V` version.
+- **Wave 110 batch B load/assignment**: admin CRUD
+  bounded behind a saturated blocking pool (caller
+  bound plus enqueue deadline), so no late
+  unpublished write lands after a disconnected
+  caller and `admin_mutations`/hot-reload cannot
+  park forever behind wedged scans/DNS.
+- **Wave 110 batch A quota/key**: dead-model /
+  context-overflow verdict alone on
+  401/402/403/429/5xx envelopes books the
+  candidate verdict (no key rotation/retirement/
+  pacing, no provider billing cooldown, no
+  same-candidate retry, count_tokens records it);
+  usage/daily/monthly limit quota phrasings;
+  uppercase and semicolon-less HTML entity exact
+  scrub.
 - **Wave 109 numbers/deploy**: binary
   16,914,776 bytes (16.91 MB / 16.13 MiB, sha256
   `120864ba...0fcf`), 2829 tests listed (batch C
