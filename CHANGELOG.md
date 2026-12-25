@@ -6,6 +6,49 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 106 batch D numbers/deploy**: binary
+  16,781,784 bytes (16.78 MB / 16.00 MiB, sha256
+  `93d6e281...f2e6`), 2789 tests listed (full run:
+  providers sole failure the sandbox UDP-loopback
+  environmental; server e2e target failed under VM
+  load in the full run and passed isolated 364/364),
+  local models 60 entries (23 stated tier: strong 7,
+  standard 12, weak 4; 49 latency p50, 50 offer),
+  Rust 260,328 lines (crates .rs), demo 12 beats
+  exit 0 on the final binary. Local deploy runs the
+  wave-106 binary (sha256 verified, wave-105 kept
+  bak-pre-wave106): assignment 200, tier/ready/
+  `observed_success` on all roles. Bounded
+  `daily-free` answered exact `OK` in 2.15 s.
+  External VM sync recorded in the wave-106 delta.
+- **Wave 106 batch C first-touch**: honest no-bug
+  sweep, no commit. Startup/config/CLI errors,
+  HTTP envelopes, demo/proof, installers, Docker
+  healthcheck simulation, dashboard 390x844 en/fa
+  and README fences all probed; everything already
+  names file/field/remedy or labels itself honestly.
+- **Wave 106 batch B load/assignment**: usage-record
+  enqueue bounded at 5 s behind a wedged writer (row
+  drops through the loud accounting instead of every
+  later success response hanging forever); per-send
+  and catalog SSRF DNS lookups share a 64-live gate
+  so a wedged resolver herd cannot starve the
+  blocking pool, verdict semantics unchanged.
+  Deploy watchdog/supervisor loopback probes bypass
+  proxy env, aux-unit activating state judged, and
+  port-held checks match any bind address.
+- **Wave 106 batch A quota/key**: envelope typed
+  containers/spellings (`errors[]`/`detail`/`__type`/
+  `error_code`, Google QuotaFailure/API_KEY_INVALID)
+  judged by stream/typed/terminal readers; auth
+  wording on a 429 envelope retires the dead key;
+  "add a payment method" is provider-scope; Azure
+  credential scrub names and `@`-tail values; epoch
+  and RFC 3339 stated-wait spellings; percent-encoded
+  endpoint twins share identity; terminal 529
+  overload no longer masked by a later generic;
+  terminal error fields read every container.
+
 - **Wave 105 batch D numbers/deploy**: binary
   16,757,016 bytes (16.76 MB / 15.98 MiB, sha256
   `cf445659...eaff1`), 2778 tests listed (full run
