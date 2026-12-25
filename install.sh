@@ -62,6 +62,16 @@ fi
 # PATH's '/dir' and falsely said "not on your PATH"),
 # and a relative dir is reported by its absolute path
 # (the Next line called it a full path).
+# A control-carrying install dir (wave 111 batch C)
+# installed into a directory whose name injected fake
+# lines into the install log and broke the Next line
+# (the proof.sh model twin wave 110 refused). Refuse
+# by name before any download; the value is not printed.
+case "$INSTALL_DIR" in
+  *[[:cntrl:]]*)
+    fail "VIBE_ROUTER_INSTALL_DIR must not contain control characters; give a plain directory path"
+    ;;
+esac
 case "$INSTALL_DIR" in
   '~'|'~/'*)
     [ -n "${HOME:-}" ] \
@@ -72,16 +82,23 @@ case "$INSTALL_DIR" in
     fail "VIBE_ROUTER_INSTALL_DIR '$INSTALL_DIR' uses a ~user form; give an absolute path or a ~/ path"
     ;;
 esac
-while [ "${#INSTALL_DIR}" -gt 1 ]; do
-  case "$INSTALL_DIR" in
-    */) INSTALL_DIR="${INSTALL_DIR%/}" ;;
-    *) break ;;
-  esac
-done
 case "$INSTALL_DIR" in
   /*) ;;
   *) INSTALL_DIR="${PWD:-.}/$INSTALL_DIR" ;;
 esac
+# Strip trailing separators and trailing `/.` segments
+# (wave 111 batch C): INSTALL_DIR=. absolutised to
+# "<cwd>/." and the PATH note compared that spelling
+# against PATH's "<cwd>", falsely saying the cwd was
+# not on PATH.
+while [ "${#INSTALL_DIR}" -gt 1 ]; do
+  case "$INSTALL_DIR" in
+    */) INSTALL_DIR="${INSTALL_DIR%/}" ;;
+    */.) INSTALL_DIR="${INSTALL_DIR%/.}" ;;
+    *) break ;;
+  esac
+done
+[ -n "$INSTALL_DIR" ] || INSTALL_DIR="/"
 # An install dir naming an existing file (or a broken
 # symlink) downloaded first, then died with a raw mkdir
 # error and a misleading "(permission?)" guess (wave
@@ -197,6 +214,9 @@ fi
 # then refuse anything that is not a release version
 # by name, before any download.
 version="$(printf '%s' "$version" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+# Refusals name the spelling the operator gave (wave
+# 111 batch C): a bare "v" was refused as version ''.
+version_shown="$version"
 # A capital V prefix is the same paste (install.ps1's
 # -replace already accepts it; wave 110 batch C).
 case "$version" in
@@ -217,7 +237,7 @@ case "$version" in
       # (`01.0.0`, which no release tag or --version
       # output ever spells that way).
       *[!0-9A-Za-z.+-]*|*..*|*.|*-|*+|*+*+*|*.+*)
-        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+        fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     core_version="${version%%[-+]*}"
     # The core is exactly three numeric components
@@ -228,19 +248,19 @@ case "$version" in
     # regex refuses both by name.
     case "$core_version" in
       *[!0-9.]*|*.*.*.*)
-        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+        fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
       0[0-9]*.*|*.0[0-9]*.*|*.0[0-9]*)
-        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+        fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     case "${version#"$core_version"}" in
       # An empty prerelease (`1.0.0-+build`) slipped past
       # the checks above the same way (wave 105 batch C).
       -.*|+.*|-+*)
-        fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+        fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     ;;
   *)
-    fail "VIBE_ROUTER_VERSION '$version' is not a release version (expected e.g. 1.0.0)" ;;
+    fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
 esac
 
 base_url="${VIBE_ROUTER_BASE_URL:-https://github.com/${REPO}/releases/download/v${version}}"
@@ -265,8 +285,8 @@ done
 # may carry a token). file:// stays valid: the release
 # rehearsal installs from a local dist directory.
 case "$base_url" in
-  *'?'*|*'#'*|*[[:space:]]*)
-    fail "VIBE_ROUTER_BASE_URL must not contain a query string, fragment, or whitespace; give the bare release-asset base URL" ;;
+  *'?'*|*'#'*|*[[:space:]]*|*[[:cntrl:]]*)
+    fail "VIBE_ROUTER_BASE_URL must not contain a query string, fragment, whitespace, or control characters; give the bare release-asset base URL" ;;
 esac
 base_url_lower="$(printf '%s' "$base_url" | tr '[:upper:]' '[:lower:]')"
 case "$base_url_lower" in
@@ -316,6 +336,16 @@ curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
 # `./`-prefixed filename read as no entry; normalise
 # both, the digest comparison stays exact.
 expected="$(awk -v f="$archive" '{sub(/\r$/, "", $2); sub(/^\.\//, "", $2); sub(/^\*/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
+# Duplicate entries for the archive (wave 111 batch
+# C) failed closed, but as a "checksum mismatch"
+# whose expected and got digests were identical when
+# the duplicates agreed. Name the actual defect;
+# still refuse either way.
+case "$expected" in
+  *"
+"*)
+    fail "duplicate checksum entries for ${archive} in checksums.txt; refusing to install" ;;
+esac
 [ -n "$expected" ] || fail "no checksum entry for ${archive} in checksums.txt"
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "${tmp}/${archive}" | awk '{print $1}')"

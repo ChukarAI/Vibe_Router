@@ -332,6 +332,19 @@ pub fn validate_endpoint_root(endpoint: &str) -> Result<String, ConnectError> {
             "endpoint is not a valid URL; expected e.g. http://127.0.0.1:20128".to_string(),
         ));
     }
+    // Port 0 is the ephemeral-bind spelling, never a
+    // listening endpoint (wave 111 batch C): config
+    // server.port = 0, serve --port 0, and proof.sh all
+    // refuse it by name, but --endpoint accepted it, so
+    // snippets printed a base URL nothing can listen on
+    // and live commands reported a bare connection
+    // refusal for it.
+    if url.port() == Some(0) {
+        return Err(ConnectError(
+            "endpoint port 0 is not a listening port; give the port the router serves on (e.g. http://127.0.0.1:20128)"
+                .to_string(),
+        ));
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ConnectError(
             "endpoint embeds credentials in the URL; remove the userinfo \
@@ -1031,6 +1044,8 @@ mod tests {
             "http://",
             "http://:20128",
             "http://127.0.0.1:99999",
+            "http://127.0.0.1:0",
+            "https://example.com:0/router",
             "http://user:SENTINEL_PASS@127.0.0.1:20128",
             "http://127.0.0.1:20128/?token=SENTINEL_TOK",
             "http://127.0.0.1:20128/#frag",

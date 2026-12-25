@@ -23,6 +23,13 @@ $Repo = "ChukarAI/Vibe_Router"
 $InstallDir = if ($env:VIBE_ROUTER_INSTALL_DIR) { $env:VIBE_ROUTER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
               else { throw "install: LOCALAPPDATA is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install" }
+# A control-carrying install dir injected fake lines
+# into the install log (wave 111 batch C, install.sh
+# parity). Refuse by name before any download; the
+# value is not printed.
+if ($InstallDir -match '[\x00-\x1F\x7F]') {
+    throw "install: VIBE_ROUTER_INSTALL_DIR must not contain control characters; give a plain directory path"
+}
 # A quoted '~\bin' is not expanded inside an
 # environment value, a trailing separator made the
 # PATH note false, and a relative dir was reported
@@ -39,6 +46,13 @@ if ($InstallDir -eq '~' -or $InstallDir.StartsWith('~\') -or $InstallDir.StartsW
 if ($InstallDir.Length -gt 3) { $InstallDir = $InstallDir.TrimEnd('\', '/') }
 if (-not [System.IO.Path]::IsPathRooted($InstallDir)) {
     $InstallDir = Join-Path (Get-Location).Path $InstallDir
+}
+# A trailing `\.` segment (INSTALL_DIR=.) made the
+# PATH note compare "<cwd>\." against PATH's "<cwd>"
+# and falsely say it was not on PATH (wave 111
+# batch C, install.sh parity).
+while ($InstallDir.Length -gt 3 -and ($InstallDir.EndsWith('\.') -or $InstallDir.EndsWith('/.'))) {
+    $InstallDir = $InstallDir.Substring(0, $InstallDir.Length - 2).TrimEnd('\', '/')
 }
 # An install dir naming an existing file downloaded
 # first, then died in New-Item with a misleading
@@ -81,9 +95,13 @@ if (-not $Version) {
 # a trailing prerelease/build separator (`1.0.0-`),
 # and leading-zero core components (`01.0.0`), which
 # install.sh already refused.
-$Version = $Version.Trim() -replace '^v', ''
+# Refusals name the spelling the operator gave (wave
+# 111 batch C, install.sh parity): a bare "v" was
+# refused as version ''.
+$VersionShown = $Version.Trim()
+$Version = $VersionShown -replace '^v', ''
 if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
-    throw "install: VIBE_ROUTER_VERSION '$Version' is not a release version (expected e.g. 1.0.0)"
+    throw "install: VIBE_ROUTER_VERSION '$VersionShown' is not a release version (expected e.g. 1.0.0)"
 }
 
 $BaseUrl = if ($env:VIBE_ROUTER_BASE_URL) { $env:VIBE_ROUTER_BASE_URL }
@@ -102,8 +120,8 @@ while ($BaseUrl.EndsWith('/') -and -not $BaseUrl.EndsWith('://')) {
 # (wave 104 batch C, install.sh parity). Refuse it by
 # name before any download; the pasted value is never
 # printed (it may carry a token).
-if ($BaseUrl -match '[?#\s]') {
-    throw "install: VIBE_ROUTER_BASE_URL must not contain a query string, fragment, or whitespace; give the bare release-asset base URL"
+if ($BaseUrl -match '[?#\s\x00-\x1F\x7F]') {
+    throw "install: VIBE_ROUTER_BASE_URL must not contain a query string, fragment, whitespace, or control characters; give the bare release-asset base URL"
 }
 if ($BaseUrl -notmatch '^(?i)https?://[^/]') {
     throw "install: VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/$Repo/releases/download/v$Version)"
@@ -139,6 +157,13 @@ try {
         # install.sh parity); normalise before matching.
         $entry = if ($parts.Count -ge 2) { $parts[1] -replace '^\./', '' -replace '^\*', '' } else { $null }
         if ($entry -eq $Archive) {
+            # Duplicate entries (wave 111 batch C):
+            # install.sh fails closed on them; taking
+            # the last here silently blessed whichever
+            # digest came second. Refuse by name.
+            if ($expected) {
+                throw "install: duplicate checksum entries for $Archive in checksums.txt; refusing to install"
+            }
             $expected = $parts[0].ToLower()
         }
     }

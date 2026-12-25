@@ -9225,6 +9225,180 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave111_endpoint_port_zero_and_installer_honesty() {
+        // Wave 111 batch C: (1) `--endpoint
+        // http://127.0.0.1:0` was accepted everywhere
+        // the shared endpoint validator runs: env
+        // snippets printed a base URL nothing can ever
+        // listen on, and live commands reported a bare
+        // "connection refused" for it, while config
+        // server.port = 0, serve --port 0, and proof.sh
+        // all refuse port 0 by name. (2) install.sh
+        // accepted a control-carrying install dir
+        // (a newline injected fake lines into the
+        // install log, the proof.sh model twin wave
+        // 110 refused) and a control-carrying mirror
+        // base URL (raw escape sequences reached curl's
+        // error and the failure line); duplicate
+        // checksums.txt entries for the archive failed
+        // closed but as a "checksum mismatch" whose
+        // expected and got digests were identical;
+        // INSTALL_DIR=. reported "<cwd>/." and falsely
+        // said it was not on PATH; and version "v"
+        // was refused as version ''.
+        let cfg = AppConfig::minimal();
+        for endpoint in ["http://127.0.0.1:0", "https://example.com:0/router"] {
+            let resolved = resolve_endpoint(Some(endpoint.into()), &cfg);
+            let err = check_admin_endpoint(&resolved, &cfg, false, true).unwrap_err();
+            assert!(
+                err.to_string().contains("port 0"),
+                "{endpoint} refused by name: {err}"
+            );
+            assert!(
+                render_env_tool(ConnectTool::OpenAi, &cfg, &resolved, true, |_| None).is_err(),
+                "{endpoint} snippet refused"
+            );
+        }
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave111-install");
+            let dist = dir.join("dist");
+            let pkg = dist.join("vibe-router-0.1.0-x86_64-unknown-linux-gnu");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("vibe-router"),
+                "#!/bin/sh\necho \"vibe-router 0.1.0\"\n",
+            )
+            .unwrap();
+            let archive = "vibe-router-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+            let tar = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(dist.join(archive))
+                .arg("-C")
+                .arg(&dist)
+                .arg("vibe-router-0.1.0-x86_64-unknown-linux-gnu")
+                .output()
+                .unwrap();
+            assert!(tar.status.success(), "tar fixture: {tar:?}");
+            let digest = std::process::Command::new("sha256sum")
+                .arg(dist.join(archive))
+                .output()
+                .unwrap();
+            let digest = String::from_utf8_lossy(&digest.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            let checksums = format!("{digest}  {archive}\n");
+            std::fs::write(dist.join("checksums.txt"), &checksums).unwrap();
+            let base = format!("file://{}", dist.display());
+            let run_install = |version: &str,
+                               base_url: &str,
+                               install_dir: &str,
+                               path: Option<String>|
+             -> (bool, String) {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg(root.join("install.sh"))
+                    .env("VIBE_ROUTER_VERSION", version)
+                    .env("VIBE_ROUTER_BASE_URL", base_url)
+                    .env("VIBE_ROUTER_INSTALL_DIR", install_dir)
+                    .env("HOME", &dir)
+                    .current_dir(&dir)
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY");
+                if let Some(path) = path {
+                    cmd.env("PATH", path);
+                }
+                let out = cmd.output().unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            // Control-carrying install dir: refused by
+            // name before any download, nothing created.
+            let (ok, text) = run_install("0.1.0", &base, "inst\nFAKE PASS", None);
+            assert!(!ok, "control install dir refused: {text}");
+            assert!(
+                text.contains("control characters") && !text.contains("Downloading"),
+                "named pre-download refusal: {text}"
+            );
+            // Control-carrying mirror base: refused by
+            // name before any download.
+            let (ok, text) = run_install(
+                "0.1.0",
+                &format!("{base}\u{1b}[31m"),
+                &dir.join("inst").display().to_string(),
+                None,
+            );
+            assert!(!ok, "control base URL refused: {text}");
+            assert!(
+                text.contains("control") && !text.contains("Downloading"),
+                "named pre-download refusal: {text}"
+            );
+            // Duplicate checksum entries: fail closed
+            // by name, not a self-contradicting mismatch.
+            std::fs::write(
+                dist.join("checksums.txt"),
+                format!("{checksums}{checksums}"),
+            )
+            .unwrap();
+            let (ok, text) = run_install(
+                "0.1.0",
+                &base,
+                &dir.join("inst").display().to_string(),
+                None,
+            );
+            assert!(!ok, "duplicate checksums refused: {text}");
+            assert!(
+                text.contains("duplicate") && !text.contains("checksum mismatch"),
+                "duplicate named: {text}"
+            );
+            std::fs::write(dist.join("checksums.txt"), &checksums).unwrap();
+            // INSTALL_DIR=. is the cwd: reported as the
+            // cwd, and recognised when it is on PATH.
+            let path = format!(
+                "{}:{}",
+                dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let (ok, text) = run_install("0.1.0", &base, ".", Some(path));
+            assert!(ok, "dot install dir: {text}");
+            assert!(
+                text.contains("Next: vibe-router serve") && !text.contains("is not on your PATH"),
+                "cwd on PATH recognised: {text}"
+            );
+            // A bare "v" version is refused under its
+            // own spelling, not as ''.
+            let (ok, text) = run_install("v", &base, &dir.join("inst").display().to_string(), None);
+            assert!(!ok, "bare v version refused: {text}");
+            assert!(text.contains("'v'"), "original spelling named: {text}");
+            // install.ps1 parity (static: no PowerShell
+            // here): duplicate checksums and control
+            // characters refuse by name there too.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("duplicate checksum"),
+                "install.ps1 duplicate checksums: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("control characters"),
+                "install.ps1 control refusal: {install_ps1}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)
