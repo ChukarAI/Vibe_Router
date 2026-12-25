@@ -6,6 +6,48 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 111 numbers/deploy**: binary
+  16,993,144 bytes (16.99 MB / 16.21 MiB, sha256
+  `01cb6293...3e9a`), 2843 tests listed (batch C
+  full run 2839 pass, failures the sandbox
+  UDP-loopback environmental plus 3 timing flakes
+  each passing isolated), local models 62
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 51 latency p50, 52 offer), Rust 266,842
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-111 binary (sha256 verified,
+  wave-110 kept bak-pre-wave111): assignment 200
+  in 5 ms, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.34 s.
+  External VM sync in the wave-111 delta.
+- **Wave 111 batch C first-touch**: `--endpoint`
+  port 0 refused by name (env snippets and
+  live/admin commands, parity with config/serve/
+  proof); installers refuse control-carrying
+  install dir and mirror base URL pre-download;
+  duplicate `checksums.txt` entries refused by
+  name in both installers (fail-closed kept);
+  `INSTALL_DIR=.` no longer false PATH note; bare
+  `v` version refused under its own spelling.
+- **Wave 111 batch B load/storage**: deadline at
+  enqueue for uncached usage scans and the gated
+  provider list, so no obsolete scan runs past
+  its caller bound holding the scan/list permit
+  and the SQLite lock; lock wait bounded in the
+  storage `*_by` forms; totals/daily flight-cap
+  deadline; health cold bound governs its gated
+  list permit.
+- **Wave 111 batch A quota/key**: a second fault
+  beside a content verdict books its own verdict
+  on every envelope (in-stream typed/message,
+  pre-stream effective status, config builtin,
+  transport rotation, stream-pump key marks);
+  account/quota wording beside a dead model keeps
+  the provider verdict on 400/409/422; hyphenated
+  slug twins of the quota/auth/billing/rate/
+  overload/permission/dead-model/overflow codes
+  classify; a hyphen parameter suffix is a client
+  parameter error, not the verdict it prefixes.
 - **Wave 110 numbers/deploy**: binary
   16,972,248 bytes (16.97 MB / 16.18 MiB, sha256
   `d3bc0d45...5958`), 2836 tests listed (batch C
