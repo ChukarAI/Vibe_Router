@@ -1102,17 +1102,17 @@ fn portable_write_warning(cli: &CliConfig, access: DbAccess) -> Option<String> {
 /// otherwise the config's host/port (previously hardcoded
 /// 127.0.0.1:20128, so a server on any other port was unreachable
 /// without the flag the help implied was optional). Wildcard binds
-/// map to loopback; IPv6 literals are bracketed. One trailing
-/// `/v1` segment is stripped from an explicit endpoint (the
-/// banner advertises `Endpoint: .../v1`, so that spelling must
-/// work everywhere, not double to `/v1/v1/...`); a stated path
-/// prefix before it is kept. Shape validation proper is
-/// [`validate_cli_endpoint`], applied by every consumer.
+/// map to loopback; IPv6 literals are bracketed. An explicit
+/// endpoint is returned verbatim (trailing slashes trimmed):
+/// the one trailing `/v1` segment the banner spelling carries
+/// is stripped exactly once, by the validator/renderer every
+/// consumer applies ([`validate_cli_endpoint`] /
+/// `render_connect_snippet`) — stripping here too ate a
+/// reverse-proxy prefix that itself ends in `/v1`
+/// (`/router/v1/v1` rooted at `/router`, wave 110 batch C).
 fn resolve_endpoint(explicit: Option<String>, cfg: &AppConfig) -> String {
     if let Some(endpoint) = explicit {
-        let trimmed = endpoint.trim_end_matches('/');
-        let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
-        return root.trim_end_matches('/').to_string();
+        return endpoint.trim_end_matches('/').to_string();
     }
     // One rendering rule, shared with `GET /api/status`:
     // `endpoint_url` brackets IPv6 hosts and maps wildcards to
@@ -7287,8 +7287,13 @@ fn cmd_env_tool(tool: ConnectTool, endpoint: Option<String>, args: CommonArgs) -
     let cfg = load_cli_config(&args.config)?.cfg;
     // Same validator as the admin commands (wave 83 batch
     // C): garbage used to exit 0 with a broken snippet.
+    // Check-only here: the renderer validates again and
+    // strips the one trailing /v1, so passing the
+    // validated root on stripped a second segment from
+    // a /v1-ending path prefix (wave 110 batch C).
     let explicit = endpoint.is_some();
-    let endpoint = validate_cli_endpoint(&resolve_endpoint(endpoint, &cfg), explicit)?;
+    let endpoint = resolve_endpoint(endpoint, &cfg);
+    validate_cli_endpoint(&endpoint, explicit)?;
     let (out, warnings) = render_env_tool(
         tool,
         &cfg,
@@ -9017,6 +9022,203 @@ mod tests {
             assert!(
                 !text.contains("== 1. Validate"),
                 "refused before starting anything: {text}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn first_touch_wave110_endpoint_prefix_v1_stripped_once() {
+        // Wave 110 batch C: an explicit --endpoint whose
+        // reverse-proxy path prefix itself ends in /v1
+        // (`https://example.com/router/v1/v1`, the banner
+        // spelling under a /router/v1 prefix) lost the
+        // prefix segment: resolve_endpoint stripped one
+        // /v1, validate_endpoint_root stripped another,
+        // and the env renderer stripped a third, so
+        // snippets and live/admin commands pointed at
+        // the wrong root while the help promised "a path
+        // prefix is kept; a trailing /v1 is stripped"
+        // (one). Exactly one trailing /v1 may strip.
+        let cfg = AppConfig::minimal();
+        let resolved = resolve_endpoint(Some("https://example.com/router/v1/v1".into()), &cfg);
+        let (root, _) = check_admin_endpoint(&resolved, &cfg, false, true).unwrap();
+        assert_eq!(
+            root, "https://example.com/router/v1",
+            "admin root keeps the /v1-ending prefix"
+        );
+        let (out, _) =
+            render_env_tool(ConnectTool::OpenAi, &cfg, &resolved, true, |_| None).unwrap();
+        assert!(
+            out.contains("OPENAI_BASE_URL=\"https://example.com/router/v1/v1\""),
+            "env snippet keeps the prefix: {out}"
+        );
+        // The plain spellings still normalize to the
+        // same root as before.
+        for endpoint in [
+            "https://example.com/router",
+            "https://example.com/router/",
+            "https://example.com/router/v1",
+            "https://example.com/router/v1/",
+        ] {
+            let resolved = resolve_endpoint(Some(endpoint.into()), &cfg);
+            let (root, _) = check_admin_endpoint(&resolved, &cfg, false, true).unwrap();
+            assert_eq!(root, "https://example.com/router", "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn first_touch_wave110_proof_model_and_install_dir() {
+        // Wave 110 batch C: (1) proof.sh refused an
+        // empty model argument (wave 109) but a
+        // whitespace-only or newline-carrying model
+        // (argument or PROOF_MODEL) ran real requests
+        // against a model nobody named and injected
+        // fake PASS lines into the proof log.
+        // (2) install.sh with VIBE_ROUTER_INSTALL_DIR
+        // '~/bin' created a literal ./~/bin directory
+        // and printed a quoted '~/bin/vibe-router' Next
+        // line that does not paste-run; a trailing
+        // slash made the PATH note false; a relative
+        // dir was called a "full path"; and a capital
+        // V version prefix was refused while
+        // install.ps1 accepts it.
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            for model in [" ", "x\nFAKE PASS", " demo "] {
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .arg(model)
+                    .env("VIBE_ROUTER_URL", "http://127.0.0.1:9")
+                    .env("PROOF_TIMEOUT", "2")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(!out.status.success(), "model {model:?} refused: {text}");
+                assert!(
+                    text.contains("FAIL setup:") && text.contains("model"),
+                    "model {model:?} named refusal: {text}"
+                );
+                assert!(
+                    !text.contains("== Vibe Router proof:"),
+                    "model {model:?} refused before any request: {text}"
+                );
+            }
+            // Local dist simulation: a fake binary that
+            // reports the requested version.
+            let dir = temp_dir("first-touch-wave110-install");
+            let dist = dir.join("dist");
+            let pkg = dist.join("vibe-router-0.1.0-x86_64-unknown-linux-gnu");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("vibe-router"),
+                "#!/bin/sh\necho \"vibe-router 0.1.0\"\n",
+            )
+            .unwrap();
+            let archive = "vibe-router-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+            let tar = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(dist.join(archive))
+                .arg("-C")
+                .arg(&dist)
+                .arg("vibe-router-0.1.0-x86_64-unknown-linux-gnu")
+                .output()
+                .unwrap();
+            assert!(tar.status.success(), "tar fixture: {tar:?}");
+            let digest = std::process::Command::new("sha256sum")
+                .arg(dist.join(archive))
+                .output()
+                .unwrap();
+            let digest = String::from_utf8_lossy(&digest.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            std::fs::write(dist.join("checksums.txt"), format!("{digest}  {archive}\n")).unwrap();
+            let base = format!("file://{}", dist.display());
+            let run_install = |version: &str,
+                               install_dir: &str,
+                               home: &Path,
+                               path: Option<String>|
+             -> (bool, String) {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg(root.join("install.sh"))
+                    .env("VIBE_ROUTER_VERSION", version)
+                    .env("VIBE_ROUTER_BASE_URL", &base)
+                    .env("VIBE_ROUTER_INSTALL_DIR", install_dir)
+                    .env("HOME", home)
+                    .current_dir(&dir)
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY");
+                if let Some(path) = path {
+                    cmd.env("PATH", path);
+                }
+                let out = cmd.output().unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            // '~/bin' expands against HOME; no literal
+            // '~' directory appears in the cwd.
+            let home = dir.join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let (ok, text) = run_install("V0.1.0", "~/bin", &home, None);
+            assert!(ok, "tilde install dir + capital V version: {text}");
+            assert!(
+                home.join("bin/vibe-router").is_file(),
+                "installed under HOME: {text}"
+            );
+            assert!(!dir.join("~").exists(), "no literal ~ dir: {text}");
+            assert!(
+                text.contains(&format!("{}/bin/vibe-router", home.display())),
+                "Next line names the real path: {text}"
+            );
+            // A trailing slash does not make the PATH
+            // note false when the dir is on PATH.
+            let inst = dir.join("inst");
+            let path = format!(
+                "{}:{}",
+                inst.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let (ok, text) =
+                run_install("0.1.0", &format!("{}/", inst.display()), &home, Some(path));
+            assert!(ok, "trailing-slash install dir: {text}");
+            assert!(
+                text.contains("Next: vibe-router serve"),
+                "dir on PATH recognised: {text}"
+            );
+            assert!(
+                !text.contains("is not on your PATH"),
+                "no false PATH note: {text}"
+            );
+            // A relative dir installs there but is
+            // reported by its absolute path.
+            let (ok, text) = run_install("0.1.0", "relative-bin", &home, None);
+            assert!(ok, "relative install dir: {text}");
+            assert!(
+                text.contains(&format!("{}/relative-bin/vibe-router", dir.display())),
+                "absolute path reported: {text}"
             );
             std::fs::remove_dir_all(&dir).ok();
         }
@@ -15520,12 +15722,18 @@ models = ["deepseek/deepseek-chat"]
             assert!(!err.contains("SENTINEL"), "{bad} echoed secret: {err}");
         }
         // /v1 suffix and path prefix spellings normalize the
-        // same way on env and admin surfaces.
+        // same way on env and admin surfaces: resolve keeps
+        // the explicit spelling, the shared validator strips
+        // the one trailing /v1 (wave 110 batch C).
         assert_eq!(
-            resolve_endpoint(
-                Some("http://127.0.0.1:20128/v1/".into()),
-                &AppConfig::minimal()
-            ),
+            validate_cli_endpoint(
+                &resolve_endpoint(
+                    Some("http://127.0.0.1:20128/v1/".into()),
+                    &AppConfig::minimal()
+                ),
+                true,
+            )
+            .unwrap(),
             "http://127.0.0.1:20128"
         );
         assert_eq!(

@@ -23,6 +23,23 @@ $Repo = "ChukarAI/Vibe_Router"
 $InstallDir = if ($env:VIBE_ROUTER_INSTALL_DIR) { $env:VIBE_ROUTER_INSTALL_DIR }
               elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "VibeRouter\bin" }
               else { throw "install: LOCALAPPDATA is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install" }
+# A quoted '~\bin' is not expanded inside an
+# environment value, a trailing separator made the
+# PATH note false, and a relative dir was reported
+# as a full path (wave 110 batch C, install.sh
+# parity). Expand ~ against HOME, strip trailing
+# separators (never a drive root), and absolutize.
+if ($InstallDir -eq '~' -or $InstallDir.StartsWith('~\') -or $InstallDir.StartsWith('~/')) {
+    if (-not $HOME) { throw "install: HOME is not set; set VIBE_ROUTER_INSTALL_DIR to an absolute directory" }
+    $rest = $InstallDir.Substring(1).TrimStart('\', '/')
+    $InstallDir = if ($rest) { Join-Path $HOME $rest } else { $HOME }
+} elseif ($InstallDir.StartsWith('~')) {
+    throw "install: VIBE_ROUTER_INSTALL_DIR '$InstallDir' uses a ~user form; give an absolute path or a ~\ path"
+}
+if ($InstallDir.Length -gt 3) { $InstallDir = $InstallDir.TrimEnd('\', '/') }
+if (-not [System.IO.Path]::IsPathRooted($InstallDir)) {
+    $InstallDir = Join-Path (Get-Location).Path $InstallDir
+}
 # An install dir naming an existing file downloaded
 # first, then died in New-Item with a misleading
 # "(permission?)" guess (wave 108 batch C, install.sh

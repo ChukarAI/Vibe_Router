@@ -21512,6 +21512,23 @@ fn endpoint_hint(path: &str) -> Option<String> {
         }
         collapsed.push(ch);
     }
+    // Dot segments (wave 110 batch C): `/v1/./models`
+    // and `/v1/../v1/models` earned a bare 404 while
+    // the doubled-slash twin earned the hint. Resolve
+    // `.`/`..` lexically (never above the root) so the
+    // checks below see the spelling plainly meant;
+    // routing stays exact.
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in collapsed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let collapsed = format!("/{}", segments.join("/"));
     let spelling_differs = collapsed != path;
     let path = collapsed.as_str();
     // Case slip (wave 105 batch C): judge the lowercased
@@ -21579,6 +21596,17 @@ fn endpoint_hint(path: &str) -> Option<String> {
     // the checks above only fire when something else was
     // also wrong, so name the plain spelling here.
     if spelling_differs && KNOWN_ENDPOINTS.contains(&trimmed) {
+        return Some(trimmed.to_string());
+    }
+    // The decoded spelling IS a known endpoint (wave
+    // 110 batch C): reaching this 404 at all means the
+    // raw spelling differed in a way decoding erased
+    // (percent-encoding, `/%76%31/models`), and the
+    // message otherwise read "no such endpoint:
+    // /v1/models" with no remedy. Name the plain
+    // spelling; a wrong-method request on a known path
+    // answers 405 before it can land here.
+    if KNOWN_ENDPOINTS.contains(&trimmed) {
         return Some(trimmed.to_string());
     }
     None
@@ -30102,6 +30130,16 @@ mod wave77_batch_b_tests {
             ("GET", "/providers", "/api/providers"),
             ("GET", "/usage/recent", "/api/usage/recent"),
             ("GET", "/connect", "/api/connect"),
+            // Wave 110 batch C: a percent-encoded or
+            // dot-segment spelling decoded to the exact
+            // known endpoint in the message ("no such
+            // endpoint: /v1/models") with no hint, which
+            // reads as the router denying its own route;
+            // the hint names the plain spelling.
+            ("GET", "/%76%31/models", "/v1/models"),
+            ("GET", "/v1/./models", "/v1/models"),
+            ("GET", "/v1/../v1/models", "/v1/models"),
+            ("GET", "/./api/status", "/api/status"),
         ] {
             let resp = request(state.clone(), method, path, &[], Value::Null).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");

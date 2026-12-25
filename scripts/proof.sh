@@ -208,6 +208,27 @@ case "$BASE" in
 esac
 strip_trailing_slashes
 MODEL="${1:-${PROOF_MODEL:-daily-free}}"
+# A whitespace-only, whitespace-padded, or
+# control-carrying model (argument or PROOF_MODEL) is
+# the empty-model twin wave 109 refused: it ran real
+# requests against a model nobody named, and a newline
+# in the name injected fake PASS lines into the proof
+# log (wave 110 batch C). Internal spaces stay legal
+# (a declared model id may carry one); the name itself
+# is never printed here.
+case "$MODEL" in
+  *[![:space:]]*) ;;
+  *)
+    echo "FAIL setup: model is empty or whitespace only; name a model/combo or omit it" >&2
+    exit 2
+    ;;
+esac
+case "$MODEL" in
+  [[:space:]]*|*[[:space:]]|*[[:cntrl:]]*)
+    echo "FAIL setup: model must not carry leading/trailing whitespace or control characters" >&2
+    exit 2
+    ;;
+esac
 TIMEOUT="${PROOF_TIMEOUT:-120}"
 
 # Display form of BASE with any userinfo redacted (wave

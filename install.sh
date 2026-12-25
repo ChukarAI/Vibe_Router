@@ -50,6 +50,38 @@ elif [ -n "${HOME:-}" ]; then
 else
   fail "HOME is not set; set VIBE_ROUTER_INSTALL_DIR to choose where to install"
 fi
+# A quoted '~/bin' (the natural paste) is not expanded
+# by the shell inside an environment value: it created
+# a literal ./~/bin directory and printed a quoted
+# '~/bin/vibe-router' Next line that does not
+# paste-run (wave 110 batch C). Expand a leading ~/
+# (or bare ~) against HOME like the config's
+# sqlite_path does; a ~user form names someone else's
+# home and is refused by name. Trailing slashes are
+# stripped (the PATH note compared '/dir/' against
+# PATH's '/dir' and falsely said "not on your PATH"),
+# and a relative dir is reported by its absolute path
+# (the Next line called it a full path).
+case "$INSTALL_DIR" in
+  '~'|'~/'*)
+    [ -n "${HOME:-}" ] \
+      || fail "HOME is not set; set VIBE_ROUTER_INSTALL_DIR to an absolute directory"
+    INSTALL_DIR="${HOME}${INSTALL_DIR#\~}"
+    ;;
+  '~'*)
+    fail "VIBE_ROUTER_INSTALL_DIR '$INSTALL_DIR' uses a ~user form; give an absolute path or a ~/ path"
+    ;;
+esac
+while [ "${#INSTALL_DIR}" -gt 1 ]; do
+  case "$INSTALL_DIR" in
+    */) INSTALL_DIR="${INSTALL_DIR%/}" ;;
+    *) break ;;
+  esac
+done
+case "$INSTALL_DIR" in
+  /*) ;;
+  *) INSTALL_DIR="${PWD:-.}/$INSTALL_DIR" ;;
+esac
 # An install dir naming an existing file (or a broken
 # symlink) downloaded first, then died with a raw mkdir
 # error and a misleading "(permission?)" guess (wave
@@ -165,7 +197,11 @@ fi
 # then refuse anything that is not a release version
 # by name, before any download.
 version="$(printf '%s' "$version" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-version="${version#v}"
+# A capital V prefix is the same paste (install.ps1's
+# -replace already accepts it; wave 110 batch C).
+case "$version" in
+  [vV]*) version="${version#?}" ;;
+esac
 case "$version" in
   [0-9]*.[0-9]*.[0-9]*)
     case "$version" in
