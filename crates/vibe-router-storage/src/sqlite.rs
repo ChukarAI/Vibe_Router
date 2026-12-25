@@ -1345,9 +1345,11 @@ where
 
 /// [`run_blocking_backend`] with a caller bound (wave
 /// 104 batch B, see [`SNAPSHOT_STORAGE_TIMEOUT`]): the
-/// blocking task cannot be cancelled and may still
-/// land detached past the bound, so only callers whose
-/// operation is idempotent or safely late may use it.
+/// blocking task cannot be cancelled, so only callers
+/// whose operation is idempotent, safely late, or
+/// deadline-guarded inside the task (admin CRUD, wave
+/// 110 batch B: a still-queued task writes nothing
+/// past its lock deadline) may use it.
 async fn run_blocking_backend_bounded<T, F>(
     what: &'static str,
     timeout: Duration,
@@ -1360,8 +1362,8 @@ where
     match tokio::time::timeout(timeout, run_blocking_backend(what, body)).await {
         Ok(result) => result,
         Err(_) => Err(BackendError::Unavailable(format!(
-            "{what} timed out after {timeout:?} behind a wedged storage lock; \
-             the detached task may still land"
+            "{what} timed out after {timeout:?} behind a wedged storage lock \
+             or saturated blocking pool"
         ))),
     }
 }
@@ -1857,18 +1859,39 @@ impl SqliteStore {
     }
 
     /// Bounded connection lock for the synchronous
-    /// provider/combo store (wave 109 batch B; see
+    /// provider/combo store against the caller's
+    /// deadline (wave 109 batch B lock bound, wave 110
+    /// batch B caller deadline; see
     /// [`CRUD_STORAGE_TIMEOUT`]): the admin path runs
     /// these on the blocking pool, where an unbounded
     /// wait behind a wedged holder held the
     /// admin-mutation lock forever and landed a
-    /// disconnected caller's write unpublished.
-    fn lock_conn_crud(
+    /// disconnected caller's write unpublished. Pool
+    /// queue time before the task started counts
+    /// against the wait, so a task that starts past
+    /// the deadline errors with nothing queued.
+    fn lock_conn_crud_by(
         &self,
+        deadline: Instant,
         what: &'static str,
     ) -> StorageResult<parking_lot::MutexGuard<'_, rusqlite::Connection>> {
-        lock_conn_bounded(&self.conn, Instant::now() + self.crud_storage_timeout, what)
-            .map_err(StorageError::from)
+        lock_conn_bounded(&self.conn, deadline, what).map_err(StorageError::from)
+    }
+
+    /// Caller bound for async CRUD (wave 110 batch B):
+    /// the lock deadline plus half of it as execution
+    /// grace, mirroring the catalog snapshot's
+    /// lock-at-half/caller-at-full shape. Wave 109
+    /// bounded the lock wait inside the task, but the
+    /// caller still awaited a pool-queued task
+    /// unbounded behind a saturated blocking pool,
+    /// holding the admin-mutation lock (and hot reload
+    /// behind it) forever. Past this bound the caller
+    /// errors; a task still queued then sees its lock
+    /// deadline pass and writes nothing, and a task
+    /// already executing had the grace to finish.
+    fn crud_caller_timeout(&self) -> Duration {
+        self.crud_storage_timeout + self.crud_storage_timeout / 2
     }
 
     /// [`Self::prune_expired_usage_at`] as of the wall clock,
@@ -3936,7 +3959,11 @@ impl UsageStore for SqliteStore {
 
 impl ComboStore for SqliteStore {
     fn list_combos(&self) -> StorageResult<Vec<RuntimeCombo>> {
-        let conn = self.lock_conn_crud("combos load")?;
+        self.list_combos_by(Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn list_combos_by(&self, deadline: Instant) -> StorageResult<Vec<RuntimeCombo>> {
+        let conn = self.lock_conn_crud_by(deadline, "combos load")?;
         let mut stmt = conn
             .prepare_cached("SELECT payload FROM combos ORDER BY name")
             .map_err(sqlite_err)?;
@@ -3954,9 +3981,13 @@ impl ComboStore for SqliteStore {
     }
 
     fn upsert_combo(&self, combo: &RuntimeCombo) -> StorageResult<()> {
+        self.upsert_combo_by(combo, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn upsert_combo_by(&self, combo: &RuntimeCombo, deadline: Instant) -> StorageResult<()> {
         let mut full: Combo = combo.clone().into();
         let now = now_secs();
-        let conn = self.lock_conn_crud("combo save")?;
+        let conn = self.lock_conn_crud_by(deadline, "combo save")?;
         if full.created_at.is_none() {
             // An edit that does not carry created_at preserves the
             // stored one instead of resetting it to now.
@@ -3979,7 +4010,11 @@ impl ComboStore for SqliteStore {
     }
 
     fn delete_combo(&self, name: &str) -> StorageResult<bool> {
-        let conn = self.lock_conn_crud("combo delete")?;
+        self.delete_combo_by(name, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn delete_combo_by(&self, name: &str, deadline: Instant) -> StorageResult<bool> {
+        let conn = self.lock_conn_crud_by(deadline, "combo delete")?;
         let changed = conn
             .execute("DELETE FROM combos WHERE name = ?1", [name])
             .map_err(sqlite_err)?;
@@ -3991,13 +4026,25 @@ impl ComboStore for SqliteStore {
 
 impl ProviderStore for SqliteStore {
     fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>> {
-        let conn = self.lock_conn_crud("providers load")?;
+        self.list_providers_by(Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn list_providers_by(&self, deadline: Instant) -> StorageResult<Vec<RuntimeProvider>> {
+        let conn = self.lock_conn_crud_by(deadline, "providers load")?;
         list_providers_conn(&conn).map_err(StorageError::from)
     }
 
     fn upsert_provider(&self, provider: &RuntimeProvider) -> StorageResult<()> {
+        self.upsert_provider_by(provider, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn upsert_provider_by(
+        &self,
+        provider: &RuntimeProvider,
+        deadline: Instant,
+    ) -> StorageResult<()> {
         let mut full: Provider = provider.clone().into();
-        let conn = self.lock_conn_crud("provider save")?;
+        let conn = self.lock_conn_crud_by(deadline, "provider save")?;
         // Unspecified fields preserve the stored row: an upsert that
         // does not mention `enabled` must not resurrect a disabled
         // provider, and one without a health stamp must not wipe it.
@@ -4025,7 +4072,11 @@ impl ProviderStore for SqliteStore {
     }
 
     fn delete_provider(&self, id: &str) -> StorageResult<bool> {
-        let conn = self.lock_conn_crud("provider delete")?;
+        self.delete_provider_by(id, Instant::now() + self.crud_storage_timeout)
+    }
+
+    fn delete_provider_by(&self, id: &str, deadline: Instant) -> StorageResult<bool> {
+        let conn = self.lock_conn_crud_by(deadline, "provider delete")?;
         let changed = conn
             .execute("DELETE FROM providers WHERE id = ?1", [id])
             .map_err(sqlite_err)?;
@@ -4168,12 +4219,17 @@ impl StorageBackend for SqliteStore {
     // wedged holder errors with nothing queued instead
     // of holding the admin-mutation lock forever and
     // landing a disconnected caller's write unpublished.
-    // No caller timeout: a write already landing still
-    // reports its verdict for publish.
+    // Wave 110 batch B: the caller is bounded too
+    // ([`SqliteStore::crud_caller_timeout`]) — wave 109
+    // left it awaiting a pool-queued task unbounded
+    // behind a saturated blocking pool. The lock
+    // deadline inside the task still prevents a late
+    // write; the grace past it lets a write already
+    // landing report its verdict for publish.
     async fn get_providers(&self) -> BackendResult<Vec<Provider>> {
         let conn = self.conn.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("providers load", move || {
+        run_blocking_backend_bounded("providers load", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "providers load")?;
             let mut stmt = conn
                 .prepare("SELECT payload FROM providers ORDER BY id")
@@ -4200,7 +4256,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("provider save", move || {
+        run_blocking_backend_bounded("provider save", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "provider save")?;
             conn.execute(
                 "INSERT INTO providers (id, payload) VALUES (?1, ?2)
@@ -4220,7 +4276,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("provider delete", move || {
+        run_blocking_backend_bounded("provider delete", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "provider delete")?;
             let changed = conn
                 .execute("DELETE FROM providers WHERE id = ?1", [&id])
@@ -4241,7 +4297,7 @@ impl StorageBackend for SqliteStore {
     async fn get_combos(&self) -> BackendResult<Vec<Combo>> {
         let conn = self.conn.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("combos load", move || {
+        run_blocking_backend_bounded("combos load", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "combos load")?;
             let mut stmt = conn
                 .prepare("SELECT payload FROM combos ORDER BY name")
@@ -4266,7 +4322,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("combo save", move || {
+        run_blocking_backend_bounded("combo save", self.crud_caller_timeout(), move || {
             let now = now_secs();
             let conn = lock_conn_bounded(&conn, lock_deadline, "combo save")?;
             if combo.created_at.is_none() {
@@ -4295,7 +4351,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("combo delete", move || {
+        run_blocking_backend_bounded("combo delete", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "combo delete")?;
             let changed = conn
                 .execute("DELETE FROM combos WHERE name = ?1", [&id])
@@ -4316,7 +4372,7 @@ impl StorageBackend for SqliteStore {
     async fn get_aliases(&self) -> BackendResult<HashMap<String, String>> {
         let conn = self.conn.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("aliases load", move || {
+        run_blocking_backend_bounded("aliases load", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "aliases load")?;
             aliases_conn(&conn)
         })
@@ -4329,7 +4385,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("alias save", move || {
+        run_blocking_backend_bounded("alias save", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "alias save")?;
             conn.execute(
                 "INSERT INTO aliases (alias, target) VALUES (?1, ?2)
@@ -4349,7 +4405,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("alias delete", move || {
+        run_blocking_backend_bounded("alias delete", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "alias delete")?;
             let changed = conn
                 .execute("DELETE FROM aliases WHERE alias = ?1", [&alias])
@@ -4364,7 +4420,7 @@ impl StorageBackend for SqliteStore {
     async fn get_proxies(&self) -> BackendResult<Vec<ProxyRecord>> {
         let conn = self.conn.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("proxies load", move || {
+        run_blocking_backend_bounded("proxies load", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "proxies load")?;
             proxies_conn(&conn)
         })
@@ -4378,7 +4434,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("proxy save", move || {
+        run_blocking_backend_bounded("proxy save", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "proxy save")?;
             conn.execute(
                 "INSERT INTO proxies (id, payload) VALUES (?1, ?2)
@@ -4398,7 +4454,7 @@ impl StorageBackend for SqliteStore {
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("proxy delete", move || {
+        run_blocking_backend_bounded("proxy delete", self.crud_caller_timeout(), move || {
             let conn = lock_conn_bounded(&conn, lock_deadline, "proxy delete")?;
             let changed = conn
                 .execute("DELETE FROM proxies WHERE id = ?1", [&id])
@@ -4511,7 +4567,7 @@ impl StorageBackend for SqliteStore {
         let dirty = self.dirty.clone();
         let model = model.to_string();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("rate save", move || {
+        run_blocking_backend_bounded("rate save", self.crud_caller_timeout(), move || {
             let _serialized = lock_bounded(&write_lock, lock_deadline, "rate save")?;
             {
                 let conn = lock_conn_bounded(&conn, lock_deadline, "rate save")?;
@@ -4571,7 +4627,7 @@ impl StorageBackend for SqliteStore {
         let dirty = self.dirty.clone();
         let model = model.to_string();
         let lock_deadline = Instant::now() + self.crud_storage_timeout;
-        run_blocking_backend("rate delete", move || {
+        run_blocking_backend_bounded("rate delete", self.crud_caller_timeout(), move || {
             let _serialized = lock_bounded(&write_lock, lock_deadline, "rate delete")?;
             let changed = {
                 let conn = lock_conn_bounded(&conn, lock_deadline, "rate delete")?;
@@ -7189,6 +7245,85 @@ mod tests {
         // Recovery: the same writes land uncontended.
         store.save_alias("fast", "p/m").await.unwrap();
         assert_eq!(store.get_aliases().await.unwrap().len(), 1);
+    }
+
+    /// Wave 110 batch B: wave 109 bounded the CRUD
+    /// connection-lock wait, but not the blocking-pool
+    /// queue in front of it. With every blocking thread
+    /// parked (wedged scans/DNS), an async CRUD caller
+    /// awaited its queued task unbounded — holding the
+    /// admin-mutation lock and hot reload behind it —
+    /// and the synchronous provider/combo path computed
+    /// its lock deadline only when the queued task
+    /// finally started, so a disconnected caller's
+    /// write landed late unpublished however long the
+    /// pool stayed saturated. The async caller now
+    /// answers at the CRUD bound plus execution grace
+    /// (the in-task lock deadline still prevents the
+    /// late write), and the sync path takes the
+    /// caller's deadline so pool queue time counts
+    /// against it. One blocking thread, parked, is the
+    /// saturated pool in miniature.
+    #[test]
+    fn crud_bounded_behind_saturated_blocking_pool_wave110() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut store = SqliteStore::open_sync(":memory:").unwrap();
+            store.crud_storage_timeout = Duration::from_millis(200);
+            let store = Arc::new(store);
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let park = tokio::task::spawn_blocking(move || {
+                parked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            parked_rx.recv().unwrap();
+            // Async leg: the caller answers at its bound
+            // even though its task never started.
+            let alias =
+                tokio::time::timeout(Duration::from_secs(2), store.save_alias("fast", "p/m"))
+                    .await
+                    .expect("pool-queued alias save answers at its bound");
+            assert!(alias.is_err(), "pool-queued alias save errors: {alias:?}");
+            // Sync leg, as the admin route runs it: the
+            // deadline is taken before the pool queue.
+            let sync_store = store.clone();
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let combo_task = tokio::task::spawn_blocking(move || {
+                sync_store.upsert_combo_by(
+                    &RuntimeCombo {
+                        name: "cheap".into(),
+                        models: vec!["p/m".into()],
+                        ..Default::default()
+                    },
+                    deadline,
+                )
+            });
+            let combo = tokio::time::timeout(Duration::from_secs(2), combo_task).await;
+            assert!(
+                combo.is_err(),
+                "combo task still queued behind the parked pool"
+            );
+            release_tx.send(()).unwrap();
+            park.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                store.get_aliases().await.unwrap().is_empty(),
+                "pool-queued alias save landed no late write"
+            );
+            assert!(
+                store.list_combos().unwrap().is_empty(),
+                "pool-queued combo save landed no late write"
+            );
+            // Recovery: the same writes land uncontended.
+            store.save_alias("fast", "p/m").await.unwrap();
+            assert_eq!(store.get_aliases().await.unwrap().len(), 1);
+        });
     }
 
     /// Wave 108 batch B: the periodic portable snapshot

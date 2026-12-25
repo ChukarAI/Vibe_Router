@@ -488,17 +488,59 @@ pub trait UsageStore: Send + Sync {
 }
 
 /// Runtime-authored providers, keyed by id.
+///
+/// The `*_by` forms carry the caller's deadline
+/// (wave 110 batch B): the admin path runs these on
+/// the blocking pool, and a task queued behind a
+/// saturated pool must count that queue time against
+/// its lock wait — a deadline computed when the task
+/// finally starts let a disconnected caller's write
+/// land late unpublished however long the pool stayed
+/// saturated. Past the deadline the call errors with
+/// nothing queued. Stores with no lock to wait on
+/// (in-memory) inherit the plain forms; their caller
+/// still checks the deadline before calling.
 pub trait ProviderStore: Send + Sync {
     fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>>;
     fn upsert_provider(&self, provider: &RuntimeProvider) -> StorageResult<()>;
     fn delete_provider(&self, id: &str) -> StorageResult<bool>;
+    fn list_providers_by(
+        &self,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<Vec<RuntimeProvider>> {
+        self.list_providers()
+    }
+    fn upsert_provider_by(
+        &self,
+        provider: &RuntimeProvider,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<()> {
+        self.upsert_provider(provider)
+    }
+    fn delete_provider_by(&self, id: &str, _deadline: std::time::Instant) -> StorageResult<bool> {
+        self.delete_provider(id)
+    }
 }
 
-/// Runtime-authored combos.
+/// Runtime-authored combos. `*_by` deadline forms as
+/// on [`ProviderStore`].
 pub trait ComboStore: Send + Sync {
     fn list_combos(&self) -> StorageResult<Vec<RuntimeCombo>>;
     fn upsert_combo(&self, combo: &RuntimeCombo) -> StorageResult<()>;
     fn delete_combo(&self, name: &str) -> StorageResult<bool>;
+    fn list_combos_by(&self, _deadline: std::time::Instant) -> StorageResult<Vec<RuntimeCombo>> {
+        self.list_combos()
+    }
+    fn upsert_combo_by(
+        &self,
+        combo: &RuntimeCombo,
+        _deadline: std::time::Instant,
+    ) -> StorageResult<()> {
+        self.upsert_combo(combo)
+    }
+    fn delete_combo_by(&self, name: &str, _deadline: std::time::Instant) -> StorageResult<bool> {
+        self.delete_combo(name)
+    }
 }
 
 /// One backend serving all synchronous facets.

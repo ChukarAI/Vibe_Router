@@ -17020,6 +17020,57 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// Deadline for one admin store call (wave 110 batch
+/// B): taken before the blocking-pool queue, so queue
+/// time counts against the storage lock wait. Wave
+/// 109 bounded that wait inside the task, but the
+/// deadline was computed when the queued task finally
+/// started and the caller awaited it unbounded — a
+/// saturated blocking pool (wedged scans/DNS) held
+/// `admin_mutations` and hot reload forever, and a
+/// disconnected caller's write landed late
+/// unpublished whenever the pool drained. The bound
+/// matches the storage CRUD lock bound; the caller
+/// bound adds half of it as execution grace, so a
+/// write already landing still reports its verdict
+/// for publish, while a still-queued task sees the
+/// deadline pass and writes nothing.
+fn admin_store_deadline() -> Instant {
+    Instant::now() + crate::state::STORAGE_READ_TIMEOUT
+}
+
+/// Refuse a store call whose deadline passed while
+/// its task queued: stores with no lock wait of their
+/// own (in-memory) inherit deadline-ignoring forms,
+/// so the queue check lives here for every store.
+fn before_admin_deadline(deadline: Instant, what: &str) -> Result<(), String> {
+    if Instant::now() >= deadline {
+        return Err(format!(
+            "{what} timed out waiting for the storage lock; nothing queued"
+        ));
+    }
+    Ok(())
+}
+
+/// Await one admin store task at the caller bound
+/// (see [`admin_store_deadline`]).
+async fn store_call_bounded<T>(
+    what: &str,
+    deadline: Instant,
+    task: tokio::task::JoinHandle<Result<T, String>>,
+) -> Result<T, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let caller_bound = remaining + remaining / 2;
+    match tokio::time::timeout(caller_bound, task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(format!("{what} task failed: {e}")),
+        Err(_) => Err(format!(
+            "{what} timed out after {caller_bound:?} behind a wedged storage lock \
+             or saturated blocking pool"
+        )),
+    }
+}
+
 /// Synchronous store calls for admin CRUD + the health
 /// rollup, run on the blocking pool (wave 95 batch B,
 /// HIGH): each takes the SQLite connection mutex, and
@@ -17037,7 +17088,19 @@ pub async fn api_alerts_test(State(state): State<Arc<AppState>>) -> Response {
 async fn store_list_providers(
     state: &AppState,
 ) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
-    store_list_providers_gated(state, None).await
+    store_list_providers_by(state, admin_store_deadline()).await
+}
+
+async fn store_list_providers_by(
+    state: &AppState,
+    deadline: Instant,
+) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
+    let store = state.store.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        before_admin_deadline(deadline, "providers load")?;
+        store.list_providers_by(deadline).map_err(|e| e.to_string())
+    });
+    store_call_bounded("provider list", deadline, task).await
 }
 
 /// [`store_list_providers`] with the health rollup's
@@ -17046,19 +17109,23 @@ async fn store_list_providers(
 /// but the permit stays held until the queued list
 /// actually runs, so the next poll degrades instead of
 /// piling another parked task behind the connection
-/// mutex.
+/// mutex. The deadline (wave 110 batch B) is taken at
+/// enqueue, so the permit is held at most one bound
+/// from the poll that queued the list, not from
+/// whenever the pool starts it.
 async fn store_list_providers_gated(
     state: &AppState,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
     let store = state.store.clone();
+    let deadline = admin_store_deadline();
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        store.list_providers()
+        before_admin_deadline(deadline, "providers load")?;
+        store.list_providers_by(deadline).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("provider list task failed: {e}"))?
-    .map_err(|e| e.to_string())
 }
 
 /// [`store_list_providers`] for the upsert; the provider
@@ -17067,58 +17134,111 @@ async fn store_list_providers_gated(
 async fn store_upsert_provider(
     state: &AppState,
     rp: vibe_router_storage::RuntimeProvider,
-) -> (vibe_router_storage::RuntimeProvider, Result<(), String>) {
+) -> Result<vibe_router_storage::RuntimeProvider, String> {
+    store_upsert_provider_by(state, rp, admin_store_deadline()).await
+}
+
+async fn store_upsert_provider_by(
+    state: &AppState,
+    rp: vibe_router_storage::RuntimeProvider,
+    deadline: Instant,
+) -> Result<vibe_router_storage::RuntimeProvider, String> {
     let store = state.store.clone();
-    tokio::task::spawn_blocking(move || {
+    let task = tokio::task::spawn_blocking(move || {
         // A store panic must not take the provider (and
         // its secrets) down with the task: catch it and
         // hand both back, the panic as the error.
-        let result = std::panic::catch_unwind(AssertUnwindSafe(|| store.upsert_provider(&rp)))
-            .map_err(|_| "provider save panicked".to_string())
-            .and_then(|result| result.map_err(|e| e.to_string()));
-        (rp, result)
-    })
-    .await
-    .expect("blocking task catches its own panics")
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            before_admin_deadline(deadline, "provider save")?;
+            store
+                .upsert_provider_by(&rp, deadline)
+                .map_err(|e| e.to_string())
+        }))
+        .map_err(|_| "provider save panicked".to_string())
+        .and_then(|result| result);
+        result.map(|()| rp)
+    });
+    store_call_bounded("provider save", deadline, task).await
 }
 
 async fn store_delete_provider(state: &AppState, id: &str) -> Result<bool, String> {
+    store_delete_provider_by(state, id, admin_store_deadline()).await
+}
+
+async fn store_delete_provider_by(
+    state: &AppState,
+    id: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
     let store = state.store.clone();
     let id = id.to_string();
-    tokio::task::spawn_blocking(move || store.delete_provider(&id))
-        .await
-        .map_err(|e| format!("provider delete task failed: {e}"))?
-        .map_err(|e| e.to_string())
+    let task = tokio::task::spawn_blocking(move || {
+        before_admin_deadline(deadline, "provider delete")?;
+        store
+            .delete_provider_by(&id, deadline)
+            .map_err(|e| e.to_string())
+    });
+    store_call_bounded("provider delete", deadline, task).await
 }
 
 async fn store_list_combos(
     state: &AppState,
 ) -> Result<Vec<vibe_router_storage::RuntimeCombo>, String> {
+    store_list_combos_by(state, admin_store_deadline()).await
+}
+
+async fn store_list_combos_by(
+    state: &AppState,
+    deadline: Instant,
+) -> Result<Vec<vibe_router_storage::RuntimeCombo>, String> {
     let store = state.store.clone();
-    tokio::task::spawn_blocking(move || store.list_combos())
-        .await
-        .map_err(|e| format!("combo list task failed: {e}"))?
-        .map_err(|e| e.to_string())
+    let task = tokio::task::spawn_blocking(move || {
+        before_admin_deadline(deadline, "combos load")?;
+        store.list_combos_by(deadline).map_err(|e| e.to_string())
+    });
+    store_call_bounded("combo list", deadline, task).await
 }
 
 async fn store_upsert_combo(
     state: &AppState,
     combo: vibe_router_storage::RuntimeCombo,
 ) -> Result<(), String> {
+    store_upsert_combo_by(state, combo, admin_store_deadline()).await
+}
+
+async fn store_upsert_combo_by(
+    state: &AppState,
+    combo: vibe_router_storage::RuntimeCombo,
+    deadline: Instant,
+) -> Result<(), String> {
     let store = state.store.clone();
-    tokio::task::spawn_blocking(move || store.upsert_combo(&combo))
-        .await
-        .map_err(|e| format!("combo save task failed: {e}"))?
-        .map_err(|e| e.to_string())
+    let task = tokio::task::spawn_blocking(move || {
+        before_admin_deadline(deadline, "combo save")?;
+        store
+            .upsert_combo_by(&combo, deadline)
+            .map_err(|e| e.to_string())
+    });
+    store_call_bounded("combo save", deadline, task).await
 }
 
 async fn store_delete_combo(state: &AppState, name: &str) -> Result<bool, String> {
+    store_delete_combo_by(state, name, admin_store_deadline()).await
+}
+
+async fn store_delete_combo_by(
+    state: &AppState,
+    name: &str,
+    deadline: Instant,
+) -> Result<bool, String> {
     let store = state.store.clone();
     let name = name.to_string();
-    tokio::task::spawn_blocking(move || store.delete_combo(&name))
-        .await
-        .map_err(|e| format!("combo delete task failed: {e}"))?
-        .map_err(|e| e.to_string())
+    let task = tokio::task::spawn_blocking(move || {
+        before_admin_deadline(deadline, "combo delete")?;
+        store
+            .delete_combo_by(&name, deadline)
+            .map_err(|e| e.to_string())
+    });
+    store_call_bounded("combo delete", deadline, task).await
 }
 
 /// Publish an admin mutation: prompt-cache purges
@@ -17985,10 +18105,10 @@ pub async fn api_provider_create(
 
     // Persist first; only publish to the live registry once durable, so a
     // storage failure surfaces as a real error instead of a phantom 201.
-    let (rp, saved) = store_upsert_provider(&state, rp).await;
-    if let Err(e) = saved {
-        return persistence_error(&e);
-    }
+    let rp = match store_upsert_provider(&state, rp).await {
+        Ok(rp) => rp,
+        Err(e) => return persistence_error(&e),
+    };
     // A disabled provider is stored but never registered: it must
     // not route or be advertised until re-enabled. Disabling a
     // live provider deregisters it immediately.
@@ -27488,6 +27608,58 @@ mod wave24_admin_tests {
     async fn post_provider(state: &Arc<AppState>, case: Value) -> Response {
         let input: ProviderInput = serde_json::from_value(case).unwrap();
         api_provider_create(State(state.clone()), AdminJson(input)).await
+    }
+
+    /// Wave 110 batch B: the sync admin store helpers
+    /// awaited their blocking-pool task unbounded, so
+    /// a saturated pool held `admin_mutations` (and
+    /// hot reload behind it) forever and the queued
+    /// write landed late unpublished when the pool
+    /// drained. The caller now answers at the deadline
+    /// plus grace, and the queued task writes nothing
+    /// past its deadline. One parked blocking thread
+    /// is the saturated pool in miniature.
+    #[test]
+    fn admin_store_call_bounded_behind_saturated_pool_wave110() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let state = state_from(EMPTY).await;
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let park = tokio::task::spawn_blocking(move || {
+                parked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            parked_rx.recv().unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_millis(200);
+            let saved = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                store_upsert_combo_by(
+                    &state,
+                    vibe_router_storage::RuntimeCombo {
+                        name: "cheap".into(),
+                        models: vec!["p/m".into()],
+                        ..Default::default()
+                    },
+                    deadline,
+                ),
+            )
+            .await
+            .expect("pool-queued combo save answers at its bound");
+            assert!(saved.is_err(), "pool-queued combo save errors: {saved:?}");
+            release_tx.send(()).unwrap();
+            park.await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert!(
+                state.store.list_combos().unwrap().is_empty(),
+                "pool-queued combo save landed no late write"
+            );
+        });
     }
 
     /// Wave 24 #2: `BEARER` / ` Bearer ` used to validate (trim +
