@@ -679,6 +679,14 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "projectquota",
         "workspacequota",
         "billingerror",
+        // Wave 114 batch A: the depleted
+        // allowance account state, as its
+        // exhausted twin above.
+        "allowance depleted",
+        "allowance_depleted",
+        "allowance-depleted",
+        "allowance.depleted",
+        "allowancedepleted",
         "paymentrequired",
     ];
     ACCOUNT_BLOCKED_NEEDLES
@@ -2657,6 +2665,74 @@ mod tests {
                 Outcome::FailoverNoCooldown { .. }
             ),
             "content-only on 425 cools nothing"
+        );
+    }
+
+    #[test]
+    fn standard_typed_verdict_codes_wave114() {
+        // Wave 114 batch A: the standard typed
+        // verdict codes core learned stated only as
+        // `error.code` on a 400 stopped the chain as
+        // a terminal client error (or cooled one
+        // model at the pacing scale), where their
+        // spaced twins book the account / quota /
+        // pacing / key / candidate verdict.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: organization_disabled)",
+            "request failed (code: project_suspended)",
+            "request failed (code: payment_failed)",
+            "request failed (code: credits_depleted)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        let o = c.classify(429, "request failed (code: allowance_depleted)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        // A stated per-model scope stays model
+        // scope, as its exhausted twin does.
+        let o = c.classify(429, "model quota: allowance_depleted", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        for detail in [
+            "request failed (code: rate-limit)",
+            "request failed (code: throttling_error)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert!(
+                matches!(o, Outcome::Fallback(_)),
+                "{detail} paces instead of stopping the chain: {o:?}"
+            );
+        }
+        for detail in [
+            "request failed (code: authorization_error)",
+            "request failed (code: invalid_token)",
+            "request failed (code: insufficient_permissions)",
+            "request failed (code: content_blocked)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+        let o = c.classify(400, "request failed (code: model_not_supported)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            matches!(
+                c.classify(400, "request failed (code: prompt_too_long)", 0),
+                Outcome::ContextOverflow { .. }
+            ),
+            "prompt_too_long fails over to a larger window"
         );
     }
 }

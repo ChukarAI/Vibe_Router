@@ -539,6 +539,18 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "safetyfilter",
         "prohibitedcontent",
         "moderationblocked",
+        // Wave 114 batch A: the machine-code
+        // moderation form and the blocked-content
+        // verdict beside "content moderation".
+        "content_moderation",
+        "content-moderation",
+        "content.moderation",
+        "contentmoderation",
+        "content blocked",
+        "content_blocked",
+        "content-blocked",
+        "content.blocked",
+        "contentblocked",
         "contentfiltererror",
     ];
     let lower = text.to_ascii_lowercase();
@@ -865,6 +877,19 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         // Wave 113 batch A: squashed camelCase
         // typed tokens state the same verdict.
         "contextlengthexceeded",
+        // Wave 114 batch A: the machine-code
+        // too-long forms beside "prompt is too
+        // long" / "input is too long for".
+        "prompt too long",
+        "prompt_too_long",
+        "prompt-too-long",
+        "prompt.too.long",
+        "prompttoolong",
+        "input too long",
+        "input_too_long",
+        "input-too-long",
+        "input.too.long",
+        "inputtoolong",
         "contextwindowexceeded",
     ];
     let lower = text.to_ascii_lowercase();
@@ -1896,6 +1921,14 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         ("invalidcredentials", "invalid_credentials"),
         ("ratelimitreached", "rate_limit_reached"),
         ("serveroverloaded", "server_overloaded"),
+        // Wave 114 batch A: the squashed standard
+        // typed verdicts canonicalize the same way.
+        ("ratelimit", "rate_limit"),
+        ("authorizationerror", "authorization_error"),
+        ("invalidtoken", "invalid_token"),
+        ("tokenexpired", "token_expired"),
+        ("expiredtoken", "expired_token"),
+        ("apikeyrevoked", "api_key_revoked"),
     ] {
         if vocabulary.contains(squashed) {
             vocabulary = vocabulary.replace(squashed, canonical);
@@ -1994,6 +2027,13 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     if vocabulary.contains("quota")
                         || vocabulary.contains("rate_limit")
                         || vocabulary.contains("resource_exhausted")
+                        // Wave 114 batch A: a typed
+                        // allowance verdict
+                        // (`allowance_exhausted` /
+                        // `allowance_depleted`) stated
+                        // no quota/rate token and read
+                        // as the generic envelope.
+                        || vocabulary.contains("allowance")
                         || vocabulary.contains("throttl")
                     {
                         return (429, retry_after);
@@ -2007,6 +2047,11 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                         || vocabulary.contains("unauthenticated")
                         || vocabulary.contains("unauthorized")
                         || vocabulary.contains("authorization_failed")
+                        || vocabulary.contains("authorization_error")
+                        || vocabulary.contains("invalid_token")
+                        || vocabulary.contains("token_expired")
+                        || vocabulary.contains("expired_token")
+                        || vocabulary.contains("api_key_revoked")
                     {
                         return (401, retry_after);
                     }
@@ -2094,6 +2139,9 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("too_many_requests")
         || vocabulary.contains("resource_exhausted")
         || vocabulary.contains("quota")
+        // Wave 114 batch A: see the numeric-envelope
+        // arm above.
+        || vocabulary.contains("allowance")
         || vocabulary.contains("throttl")
     {
         429
@@ -2105,6 +2153,11 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("unauthenticated")
         || vocabulary.contains("unauthorized")
         || vocabulary.contains("authorization_failed")
+        || vocabulary.contains("authorization_error")
+        || vocabulary.contains("invalid_token")
+        || vocabulary.contains("token_expired")
+        || vocabulary.contains("expired_token")
+        || vocabulary.contains("api_key_revoked")
     {
         401
     } else if vocabulary.contains("permission")
@@ -2127,6 +2180,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("invalid_alias")
         || vocabulary.contains("unknown_alias")
         || vocabulary.contains("model_decommissioned")
+        || vocabulary.contains("model_not_supported")
     {
         // Candidate-scoped 400 shapes (wave 89 batch B): the
         // classifier's context-overflow / invalid-model
@@ -3537,6 +3591,164 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "creditbalancetoolow",
     "monthlyspendinglimit",
     "spendinglimitreached",
+    // Wave 114 batch A: the bare organisation/
+    // workspace/project/user blocked forms (only
+    // the has-been spaced forms and the account
+    // forms were needles), a locked/inactive/
+    // closed account, depleted credits/balance
+    // beside the exhausted forms, and a failed/
+    // declined payment beside `payment_required`
+    // state the same account verdict.
+    "organization disabled",
+    "organization_disabled",
+    "organization-disabled",
+    "organization.disabled",
+    "organizationdisabled",
+    "organization deactivated",
+    "organization_deactivated",
+    "organization-deactivated",
+    "organization.deactivated",
+    "organizationdeactivated",
+    "organization banned",
+    "organization_banned",
+    "organization-banned",
+    "organization.banned",
+    "organizationbanned",
+    "organization blocked",
+    "organization_blocked",
+    "organization-blocked",
+    "organization.blocked",
+    "organizationblocked",
+    "organisation disabled",
+    "organisation_disabled",
+    "organisation-disabled",
+    "organisation.disabled",
+    "organisationdisabled",
+    "organisation deactivated",
+    "organisation_deactivated",
+    "organisation-deactivated",
+    "organisation.deactivated",
+    "organisationdeactivated",
+    "organisation banned",
+    "organisation_banned",
+    "organisation-banned",
+    "organisation.banned",
+    "organisationbanned",
+    "organisation blocked",
+    "organisation_blocked",
+    "organisation-blocked",
+    "organisation.blocked",
+    "organisationblocked",
+    "workspace disabled",
+    "workspace_disabled",
+    "workspace-disabled",
+    "workspace.disabled",
+    "workspacedisabled",
+    "workspace deactivated",
+    "workspace_deactivated",
+    "workspace-deactivated",
+    "workspace.deactivated",
+    "workspacedeactivated",
+    "workspace banned",
+    "workspace_banned",
+    "workspace-banned",
+    "workspace.banned",
+    "workspacebanned",
+    "workspace blocked",
+    "workspace_blocked",
+    "workspace-blocked",
+    "workspace.blocked",
+    "workspaceblocked",
+    "project suspended",
+    "project_suspended",
+    "project-suspended",
+    "project.suspended",
+    "projectsuspended",
+    "project disabled",
+    "project_disabled",
+    "project-disabled",
+    "project.disabled",
+    "projectdisabled",
+    "project deactivated",
+    "project_deactivated",
+    "project-deactivated",
+    "project.deactivated",
+    "projectdeactivated",
+    "project banned",
+    "project_banned",
+    "project-banned",
+    "project.banned",
+    "projectbanned",
+    "project blocked",
+    "project_blocked",
+    "project-blocked",
+    "project.blocked",
+    "projectblocked",
+    "user suspended",
+    "user_suspended",
+    "user-suspended",
+    "user.suspended",
+    "usersuspended",
+    "user disabled",
+    "user_disabled",
+    "user-disabled",
+    "user.disabled",
+    "userdisabled",
+    "user deactivated",
+    "user_deactivated",
+    "user-deactivated",
+    "user.deactivated",
+    "userdeactivated",
+    "user banned",
+    "user_banned",
+    "user-banned",
+    "user.banned",
+    "userbanned",
+    "user blocked",
+    "user_blocked",
+    "user-blocked",
+    "user.blocked",
+    "userblocked",
+    "account locked",
+    "account_locked",
+    "account-locked",
+    "account.locked",
+    "accountlocked",
+    "account inactive",
+    "account_inactive",
+    "account-inactive",
+    "account.inactive",
+    "accountinactive",
+    "account closed",
+    "account_closed",
+    "account-closed",
+    "account.closed",
+    "accountclosed",
+    "credits depleted",
+    "credits_depleted",
+    "credits-depleted",
+    "credits.depleted",
+    "creditsdepleted",
+    "credit depleted",
+    "credit_depleted",
+    "credit-depleted",
+    "credit.depleted",
+    "creditdepleted",
+    "balance depleted",
+    "balance_depleted",
+    "balance-depleted",
+    "balance.depleted",
+    "balancedepleted",
+    "payment failed",
+    "payment_failed",
+    "payment-failed",
+    "payment.failed",
+    "paymentfailed",
+    "payment declined",
+    "payment_declined",
+    "payment-declined",
+    "payment.declined",
+    "paymentdeclined",
     "requiresmorecredits",
 ];
 
@@ -3664,6 +3876,18 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "dailylimitexceeded",
     "monthlylimitreached",
     "monthlylimitexceeded",
+    // Wave 114 batch A: the depleted spelling of
+    // the exhausted quota/allowance verdict.
+    "quota depleted",
+    "quota_depleted",
+    "quota-depleted",
+    "quota.depleted",
+    "quotadepleted",
+    "allowance depleted",
+    "allowance_depleted",
+    "allowance-depleted",
+    "allowance.depleted",
+    "allowancedepleted",
     "monthlyusagelimit",
 ];
 
@@ -3803,6 +4027,18 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         // Wave 113 batch A: squashed camelCase
         // typed tokens state the same pacing verdict.
         "ratelimitreached",
+        // Wave 114 batch A: the bare hyphenated/
+        // squashed rate code (its underscored/
+        // dotted twins are needles above) and
+        // the `throttling_error` family beside
+        // `ThrottlingException`.
+        "rate-limit",
+        "ratelimit",
+        "throttling error",
+        "throttling_error",
+        "throttling-error",
+        "throttling.error",
+        "throttlingerror",
         "ratelimithit",
     ];
     let lower = text.to_ascii_lowercase();
@@ -3977,6 +4213,38 @@ pub fn is_auth_wording(text: &str) -> bool {
         "invalidapitoken",
         "apitokeninvalid",
         "authorizationfailed",
+        // Wave 114 batch A: `authorization_error`
+        // beside `authentication_error` /
+        // `authorization_failed`, the OAuth
+        // `invalid_token`/`token_expired` pair
+        // (code spellings only for the former:
+        // a spaced "invalid token" is tokenizer
+        // wording), and a revoked key beside the
+        // expired-key forms.
+        "authorization error",
+        "authorization_error",
+        "authorization-error",
+        "authorization.error",
+        "authorizationerror",
+        "invalid_token",
+        "invalid-token",
+        "invalid.token",
+        "invalidtoken",
+        "token expired",
+        "token_expired",
+        "token-expired",
+        "token.expired",
+        "tokenexpired",
+        "expired token",
+        "expired_token",
+        "expired-token",
+        "expired.token",
+        "expiredtoken",
+        "api key revoked",
+        "api_key_revoked",
+        "api-key-revoked",
+        "api.key.revoked",
+        "apikeyrevoked",
         "apikeynotvalid",
     ];
     let lower = text.to_ascii_lowercase();
@@ -4010,6 +4278,25 @@ pub fn is_permission_wording(text: &str) -> bool {
         "access.denied",
         // Wave 113 batch A: the squashed class-name
         // token states the same permission verdict.
+        // Wave 114 batch A: the insufficient-
+        // permissions and forbidden-error forms
+        // beside `permission_denied` (bare
+        // "forbidden" stays prose, not a needle).
+        "insufficient permissions",
+        "insufficient_permissions",
+        "insufficient-permissions",
+        "insufficient.permissions",
+        "insufficientpermissions",
+        "insufficient permission",
+        "insufficient_permission",
+        "insufficient-permission",
+        "insufficient.permission",
+        "insufficientpermission",
+        "forbidden error",
+        "forbidden_error",
+        "forbidden-error",
+        "forbidden.error",
+        "forbiddenerror",
         "permissionerror",
     ];
     let lower = text.to_ascii_lowercase();
@@ -4123,6 +4410,13 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "invalidalias",
         "unknownalias",
         "modeldecommissioned",
+        // Wave 114 batch A: the machine-code
+        // twins of the spaced "model not
+        // supported" phrase above.
+        "model_not_supported",
+        "model-not-supported",
+        "model.not.supported",
+        "modelnotsupported",
         "deploymentnotfound",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -4144,6 +4438,7 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         // Wave 109 batch A: suffixed decommissioned /
         // deployment codes state the same verdict.
         "model_decommissioned",
+        "model_not_supported",
         "deployment_not_found",
     ];
     if CODES.iter().any(|code| {
@@ -4165,6 +4460,7 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "invalid.alias",
         "unknown.alias",
         "model.decommissioned",
+        "model.not.supported",
         "deployment.not.found",
     ];
     DOTTED_CODES.iter().any(|code| {
@@ -4184,6 +4480,7 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "invalidalias",
         "unknownalias",
         "modeldecommissioned",
+        "modelnotsupported",
         "deploymentnotfound",
     ]
     .iter()
@@ -4737,6 +5034,25 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "creditbalancetoolow",
         "monthlyspendinglimit",
         "spendinglimitreached",
+        // Wave 114 batch A: the depleted
+        // allowance and failed/declined payment
+        // account states every sibling shares,
+        // as their exhausted/required twins do.
+        "allowance depleted",
+        "allowance_depleted",
+        "allowance-depleted",
+        "allowance.depleted",
+        "allowancedepleted",
+        "payment failed",
+        "payment_failed",
+        "payment-failed",
+        "payment.failed",
+        "paymentfailed",
+        "payment declined",
+        "payment_declined",
+        "payment-declined",
+        "payment.declined",
+        "paymentdeclined",
         "requiresmorecredits",
     ];
     let lower = text.to_ascii_lowercase();
@@ -4929,10 +5245,28 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "creditbalancetoolow",
         "monthlyspendinglimit",
         "spendinglimitreached",
+        // Wave 114 batch A: the throttling-error
+        // pacing verdict on an auth envelope, as
+        // "throttled" already states.
+        "throttling error",
+        "throttling_error",
+        "throttling-error",
+        "throttling.error",
+        "throttlingerror",
         "requiresmorecredits",
     ];
     let lower = text.to_ascii_lowercase();
-    NEEDLES.iter().any(|needle| lower.contains(needle))
+    // Wave 114 batch A: every account-blocked /
+    // quota needle is this verdict by definition;
+    // judging the mirrored lists directly ends the
+    // drift where the underscore organisation /
+    // free-allowance forms stated the account fault
+    // everywhere except on an auth envelope.
+    NEEDLES
+        .iter()
+        .chain(ACCOUNT_BLOCKED_NEEDLES.iter())
+        .chain(QUOTA_NEEDLES.iter())
+        .any(|needle| lower.contains(needle))
 }
 
 /// The classifier-facing detail text for an upstream
@@ -8013,5 +8347,162 @@ mod in_stream_error_status_tests {
         assert!(!super::is_content_filter_wording(
             "request failed (code: ContentFilterParameter)"
         ));
+    }
+
+    #[test]
+    fn standard_typed_verdict_codes_wave114() {
+        // Wave 114 batch A: standard typed verdict
+        // codes the needle lists never learned stated
+        // only as `error.code`/`type`/`name` read as a
+        // terminal 400 pre-stream and a generic 502
+        // mid-stream, where their spaced twins book
+        // the verdict: the bare hyphenated/squashed
+        // rate code (its underscored/dotted twins are
+        // needles, and the quota-account list already
+        // judges both spellings), `throttling_error`
+        // (in-stream already 429 via `throttl`),
+        // `authorization_error` beside the covered
+        // `authentication_error`/`authorization_failed`,
+        // the OAuth `invalid_token`/`token_expired`
+        // pair, a revoked key, `insufficient_permissions`
+        // and `forbidden_error` beside `permission_denied`,
+        // the bare organisation/workspace/project/user
+        // blocked forms (only the has-been spaced forms
+        // and the account forms were needles), a locked/
+        // inactive/closed account, depleted credits/
+        // balance/quota/allowance beside the exhausted
+        // forms, a failed/declined payment beside
+        // `payment_required`, the underscored
+        // `model_not_supported` beside its spaced twin,
+        // `prompt_too_long`/`input_too_long` beside
+        // "prompt is too long", and `content_moderation`/
+        // `content_blocked` beside "content moderation".
+        for detail in [
+            "request failed (code: rate-limit)",
+            "request failed (code: RateLimit)",
+            "request failed (code: throttling_error)",
+            "request failed (code: ThrottlingError)",
+        ] {
+            assert!(super::is_rate_limit_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                429,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: authorization_error)",
+            "request failed (code: AuthorizationError)",
+            "request failed (code: invalid_token)",
+            "request failed (code: token_expired)",
+            "request failed (code: expired_token)",
+            "request failed (code: api_key_revoked)",
+            "request failed: api key revoked",
+        ] {
+            assert!(super::is_auth_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                401,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: insufficient_permissions)",
+            "request failed (code: InsufficientPermissions)",
+            "request failed (code: forbidden_error)",
+            "request failed (code: ForbiddenError)",
+        ] {
+            assert!(super::is_permission_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                403,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: organization_disabled)",
+            "request failed (code: organisation_blocked)",
+            "request failed (code: workspace_disabled)",
+            "request failed (code: project_suspended)",
+            "request failed (code: user_disabled)",
+            "request failed (code: account_locked)",
+            "request failed (code: credits_depleted)",
+            "request failed (code: balance_depleted)",
+            "request failed (code: payment_failed)",
+            "request failed (code: payment_declined)",
+        ] {
+            assert!(super::is_account_billing_wording(detail), "{detail}");
+            // The same account state on an auth
+            // envelope is the quota/account verdict,
+            // not a dead credential (the underscore
+            // organisation form was missing there too).
+            assert!(super::is_quota_account_wording(detail), "{detail}");
+        }
+        assert!(super::is_quota_account_wording(
+            "request failed (code: organization_suspended)"
+        ));
+        assert!(super::is_quota_wording(
+            "request failed (code: quota_depleted)"
+        ));
+        assert!(super::is_quota_wording(
+            "request failed (code: allowance_depleted)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: allowance_depleted)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: payment_failed)"
+        ));
+        // A stated per-model scope still wins over
+        // the depleted-allowance account reading.
+        assert!(!super::is_quota_wording("model quota: allowance_depleted"));
+        assert!(super::is_invalid_model_wording(
+            "request failed (code: model_not_supported)"
+        ));
+        assert!(super::is_invalid_model_wording(
+            "request failed (code: ModelNotSupported)"
+        ));
+        // The parameter suffix stays a client error.
+        assert!(!super::is_invalid_model_wording(
+            "request failed (code: model_not_supported_parameter)"
+        ));
+        for detail in [
+            "request failed (code: prompt_too_long)",
+            "request failed (code: input_too_long)",
+        ] {
+            assert!(super::is_context_overflow_wording(detail), "{detail}");
+        }
+        for detail in [
+            "request failed (code: content_moderation)",
+            "request failed (code: content_blocked)",
+            "request failed (code: ContentBlocked)",
+        ] {
+            assert!(super::is_content_filter_wording(detail), "{detail}");
+            assert!(super::is_content_filter_only_wording(detail), "{detail}");
+        }
+        // Content beside a depleted allowance is
+        // not content-only (wave 111 parity).
+        assert!(!super::is_content_filter_only_wording(
+            "content_blocked: allowance_depleted"
+        ));
+        for (error, want) in [
+            (json!({"type": "RateLimit"}), 429),
+            (json!({"type": "authorization_error"}), 401),
+            (json!({"type": "invalid_token"}), 401),
+            (json!({"type": "token_expired"}), 401),
+            (json!({"type": "api_key_revoked"}), 401),
+            (json!({"type": "insufficient_permissions"}), 403),
+            (json!({"type": "organization_disabled"}), 402),
+            (json!({"type": "project_suspended"}), 402),
+            (json!({"type": "credits_depleted"}), 402),
+            (json!({"type": "allowance_depleted"}), 429),
+            (json!({"type": "model_not_supported"}), 400),
+            (json!({"type": "prompt_too_long"}), 400),
+            (json!({"type": "content_blocked"}), 403),
+            (json!({"code": 400, "type": "authorization_error"}), 401),
+            (json!({"code": 407, "message": "invalid_token"}), 401),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
     }
 }
