@@ -12799,6 +12799,88 @@ id = "m"
     }
 
     #[test]
+    fn first_touch_wave107_macos_floor_refused_pre_download() {
+        // Wave 107 batch C (first-touch audit): the macOS
+        // prebuilt binaries need macOS 15 or newer (built
+        // on macOS 15 runners, README Install), and
+        // install.sh refused below-floor Linux (glibc /
+        // musl) by name before any download, but on an
+        // older macOS it downloaded first: the failure
+        // then blamed unpublished release assets, and
+        // only a successful download reached the staged
+        // test-run that names the floor. Simulated with
+        // stubbed uname/sw_vers/curl: below-floor macOS
+        // must refuse by name with curl never called,
+        // macOS 15 must proceed to the download.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave107-macos");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = |name: &str, body: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        stub(
+            "uname",
+            "#!/bin/sh\ncase \"$1\" in -s) echo Darwin;; -m) echo arm64;; *) echo Darwin;; esac\n",
+        );
+        let curl_log = dir.join("curl-called.log");
+        stub(
+            "curl",
+            &format!(
+                "#!/bin/sh\necho called >> '{}'\nexit 22\n",
+                curl_log.display()
+            ),
+        );
+        let path_env = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run_install = |macos_version: &str| {
+            stub("sw_vers", &format!("#!/bin/sh\necho {macos_version}\n"));
+            std::fs::remove_file(&curl_log).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("PATH", &path_env)
+                .env("HOME", &dir)
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env_remove("VIBE_ROUTER_BASE_URL")
+                .env_remove("VIBE_ROUTER_INSTALL_DIR")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                curl_log.exists(),
+            )
+        };
+        let (ok, text, curl_called) = run_install("13.6.1");
+        assert!(!ok, "macOS 13 refused: {text}");
+        assert!(
+            text.contains("macOS 15") && text.contains("13.6.1"),
+            "floor and actual version named: {text}"
+        );
+        assert!(
+            !text.contains("Downloading") && !curl_called,
+            "refused before any download: {text}"
+        );
+        let (ok, text, curl_called) = run_install("15.2");
+        assert!(!ok, "stub curl still fails the download: {text}");
+        assert!(
+            text.contains("Downloading") && curl_called,
+            "macOS 15 proceeds to download: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn readme_quickstart_key_placeholder_is_paste_safe_wave98() {
         // Wave 98 batch C (first-touch audit): the README
         // quickstart told a stranger to run an export whose

@@ -107,6 +107,39 @@ if [ "$os" = "Linux" ]; then
       ;;
   esac
 fi
+if [ "$os" = "Darwin" ]; then
+  # The macOS binaries are built on macOS 15 runners, so
+  # they need macOS 15 or newer. Below-floor Linux is
+  # refused by name above, but an older macOS used to
+  # download first: the failure then blamed unpublished
+  # release assets, and only a successful download
+  # reached the staged test-run that names the floor
+  # (wave 107 batch C). Refuse by name before any
+  # download; an undeterminable version only notes, the
+  # staged test-run below still guards.
+  macos_version=""
+  if command -v sw_vers >/dev/null 2>&1; then
+    macos_version="$(sw_vers -productVersion 2>/dev/null)" || macos_version=""
+  fi
+  case "$macos_version" in
+    [0-9]*)
+      macos_major="${macos_version%%.*}"
+      case "$macos_major" in
+        *[!0-9]*)
+          echo "install: note: could not determine the macOS version; the prebuilt binary needs macOS 15 or newer" >&2
+          ;;
+        *)
+          if [ "$macos_major" -lt 15 ]; then
+            fail "this prebuilt binary needs macOS 15 or newer (built on macOS 15 runners); this system has macOS ${macos_version}. Build from source or use the Docker image instead (see README Install)"
+          fi
+          ;;
+      esac
+      ;;
+    *)
+      echo "install: note: could not determine the macOS version; the prebuilt binary needs macOS 15 or newer" >&2
+      ;;
+  esac
+fi
 
 version="${VIBE_ROUTER_VERSION:-}"
 if [ -z "$version" ]; then
