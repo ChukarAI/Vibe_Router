@@ -297,7 +297,9 @@ mock_ready() { # $1 = port, $2 = expected owned_by
     kill -0 "$MOCK_PID" 2>/dev/null || return 1
     curl -fsS -m 2 "http://127.0.0.1:$1/v1/models" 2>/dev/null | python3 -c '
 import json, sys
-data = json.load(sys.stdin)["data"]
+resp = json.load(sys.stdin)
+assert not resp.get("error"), resp
+data = resp["data"]
 assert any(m["id"] == "demo-model" and m.get("owned_by") == sys.argv[1]
            for m in data), data
 ' "$2" >/dev/null 2>&1
@@ -306,7 +308,9 @@ router_ready() {
     kill -0 "$ROUTER_PID" 2>/dev/null || return 1
     curl -fsS -m 2 "$BASE/v1/models" 2>/dev/null | python3 -c '
 import json, sys
-ids = [m["id"] for m in json.load(sys.stdin)["data"]]
+resp = json.load(sys.stdin)
+assert not resp.get("error"), resp
+ids = [m["id"] for m in resp["data"]]
 assert "demo" in ids, ids
 assert "demo-round-robin" in ids, ids
 assert "mock-primary/demo-model" in ids, ids
@@ -346,7 +350,9 @@ router_ready || fail "router did not come up as the demo instance on $BASE (demo
 beat "4. Models: the demo combo is addressable next to both providers"
 curl -fsS -m 30 "$BASE/v1/models" | python3 -c '
 import json, sys
-ids = [m["id"] for m in json.load(sys.stdin)["data"]]
+resp = json.load(sys.stdin)
+assert not resp.get("error"), resp
+ids = [m["id"] for m in resp["data"]]
 print("  " + ", ".join(ids))
 assert "demo" in ids, "demo combo missing from /v1/models"
 '
@@ -365,7 +371,23 @@ header() { grep -i "^x-vibe-router-$1:" "$2" | tr -d '\r' | awk '{print $2}'; }
 content_of() {
     python3 -c '
 import json, sys
-content = json.load(sys.stdin)["choices"][0]["message"]["content"]
+# Wave 123 batch C: an error envelope, a
+# finish_reason of "error"/"content_filter"/
+# "length"/"refusal", a per-choice error, or a
+# message refusal beside the exact expected
+# content and headers completed the demo. The
+# text only counts on a clean terminal verdict.
+resp = json.load(sys.stdin)
+assert isinstance(resp, dict) and not resp.get("error"), resp
+choice = resp["choices"][0]
+assert not choice.get("error"), resp
+finish = choice.get("finish_reason")
+assert isinstance(finish, str) and finish.strip().lower() not in (
+    "error", "content_filter", "length", "refusal",
+    "failed", "incomplete", "max_tokens"), resp
+message = choice["message"]
+assert not message.get("refusal"), resp
+content = message["content"]
 assert isinstance(content, str), content
 print(content)'
 }
@@ -376,7 +398,7 @@ print(content)'
 # Every completion beat now judges the text the
 # mock that served it actually states.
 assert_content() { # $1 = body, $2 = expected substring
-    _content="$(printf '%s' "$1" | content_of)" || fail "completion content is not a string"
+    _content="$(printf '%s' "$1" | content_of)" || fail "completion content is not a clean string completion (error/terminal verdict or non-string content)"
     case "$_content" in
         *"$2"*) ;;
         *) fail "expected completion content containing '$2', got '$_content'" ;;
@@ -421,14 +443,31 @@ import json, sys
 parts, done = [], False
 for line in sys.stdin:
     line = line.strip()
+    # Wave 123 batch C: an `event: error` frame (or
+    # an error envelope / bad finish_reason) beside
+    # the exact expected text and [DONE] completed
+    # the demo; a stream failure is not a stream.
+    if line.startswith("event:"):
+        assert line[6:].strip().lower() != "error", line
+        continue
     if not line.startswith("data:"):
         continue
     payload = line[5:].strip()
     if payload == "[DONE]":
         done = True
         continue
-    for choice in json.loads(payload).get("choices", []):
-        parts.append(choice.get("delta", {}).get("content") or "")
+    frame = json.loads(payload)
+    assert not frame.get("error") and frame.get("type") != "error", frame
+    for choice in frame.get("choices", []):
+        assert not choice.get("error"), frame
+        finish = choice.get("finish_reason")
+        assert finish is None or (
+            isinstance(finish, str) and finish.strip().lower() not in (
+                "error", "content_filter", "length", "refusal",
+                "failed", "incomplete", "max_tokens")), frame
+        delta = choice.get("delta", {})
+        assert not delta.get("error") and not delta.get("refusal"), frame
+        parts.append(delta.get("content") or "")
 text = "".join(parts)
 print("  streamed: " + text)
 assert done, "stream never sent [DONE]"
@@ -443,10 +482,20 @@ curl -fsS -m 30 "$BASE/v1/messages" \
     | python3 -c '
 import json, sys
 resp = json.load(sys.stdin)
-text = "".join(b.get("text", "") for b in resp.get("content", []))
+text = "".join(b.get("text", "") for b in resp.get("content", [])
+               if isinstance(b, dict) and isinstance(b.get("text"), str))
 print("  type:", resp.get("type"), " model:", resp.get("model"))
 print("  content:  " + text)
+assert not resp.get("error"), resp
 assert resp.get("type") == "message", resp
+# Wave 123 batch C: stop_reason refusal beside
+# the expected text completed the demo.
+stop = resp.get("stop_reason")
+assert stop is None or (
+    isinstance(stop, str) and stop.strip().lower() not in (
+        "refusal", "max_tokens", "pause_turn",
+        "model_context_window_exceeded", "error",
+        "content_filter", "length")), resp
 assert "mock-backup" in text, text
 '
 
@@ -475,9 +524,15 @@ curl -fsS -m 30 -D "$HDRS" "$BASE/v1/embeddings" \
     | python3 -c '
 import json, sys
 resp = json.load(sys.stdin)
+# Wave 123 batch C: an error envelope beside the
+# embedding, with usage.cost_micros false, passed
+# the priced-zero assert (Python False == 0).
+assert not resp.get("error"), resp
 assert resp["data"][0]["embedding"] == [0.1, 0.2, 0.3], resp
 # The mock model states a zero price, so the recorded cost is a
 # priced true 0 injected into usage — not unknown/unpriced.
+# Type-exact: a bool is not a priced zero.
+assert type(resp["usage"]["cost_micros"]) is int, resp
 assert resp["usage"]["cost_micros"] == 0, resp
 print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp["usage"]["cost_micros"])
 '
@@ -485,7 +540,10 @@ echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
 
 beat "12. Dashboard"
-curl -fsS -m 30 "$BASE/" | grep "Vibe Router" >/dev/null || fail "dashboard did not serve"
+# Wave 123 batch C: <title>Error</title> beside the
+# words "Vibe Router is broken" passed the old
+# substring grep; the dashboard's own title is exact.
+curl -fsS -m 30 "$BASE/" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."

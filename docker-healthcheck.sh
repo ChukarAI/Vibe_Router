@@ -475,4 +475,20 @@ esac
 # never see it (wave 105 batch C: http_proxy set with
 # no no_proxy made a healthy gateway report unhealthy
 # forever, the proxy refusing the loopback target).
-exec curl -fsS --noproxy '*' "http://${host}:${port}/health/ready"
+# The body must state readiness too (wave 123 batch
+# C): status-only judged any 200 on the port healthy,
+# including another server answering
+# {"status":"ok","error":...} or an error page. The
+# router's ready body is exactly {"status":"ok"}
+# (503 {"status":"not_ready",...} already fails -f);
+# whitespace spelling aside, nothing else is ready.
+# The body itself is never echoed on mismatch: it is
+# server-derived and could carry control characters
+# into the container log.
+body="$(curl -fsS --noproxy '*' "http://${host}:${port}/health/ready")" || exit $?
+compact="$(printf '%s' "$body" | tr -d ' \t\r\n')"
+if [ "$compact" != '{"status":"ok"}' ]; then
+    echo "healthcheck: /health/ready answered without the ready body" >&2
+    exit 1
+fi
+printf '%s\n' "$body"

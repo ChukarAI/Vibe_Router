@@ -648,14 +648,14 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # server (or a broken one) on the port, and PASSing
 # it proved nothing about this router.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok'")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error')")"
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ]; then
   pass "health/live 200"
 else
   fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
 fi
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok'")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error')")"
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
@@ -707,8 +707,12 @@ if [ "$STATUS" = 200 ]; then
   # An error envelope, a finish_reason of "error",
   # or a non-string content beside a 200 is not a
   # completion (wave 122 batch C): the stub that
-  # answered all three scored a full PASS.
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and isinstance(c[0]['message'].get('content'),str) and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason')!='error' else '')(d.get('choices') if isinstance(d,dict) else None)")"
+  # answered all three scored a full PASS. Wave 123
+  # batch C: the same stub with content_filter (or
+  # length/refusal/failed) beside plausible content,
+  # a per-choice error, or a message refusal also
+  # PASSed; only a clean terminal label counts.
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') else '')(d.get('choices') if isinstance(d,dict) else None)")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
@@ -724,7 +728,12 @@ if [ "$STATUS" = 200 ]; then
   # A failed status, an error envelope, or a
   # non-string output_text is not a response
   # (wave 122 batch C, the completion twin).
-  TEXT="$(printf '%s' "$BODY" | json_get "(d.get('output_text') if isinstance(d.get('output_text'),str) else ''.join(c['text'] for o in d.get('output',[]) if isinstance(o,dict) for c in o.get('content',[]) if isinstance(c,dict) and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed','incomplete') else ''")"
+  # Wave 123 batch C: status incomplete with
+  # incomplete_details content_filter beside
+  # output_text PASSed too; only completed (or an
+  # unstated status) with no incomplete_details
+  # is a finished response.
+  TEXT="$(printf '%s' "$BODY" | json_get "(d.get('output_text') if isinstance(d.get('output_text'),str) else ''.join(c['text'] for o in d.get('output',[]) if isinstance(o,dict) for c in o.get('content',[]) if isinstance(c,dict) and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') else ''")"
   has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -736,8 +745,12 @@ BODY="$(req POST /v1/messages "$(json_body messages)")"; STATUS="$(cat "$STATUS_
 if [ "$STATUS" = 200 ]; then
   # type:error (or any non-message type) beside
   # text blocks is not a message (wave 122 batch
-  # C, the completion twin).
-  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and isinstance(d.get('content'),list) else ''")"
+  # C, the completion twin). Wave 123 batch C:
+  # stop_reason refusal (or max_tokens/pause_turn/
+  # model_context_window_exceeded) beside text
+  # PASSed too; that is a refused/truncated turn,
+  # not a finished message.
+  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and isinstance(d.get('content'),list) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() not in ('refusal','max_tokens','pause_turn','model_context_window_exceeded','error','content_filter','length'))) else ''")"
   has_text "$TEXT" && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -765,6 +778,14 @@ content_text = ""
 finish = done = error = False
 for line in text.splitlines():
     line = line.strip()
+    # An SSE `event: error` frame is a stream
+    # failure even when its data carries content
+    # and [DONE] follows (wave 123 batch C: only
+    # data: lines were judged, so it PASSed).
+    if line.startswith("event:"):
+        if line[6:].strip().lower() == "error":
+            error = True
+        continue
     if not line.startswith("data:"):
         continue
     payload = line[5:].strip()
@@ -792,10 +813,16 @@ for line in text.splitlines():
         if isinstance(delta, dict):
             if isinstance(delta.get("content"), str):
                 content_text += delta["content"]
-            if delta.get("error"):
+            if delta.get("error") or delta.get("refusal"):
                 error = True
         reason = choice.get("finish_reason")
-        if reason == "error":
+        # content_filter/length/refusal beside
+        # content is a filtered/truncated stream,
+        # not a clean finish (wave 123 batch C).
+        if isinstance(reason, str) and reason.strip().lower() in (
+            "error", "content_filter", "length", "refusal",
+            "failed", "incomplete", "max_tokens",
+        ):
             error = True
         elif isinstance(reason, str) and reason.strip():
             finish = True
@@ -839,6 +866,10 @@ else
   # Exact request-id match (wave 91 batch C L3): a
   # substring/regex grep passed on a longer id merely
   # containing this one. Parse and compare the field.
+  # Wave 123 batch C: the matching row must also be
+  # the successful completion's row — a row stating
+  # status 500 / error_code beside the id PASSed,
+  # proving a failure was recorded, not the proof.
   if [ "$USTATUS" = 200 ] && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" python3 -c '
 import json, os, sys
 want = os.environ["REQ_ID_VALUE"]
@@ -847,7 +878,7 @@ try:
 except Exception:
     sys.exit(1)
 rows = data if isinstance(data, list) else data.get("rows") or data.get("data") or [data]
-sys.exit(0 if any(isinstance(r, dict) and r.get("request_id") == want for r in rows) else 1)
+sys.exit(0 if not (isinstance(data, dict) and data.get("error")) and any(isinstance(r, dict) and r.get("request_id") == want and r.get("status") == 200 and not r.get("error_code") for r in rows) else 1)
 '; then
     pass "usage row recorded for $(sanitize_display "$REQ_ID")"
   elif [ "$USTATUS" = 401 ] || [ "$USTATUS" = 403 ] || [ "$USTATUS" = 000 ]; then

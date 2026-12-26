@@ -9845,6 +9845,231 @@ printf '%s\n200' "$out"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave123_terminal_verdict_beside_payload() {
+        // Wave 123 batch C: (1) proof.sh scored 9/9
+        // against a stub answering a terminal/error
+        // state beside a plausible payload on every
+        // surface: health ok beside an error envelope,
+        // completion content_filter, Responses
+        // incomplete/content_filter, Messages
+        // stop_reason refusal, a stream `event: error`
+        // frame carrying content then [DONE], and a
+        // usage row matching the request-id but
+        // stating status 500 / error_code. (2) demo.sh
+        // completed all 12 beats the same way (error
+        // finish beside content/headers, stream error
+        // frame beside the exact text, refusal beside
+        // text, embeddings error envelope with
+        // cost_micros false passing the priced-zero
+        // assert as Python False == 0, and an error
+        // dashboard title passing the substring grep).
+        // (3) docker-healthcheck.sh judged status only,
+        // so any 200 on the port was healthy.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let dir = temp_dir("first-touch-wave123");
+
+        // (1) proof.sh against the error-state stub,
+        // then the honest twin (over-tightening guard).
+        let stub_for = |name: &str, honest: bool| -> std::path::PathBuf {
+            let bin = dir.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            let health = if honest {
+                r#"{"status":"ok"}"#
+            } else {
+                r#"{"status":"ok","error":{"code":"broken"}}"#
+            };
+            let usage = if honest {
+                r#"{"rows":[{"request_id":"req-1","status":200,"error_code":null}]}"#
+            } else {
+                r#"{"rows":[{"request_id":"req-1","status":500,"error_code":"upstream_dead"}]}"#
+            };
+            let finish = if honest { "stop" } else { "content_filter" };
+            let event = if honest { "" } else { "event: error\\n" };
+            let responses = if honest {
+                r#"{"status":"completed","incomplete_details":null,"output_text":"OK"}"#
+            } else {
+                r#"{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output_text":"OK"}"#
+            };
+            let stop = if honest { "end_turn" } else { "refusal" };
+            let script = format!(
+                r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+case "$url" in
+  */health/live|*/health/ready) out='{health}' ;;
+  */v1/assignment) out='{{"roles":{{"boss":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}}}}}}' ;;
+  */v1/models) out='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}' ;;
+  */api/usage/recent*) out='{usage}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf '{event}data: {{"choices":[{{"delta":{{"content":"OK"}},"finish_reason":"{finish}"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out='{{"choices":[{{"message":{{"content":"OK"}},"finish_reason":"{finish}"}}]}}' ;;
+    esac
+    ;;
+  */v1/responses) out='{responses}' ;;
+  */v1/messages) out='{{"type":"message","stop_reason":"{stop}","content":[{{"type":"text","text":"OK"}}]}}' ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+            );
+            let curl_stub = bin.join("curl");
+            std::fs::write(&curl_stub, script).unwrap();
+            std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let run_proof = |bin: &std::path::Path| -> (bool, String) {
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env("PATH", &path_env)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof(&stub_for("errbin", false));
+        assert!(!ok, "terminal-verdict proof must fail: {text}");
+        for step in [
+            "FAIL health/live",
+            "FAIL health/ready",
+            "FAIL completion",
+            "FAIL responses",
+            "FAIL messages",
+            "FAIL stream",
+            "FAIL usage row",
+        ] {
+            assert!(text.contains(step), "want {step}: {text}");
+        }
+        assert!(
+            text.contains("PASS assignment") && text.contains("PASS catalog"),
+            "honest steps still pass: {text}"
+        );
+        let (ok, text) = run_proof(&stub_for("okbin", true));
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+
+        // (3) Healthcheck body verdict: an error body
+        // beside a 200 is unhealthy, the exact ready
+        // body is healthy, args still recorded.
+        let hcbin = dir.join("hcbin");
+        std::fs::create_dir_all(&hcbin).unwrap();
+        let hc_curl = hcbin.join("curl");
+        std::fs::write(
+            &hc_curl,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '%s' \"$STUB_BODY\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hc_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmdline = dir.join("cmdline");
+        let mut raw = Vec::new();
+        for arg in ["vibe-router", "serve"] {
+            raw.extend_from_slice(arg.as_bytes());
+            raw.push(0);
+        }
+        std::fs::write(&cmdline, raw).unwrap();
+        let config = dir.join("vibe-router.toml");
+        std::fs::write(&config, "[server]\nhost = \"127.0.0.1\"\nport = 9090\n").unwrap();
+        let hc_path = format!(
+            "{}:{}",
+            hcbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run_healthcheck = |body: &str| -> (bool, String) {
+            let out = std::process::Command::new("sh")
+                .arg(root.join("docker-healthcheck.sh"))
+                .env("PATH", &hc_path)
+                .env("STUB_BODY", body)
+                .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                .env("VIBE_ROUTER_HEALTHCHECK_CONFIG", &config)
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_healthcheck(r#"{"status":"ok","error":{"code":"broken"}}"#);
+        assert!(!ok, "error body beside ok must be unhealthy: {text}");
+        assert!(
+            text.contains("without the ready body"),
+            "refusal named: {text}"
+        );
+        let (ok, text) = run_healthcheck("<title>Error</title>Vibe Router is broken");
+        assert!(!ok, "error page 200 must be unhealthy: {text}");
+        let (ok, text) = run_healthcheck(r#"{"status":"ok"}"#);
+        assert!(
+            ok && text.contains("http://127.0.0.1:9090/health/ready"),
+            "ready body healthy, bind followed: {text}"
+        );
+
+        // (2) demo.sh guards (static: the demo needs a
+        // serving binary; each needle is one beat's
+        // terminal-verdict check).
+        let demo = read("examples/demo/demo.sh");
+        for needle in [
+            "content_filter",
+            "resp.get(\"stop_reason\")",
+            "type(resp[\"usage\"][\"cost_micros\"]) is int",
+            "<title>Vibe Router</title>",
+            "line.startswith(\"event:\")",
+        ] {
+            assert!(demo.contains(needle), "demo wave123 guard: {needle}");
+        }
+        assert!(
+            demo.matches("not resp.get(\"error\")").count() >= 4,
+            "demo refuses error envelopes on its surfaces"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn banner_title_centers_over_the_final_box_width() {
         // Wave 119 batch C: serve pre-padded the title
@@ -10007,7 +10232,11 @@ printf '%s\n200' "$out"
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let curl_stub = bin.join("curl");
-            std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            std::fs::write(
+                &curl_stub,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '{\"status\":\"ok\"}'\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let path_env = format!(
                 "{}:{}",
@@ -10101,7 +10330,11 @@ printf '%s\n200' "$out"
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let curl_stub = bin.join("curl");
-            std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            std::fs::write(
+                &curl_stub,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '{\"status\":\"ok\"}'\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let path_env = format!(
                 "{}:{}",
@@ -10698,7 +10931,11 @@ printf '%s\n200' "$out"
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             let curl_stub = bin.join("curl");
-            std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+            std::fs::write(
+                &curl_stub,
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '{\"status\":\"ok\"}'\n",
+            )
+            .unwrap();
             std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let path_env = format!(
                 "{}:{}",
@@ -10929,7 +11166,10 @@ printf '%s\n200' "$out"
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
             for (name, body) in [
-                ("curl", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n"),
+                (
+                    "curl",
+                    "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '{\"status\":\"ok\"}'\n",
+                ),
                 ("vibe-router", "#!/bin/sh\nexit 0\n"),
             ] {
                 let stub = bin.join(name);
@@ -15575,7 +15815,7 @@ id = "m"
             "DISPLAY_BASE",
             "redact_base",
             "choice.get(\"error\")",
-            "reason == \"error\"",
+            "reason.strip().lower() in (",
         ] {
             assert!(proof.contains(needle), "proof.sh wave92: {needle}");
         }
@@ -16038,7 +16278,11 @@ id = "m"
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let curl_stub = bin.join("curl");
-        std::fs::write(&curl_stub, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::write(
+            &curl_stub,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '{\"status\":\"ok\"}'\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path_env = format!(
             "{}:{}",
@@ -16310,7 +16554,10 @@ id = "m"
 
         // The healthcheck probe never goes through a
         // proxy: the stub curl records its arguments.
-        stub("curl", "#!/bin/sh\nprintf '%s\\n' \"$@\"\n");
+        stub(
+            "curl",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" >&2\nprintf '{\"status\":\"ok\"}'\n",
+        );
         let cmdline = dir.join("cmdline");
         std::fs::write(
             &cmdline,
