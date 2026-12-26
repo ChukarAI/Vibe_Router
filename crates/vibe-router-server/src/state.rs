@@ -1504,6 +1504,31 @@ impl std::fmt::Display for StorageReadError {
     }
 }
 
+/// Classify one storage-read error message into the
+/// verdict (wave 123 batch B): a lock-wait or writer
+/// flush deadline expiring behind a wedged holder is
+/// still-computing (retryable), exactly as the caller
+/// timeout ahead of it answers; every other message
+/// is a real storage failure. The producers state
+/// the deadline in the same words across the sync
+/// store, the async backend `*_by` scans, and the
+/// flush paths (the wave-122 provider-list shape).
+/// Before this, a fetch landing its own deadline
+/// error inside the flight armed the error backoff
+/// with a terminal Failed verdict, so polls inside
+/// the backoff answered 500 `persistence_failed`
+/// for the wedged store the in-flight polls had
+/// just answered retryable 503 for.
+pub(crate) fn storage_read_error_from_message(message: String) -> StorageReadError {
+    if message.contains("timed out waiting for the storage lock")
+        || message.contains("flush timed out")
+    {
+        StorageReadError::StillComputing(message)
+    } else {
+        StorageReadError::Failed(message)
+    }
+}
+
 /// TTL cache with true single-flight and a bounded
 /// waiter (wave 90 incident batch D), shared by the
 /// aggregates/costs/totals/daily reads. One claimer
@@ -1820,7 +1845,15 @@ where
                         drop(inner);
                         watcher_shared.done.notify_waiters();
                     });
-                    Err(StorageReadError::Failed(format!(
+                    // Cap abandonment is still-computing
+                    // (wave 123 batch B): the claimer
+                    // still waiting when the cap lands
+                    // it, and polls inside the backoff
+                    // it arms, answer the same retryable
+                    // verdict as the poll that timed
+                    // out ahead of the landing, not a
+                    // terminal persistence failure.
+                    Err(StorageReadError::StillComputing(format!(
                         "storage read flight exceeded {flight_cap:?}; abandoning wedged scan"
                     )))
                 }
@@ -5357,7 +5390,7 @@ impl AppState {
                         .get_model_usage_aggregates_by(MODEL_AGGREGATE_WINDOW, deadline)
                         .await
                         .map(Arc::new)
-                        .map_err(|e| StorageReadError::Failed(e.to_string()))
+                        .map_err(|e| storage_read_error_from_message(e.to_string()))
                 },
             )
             .await
@@ -5413,7 +5446,7 @@ impl AppState {
                         .get_proven_model_keys_by(deadline)
                         .await
                         .map(Arc::new)
-                        .map_err(|e| StorageReadError::Failed(e.to_string()))
+                        .map_err(|e| storage_read_error_from_message(e.to_string()))
                 },
             )
             .await
@@ -5906,11 +5939,11 @@ impl AppState {
                     let breakdown = backend
                         .get_cost_breakdown_by(deadline)
                         .await
-                        .map_err(|e| StorageReadError::Failed(e.to_string()))?;
+                        .map_err(|e| storage_read_error_from_message(e.to_string()))?;
                     let metrics = backend
                         .get_usage_metrics_by(deadline)
                         .await
-                        .map_err(|e| StorageReadError::Failed(e.to_string()))?;
+                        .map_err(|e| storage_read_error_from_message(e.to_string()))?;
                     Ok((breakdown, metrics))
                 },
             )
@@ -5970,13 +6003,13 @@ impl AppState {
                     // the flight had already given up on.
                     flush_by_deadline(&sqlite, deadline, "usage totals")
                         .await
-                        .map_err(StorageReadError::Failed)?;
+                        .map_err(storage_read_error_from_message)?;
                     tokio::task::spawn_blocking(move || store.totals_by(deadline))
                         .await
                         .map_err(|e| {
                             StorageReadError::Failed(format!("usage totals scan task failed: {e}"))
                         })?
-                        .map_err(|e| StorageReadError::Failed(e.to_string()))
+                        .map_err(|e| storage_read_error_from_message(e.to_string()))
                 },
             )
             .await
@@ -6069,7 +6102,7 @@ impl AppState {
                         })?;
                     flush_by_deadline(&sqlite, deadline, "usage daily")
                         .await
-                        .map_err(StorageReadError::Failed)?;
+                        .map_err(storage_read_error_from_message)?;
                     tokio::task::spawn_blocking(move || {
                         store.daily_usage_by(from, today_start_ts + 86_400, deadline)
                     })
@@ -6077,7 +6110,7 @@ impl AppState {
                     .map_err(|e| {
                         StorageReadError::Failed(format!("usage daily scan task failed: {e}"))
                     })?
-                    .map_err(|e| StorageReadError::Failed(e.to_string()))
+                    .map_err(|e| storage_read_error_from_message(e.to_string()))
                 },
             )
             .await
@@ -6090,12 +6123,16 @@ impl AppState {
     /// An abandoned flush is safe: the writer's
     /// `is_closed` guard leaves any dropped-row error
     /// pending for the first live flush.
-    pub(crate) async fn flush_sqlite_bounded(&self) -> Result<(), String> {
+    pub(crate) async fn flush_sqlite_bounded(&self) -> Result<(), StorageReadError> {
         match tokio::time::timeout(STORAGE_READ_TIMEOUT, self.sqlite.flush()).await {
-            Ok(result) => result.map_err(|e| e.to_string()),
-            Err(_) => Err(format!(
+            Ok(result) => result.map_err(|e| storage_read_error_from_message(e.to_string())),
+            // A wedged writer is still-computing (wave
+            // 123 batch B), like the scan timeout
+            // behind it: retryable, not a terminal
+            // persistence failure.
+            Err(_) => Err(StorageReadError::StillComputing(format!(
                 "usage writer flush timed out after {STORAGE_READ_TIMEOUT:?}"
-            )),
+            ))),
         }
     }
 
@@ -11387,6 +11424,63 @@ mod tests {
             calls.load(Ordering::Relaxed),
             2,
             "one wedged scan, one recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn flight_cap_abandonment_retryable_wave123() {
+        // Wave 123 batch B: a cold flight abandoned at
+        // the cap (wedged scan, wave 102) landed as a
+        // Failed verdict, so the claimer still waiting
+        // when it landed — and every poll inside the
+        // error backoff it armed — answered terminal
+        // 500 `persistence_failed`, while the poll that
+        // timed out ahead of the landing answered the
+        // retryable still-computing 503 for the same
+        // wedged store (the wave-121/122 verdict class
+        // inside the flight itself). Cap abandonment
+        // is still-computing; the backoff still arms.
+        let mut cache = FlightCache::<u64, ()>::new();
+        cache.flight_cap = Duration::from_millis(200);
+        let cache = Arc::new(cache);
+        let fetch = || async {
+            std::future::pending::<()>().await;
+            unreachable!()
+        };
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache.get_or_fetch(
+                (),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                "timed out".to_string(),
+                false,
+                fetch,
+            ),
+        )
+        .await
+        .expect("claimer answers when the cap abandons the flight")
+        .expect_err("wedged cold scan answers an error verdict");
+        assert!(
+            matches!(err, StorageReadError::StillComputing(_)),
+            "cap abandonment is retryable, not a storage failure: {err:?}"
+        );
+        // Inside the armed backoff the standing verdict
+        // is the same retryable one, with no re-fetch.
+        let err = cache
+            .get_or_fetch(
+                (),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+                "timed out".to_string(),
+                false,
+                || async { Ok(9) },
+            )
+            .await
+            .expect_err("backoff verdict stands");
+        assert!(
+            matches!(err, StorageReadError::StillComputing(_)),
+            "backoff verdict is retryable: {err:?}"
         );
     }
 

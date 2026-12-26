@@ -17315,7 +17315,7 @@ async fn usage_scan_bounded<T, F>(
     bound: std::time::Duration,
     permit: tokio::sync::OwnedSemaphorePermit,
     body: F,
-) -> Result<T, String>
+) -> Result<T, crate::state::StorageReadError>
 where
     F: FnOnce(Instant) -> Result<T, String> + Send + 'static,
     T: Send + 'static,
@@ -17326,10 +17326,23 @@ where
         before_store_deadline(deadline, what)?;
         body(deadline)
     });
+    // The verdict is typed (wave 123 batch B): a scan
+    // still queued/running at the bound, or landing
+    // its own lock-wait/render deadline inside the
+    // task, is still-computing (retryable 503, like
+    // the gate-busy collision ahead of it), while a
+    // real storage failure keeps the 500 persistence
+    // envelope. Flattening both to a string answered
+    // the wedged store terminally on recent/export
+    // alone.
     match tokio::time::timeout(bound, task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => Err(format!("{what} scan task failed: {e}")),
-        Err(_) => Err(format!("{what} query timed out after {bound:?}")),
+        Ok(Ok(result)) => result.map_err(crate::state::storage_read_error_from_message),
+        Ok(Err(e)) => Err(crate::state::StorageReadError::Failed(format!(
+            "{what} scan task failed: {e}"
+        ))),
+        Err(_) => Err(crate::state::StorageReadError::StillComputing(format!(
+            "{what} query timed out after {bound:?}"
+        ))),
     }
 }
 
@@ -19238,7 +19251,7 @@ pub async fn api_usage_recent(
         Err(e) => return usage_scan_gate_busy_error(&e),
     };
     if let Err(e) = state.flush_sqlite_bounded().await {
-        return persistence_error(&e);
+        return storage_read_error(&e);
     }
     let store = state.store.clone();
     let rows = usage_scan_bounded(
@@ -19325,7 +19338,7 @@ pub async fn api_usage_recent(
                 .collect();
             Json(Value::Array(data)).into_response()
         }
-        Err(e) => persistence_error(&e),
+        Err(e) => storage_read_error(&e),
     }
 }
 
@@ -19608,7 +19621,7 @@ pub async fn api_usage_export(
         Err(e) => return usage_scan_gate_busy_error(&e),
     };
     if let Err(e) = state.flush_sqlite_bounded().await {
-        return persistence_error(&e);
+        return storage_read_error(&e);
     }
     let store = state.store.clone();
     let render = usage_scan_bounded(
@@ -19653,7 +19666,7 @@ pub async fn api_usage_export(
     let (content_type, filename, body, row_count, truncated, retention_truncated) =
         match render.await {
             Ok(rendered) => rendered,
-            Err(e) => return persistence_error(&e),
+            Err(e) => return storage_read_error(&e),
         };
     let mut resp = Response::new(Body::from(body));
     let headers = resp.headers_mut();
@@ -25388,6 +25401,71 @@ mod storage_error_tests {
             StatusCode::OK,
             "permit frees for the next poll"
         );
+    }
+
+    /// Wave 123 batch B: the uncached usage reads
+    /// (recent/export) answered their own scan timeout
+    /// as a terminal 500 `persistence_failed`, while
+    /// the gate-busy collision ahead of the scan
+    /// (wave 121) and the totals/costs/daily
+    /// still-computing verdicts answer retryable 503 +
+    /// Retry-After for the same wedged store. A scan
+    /// queued behind a saturated blocking pool past
+    /// its bound is still computing, not a broken
+    /// store; a real storage failure stays 500. One
+    /// parked blocking thread is the saturated pool
+    /// in miniature; the handler bound is the storage
+    /// read timeout.
+    #[test]
+    fn usage_recent_scan_timeout_retryable_wave123() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut cfg = vibe_router_config::AppConfig::minimal();
+            cfg.storage.sqlite_path = String::new();
+            let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+            let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let park = tokio::task::spawn_blocking(move || {
+                parked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            parked_rx.recv().unwrap();
+            let resp = tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                api_usage_recent(State(state.clone()), EnvelopeQuery(vec![])),
+            )
+            .await
+            .expect("recent answers at its scan bound");
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "scan timeout is retryable, not a persistence failure"
+            );
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                "1",
+                "retryable verdict carries Retry-After"
+            );
+            release_tx.send(()).unwrap();
+            park.await.unwrap();
+            // The queued scan skips past its deadline and
+            // returns the permit; the next poll answers.
+            let mut answered = false;
+            for _ in 0..50 {
+                let resp = api_usage_recent(State(state.clone()), EnvelopeQuery(vec![])).await;
+                if resp.status() == StatusCode::OK {
+                    answered = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert!(answered, "permit frees for the next poll");
+        });
     }
 
     /// Wave 97 batch B: the stored-provider list behind
