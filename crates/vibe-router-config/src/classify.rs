@@ -738,6 +738,30 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "exceeded-current-quota",
         "exceeded.current.quota",
         "exceededcurrentquota",
+        // Wave 120 batch A: the service-quota and
+        // free-quota account states every sibling
+        // shares (plan-required arrives via
+        // ACCOUNT_BLOCKED).
+        "service quota exceeded",
+        "service_quota_exceeded",
+        "service-quota-exceeded",
+        "service.quota.exceeded",
+        "servicequotaexceeded",
+        "service quota exceeded exception",
+        "service_quota_exceeded_exception",
+        "service-quota-exceeded-exception",
+        "service.quota.exceeded.exception",
+        "servicequotaexceededexception",
+        "free quota exhausted",
+        "free_quota_exhausted",
+        "free-quota-exhausted",
+        "free.quota.exhausted",
+        "freequotaexhausted",
+        "free quota exceeded",
+        "free_quota_exceeded",
+        "free-quota-exceeded",
+        "free.quota.exceeded",
+        "freequotaexceeded",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -3138,6 +3162,53 @@ mod tests {
             "request failed (code: service_disabled)",
             "request failed (code: gated_repo)",
             "request failed (code: data_inspection_failed)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+    }
+    #[test]
+    fn deferred_verdict_codes_wave120() {
+        // Wave 120 batch A: plan-required and
+        // service/free-quota account codes cooled one
+        // model (or stopped the chain) while siblings
+        // re-burned the account, and the capacity/
+        // bandwidth/connection/model-loading/deprecated
+        // typed codes stopped the chain as a terminal
+        // client error.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: plan_required)",
+            "request failed (code: service_quota_exceeded)",
+            "request failed (code: free_quota_exhausted)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        for detail in [
+            "request failed (code: capacity_exceeded)",
+            "request failed (code: bandwidth_limit_exceeded)",
+            "request failed (code: connection_limit_exceeded)",
+            "request failed (code: model_loading)",
+            "request failed (code: model_deprecated)",
+        ] {
+            assert!(
+                matches!(c.classify(400, detail, 0), Outcome::Fallback(_)),
+                "{detail} fails over instead of stopping the chain"
+            );
+        }
+        for detail in [
+            "request failed (code: content_filtered)",
+            "request failed (code: insufficient_access)",
         ] {
             assert!(
                 matches!(

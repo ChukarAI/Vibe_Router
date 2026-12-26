@@ -2325,7 +2325,18 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
             // 98/100); exempting any content-stating
             // body left the limited key unpaced and
             // unrotated on these envelopes.
-            !is_content_filter_only_wording(&detail) && is_rate_limit_wording(&detail)
+            // Wave 120 batch A: a quota-only verdict
+            // (no rate wording beside it) on these
+            // envelopes is the same pacing fault its
+            // 429 twin rotates and marks for, and the
+            // in-stream twin books 429; clear-account
+            // wording keeps its mark-without-rotation
+            // sibling policy below.
+            !is_content_filter_only_wording(&detail)
+                && (is_rate_limit_wording(&detail)
+                    || (is_quota_wording(&detail)
+                        && !is_clear_account_wording(&detail)
+                        && !is_account_billing_wording(&detail)))
         }
         _ => false,
     }

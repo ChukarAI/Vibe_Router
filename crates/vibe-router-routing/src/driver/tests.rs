@@ -13053,6 +13053,16 @@ async fn count_tokens_quota_on_client_envelope_estimates_wave116() {
             false,
             true,
         ),
+        // The 400 quota relay pin stands (wave 116):
+        // the count relays the upstream 400 and still
+        // records the cooling verdict.
+        (
+            400,
+            err_body("insufficient_quota: no quota left"),
+            false,
+            true,
+            true,
+        ),
         (422, err_body("bad params"), true, true, false),
         (409, err_body("bad params"), true, true, false),
         (503, err_body("invalid api key"), true, false, true),

@@ -2073,9 +2073,16 @@ where
                 // a quota/account verdict on those
                 // envelopes estimates like its
                 // 402/429/503 twins (the 400/413
-                // relay stands as pinned).
+                // relay stands as pinned). Wave 120
+                // batch A: the quota/billing effective
+                // status (429/402) no longer equals the
+                // 400 envelope, so the pinned relay
+                // names the account verdict explicitly.
                 && (matches!(status, 400 | 413) || !account_verdict)
-                && effective_status.is_none_or(|effective| effective == status) =>
+                && effective_status.is_none_or(|effective| {
+                    effective == status
+                        || (matches!(status, 400 | 413) && account_verdict)
+                }) =>
             {
                 Ok(CountTokensOutcome::UpstreamError { status, body: resp })
             }
@@ -4917,6 +4924,9 @@ where
         // Transport rotation-exhaustion evidence for the
         // last contacted failure (wave 91 batch A, M1).
         let mut rotation_exhausted = false;
+        // The last contacted failure's envelope status
+        // (see `ResponseClass::Fail::envelope_status`).
+        let mut envelope_status = 503u16;
         // The budget gate tripped after a contacted failure, so
         // the retry is blocked: record the contacted verdict,
         // then surface the budget error.
@@ -5205,6 +5215,7 @@ where
                 }
                 ResponseClass::Fail {
                     status: s,
+                    envelope_status: envelope,
                     body: m,
                     client_body,
                     fields,
@@ -5215,6 +5226,7 @@ where
                     sends = sends.saturating_add(sends_made.max(1));
                     guard.contacted();
                     status = s;
+                    envelope_status = envelope;
                     detail = m;
                     client_detail = client_body;
                     upstream_fields = fields;
@@ -5231,6 +5243,7 @@ where
                     // slot is spent, unlike a local refusal.
                     guard.contacted();
                     status = if timeout { 504 } else { 502 };
+                    envelope_status = status;
                     detail = message;
                     client_detail = detail.clone();
                     upstream_fields = UpstreamErrorFields::default();
@@ -5520,8 +5533,14 @@ where
         // its other keys are untested.
         // Wave 103 batch A: candidate-fault envelopes
         // join the sibling-skip set, transport parity.
+        // Wave 120 batch A: judged on the envelope
+        // status, so a clear-account quota verdict on
+        // a 400 envelope (effective 429, no rotation
+        // ran) still skips the sibling, while a
+        // genuine rotating 429 without exhaustion
+        // evidence still leaves it the untested key.
         let clear_account = matches!(
-            status,
+            envelope_status,
             400 | 402
                 | 404
                 | 405
@@ -6798,6 +6817,15 @@ enum ResponseClass {
     /// structured in `fields` (wave 81 batch A).
     Fail {
         status: u16,
+        /// The envelope status the upstream stated,
+        /// before the wording verdict's effective
+        /// status replaced it (wave 120 batch A: a
+        /// clear-account quota verdict on a 400
+        /// envelope books effective 429, but the
+        /// sibling skip judges the non-rotating
+        /// envelope it arrived on, not a genuine
+        /// rotating 429).
+        envelope_status: u16,
         body: String,
         client_body: String,
         fields: UpstreamErrorFields,
@@ -6859,10 +6887,12 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 // A typed choice-level error classifies as
                 // itself; otherwise the generic 502. Mixed
                 // good+error bodies serve (the good choice).
-                if let Some((status, message, fields, typed_retry_after)) = all_error_finished(body)
+                if let Some((typed_status, message, fields, typed_retry_after)) =
+                    all_error_finished(body)
                 {
                     return ResponseClass::Fail {
-                        status,
+                        status: typed_status,
+                        envelope_status: *status,
                         retry_after: stated_wait(
                             (*retry_after).max(typed_retry_after),
                             &message,
@@ -6931,6 +6961,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 let client_body = strip_appended_tokens(&message);
                 ResponseClass::Fail {
                     status: effective_status,
+                    envelope_status: *status,
                     retry_after: stated_wait(*retry_after, &message, body),
                     body: message,
                     client_body,
@@ -6950,6 +6981,7 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                 let message = format!("upstream returned HTTP {status}");
                 ResponseClass::Fail {
                     status: *status,
+                    envelope_status: *status,
                     client_body: message.clone(),
                     body: message,
                     fields: UpstreamErrorFields::default(),

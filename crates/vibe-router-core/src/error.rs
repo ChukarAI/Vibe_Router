@@ -195,6 +195,13 @@ impl UpstreamErrorFields {
             // Tencent/Alibaba field spellings.
             "Code",
             "Type",
+            // Wave 120 batch A: HubSpot `category`
+            // and Stripe `decline_code` typed fields.
+            "category",
+            "error_category",
+            "errorCategory",
+            "decline_code",
+            "declineCode",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -1112,5 +1119,21 @@ mod tests {
             "Code": "invalid_api_key", "Message": "bad key"
         }));
         assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+    }
+    #[test]
+    fn error_fields_category_and_decline_code_wave120() {
+        // Wave 120 batch A: HubSpot's `category` and
+        // Stripe's `decline_code` stated the typed
+        // verdict where the upstream-fields reader
+        // judged nothing, as every other error reader
+        // judged it.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "status": "error", "category": "RATE_LIMITS", "message": "slow"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("RATE_LIMITS"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"decline_code": "insufficient_funds", "message": "declined"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_funds"));
     }
 }

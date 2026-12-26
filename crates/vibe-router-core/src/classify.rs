@@ -229,6 +229,11 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "try back in ",
         "try back after ",
         "hold on for ",
+        // Wave 120 batch A: back/return/once-more
+        // verbs state the same wait.
+        "back in ",
+        "return after ",
+        "try once more in ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -524,6 +529,11 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                     ("nineteen ", 19.0),
                     ("a couple of ", 2.0),
                     ("couple of ", 2.0),
+                    // Wave 120 batch A: hyphenated
+                    // compound counts state the same
+                    // wait.
+                    ("twenty-five ", 25.0),
+                    ("forty-five ", 45.0),
                 ];
                 let word_count = WORD_COUNTS
                     .iter()
@@ -557,18 +567,23 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                 // bound floors the cooldown, so the
                 // candidate does not reopen inside it.
                 {
-                    let bytes = rest.as_bytes();
+                    // Wave 120 batch A: a between/and
+                    // range states the same window by
+                    // its upper bound.
+                    let range_rest = rest.strip_prefix("between ").unwrap_or(rest);
+                    let bytes = range_rest.as_bytes();
                     let mut i = 0;
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
                     if i > 0 {
-                        let after_first = rest[i..].trim_start_matches([' ', '\t']);
+                        let after_first = range_rest[i..].trim_start_matches([' ', '\t']);
                         let after_sep = after_first
                             .strip_prefix('-')
                             .or_else(|| after_first.strip_prefix('\u{2013}'))
                             .or_else(|| after_first.strip_prefix('\u{2014}'))
                             .or_else(|| after_first.strip_prefix("to "))
+                            .or_else(|| after_first.strip_prefix("and "))
                             .map(|r| r.trim_start_matches([' ', '\t']));
                         if let Some(upper_rest) = after_sep {
                             if let Some((secs, _tail)) = component(upper_rest) {
@@ -949,6 +964,14 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "data-inspection-failed",
         "data.inspection.failed",
         "datainspectionfailed",
+        // Wave 120 batch A: Azure's content-filtered
+        // verdict beside `content_filter`.
+        "content filtered",
+        "content was filtered",
+        "content_filtered",
+        "content-filtered",
+        "content.filtered",
+        "contentfiltered",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -1105,6 +1128,13 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "Code",
             "Message",
             "Type",
+            // Wave 120 batch A: HubSpot `category`
+            // and Stripe `decline_code` typed fields.
+            "category",
+            "error_category",
+            "errorCategory",
+            "decline_code",
+            "declineCode",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 texts.push(text);
@@ -1271,6 +1301,43 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                 | "IMAGE_RECITATION"
         ) {
             return true;
+        }
+    }
+    // Wave 120 batch A: the same Gemini block
+    // verdict stated as a candidate `finishReason`,
+    // and an OpenAI choice `finish_reason`, beside
+    // the prompt-feedback spelling above.
+    if let Some(candidates) = body.get("candidates").and_then(serde_json::Value::as_array) {
+        for candidate in candidates {
+            if let Some(reason) = candidate
+                .get("finishReason")
+                .and_then(serde_json::Value::as_str)
+            {
+                if matches!(
+                    reason.trim().to_ascii_uppercase().as_str(),
+                    "SAFETY"
+                        | "PROHIBITED_CONTENT"
+                        | "BLOCKLIST"
+                        | "IMAGE_SAFETY"
+                        | "IMAGE_PROHIBITED_CONTENT"
+                        | "RECITATION"
+                        | "SPII"
+                        | "IMAGE_RECITATION"
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(choices) = body.get("choices").and_then(serde_json::Value::as_array) {
+        for choice in choices {
+            for field in ["finish_reason", "finishReason"] {
+                if let Some(reason) = choice.get(field).and_then(serde_json::Value::as_str) {
+                    if is_content_filter_wording(reason) {
+                        return true;
+                    }
+                }
+            }
         }
     }
     let mut texts: Vec<&str> = Vec::new();
@@ -1996,6 +2063,20 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "backoffSeconds",
             "resetAfterSeconds",
             "retryDelaySeconds",
+            // Wave 120 batch A: the Hugging Face
+            // model-loading estimate and the
+            // available/next-retry spellings state
+            // the same wait in seconds.
+            "estimated_time",
+            "estimatedTime",
+            "available_in_seconds",
+            "availableInSeconds",
+            "available_in",
+            "availableIn",
+            "next_retry_in_seconds",
+            "nextRetryInSeconds",
+            "next_retry_in",
+            "nextRetryIn",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -2064,6 +2145,40 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     }
                     serde_json::Value::String(text) => match text.trim().parse::<f64>() {
                         Ok(hours) => clamped(hours * 3600.0),
+                        Err(_) => duration_string(text),
+                    },
+                    _ => None,
+                };
+                consider(wait);
+            }
+        }
+        // Wave 120 batch A: day spellings beside
+        // the hour fields they mirror; a plain
+        // count is days, a duration string states
+        // its own unit (the one-day clamp bounds it).
+        for field in [
+            "retry_after_days",
+            "retryAfterDays",
+            "retry_in_days",
+            "retryInDays",
+            "wait_days",
+            "waitDays",
+            "cooldown_days",
+            "cooldownDays",
+            "reset_in_days",
+            "resetInDays",
+            "delay_days",
+            "delayDays",
+            "backoff_days",
+            "backoffDays",
+        ] {
+            if let Some(value) = container.get(field) {
+                let wait = match value {
+                    serde_json::Value::Number(n) => {
+                        n.as_f64().and_then(|days| clamped(days * 86_400.0))
+                    }
+                    serde_json::Value::String(text) => match text.trim().parse::<f64>() {
+                        Ok(days) => clamped(days * 86_400.0),
                         Err(_) => duration_string(text),
                     },
                     _ => None,
@@ -2526,6 +2641,13 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             // Tencent/Alibaba field spellings.
             "Code",
             "Type",
+            // Wave 120 batch A: HubSpot `category`
+            // and Stripe `decline_code` typed fields.
+            "category",
+            "error_category",
+            "errorCategory",
+            "decline_code",
+            "declineCode",
         ] {
             if let Some(raw) = value.get(field).and_then(serde_json::Value::as_str) {
                 // `com.amazonaws...#ThrottlingException`
@@ -3277,6 +3399,27 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("PMAK-", 20),
         ("tvly-", 20),
         ("ATATT3xFfGF0", 20),
+        // Wave 120 batch A: Stripe restricted-test,
+        // Cloudflare, Netlify, PlanetScale, GitLab
+        // CI/pipeline, 1Password, Sentry user, Figma
+        // user, Kaggle, RunPod, and Modal key
+        // prefixes leaked bare.
+        ("rk_test_", 16),
+        ("cfat_", 20),
+        ("cfut_", 20),
+        ("nfp_", 20),
+        ("pscale_tkn_", 20),
+        ("pscale_oauth_", 20),
+        ("pscale_pw_", 20),
+        ("glcbt-", 20),
+        ("glptt-", 20),
+        ("ops_", 20),
+        ("sntryu_", 20),
+        ("figu_", 20),
+        ("KGAT_", 20),
+        ("rpa_", 20),
+        ("ak-", 20),
+        ("as-", 20),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -3333,8 +3476,13 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         }
     }
     // AWS access key ids: AKIA/ASIA + 16 uppercase/digits,
-    // exactly 20 chars (the guardrails rule).
-    for prefix in ["AKIA", "ASIA"] {
+    // exactly 20 chars (the guardrails rule). Wave 120
+    // batch A: the remaining AWS unique-id prefixes
+    // state the same credential shape.
+    for prefix in [
+        "AKIA", "ASIA", "ABIA", "ACCA", "AGPA", "AIDA", "AIPA", "ANPA", "ANVA", "APKA", "AROA",
+        "ASCA",
+    ] {
         for (start, _) in text.match_indices(prefix) {
             if !boundary_before(start) {
                 continue;
@@ -5312,6 +5460,50 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "project-archived",
     "project.archived",
     "projectarchived",
+    // Wave 120 batch A: the plan-required account
+    // state beside `subscription_required` (bare
+    // `upgrade_required` stays deferred: the 426
+    // protocol verdict states it too).
+    "plan required",
+    "plan_required",
+    "plan-required",
+    "plan.required",
+    "planrequired",
+    "paid plan required",
+    "paid_plan_required",
+    "paid-plan-required",
+    "paid.plan.required",
+    "paidplanrequired",
+    "plan upgrade required",
+    "plan_upgrade_required",
+    "plan-upgrade-required",
+    "plan.upgrade.required",
+    "planupgraderequired",
+    "upgrade plan required",
+    "upgrade_plan_required",
+    "upgrade-plan-required",
+    "upgrade.plan.required",
+    "upgradeplanrequired",
+    "premium plan required",
+    "premium_plan_required",
+    "premium-plan-required",
+    "premium.plan.required",
+    "premiumplanrequired",
+    "upgrade your plan",
+    "upgrade_your_plan",
+    "upgrade-your-plan",
+    "upgrade.your.plan",
+    "upgradeyourplan",
+    "requires a paid plan",
+    "requires_a_paid_plan",
+    "requires-a-paid-plan",
+    "requires.a.paid.plan",
+    "requiresapaidplan",
+    "requires an upgraded plan",
+    "requires_an_upgraded_plan",
+    "requires-an-upgraded-plan",
+    "requires.an.upgraded.plan",
+    "requiresanupgradedplan",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -5552,6 +5744,29 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "allocation-quota",
     "allocation.quota",
     "allocationquota",
+    // Wave 120 batch A: AWS's service-quota verdict
+    // and the exhausted free quota state the same
+    // quota verdict as `insufficient_quota`.
+    "service quota exceeded",
+    "service_quota_exceeded",
+    "service-quota-exceeded",
+    "service.quota.exceeded",
+    "servicequotaexceeded",
+    "service quota exceeded exception",
+    "service_quota_exceeded_exception",
+    "service-quota-exceeded-exception",
+    "service.quota.exceeded.exception",
+    "servicequotaexceededexception",
+    "free quota exhausted",
+    "free_quota_exhausted",
+    "free-quota-exhausted",
+    "free.quota.exhausted",
+    "freequotaexhausted",
+    "free quota exceeded",
+    "free_quota_exceeded",
+    "free-quota-exceeded",
+    "free.quota.exceeded",
+    "freequotaexceeded",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -5864,6 +6079,34 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         // is the pacing verdict its
         // `throttling_error` twin already states.
         "throttling",
+        // Wave 120 batch A: the bandwidth-limit and
+        // connection-limit pacing verdicts state the
+        // same window as `rate_limit_exceeded`.
+        "bandwidth limit exceeded",
+        "bandwidth_limit_exceeded",
+        "bandwidth-limit-exceeded",
+        "bandwidth.limit.exceeded",
+        "bandwidthlimitexceeded",
+        "bandwidth limit reached",
+        "bandwidth_limit_reached",
+        "bandwidth-limit-reached",
+        "bandwidth.limit.reached",
+        "bandwidthlimitreached",
+        "bandwidth exceeded",
+        "bandwidth_exceeded",
+        "bandwidth-exceeded",
+        "bandwidth.exceeded",
+        "bandwidthexceeded",
+        "connection limit exceeded",
+        "connection_limit_exceeded",
+        "connection-limit-exceeded",
+        "connection.limit.exceeded",
+        "connectionlimitexceeded",
+        "connection limit reached",
+        "connection_limit_reached",
+        "connection-limit-reached",
+        "connection.limit.reached",
+        "connectionlimitreached",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -6141,6 +6384,20 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "out-of-capacity",
         "out.of.capacity",
         "outofcapacity",
+        // Wave 120 batch A: the typed
+        // capacity-exceeded code (spaced context
+        // capacity prose states no such verdict) and
+        // the too-many-connections verdict state the
+        // same transient candidate fault.
+        "capacity_exceeded",
+        "capacity-exceeded",
+        "capacity.exceeded",
+        "capacityexceeded",
+        "too many connections",
+        "too_many_connections",
+        "too-many-connections",
+        "too.many.connections",
+        "toomanyconnections",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -6409,6 +6666,30 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "epipe",
         "ehostunreach",
         "enetunreach",
+        // Wave 120 batch A: the model-loading
+        // verdict (Hugging Face's loading estimate
+        // states the wait beside it) books the same
+        // candidate fault as `model_not_ready`.
+        "model loading",
+        "model_loading",
+        "model-loading",
+        "model.loading",
+        "modelloading",
+        "model is loading",
+        "model_is_loading",
+        "model-is-loading",
+        "model.is.loading",
+        "modelisloading",
+        "model is currently loading",
+        "model_is_currently_loading",
+        "model-is-currently-loading",
+        "model.is.currently.loading",
+        "modeliscurrentlyloading",
+        "currently loading model",
+        "currently_loading_model",
+        "currently-loading-model",
+        "currently.loading.model",
+        "currentlyloadingmodel",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -6795,6 +7076,29 @@ pub fn is_auth_wording(text: &str) -> bool {
         "session-invalid",
         "session.invalid",
         "sessioninvalid",
+        // Wave 120 batch A: Slack's not-authed and
+        // Meta's OAuth-exception dead-credential
+        // verdicts beside `invalid_token`.
+        "not authed",
+        "not_authed",
+        "not-authed",
+        "not.authed",
+        "notauthed",
+        "oauth exception",
+        "oauth_exception",
+        "oauth-exception",
+        "oauth.exception",
+        "oauthexception",
+        "invalid oauth token",
+        "invalid_oauth_token",
+        "invalid-oauth-token",
+        "invalid.oauth.token",
+        "invalidoauthtoken",
+        "oauth token expired",
+        "oauth_token_expired",
+        "oauth-token-expired",
+        "oauth.token.expired",
+        "oauthtokenexpired",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7058,6 +7362,19 @@ pub fn is_permission_wording(text: &str) -> bool {
         "user-location-not-supported",
         "user.location.not.supported",
         "userlocationnotsupported",
+        // Wave 120 batch A: the insufficient-access
+        // and singular insufficient-privilege forms
+        // beside `insufficient_privileges`.
+        "insufficient access",
+        "insufficient_access",
+        "insufficient-access",
+        "insufficient.access",
+        "insufficientaccess",
+        "insufficient privilege",
+        "insufficient_privilege",
+        "insufficient-privilege",
+        "insufficient.privilege",
+        "insufficientprivilege",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7181,8 +7498,9 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "deploymentnotfound",
         // Wave 115 batch A: the not-deployed/enabled,
         // disabled, retired, and removed model forms
-        // beside `model_not_found` (a deprecated model
-        // may still serve and stays deferred).
+        // beside `model_not_found` (spaced deprecation
+        // prose may still serve; the typed code joined
+        // wave 120).
         "model not deployed",
         "model_not_deployed",
         "model-not-deployed",
@@ -7297,6 +7615,37 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "engine-not-found",
         "engine.not.found",
         "enginenotfound",
+        // Wave 120 batch A: the typed deprecated /
+        // sunset / end-of-life model codes and the
+        // missing-repository code state the same
+        // dead-candidate verdict as
+        // `model_decommissioned` (code spellings
+        // only: spaced deprecation prose may still
+        // serve and stays unjudged).
+        "model_deprecated",
+        "model-deprecated",
+        "model.deprecated",
+        "modeldeprecated",
+        "deprecated_model",
+        "deprecated-model",
+        "deprecated.model",
+        "deprecatedmodel",
+        "model_sunset",
+        "model-sunset",
+        "model.sunset",
+        "modelsunset",
+        "model_end_of_life",
+        "model-end-of-life",
+        "model.end.of.life",
+        "modelendoflife",
+        "repository_not_found",
+        "repository-not-found",
+        "repository.not.found",
+        "repositorynotfound",
+        "repo_not_found",
+        "repo-not-found",
+        "repo.not.found",
+        "reponotfound",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -7739,18 +8088,29 @@ pub fn pre_stream_effective_status(status: u16, detail: &str) -> u16 {
         // its status below, as mid-stream now judges.
         return status;
     }
-    if is_rate_limit_wording(detail) {
+    // Wave 120 batch A: a quota/billing verdict on
+    // a client/candidate envelope stands for its
+    // 429/402 exactly as the in-stream twin books
+    // it — judged at the envelope the terminal
+    // verdict was a generic client error — and the
+    // arm order matches the in-stream vocabulary
+    // order, so a transient code beside an auth/
+    // permission/billing verdict no longer masks
+    // the actionable fault.
+    if is_rate_limit_wording(detail) || is_quota_wording(detail) {
         429
     } else if is_overloaded_wording(detail) {
         529
-    } else if let Some(status) = transient_upstream_status(detail) {
-        // Wave 117 batch A: see
-        // `transient_upstream_status`.
-        status
     } else if is_auth_wording(detail) {
         401
     } else if is_permission_wording(detail) {
         403
+    } else if is_clear_account_wording(detail) || is_account_billing_wording(detail) {
+        402
+    } else if let Some(status) = transient_upstream_status(detail) {
+        // Wave 117 batch A: see
+        // `transient_upstream_status`.
+        status
     } else {
         status
     }
@@ -8303,6 +8663,70 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "exceeded-current-quota",
         "exceeded.current.quota",
         "exceededcurrentquota",
+        // Wave 120 batch A: the plan-required,
+        // service-quota, and free-quota account
+        // states every sibling shares, as their
+        // subscription/quota twins above.
+        "plan required",
+        "plan_required",
+        "plan-required",
+        "plan.required",
+        "planrequired",
+        "paid plan required",
+        "paid_plan_required",
+        "paid-plan-required",
+        "paid.plan.required",
+        "paidplanrequired",
+        "plan upgrade required",
+        "plan_upgrade_required",
+        "plan-upgrade-required",
+        "plan.upgrade.required",
+        "planupgraderequired",
+        "upgrade plan required",
+        "upgrade_plan_required",
+        "upgrade-plan-required",
+        "upgrade.plan.required",
+        "upgradeplanrequired",
+        "premium plan required",
+        "premium_plan_required",
+        "premium-plan-required",
+        "premium.plan.required",
+        "premiumplanrequired",
+        "upgrade your plan",
+        "upgrade_your_plan",
+        "upgrade-your-plan",
+        "upgrade.your.plan",
+        "upgradeyourplan",
+        "requires a paid plan",
+        "requires_a_paid_plan",
+        "requires-a-paid-plan",
+        "requires.a.paid.plan",
+        "requiresapaidplan",
+        "requires an upgraded plan",
+        "requires_an_upgraded_plan",
+        "requires-an-upgraded-plan",
+        "requires.an.upgraded.plan",
+        "requiresanupgradedplan",
+        "service quota exceeded",
+        "service_quota_exceeded",
+        "service-quota-exceeded",
+        "service.quota.exceeded",
+        "servicequotaexceeded",
+        "service quota exceeded exception",
+        "service_quota_exceeded_exception",
+        "service-quota-exceeded-exception",
+        "service.quota.exceeded.exception",
+        "servicequotaexceededexception",
+        "free quota exhausted",
+        "free_quota_exhausted",
+        "free-quota-exhausted",
+        "free.quota.exhausted",
+        "freequotaexhausted",
+        "free quota exceeded",
+        "free_quota_exceeded",
+        "free-quota-exceeded",
+        "free.quota.exceeded",
+        "freequotaexceeded",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -8519,6 +8943,34 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         // Wave 119 batch A: bare `throttling`, as
         // the rate-limit verdict judges it.
         "throttling",
+        // Wave 120 batch A: the bandwidth/connection
+        // pacing verdict on an auth envelope, as
+        // `throttling` already states.
+        "bandwidth limit exceeded",
+        "bandwidth_limit_exceeded",
+        "bandwidth-limit-exceeded",
+        "bandwidth.limit.exceeded",
+        "bandwidthlimitexceeded",
+        "bandwidth limit reached",
+        "bandwidth_limit_reached",
+        "bandwidth-limit-reached",
+        "bandwidth.limit.reached",
+        "bandwidthlimitreached",
+        "bandwidth exceeded",
+        "bandwidth_exceeded",
+        "bandwidth-exceeded",
+        "bandwidth.exceeded",
+        "bandwidthexceeded",
+        "connection limit exceeded",
+        "connection_limit_exceeded",
+        "connection-limit-exceeded",
+        "connection.limit.exceeded",
+        "connectionlimitexceeded",
+        "connection limit reached",
+        "connection_limit_reached",
+        "connection-limit-reached",
+        "connection.limit.reached",
+        "connectionlimitreached",
     ];
     let lower = text.to_ascii_lowercase();
     // Wave 114 batch A: every account-blocked /
@@ -8658,6 +9110,13 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // Tencent/Alibaba field spellings.
             "Code",
             "Type",
+            // Wave 120 batch A: HubSpot `category`
+            // and Stripe `decline_code` typed fields.
+            "category",
+            "error_category",
+            "errorCategory",
+            "decline_code",
+            "declineCode",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(raw)) => {
@@ -13149,6 +13608,241 @@ mod in_stream_error_status_tests {
             assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
             assert!(
                 !scrubbed.contains("abcdefghij0123"),
+                "{input} -> {scrubbed}"
+            );
+        }
+    }
+    #[test]
+    fn deferred_verdicts_and_quota_parity_wave120() {
+        // Wave 120 batch A: the clearly-correct slice
+        // of the wave-119 deferred forms (typed
+        // `capacity_exceeded` overload beside
+        // `out_of_capacity`, `bandwidth_limit_exceeded`
+        // pacing, plan-required account state beside
+        // `subscription_required`, and the typed
+        // deprecated/sunset model codes beside
+        // `model_decommissioned`) read as a terminal
+        // client error or a generic fault; a quota/
+        // billing verdict on a client envelope kept
+        // the envelope status pre-stream where the
+        // in-stream twin books 429/402 (and a transient
+        // code beside an auth verdict masked it);
+        // standard service-quota/free-quota, content-
+        // filtered, access, connection, and model-
+        // loading codes stated no verdict; HubSpot
+        // `category` / Stripe `decline_code` envelopes
+        // stated it where no reader judged it; day-unit
+        // and estimated-time stated waits paced
+        // nothing; and standard key prefixes leaked
+        // through the scrubber. Bare `upgrade_required`
+        // stays deferred (the 426 protocol verdict
+        // states it too), as does spaced context
+        // capacity prose.
+        for detail in [
+            "request failed (code: capacity_exceeded)",
+            "request failed (code: CapacityExceeded)",
+            "request failed (code: too_many_connections)",
+        ] {
+            assert!(super::is_overloaded_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                529,
+                "{detail}"
+            );
+        }
+        assert!(!super::is_overloaded_wording(
+            "context capacity exceeded for this request"
+        ));
+        for detail in [
+            "request failed (code: bandwidth_limit_exceeded)",
+            "bandwidth limit exceeded",
+            "request failed (code: connection_limit_exceeded)",
+        ] {
+            assert!(super::is_rate_limit_wording(detail), "{detail}");
+            assert!(super::is_quota_account_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                429,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: plan_required)",
+            "request failed (code: paid_plan_required)",
+            "request failed (code: plan_upgrade_required)",
+            "upgrade your plan to use this model",
+        ] {
+            assert!(super::is_account_billing_wording(detail), "{detail}");
+            assert!(super::is_clear_account_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                402,
+                "{detail}"
+            );
+        }
+        assert!(!super::is_account_billing_wording(
+            "request failed (code: upgrade_required)"
+        ));
+        for detail in [
+            "request failed (code: model_deprecated)",
+            "request failed (code: ModelDeprecated)",
+            "request failed (code: model_sunset)",
+            "request failed (code: model_end_of_life)",
+            "request failed (code: repository_not_found)",
+        ] {
+            assert!(super::is_invalid_model_wording(detail), "{detail}");
+            assert!(super::is_dead_model_only_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(503, detail),
+                400,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: service_quota_exceeded)",
+            "request failed (code: ServiceQuotaExceededException)",
+            "request failed (code: free_quota_exhausted)",
+            "free quota exhausted",
+        ] {
+            assert!(super::is_quota_wording(detail), "{detail}");
+            assert!(super::is_clear_account_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                429,
+                "{detail}"
+            );
+        }
+        // Quota/billing effective-status parity with
+        // the in-stream twin, and the transient code
+        // no longer masks the auth/permission/billing
+        // verdict beside it.
+        for (status, detail, want) in [
+            (400u16, "quota exceeded", 429u16),
+            (404, "daily limit reached", 429),
+            (400, "billing_error: payment required", 402),
+            (409, "insufficient_quota; billing_error", 429),
+            (400, "server_error; invalid api key", 401),
+            (400, "server_error; permission denied", 403),
+            (400, "server_error; billing_error", 402),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(status, detail),
+                want,
+                "{status} {detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: content_filtered)",
+            "content was filtered",
+        ] {
+            assert!(super::is_content_filter_wording(detail), "{detail}");
+            assert!(super::is_content_filter_only_wording(detail), "{detail}");
+        }
+        assert!(super::is_content_filter_error(&json!({
+            "candidates": [{"finishReason": "SAFETY"}]
+        })));
+        assert!(super::is_content_filter_error(&json!({
+            "candidates": [{"finishReason": "RECITATION"}]
+        })));
+        assert!(super::is_content_filter_error(&json!({
+            "choices": [{"finish_reason": "content_filter"}]
+        })));
+        for (detail, want) in [
+            ("request failed (code: insufficient_access)", 403u16),
+            ("request failed (code: insufficient_privilege)", 403),
+            ("request failed (code: not_authed)", 401),
+            ("request failed (code: OAuthException)", 401),
+            ("request failed (code: model_loading)", 502),
+            ("model is currently loading", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                want,
+                "{detail}"
+            );
+        }
+        for (error, want) in [
+            (json!({"type": "capacity_exceeded"}), 529u16),
+            (json!({"type": "bandwidth_limit_exceeded"}), 429),
+            (json!({"type": "plan_required"}), 402),
+            (json!({"type": "model_deprecated"}), 400),
+            (json!({"type": "service_quota_exceeded"}), 429),
+            (json!({"type": "content_filtered"}), 403),
+            (json!({"category": "RATE_LIMITS", "message": "slow"}), 429),
+            (
+                json!({"error": {"decline_code": "insufficient_funds", "message": "declined"}}),
+                402,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        assert!(
+            super::error_detail(&json!({"category": "RATE_LIMITS", "message": "slow"}), 400)
+                .contains("RATE_LIMITS")
+        );
+        assert!(super::is_content_filter_error(&json!({
+            "category": "content_filter", "message": "blocked"
+        })));
+        for (body, want) in [
+            (json!({"estimated_time": 20}), 20u64),
+            (json!({"error": {"estimatedTime": 30}}), 30),
+            (json!({"error": {"retry_after_days": 1}}), 86_400),
+            (json!({"error": {"available_in_seconds": 60}}), 60),
+            (json!({"error": {"next_retry_in": 45}}), 45),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(want)),
+                "{body}"
+            );
+        }
+        for (text, want) in [
+            ("back in 60 seconds", 60u64),
+            ("return after 60 seconds", 60),
+            ("try once more in 60 seconds", 60),
+            ("retry in twenty-five minutes", 1500),
+            ("retry in between 15 and 30 seconds", 30),
+        ] {
+            assert_eq!(
+                parse_stated_wait(text),
+                Some(Duration::from_secs(want)),
+                "{text}"
+            );
+        }
+        // Split so the fake shapes are not themselves
+        // contiguous credential-shaped strings in the
+        // source (push protection flags them).
+        for prefix in [
+            "rk_test_",
+            "cfat_",
+            "cfut_",
+            "nfp_",
+            "pscale_tkn_",
+            "glcbt-",
+            "glptt-",
+            "ops_",
+            "sntryu_",
+            "figu_",
+            "KGAT_",
+            "rpa_",
+            "ak-",
+            "as-",
+        ] {
+            let input = format!("key {prefix}{}", "abcdefghij0123456789klmnop");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
+            assert!(
+                !scrubbed.contains("abcdefghij0123"),
+                "{input} -> {scrubbed}"
+            );
+        }
+        // AWS access-key id prefixes beside AKIA/ASIA.
+        for prefix in ["ABIA", "ACCA", "AGPA", "AIDA", "AROA"] {
+            let input = format!("key {prefix}{} end", "0123456789ABCDEF");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
+            assert!(
+                !scrubbed.contains("0123456789ABCDEF"),
                 "{input} -> {scrubbed}"
             );
         }
