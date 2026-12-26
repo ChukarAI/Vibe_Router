@@ -251,7 +251,23 @@ if (-not $AuthorityOk) {
 # batch C, install.sh parity): a mirror base carrying
 # credentials was printed verbatim in the
 # download-failure message below, where logs keep it.
-$DisplayBaseUrl = $BaseUrl -replace '^(https?://)[^/@]+@', '$1***@'
+# The userinfo match is greedy to the LAST `@` in the
+# authority (wave 118 batch C, install.sh parity): a
+# password carrying an `@` leaked everything after
+# the first one into the printed form.
+$DisplayBaseUrl = $BaseUrl -replace '^(https?://)[^/]+@', '$1***@'
+# A loopback mirror must never be reached through a
+# proxy (wave 118 batch C, install.sh parity): the
+# [::1] spelling is the one proxy handling does not
+# auto-bypass. -NoProxy exists only on newer
+# PowerShell hosts, so it is splatted in only where
+# the parameter exists.
+$MirrorHost = if ($HostPort -match '^\[(.+)\]') { $Matches[1] } else { ($HostPort -split ':')[0] }
+$IsLoopbackMirror = ($MirrorHost -in @('::1', '0:0:0:0:0:0:0:1', 'localhost', 'localhost.', '0.0.0.0')) -or ($MirrorHost -like '127.*')
+$DownloadArgs = @{}
+if ($IsLoopbackMirror -and (Get-Command Invoke-WebRequest).Parameters.ContainsKey('NoProxy')) {
+    $DownloadArgs['NoProxy'] = $true
+}
 $Archive = "vibe-router-$Version-$Target.zip"
 
 $Tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("vibe-router-install-" + [guid]::NewGuid())
@@ -264,19 +280,25 @@ try {
     # remedy instead of leaving a bare web error as the whole
     # explanation (wave 99 batch C).
     try {
-        Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile (Join-Path $Tmp $Archive)
-        Invoke-WebRequest -Uri "$BaseUrl/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
+        Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/$Archive" -OutFile (Join-Path $Tmp $Archive)
+        Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
     } catch {
         throw "install: download failed from $DisplayBaseUrl - release v$Version may not publish installer assets for $Target yet (the first release with them is 1.0.0). Build from source instead (see README Install). ($($_.Exception.Message))"
     }
 
     $expected = $null
     foreach ($line in Get-Content (Join-Path $Tmp "checksums.txt")) {
-        $parts = $line -split '\s+'
+        # A leading-space line split into an empty first
+        # field and read as no entry, a UTF-8 BOM glued
+        # itself to the first digest, and a `.\name`
+        # filename (the Windows path spelling) read as
+        # no entry (wave 118 batch C, install.sh
+        # parity); trim and normalise before matching.
+        $parts = (($line -replace '^\uFEFF', '').Trim()) -split '\s+'
         # A mirror checksums.txt may spell the filename
         # `./name` or `*name` (wave 102 batch C,
         # install.sh parity); normalise before matching.
-        $entry = if ($parts.Count -ge 2) { $parts[1] -replace '^\./', '' -replace '^\*', '' } else { $null }
+        $entry = if ($parts.Count -ge 2) { $parts[1] -replace '^\./', '' -replace '^\.\\', '' -replace '^\*', '' } else { $null }
         if ($entry -eq $Archive) {
             # Duplicate entries (wave 111 batch C):
             # install.sh fails closed on them; taking
@@ -358,22 +380,33 @@ try {
     # or `\.` (wave 117 batch C, install.sh parity)
     # name the same directory, but the raw comparison
     # falsely said the install dir was not on PATH.
-    # Normalise each entry before comparing.
-    $PathEntries = @()
-    foreach ($entry in ($env:PATH -split ';')) {
-        $normalized = $entry
-        while ($normalized.Length -gt 1) {
-            $trimmed = $normalized.TrimEnd('\', '/')
-            if ($trimmed.EndsWith('\.') -or $trimmed.EndsWith('/.')) {
-                $normalized = $trimmed.Substring(0, $trimmed.Length - 2)
-            } else {
-                $normalized = $trimmed
-                break
+    # Wave 118 batch C: the same false note for a
+    # doubled separator, an interior `\.` or `..`
+    # segment, forward-slash spellings, and a
+    # relative entry. Compare full paths instead:
+    # GetFullPath resolves every spelling above
+    # (relative against the current location, which
+    # is where a relative PATH entry resolves too).
+    # An empty entry names nothing here (PowerShell
+    # does not run bare commands from the cwd), and
+    # a drive root keeps its trailing separator (the
+    # wave-117 drive-relative trap).
+    function Get-CanonicalDir([string]$Path) {
+        if (-not $Path) { return "" }
+        try {
+            $candidate = $Path
+            if (-not [System.IO.Path]::IsPathRooted($candidate)) {
+                $candidate = Join-Path (Get-Location).Path $candidate
             }
+            $full = [System.IO.Path]::GetFullPath($candidate)
+        } catch {
+            return $Path
         }
-        $PathEntries += $normalized
+        if ($full.Length -gt 3) { $full = $full.TrimEnd('\', '/') }
+        return $full
     }
-    if ($PathEntries -notcontains $InstallDir.TrimEnd('\', '/')) {
+    $PathEntries = @($env:PATH -split ';' | ForEach-Object { Get-CanonicalDir $_ })
+    if ($PathEntries -notcontains (Get-CanonicalDir $InstallDir)) {
         Write-Host "Note: $InstallDir is not on your PATH - add it, or run the binary by full path."
         # Quoted call-operator form (wave 100 batch C):
         # an unquoted path with spaces does not run in

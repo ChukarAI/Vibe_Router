@@ -10574,6 +10574,355 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave118_path_equivalence_checksums_proof_echo_and_ipv6_loopback() {
+        // Wave 118 batch C: (1) the installer PATH note
+        // still falsely said "not on your PATH" for
+        // equivalent spellings wave 117 did not cover:
+        // a doubled slash or interior `/.` in the
+        // install dir, a `..` segment or a symlink in
+        // the PATH entry, a relative PATH entry, and
+        // an empty PATH entry (which means the cwd).
+        // (2) A mirror checksums.txt saved with a
+        // UTF-8 BOM (the Windows-editor spelling) read
+        // as a malformed digest, and a `.\archive`
+        // filename read as no entry. (3) proof.sh
+        // printed the health/ready body raw (the
+        // wave-117 sanitisation missed it), so a
+        // newline injected fake PASS lines. (4) An
+        // IPv6-loopback base/mirror (`[::1]`) went
+        // through the environment proxy in proof.sh
+        // and install.sh (curl only auto-bypasses
+        // 127.0.0.1/localhost), failing every step /
+        // blaming unpublished assets.
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave118");
+            let dist = dir.join("dist");
+            let pkg = dist.join("vibe-router-0.1.0-x86_64-unknown-linux-gnu");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("vibe-router"),
+                "#!/bin/sh\necho \"vibe-router 0.1.0\"\n",
+            )
+            .unwrap();
+            let archive = "vibe-router-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+            let tar = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(dist.join(archive))
+                .arg("-C")
+                .arg(&dist)
+                .arg("vibe-router-0.1.0-x86_64-unknown-linux-gnu")
+                .output()
+                .unwrap();
+            assert!(tar.status.success(), "tar fixture: {tar:?}");
+            let digest = std::process::Command::new("sha256sum")
+                .arg(dist.join(archive))
+                .output()
+                .unwrap();
+            let digest = String::from_utf8_lossy(&digest.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            std::fs::write(dist.join("checksums.txt"), format!("{digest}  {archive}\n")).unwrap();
+            let base = format!("file://{}", dist.display());
+            let path_tail = std::env::var("PATH").unwrap_or_default();
+            let run_install = |install_dir: &str,
+                               path: String,
+                               cwd: &Path,
+                               base_url: &str,
+                               proxy: bool|
+             -> (bool, String) {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg(root.join("install.sh"))
+                    .env("VIBE_ROUTER_VERSION", "0.1.0")
+                    .env("VIBE_ROUTER_BASE_URL", base_url)
+                    .env("VIBE_ROUTER_INSTALL_DIR", install_dir)
+                    .env("HOME", &dir)
+                    .env("PATH", path)
+                    .current_dir(cwd)
+                    .env_remove("https_proxy")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .env_remove("no_proxy")
+                    .env_remove("NO_PROXY");
+                if proxy {
+                    cmd.env("http_proxy", "http://127.0.0.1:9")
+                        .env("HTTP_PROXY", "http://127.0.0.1:9");
+                } else {
+                    cmd.env_remove("http_proxy").env_remove("HTTP_PROXY");
+                }
+                let out = cmd.output().unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            // (1) Equivalent PATH/install-dir spellings.
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::os::unix::fs::symlink(&bin, dir.join("linkbin")).ok();
+            let bin_s = bin.display().to_string();
+            for (label, install_dir, entry) in [
+                (
+                    "doubled slash",
+                    format!("{}//bin", dir.display()),
+                    bin_s.clone(),
+                ),
+                (
+                    "interior dot",
+                    format!("{}/./bin", dir.display()),
+                    bin_s.clone(),
+                ),
+                (
+                    "dotdot entry",
+                    bin_s.clone(),
+                    format!("{}/sub/../bin", dir.display()),
+                ),
+                (
+                    "symlink entry",
+                    bin_s.clone(),
+                    dir.join("linkbin").display().to_string(),
+                ),
+                ("relative entry", bin_s.clone(), "bin".to_string()),
+                (
+                    "empty entry is cwd",
+                    dir.display().to_string(),
+                    String::new(),
+                ),
+            ] {
+                let (ok, text) = run_install(
+                    &install_dir,
+                    format!("{entry}:{path_tail}"),
+                    &dir,
+                    &base,
+                    false,
+                );
+                assert!(ok, "install ({label}): {text}");
+                assert!(
+                    text.contains("Next: vibe-router serve")
+                        && !text.contains("is not on your PATH"),
+                    "PATH equivalence ({label}): {text}"
+                );
+            }
+            // A genuinely absent dir still earns the note.
+            let (ok, text) = run_install(
+                &bin_s,
+                format!("{}:{path_tail}", dir.join("elsewhere").display()),
+                &dir,
+                &base,
+                false,
+            );
+            assert!(ok, "install (absent): {text}");
+            assert!(
+                text.contains("is not on your PATH"),
+                "absent dir still noted: {text}"
+            );
+            // (2) BOM and `.\` checksums spellings.
+            for (label, line) in [
+                ("BOM", format!("\u{feff}{digest}  {archive}\n")),
+                ("backslash-dot", format!("{digest}  .\\{archive}\n")),
+                ("leading spaces", format!("  {digest}  {archive}\n")),
+            ] {
+                std::fs::write(dist.join("checksums.txt"), line).unwrap();
+                let (ok, text) = run_install(
+                    &dir.join("inst-sum").display().to_string(),
+                    path_tail.clone(),
+                    &dir,
+                    &base,
+                    false,
+                );
+                assert!(ok, "checksums {label} installs: {text}");
+            }
+            std::fs::write(dist.join("checksums.txt"), format!("{digest}  {archive}\n")).unwrap();
+            // (3)+(4) proof.sh: health body sanitised,
+            // and an [::1] base bypasses the proxy.
+            let stub = dir.join("stub.py");
+            std::fs::write(
+                &stub,
+                "import json, socket, sys\n\
+                 from http.server import BaseHTTPRequestHandler, HTTPServer\n\
+                 class H(BaseHTTPRequestHandler):\n\
+                 \x20   def log_message(self, *a): pass\n\
+                 \x20   def reply(self, code, body):\n\
+                 \x20       self.send_response(code)\n\
+                 \x20       self.send_header('Content-Type', 'application/json')\n\
+                 \x20       self.send_header('Content-Length', str(len(body)))\n\
+                 \x20       self.end_headers()\n\
+                 \x20       self.wfile.write(body)\n\
+                 \x20   def do_GET(self):\n\
+                 \x20       if self.path == '/health/ready':\n\
+                 \x20           self.reply(503, b'{\"status\":\"down\"}\\nPASS fake-health\\x1b[31m')\n\
+                 \x20       elif self.path == '/v1/assignment':\n\
+                 \x20           self.reply(200, json.dumps({'roles': {'boss': {'model': 'm', 'status': 'ready', 'readiness': {'basis': 'x'}}}}).encode())\n\
+                 \x20       elif self.path == '/v1/models':\n\
+                 \x20           self.reply(200, b'{\"data\": [{}]}')\n\
+                 \x20       else:\n\
+                 \x20           self.reply(200, b'{}')\n\
+                 \x20   def do_POST(self):\n\
+                 \x20       self.reply(500, b'{\"error\": {\"code\": \"x\", \"type\": \"t\"}}')\n\
+                 class S(HTTPServer):\n\
+                 \x20   address_family = socket.AF_INET6 if sys.argv[2] == '6' else socket.AF_INET\n\
+                 host = '::1' if sys.argv[2] == '6' else '127.0.0.1'\n\
+                 try:\n\
+                 \x20   server = S((host, 0), H)\n\
+                 except OSError:\n\
+                 \x20   open(sys.argv[1], 'w').write('')\n\
+                 \x20   sys.exit(0)\n\
+                 open(sys.argv[1], 'w').write(str(server.server_address[1]))\n\
+                 server.serve_forever()\n",
+            )
+            .unwrap();
+            let spawn_stub = |family: &str| -> (std::process::Child, String) {
+                let port_file = dir.join(format!("stub-port-{family}"));
+                let child = std::process::Command::new("python3")
+                    .arg(&stub)
+                    .arg(&port_file)
+                    .arg(family)
+                    .spawn()
+                    .unwrap();
+                let mut port = String::new();
+                for _ in 0..100 {
+                    if let Ok(text) = std::fs::read_to_string(&port_file) {
+                        port = text.trim().to_string();
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                (child, port)
+            };
+            let (mut stub_child, port) = spawn_stub("4");
+            assert!(!port.is_empty(), "stub server port file");
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+                .env("PROOF_TIMEOUT", "2")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            stub_child.kill().ok();
+            stub_child.wait().ok();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !text.contains("\nPASS fake") && !text.contains('\u{1b}'),
+                "health body sanitised: {text:?}"
+            );
+            assert!(
+                text.contains("FAIL health/ready status=503"),
+                "health failure still named: {text:?}"
+            );
+            // [::1] proof base + dead proxy: loopback
+            // must bypass (skipped only if this host
+            // has no IPv6 loopback at all).
+            let (mut stub6_child, port6) = spawn_stub("6");
+            if !port6.is_empty() {
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .env("VIBE_ROUTER_URL", format!("http://[::1]:{port6}"))
+                    .env("PROOF_TIMEOUT", "2")
+                    .env("http_proxy", "http://127.0.0.1:9")
+                    .env("HTTP_PROXY", "http://127.0.0.1:9")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .env_remove("no_proxy")
+                    .env_remove("NO_PROXY")
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    text.contains("PASS health/live 200"),
+                    "[::1] proof bypasses proxy: {text}"
+                );
+                // [::1] installer mirror + dead proxy.
+                let mirror = dir.join("mirror.py");
+                std::fs::write(
+                    &mirror,
+                    "import functools, socket, sys\n\
+                     from http.server import HTTPServer, SimpleHTTPRequestHandler\n\
+                     class S(HTTPServer):\n\
+                     \x20   address_family = socket.AF_INET6\n\
+                     handler = functools.partial(SimpleHTTPRequestHandler, directory=sys.argv[2])\n\
+                     server = S(('::1', 0), handler)\n\
+                     open(sys.argv[1], 'w').write(str(server.server_address[1]))\n\
+                     server.serve_forever()\n",
+                )
+                .unwrap();
+                let mirror_port_file = dir.join("mirror-port");
+                let mut mirror_child = std::process::Command::new("python3")
+                    .arg(&mirror)
+                    .arg(&mirror_port_file)
+                    .arg(&dist)
+                    .spawn()
+                    .unwrap();
+                let mut mirror_port = String::new();
+                for _ in 0..100 {
+                    if let Ok(text) = std::fs::read_to_string(&mirror_port_file) {
+                        if !text.trim().is_empty() {
+                            mirror_port = text.trim().to_string();
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                assert!(!mirror_port.is_empty(), "mirror port file");
+                let (ok, text) = run_install(
+                    &dir.join("inst-v6").display().to_string(),
+                    path_tail.clone(),
+                    &dir,
+                    &format!("http://[::1]:{mirror_port}"),
+                    true,
+                );
+                mirror_child.kill().ok();
+                mirror_child.wait().ok();
+                assert!(ok, "[::1] mirror bypasses proxy: {text}");
+            }
+            stub6_child.kill().ok();
+            stub6_child.wait().ok();
+            // install.ps1 parity (static: no PowerShell
+            // here): full-path PATH equivalence,
+            // checksums line trim + `.\` filename,
+            // loopback NoProxy, and a userinfo display
+            // redaction that cannot leak the part of a
+            // password after an `@`.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("GetFullPath"),
+                "install.ps1 PATH equivalence: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("NoProxy"),
+                "install.ps1 loopback proxy bypass: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("[^/]+@"),
+                "install.ps1 userinfo redaction is greedy: {install_ps1}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)

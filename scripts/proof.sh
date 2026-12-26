@@ -456,8 +456,12 @@ DISPLAY_BASE="$(redact_base)"
 # status=000 against a healthy loopback router, exactly
 # the wall demo.sh already guards). Only loopback
 # bypasses; a remote base still uses the proxy as the
-# environment intends.
-export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+# environment intends. The IPv6 loopback spelling is
+# listed too (wave 118 batch C): curl auto-bypasses
+# 127.0.0.1/localhost but not [::1], and the bare
+# `::1` entry (not `[::1]`) is the spelling its
+# no_proxy matching accepts.
+export no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}"
 export NO_PROXY="$no_proxy"
 
 for tool in curl python3; do
@@ -588,7 +592,10 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
 [ "$STATUS" = 200 ] && pass "health/live 200" || fail "health/live status=$STATUS"
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
-[ "$STATUS" = 200 ] && pass "health/ready 200" || fail "health/ready status=$STATUS body=$BODY"
+# The health body is server-derived like the values
+# wave 117 sanitised; printing it raw let a newline
+# inject fake PASS lines (wave 118 batch C).
+[ "$STATUS" = 200 ] && pass "health/ready 200" || fail "health/ready status=$STATUS body=$(sanitize_display "$BODY")"
 
 # 2. Assignment: every role named and ready, readiness basis stated.
 BODY="$(req GET /v1/assignment)"; STATUS="$(cat "$STATUS_FILE")"

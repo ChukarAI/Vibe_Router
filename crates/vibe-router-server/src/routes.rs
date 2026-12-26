@@ -21860,6 +21860,13 @@ fn endpoint_hint(path: &str) -> Option<String> {
         "/api" => return Some("/api/status (dashboard at /)".to_string()),
         "/dashboard" => return Some("/ (the dashboard)".to_string()),
         "/health" => return Some("/health/live (or /health/ready)".to_string()),
+        // Wave 118 batch C: the k8s probe pair
+        // (`/livez` beside the served `/readyz`), the
+        // bare probe roots, and the bare usage root.
+        "/livez" | "/live" => return Some("/health/live".to_string()),
+        "/ready" => return Some("/health/ready".to_string()),
+        "/v1/health" => return Some("/health/ready (or /health/live)".to_string()),
+        "/api/usage" => return Some("/api/usage/recent".to_string()),
         "/v1/completions" => return Some("/v1/chat/completions".to_string()),
         _ => {}
     }
@@ -21892,6 +21899,27 @@ fn endpoint_hint(path: &str) -> Option<String> {
         let rest_v1 = format!("/v1{rest}");
         if KNOWN_ENDPOINTS.contains(&rest_v1.as_str()) {
             return Some(rest_v1);
+        }
+    }
+    // A `/v2` version slip, or a provider-name prefix
+    // pasted into the base URL (`/openai/v1/models`,
+    // `/anthropic/v1/messages`), plainly meant the
+    // known endpoint under it (wave 118 batch C).
+    if let Some(rest) = trimmed.strip_prefix("/v2") {
+        let v1 = format!("/v1{rest}");
+        if KNOWN_ENDPOINTS.contains(&v1.as_str()) {
+            return Some(v1);
+        }
+    }
+    for prefix in ["/openai", "/anthropic"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if KNOWN_ENDPOINTS.contains(&rest) {
+                return Some(rest.to_string());
+            }
+            let rest_v1 = format!("/v1{rest}");
+            if KNOWN_ENDPOINTS.contains(&rest_v1.as_str()) {
+                return Some(rest_v1);
+            }
         }
     }
     // Singular/plural slip on the last segment only:
@@ -30843,6 +30871,21 @@ mod wave77_batch_b_tests {
             ("GET", "/v1/./models", "/v1/models"),
             ("GET", "/v1/../v1/models", "/v1/models"),
             ("GET", "/./api/status", "/api/status"),
+            // Wave 118 batch C: the k8s probe pair
+            // (/livez beside the served /readyz), the
+            // bare probe roots, a /v2 version slip, a
+            // provider-name prefix pasted into the base
+            // URL, and the bare usage root all earned a
+            // bare 404 while their twins earned hints.
+            ("GET", "/livez", "/health/live"),
+            ("GET", "/live", "/health/live"),
+            ("GET", "/ready", "/health/ready"),
+            ("GET", "/v1/health", "/health/ready"),
+            ("GET", "/v2/models", "/v1/models"),
+            ("POST", "/v2/chat/completions", "/v1/chat/completions"),
+            ("GET", "/openai/v1/models", "/v1/models"),
+            ("POST", "/anthropic/v1/messages", "/v1/messages"),
+            ("GET", "/api/usage", "/api/usage/recent"),
         ] {
             let resp = request(state.clone(), method, path, &[], Value::Null).await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");

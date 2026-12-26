@@ -6,6 +6,29 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 118 batch C first-touch**: the installer
+  PATH note no longer falsely says the install dir
+  is not on PATH for equivalent spellings (doubled
+  slash or interior `/.` in the install dir, `..`
+  segment, symlink, or relative/empty PATH entry;
+  physical-directory comparison in install.sh,
+  full-path comparison in install.ps1), a mirror
+  checksums.txt saved with a UTF-8 BOM or a
+  `.\archive` filename installs instead of reading
+  as malformed/no entry (leading-space lines too in
+  install.ps1), proof.sh sanitises the health/ready
+  body it prints (a newline injected fake PASS
+  lines, the wave-117 twin it missed), an
+  IPv6-loopback (`[::1]`) proof base or installer
+  mirror bypasses the environment proxy instead of
+  failing every step / blaming unpublished assets,
+  install.ps1 redacts a userinfo password carrying
+  an `@` in full, and the 404 hint names the real
+  endpoint for `/livez`, `/live`, `/ready`,
+  `/v1/health`, a `/v2` version slip, a
+  provider-name base-URL prefix
+  (`/openai/v1/models`), and the bare `/api/usage`
+  root.
 - **Wave 117 numbers/deploy**: binary
   17,221,176 bytes (17.22 MB / 16.42 MiB, sha256
   `6c2b2314...779`), 2881 tests listed (batch C

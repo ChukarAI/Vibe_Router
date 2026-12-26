@@ -520,6 +520,7 @@ esac
 # default, which curl accepts).
 base_authority="${base_url#*://}"
 base_authority="${base_authority%%/*}"
+base_host=""
 case "$base_url_lower" in
   file://*)
     # curl accepts only an empty or localhost file
@@ -625,6 +626,20 @@ case "$base_url" in
     fi
     ;;
 esac
+# A loopback mirror must never be reached through a
+# proxy from the environment (wave 118 batch C): curl
+# auto-bypasses 127.0.0.1/localhost but not [::1], so
+# an IPv6-loopback mirror with http_proxy set failed
+# the download and blamed unpublished assets (the
+# proof.sh/healthcheck loopback class). Name the
+# bypass explicitly for every loopback spelling.
+set --
+base_host_lower="$(printf '%s' "$base_host" | tr '[:upper:]' '[:lower:]')"
+case "$base_host_lower" in
+  '[::1]'|'[0:0:0:0:0:0:0:1]'|'[::ffff:127.0.0.1]'|localhost|localhost.|127.*|0.0.0.0)
+    set -- --noproxy '*'
+    ;;
+esac
 archive="vibe-router-${version}-${target}.tar.gz"
 
 tmp="$(mktemp -d)"
@@ -634,9 +649,9 @@ echo "Downloading Vibe Router ${version} (${target})..."
 # installer assets (the old v0.1.0 release publishes none), not a
 # network problem: name that and the remedy instead of leaving a
 # bare curl 404 as the whole explanation (wave 99 batch C).
-curl -fsSL "${base_url}/${archive}" -o "${tmp}/${archive}" \
+curl -fsSL "$@" "${base_url}/${archive}" -o "${tmp}/${archive}" \
   || fail "download failed: ${display_base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
-curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
+curl -fsSL "$@" "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
   || fail "download failed: ${display_base_url}/checksums.txt — release v${version} may not publish installer assets yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 
 # Strip a trailing CR from the filename field: a
@@ -648,7 +663,12 @@ curl -fsSL "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
 # mismatch (install.ps1 already lowercases) and a
 # `./`-prefixed filename read as no entry; normalise
 # both, the digest comparison stays exact.
-expected="$(awk -v f="$archive" '{sub(/\r$/, "", $2); sub(/^\.\//, "", $2); sub(/^\*/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
+# A UTF-8 BOM (a mirror checksums.txt saved by a
+# Windows editor) glued itself to the first digest
+# and read as a malformed entry, and a `.\archive`
+# filename (the Windows path spelling) read as no
+# entry (wave 118 batch C, install.ps1 parity).
+expected="$(awk -v f="$archive" '{if (substr($1, 1, 3) == "\357\273\277") $1 = substr($1, 4); sub(/\r$/, "", $2); sub(/^\.\//, "", $2); sub(/^\.\\/, "", $2); sub(/^\*/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
 # Duplicate entries for the archive (wave 111 batch
 # C) failed closed, but as a "checksum mismatch"
 # whose expected and got digests were identical when
@@ -746,24 +766,42 @@ quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
 # (wave 117 batch C) name the same directory, but the
 # old whole-string comparison falsely said the install
 # dir was not on PATH (wave 110 normalised the install
-# dir spelling, not the PATH entries). Normalise each
-# entry the same way before comparing.
-on_path=0
-_path_rest="${PATH:-}:"
-while [ -n "$_path_rest" ]; do
-  _path_entry="${_path_rest%%:*}"
-  _path_rest="${_path_rest#*:}"
-  while [ "${#_path_entry}" -gt 1 ]; do
-    case "$_path_entry" in
-      */) _path_entry="${_path_entry%/}" ;;
-      */.) _path_entry="${_path_entry%/.}" ;;
+# dir spelling, not the PATH entries). Wave 118 batch
+# C: the same false note for a doubled slash or
+# interior `/.` in the install dir, a `..` segment or
+# a symlink in the PATH entry, a relative PATH entry,
+# and an empty PATH entry (which names the cwd).
+# Compare physical directories: an existing entry
+# canonicalises through cd/pwd -P (which resolves
+# every spelling above); a missing entry falls back
+# to its trimmed spelling and simply does not match.
+canonical_dir() {
+  _cd_path=$1
+  [ -n "$_cd_path" ] || _cd_path="."
+  if [ -d "$_cd_path" ]; then
+    (cd "$_cd_path" 2>/dev/null && pwd -P) && return 0
+  fi
+  while [ "${#_cd_path}" -gt 1 ]; do
+    case "$_cd_path" in
+      */) _cd_path="${_cd_path%/}" ;;
+      */.) _cd_path="${_cd_path%/.}" ;;
       *) break ;;
     esac
   done
-  if [ "$_path_entry" = "$INSTALL_DIR" ]; then
-    on_path=1
-  fi
-done
+  printf '%s' "$_cd_path"
+}
+on_path=0
+if [ -n "${PATH:-}" ]; then
+  _install_canonical="$(canonical_dir "$INSTALL_DIR")"
+  _path_rest="${PATH}:"
+  while [ -n "$_path_rest" ]; do
+    _path_entry="${_path_rest%%:*}"
+    _path_rest="${_path_rest#*:}"
+    if [ "$(canonical_dir "$_path_entry")" = "$_install_canonical" ]; then
+      on_path=1
+    fi
+  done
+fi
 if [ "$on_path" = 1 ]; then
   echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
 else
