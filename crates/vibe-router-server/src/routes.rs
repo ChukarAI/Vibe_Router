@@ -16268,6 +16268,27 @@ pub async fn model_retrieve(
             "no model id in path; GET /v1/models lists addressable models",
             "model_not_found",
         ),
+        // Replay-pending unknown id (wave 116 batch B):
+        // the listing cannot show a model the catalog
+        // snapshot replay has not registered yet, so a
+        // terminal 404 here is the wave-115 daily-free
+        // incident on the retrieve surface. Answer the
+        // same retryable 503 + Retry-After resolution
+        // answers while pending; after the replay the
+        // same id is the honest 404 below.
+        None if state.catalog_replay_pending() => {
+            let mut resp = openai_error_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!(
+                    "The model `{id}` is not listed yet; remote catalog replay \
+                     is still pending, so it may register momentarily — retry shortly"
+                ),
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
         None => openai_error_code(
             StatusCode::NOT_FOUND,
             &format!("The model `{id}` does not exist"),
@@ -25011,6 +25032,79 @@ mod health_probe_tests {
             .await;
             assert_eq!(resp.status(), StatusCode::NOT_FOUND, "unlisted bare id");
         }
+    }
+
+    /// Wave 116 batch B: retrieve judged an unlisted id
+    /// terminal 404 while the catalog snapshot replay
+    /// was still pending — the wave-115 daily-free
+    /// incident shape on the retrieve surface, where
+    /// resolution already answers retryable 503. The
+    /// listing the retrieve reads cannot show a model
+    /// the replay has not registered yet, so the honest
+    /// answer is the same retryable 503 + Retry-After;
+    /// once the replay lands, the same id is the honest
+    /// 404 again, and a listed id retrieves throughout.
+    #[tokio::test]
+    async fn models_retrieve_unknown_retryable_while_replay_pending_wave116() {
+        let state = keyed_state("127.0.0.1").await;
+        state.set_catalog_replay_pending(true);
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models/daily-free",
+            "127.0.0.1",
+            Some("inference-secret"),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "replay-pending unknown id is retryable, never terminal 404"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1"),
+            "short Retry-After, as resolution answers"
+        );
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+        // A listed id still retrieves while pending.
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models/p/m",
+            "127.0.0.1",
+            Some("inference-secret"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "listed id retrieves");
+        // The empty id names no model the replay could
+        // register: still the honest 404.
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/models/",
+            "127.0.0.1",
+            Some("inference-secret"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "empty id stays 404");
+        state.set_catalog_replay_pending(false);
+        let resp = request(
+            state,
+            "GET",
+            "/v1/models/daily-free",
+            "127.0.0.1",
+            Some("inference-secret"),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "after the replay the unknown id is the honest 404"
+        );
     }
 
     /// The image healthcheck probes readiness, not the

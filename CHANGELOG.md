@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 116 batch B load/assignment**: payload
+  flight panic verdict answers the standing stale
+  payload instead of panicking the herd into a 500
+  (only a cold herd re-panics); models retrieve
+  unknown id answers retryable 503 + Retry-After
+  while catalog replay is pending, as resolution
+  already did, instead of terminal 404. Deploy
+  scripts: canonical pid judgement (pid 0 and
+  leading-zero pids no longer read as already
+  running or kill unverified), wedged `ss` reads
+  port-held instead of spawning beside the holder,
+  supervisor quick-death counted once per spawn
+  (backoff no longer stacks on itself) and pre-bind
+  alive clock reset on respawn, watchdog test-clock
+  knob sanitized like the other knobs.
 - **Wave 115 numbers/deploy**: binary
   17,144,984 bytes (17.14 MB / 16.35 MiB, sha256
   `bd109d97...2222`), 2868 tests listed (batch C

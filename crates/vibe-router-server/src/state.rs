@@ -2822,12 +2822,23 @@ impl<T> PayloadFlight<T> {
                     // panic inside the window is the
                     // shared verdict for the herd,
                     // whatever generation churned between
-                    // the claims (wave 104 batch B).
+                    // the claims (wave 104 batch B). The
+                    // verdict stops serial recomputation;
+                    // it never withholds the bounded stale
+                    // answer (wave 116 batch B): with a
+                    // landed payload standing, the herd
+                    // answers it exactly as both claimers
+                    // did, instead of panicking into a 500
+                    // while its wait bound stands unspent.
+                    // Only a cold herd re-panics.
                     let panic_count = match self.shared.inner.lock().panic_verdict {
                         Some((at, count)) if at.elapsed() < Duration::from_secs(5) => count,
                         _ => 0,
                     };
                     if panic_count >= 2 {
+                        if let Some(stale_payload) = &stale {
+                            return stale_payload.clone();
+                        }
                         panic!("payload compute panicked");
                     }
                     continue;
@@ -9775,6 +9786,87 @@ mod tests {
             .expect("waiter finishes")
             .expect("waiter task");
         assert_eq!(waited["n"], 2, "waiter re-claims after the panic");
+    }
+
+    #[tokio::test]
+    async fn payload_flight_panic_verdict_answers_stale_wave116() {
+        // Wave 116 batch B: the shared panic verdict
+        // (wave 100 batch B) panicked every waiter past
+        // the second compute panic, even while a landed
+        // payload stood to answer stale — the claimers
+        // answered that stale payload, their herd twins
+        // got a 500 for the same compute. The verdict
+        // exists to stop serial recomputation, not to
+        // withhold the bounded stale answer; only a
+        // cold herd (nothing landed) re-panics.
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
+        let landed = flight
+            .get_or_compute(|| async { Arc::new(serde_json::json!({ "n": 1 })) })
+            .await;
+        assert_eq!(landed["n"], 1);
+        // Past the TTL the landed payload is the stale
+        // answer, not the fresh cache.
+        tokio::time::sleep(ASSIGNMENT_PAYLOAD_TTL + Duration::from_millis(50)).await;
+        let computes = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let panicking =
+            |computes: Arc<AtomicUsize>, entered: Arc<AtomicBool>, released: Arc<AtomicBool>| {
+                move || {
+                    let computes = computes.clone();
+                    let entered = entered.clone();
+                    let released = released.clone();
+                    async move {
+                        computes.fetch_add(1, Ordering::Relaxed);
+                        entered.store(true, Ordering::Relaxed);
+                        while !released.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        panic!("compute boom");
+                    }
+                }
+            };
+        let mut handles = Vec::new();
+        {
+            let flight = flight.clone();
+            let compute = panicking(computes.clone(), entered.clone(), released.clone());
+            handles.push(tokio::spawn(
+                async move { flight.get_or_compute(compute).await },
+            ));
+        }
+        for _ in 0..400 {
+            if entered.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(entered.load(Ordering::Relaxed), "claimer entered compute");
+        for _ in 0..5 {
+            let flight = flight.clone();
+            let compute = panicking(computes.clone(), entered.clone(), released.clone());
+            handles.push(tokio::spawn(
+                async move { flight.get_or_compute(compute).await },
+            ));
+        }
+        // Let the herd assemble behind the flight, well
+        // inside its wait bound, then panic the compute:
+        // one waiter re-claims and panics again, the
+        // rest meet the shared verdict with the stale
+        // payload standing and their bound unspent.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        released.store(true, Ordering::Relaxed);
+        for handle in handles {
+            let payload = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .expect("poll finishes")
+                .expect("stale payload answers, never a herd panic");
+            assert_eq!(payload["n"], 1, "landed payload answers stale");
+        }
+        assert_eq!(
+            computes.load(Ordering::Relaxed),
+            2,
+            "one re-claim, then the shared verdict"
+        );
     }
 
     #[tokio::test]
