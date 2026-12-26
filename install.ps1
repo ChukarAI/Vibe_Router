@@ -180,11 +180,46 @@ if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
     }
 } elseif ($HostPort -match '^([A-Za-z0-9._-]+)(?::([0-9]*))?$') {
     $BaseHost = $Matches[1]
+    $CapturedPort = $Matches[2]
     if ($BaseHost -notmatch '^\.' -and $BaseHost -notmatch '\.\.' -and
         $BaseHost -notmatch '^-' -and $BaseHost -notmatch '-$' -and
         $BaseHost -notmatch '\.-' -and $BaseHost -notmatch '-\.') {
-        $AuthorityOk = $true
-        $BasePort = $Matches[2]
+        # An all-numeric dotted host is judged as a URL
+        # IPv4 spelling (wave 116 batch C, install.sh
+        # parity): `999.1.1.1`, `1.2.3.4.5`, `08.1.1.1`,
+        # `256.1`, and `4294967296` passed the charset
+        # check, reached the download verbatim, and the
+        # failure blamed unpublished assets. One to four
+        # labels; a leading zero spells octal
+        # (`0377.0.0.1` stays valid, `08` does not);
+        # labels before the last are at most 255 and the
+        # last carries the remaining bytes (`127.1`,
+        # `255.16777215`, `1234` stay valid). One
+        # trailing root dot is judged after stripping it.
+        $NumericHostOk = $true
+        $NumericCandidate = $BaseHost -replace '\.$', ''
+        if ($NumericCandidate -match '^[0-9.]+$') {
+            $NumericLabels = $NumericCandidate -split '\.'
+            if ($NumericLabels.Count -gt 4) { $NumericHostOk = $false }
+            $LastMax = @(4294967295, 16777215, 65535, 255)[$NumericLabels.Count - 1]
+            for ($i = 0; $NumericHostOk -and $i -lt $NumericLabels.Count; $i++) {
+                $Label = $NumericLabels[$i]
+                $Value = [uint64]0
+                if ($Label.Length -gt 1 -and $Label.StartsWith('0')) {
+                    if ($Label -match '[89]') { $NumericHostOk = $false; break }
+                    try { $Value = [Convert]::ToUInt64($Label, 8) }
+                    catch { $NumericHostOk = $false; break }
+                } elseif (-not [uint64]::TryParse($Label, [ref]$Value)) {
+                    $NumericHostOk = $false; break
+                }
+                $Limit = if ($i -lt $NumericLabels.Count - 1) { 255 } else { $LastMax }
+                if ($Value -gt $Limit) { $NumericHostOk = $false }
+            }
+        }
+        if ($NumericHostOk) {
+            $AuthorityOk = $true
+            $BasePort = $CapturedPort
+        }
     }
 }
 if ($AuthorityOk -and $BasePort) {

@@ -272,6 +272,75 @@ valid_ipv6() {
     [ "$groups" -eq 8 ]
   fi
 }
+# An all-numeric dotted host is judged as a URL IPv4
+# spelling, mirroring the binary's --endpoint validation
+# (wave 116 batch C, install.sh parity): `999.1.1.1`,
+# `1.2.3.4.5`, `08.1.1.1`, `256.1`, and `4294967296`
+# passed the host charset below, reached curl verbatim,
+# and every step failed status=000. One to four labels;
+# a leading zero spells octal (`0377.0.0.1` stays valid,
+# `08` does not); labels before the last are at most 255
+# and the last carries the remaining bytes (`127.1`,
+# `255.16777215`, `1234` stay valid). One trailing root
+# dot is judged after stripping it.
+valid_numeric_host() {
+  local host=$1 labels=1 rest label base value digits digit index=0 last_max
+  case "$host" in
+    *.) host=${host%.} ;;
+  esac
+  rest=$host
+  while :; do
+    case "$rest" in
+      *.*) rest=${rest#*.}; labels=$((labels + 1)) ;;
+      *) break ;;
+    esac
+  done
+  [ "$labels" -le 4 ] || return 1
+  case "$labels" in
+    1) last_max=4294967295 ;;
+    2) last_max=16777215 ;;
+    3) last_max=65535 ;;
+    *) last_max=255 ;;
+  esac
+  rest=$host
+  while :; do
+    index=$((index + 1))
+    case "$rest" in
+      *.*) label=${rest%%.*}; rest=${rest#*.} ;;
+      *) label=$rest; rest="" ;;
+    esac
+    case "$label" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    base=10
+    case "$label" in
+      0?*)
+        base=8
+        case "$label" in
+          *[89]*) return 1 ;;
+        esac
+        [ "${#label}" -le 12 ] || return 1
+        ;;
+      *)
+        [ "${#label}" -le 10 ] || return 1
+        ;;
+    esac
+    value=0
+    digits=$label
+    while [ -n "$digits" ]; do
+      digit=${digits%"${digits#?}"}
+      digits=${digits#?}
+      value=$((value * base + digit))
+    done
+    if [ "$index" -lt "$labels" ]; then
+      [ "$value" -le 255 ] || return 1
+    else
+      [ "$value" -le "$last_max" ] || return 1
+    fi
+    [ -n "$rest" ] || break
+  done
+  return 0
+}
 case "$host_part" in
   \[*\])
     host_inner="${host_part#\[}"
@@ -284,6 +353,14 @@ case "$host_part" in
   *\[*|*\]*|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
     echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
     exit 1
+    ;;
+  *[!0-9.]*)
+    ;;
+  *)
+    if ! valid_numeric_host "$host_part"; then
+      echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+      exit 1
+    fi
     ;;
 esac
 # A pasted base URL often carries trailing slashes

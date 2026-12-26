@@ -6,6 +6,18 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 116 batch C first-touch**: all-numeric dotted
+  hosts judged as URL IPv4 spellings in installer and
+  proof base URLs (`999.1.1.1`, `1.2.3.4.5`, `08.1.1.1`,
+  `256.1`, `1.2.65536`, `4294967296` refused by name
+  before download/request instead of reaching curl and
+  blaming unpublished assets or status=000; shorthand,
+  octal, and trailing-dot spellings still reach
+  download/proof, install.ps1 parity) and semver-valid
+  hyphen-ending prerelease/build identifiers
+  (`1.0.0-alpha-`, `1.0.0--`, `1.0.0+-`) accepted by
+  install.sh as install.ps1 already did (empty
+  prerelease `1.0.0-` stays refused).
 - **Wave 116 batch B load/assignment**: payload
   flight panic verdict answers the standing stale
   payload instead of panicking the herd into a 500

@@ -107,6 +107,77 @@ valid_ipv6() {
     [ "$_ipv6_groups" -eq 8 ]
   fi
 }
+# An all-numeric dotted host is judged as a URL IPv4
+# spelling, mirroring the binary's --endpoint validation
+# (wave 116 batch C): `999.1.1.1`, `1.2.3.4.5`,
+# `08.1.1.1`, `256.1`, and `4294967296` passed the host
+# charset below, reached curl verbatim, and the download
+# failure blamed unpublished release assets. One to four
+# labels; a leading zero spells octal (`0377.0.0.1` stays
+# valid, `08` does not); labels before the last are at
+# most 255 and the last carries the remaining bytes
+# (`127.1`, `255.16777215`, `1234` stay valid). One
+# trailing root dot is judged after stripping it.
+valid_numeric_host() {
+  _nh_host=$1
+  case "$_nh_host" in
+    *.) _nh_host=${_nh_host%.} ;;
+  esac
+  _nh_labels=1
+  _nh_rest=$_nh_host
+  while :; do
+    case "$_nh_rest" in
+      *.*) _nh_rest=${_nh_rest#*.}; _nh_labels=$((_nh_labels + 1)) ;;
+      *) break ;;
+    esac
+  done
+  [ "$_nh_labels" -le 4 ] || return 1
+  case "$_nh_labels" in
+    1) _nh_last_max=4294967295 ;;
+    2) _nh_last_max=16777215 ;;
+    3) _nh_last_max=65535 ;;
+    *) _nh_last_max=255 ;;
+  esac
+  _nh_rest=$_nh_host
+  _nh_index=0
+  while :; do
+    _nh_index=$((_nh_index + 1))
+    case "$_nh_rest" in
+      *.*) _nh_label=${_nh_rest%%.*}; _nh_rest=${_nh_rest#*.} ;;
+      *) _nh_label=$_nh_rest; _nh_rest="" ;;
+    esac
+    case "$_nh_label" in
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    _nh_base=10
+    case "$_nh_label" in
+      0?*)
+        _nh_base=8
+        case "$_nh_label" in
+          *[89]*) return 1 ;;
+        esac
+        [ "${#_nh_label}" -le 12 ] || return 1
+        ;;
+      *)
+        [ "${#_nh_label}" -le 10 ] || return 1
+        ;;
+    esac
+    _nh_value=0
+    _nh_digits=$_nh_label
+    while [ -n "$_nh_digits" ]; do
+      _nh_digit=${_nh_digits%"${_nh_digits#?}"}
+      _nh_digits=${_nh_digits#?}
+      _nh_value=$((_nh_value * _nh_base + _nh_digit))
+    done
+    if [ "$_nh_index" -lt "$_nh_labels" ]; then
+      [ "$_nh_value" -le 255 ] || return 1
+    else
+      [ "$_nh_value" -le "$_nh_last_max" ] || return 1
+    fi
+    [ -n "$_nh_rest" ] || break
+  done
+  return 0
+}
 
 # Cleanup + signal contract (wave 92 batch C): the old
 # cleanup-only EXIT/INT/TERM trap cleaned up on
@@ -324,13 +395,18 @@ case "$version" in
       # then blamed unpublished assets; install.ps1's
       # regex refuses them by name (wave 103 batch C
       # parity). Wave 104 batch C: the same for a
-      # trailing prerelease/build separator (`1.0.0-`,
-      # `1.0.0+`), an empty first prerelease/build
-      # identifier (`1.0.0-.alpha`), a second build
-      # separator, and leading-zero core components
-      # (`01.0.0`, which no release tag or --version
-      # output ever spells that way).
-      *[!0-9A-Za-z.+-]*|*..*|*.|*-|*+|*+*+*|*.+*)
+      # trailing build separator (`1.0.0+`), an empty
+      # first prerelease/build identifier
+      # (`1.0.0-.alpha`), a second build separator, and
+      # leading-zero core components (`01.0.0`, which no
+      # release tag or --version output ever spells that
+      # way). A trailing hyphen is NOT refused here
+      # (wave 116 batch C): a hyphen-ending prerelease/
+      # build identifier (`1.0.0-alpha-`, `1.0.0--`,
+      # `1.0.0+-`) is semver-valid and install.ps1
+      # accepts it; an empty prerelease (`1.0.0-`) still
+      # refuses in the identifier loop below.
+      *[!0-9A-Za-z.+-]*|*..*|*.|*+|*+*+*|*.+*)
         fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
     esac
     core_version="${version%%[-+]*}"
@@ -495,6 +571,14 @@ case "$base_url_lower" in
         ;;
       ''|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
         fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
+      *[!0-9.]*)
+        ;;
+      *)
+        # All-numeric dotted host: judge the URL IPv4
+        # spelling itself (wave 116 batch C).
+        valid_numeric_host "$base_host" \
+          || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
+        ;;
     esac
     if [ -n "$base_port" ]; then
       case "$base_port" in

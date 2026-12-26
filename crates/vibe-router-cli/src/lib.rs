@@ -10156,6 +10156,183 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave116_numeric_host_and_hyphen_semver() {
+        // Wave 116 batch C (wave-115 residuals plus the
+        // numeric-host twin): (1) a semver-valid
+        // hyphen-ending prerelease/build identifier
+        // (`1.0.0-alpha-`, `1.0.0--`, `1.0.0+-`) was
+        // refused by install.sh's trailing-hyphen shape
+        // while install.ps1's regex accepts it; an empty
+        // prerelease (`1.0.0-`) stays refused. (2) an
+        // all-numeric dotted host that is not a URL IPv4
+        // spelling (`999.1.1.1`, `1.2.3.4.5`, `08.1.1.1`,
+        // `256.1`, `1.2.65536`, `4294967296`) passed the
+        // installer/proof host charset, reached curl
+        // verbatim, and the failure blamed unpublished
+        // assets (or status=000 on every proof step);
+        // the binary's own --endpoint validation refuses
+        // exactly these by name. URL-valid shorthand,
+        // octal, and trailing-dot spellings (`127.1`,
+        // `0377.0.0.1`, `255.16777215`, `1234`,
+        // `1.2.3.4.`) still reach download/proof.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave116");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let stub = bin.join("curl");
+            std::fs::write(&stub, "#!/bin/sh\nexit 22\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let run_install = |version: &str, base_url: &str| -> (bool, String) {
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("install.sh"))
+                    .env("PATH", &path_env)
+                    .env("VIBE_ROUTER_VERSION", version)
+                    .env("VIBE_ROUTER_BASE_URL", base_url)
+                    .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                    .env("HOME", &dir)
+                    .current_dir(&dir)
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            for version in ["1.0.0-alpha-", "1.0.0--", "1.0.0+-", "1.0.0+alpha-"] {
+                let (ok, text) = run_install(version, "http://127.0.0.1:9/dist");
+                assert!(!ok, "{version} stub download fails: {text}");
+                assert!(
+                    text.contains("Downloading"),
+                    "{version} reaches download: {text}"
+                );
+            }
+            for version in ["1.0.0-", "1.0.0+", "1.0.0-+build"] {
+                let (ok, text) = run_install(version, "http://127.0.0.1:9/dist");
+                assert!(!ok, "{version} refused: {text}");
+                assert!(
+                    text.contains("is not a release version") && !text.contains("Downloading"),
+                    "{version} named pre-download refusal: {text}"
+                );
+            }
+            for host in [
+                "999.1.1.1",
+                "1.2.3.4.5",
+                "08.1.1.1",
+                "256.1",
+                "1.2.65536",
+                "4294967296",
+                "999.1.1.1.",
+            ] {
+                let base = format!("http://{host}:9/dist");
+                let (ok, text) = run_install("1.0.0", &base);
+                assert!(!ok, "{base} refused: {text}");
+                assert!(
+                    text.contains("malformed authority") && !text.contains("Downloading"),
+                    "{base} named pre-download refusal: {text}"
+                );
+            }
+            for host in [
+                "127.1",
+                "0377.0.0.1",
+                "255.16777215",
+                "1234",
+                "1.2.3.4.",
+                "01.2.3.4",
+            ] {
+                let base = format!("http://{host}:9/dist");
+                let (ok, text) = run_install("1.0.0", &base);
+                assert!(!ok, "{base} stub download fails: {text}");
+                assert!(
+                    text.contains("Downloading"),
+                    "{base} reaches download: {text}"
+                );
+            }
+            // proof.sh twin: garbage numeric host refuses
+            // at setup; a valid shorthand reaches the
+            // proof header (steps fail, nothing listening
+            // on port 9, bounded timeout).
+            for url in [
+                "http://999.1.1.1:9",
+                "http://1.2.3.4.5:9",
+                "http://08.1.1.1:9",
+                "http://4294967296:9",
+            ] {
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .env("VIBE_ROUTER_URL", url)
+                    .env("PROOF_TIMEOUT", "1")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(!out.status.success(), "{url} refused: {text}");
+                assert!(
+                    text.contains("FAIL setup: VIBE_ROUTER_URL")
+                        && !text.contains("== Vibe Router proof"),
+                    "{url} named setup refusal: {text}"
+                );
+            }
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", "http://127.1:9")
+                .env("PROOF_TIMEOUT", "1")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                text.contains("== Vibe Router proof"),
+                "valid numeric shorthand reaches proof run: {text}"
+            );
+            // install.ps1 parity (static: no PowerShell
+            // here): the numeric-host judgement exists
+            // beside the hostname charset check.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("NumericHostOk"),
+                "install.ps1 numeric-host judgement: {install_ps1}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)
