@@ -6,6 +6,82 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 122 numbers/deploy**: binary
+  17,438,552 bytes (17.44 MB / 16.63 MiB, sha256
+  `ed24ae93...0cc`), 2918 tests listed (batch C
+  full run 2916 pass, failures the sandbox
+  UDP-loopback environmental plus the wave-118
+  stub-shape test passing isolated after its stub
+  fix; adjusted 2917 pass), local models 62
+  entries (22 stated tier: strong 7; 50 latency
+  p50, 51 offer; catalog feed shrank from 64
+  since wave 121), Rust 283,645 lines (crates
+  .rs), demo 12 beats exit 0. Local deploy runs
+  the wave-122 binary (sha256 verified):
+  assignment 200, models 200, all roles ready
+  `observed_success`, bounded `daily-free` exact
+  OK in 1.19s. External VM sync in the wave-122
+  delta.
+- **Wave 122 batch A quota/key**: standard typed
+  codes the in-stream vocabulary already booked
+  (bare `throttle`, overloaded, capacity
+  unavailable, timeout family, `out_of_quota`)
+  stated no verdict pre-stream, so the walk
+  stopped terminal and no key rotated or cooled;
+  the reverse `timed_out` booked 504 pre-stream
+  and generic 502 in-stream. Remaining standard
+  concurrency/minute-limit, free/trial-limit,
+  spend-limit/budget/funds/no-credits,
+  queue-overflow/cold-start, invalid-key/auth,
+  location/IP/access/verification, and
+  connection/certificate/DNS/network transient
+  codes, plus harmful/flagged content codes, now
+  classify in every layer with all spelling twins
+  and clear-account sibling-skip twins.
+  `error_response`/`inner_exception`/
+  `gateway_error`/`downstream_error` containers,
+  err-type/upstream-status typed fields, and
+  detail/display/user/developer message fields
+  read by every error reader; try-again/wait-time
+  and limit/window-reset stated waits; Stripe
+  `pk_live_`/`pk_test_` and pass-phrase/
+  consumer-key/auth-code/license-key labels
+  scrubbed. Bare `upgrade_required`, bare
+  `limit_exceeded`, HTTP-name candidate codes,
+  and `stream_error` stay deferred; 402
+  multi-key untouched.
+- **Wave 122 batch B load/assignment**: a
+  stored-provider list permit holder wedged past
+  the bounded wait landed the `/api/providers`
+  flight as terminal 500 `persistence_failed`, so
+  the waiting poll read a transient scan
+  collision as a broken store while the cold poll
+  ahead answered retryable 503. The gated list
+  now carries a typed still-computing verdict
+  across permit-busy, caller timeout, and the
+  in-task lock-wait deadline, answering retryable
+  503 + Retry-After; real storage failures keep
+  the 500 persistence envelope.
+- **Wave 122 batch C first-touch**: proof.sh
+  judged only HTTP 200 plus non-blank text, so a
+  stub answering an error envelope beside
+  content, a failed Responses status, an
+  Anthropic `type:error` body, numeric content,
+  or a health body stating an error scored a
+  full PASS; health now requires the stated ok
+  body, every surface refuses an error envelope,
+  content/text must be strings, and catalog
+  entries must all carry real ids. Config and
+  CLI value echoes carried control characters raw
+  into the startup log; config errors sanitise
+  at construction and id-like fields refuse
+  control/bidi characters. Both installers'
+  mapped-loopback proxy bypass missed the
+  zero-padded mapped-unspecified and mapped 0.x
+  spellings (ps1 static parity). demo.sh printed
+  completion content without asserting it; every
+  completion beat now asserts the serving mock's
+  stated text.
 - **Wave 121 numbers/deploy**: binary
   17,395,608 bytes (17.40 MB / 16.59 MiB, sha256
   `6e85c6df...733`), 2914 tests listed (batch C
