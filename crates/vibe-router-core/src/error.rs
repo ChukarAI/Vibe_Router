@@ -133,6 +133,72 @@ impl UpstreamErrorFields {
                 "gatewayError",
                 "downstream_error",
                 "downstreamError",
+                // Wave 123 batch A: problem/failure/child-error/wrapped/response-error containers.
+                "problem",
+                "issue",
+                "failure",
+                "error_list",
+                "errorList",
+                "error_object",
+                "errorObject",
+                "error_body",
+                "errorBody",
+                "error_payload",
+                "errorPayload",
+                "error_data",
+                "errorData",
+                "error_result",
+                "errorResult",
+                "causes",
+                "inner",
+                "nested",
+                "child_error",
+                "childError",
+                "suberror",
+                "sub_errors",
+                "subErrors",
+                "wrapped_error",
+                "wrappedError",
+                "underlying_error",
+                "underlyingError",
+                "source_error",
+                "sourceError",
+                "base_error",
+                "baseError",
+                "parent_error",
+                "parentError",
+                "error_envelope",
+                "errorEnvelope",
+                "problem_detail",
+                "problemDetail",
+                "problem_details",
+                "problemDetails",
+                "root_error",
+                "rootError",
+                "outer_error",
+                "outerError",
+                "external_error",
+                "externalError",
+                "response_error",
+                "responseError",
+                "http_error",
+                "httpError",
+                "service_error",
+                "serviceError",
+                "api_error",
+                "apiError",
+                "platform_error",
+                "platformError",
+                "vendor_error",
+                "vendorError",
+                "upstream_response",
+                "upstreamResponse",
+                "provider_response",
+                "providerResponse",
+                "gateway_response",
+                "gatewayResponse",
+                "response_body",
+                "responseBody",
             ] {
                 match value.get(field) {
                     Some(child @ serde_json::Value::Object(_)) => {
@@ -268,6 +334,100 @@ impl UpstreamErrorFields {
             "upstreamStatusCode",
             "provider_status_code",
             "providerStatusCode",
+            // Wave 123 batch A: kind/result-code/downstream/backend/service typed fields.
+            "kind",
+            "status_name",
+            "statusName",
+            "result_code",
+            "resultCode",
+            "return_code",
+            "returnCode",
+            "reason_type",
+            "reasonType",
+            "failure_type",
+            "failureType",
+            "failure_kind",
+            "failureKind",
+            "problem_type",
+            "problemType",
+            "issue_type",
+            "issueType",
+            "cause_type",
+            "causeType",
+            "upstream_type",
+            "upstreamType",
+            "provider_type",
+            "providerType",
+            "gateway_type",
+            "gatewayType",
+            "downstream_code",
+            "downstreamCode",
+            "downstream_status",
+            "downstreamStatus",
+            "backend_code",
+            "backendCode",
+            "service_code",
+            "serviceCode",
+            "api_code",
+            "apiCode",
+            "platform_code",
+            "platformCode",
+            "vendor_code",
+            "vendorCode",
+            "origin_code",
+            "originCode",
+            "original_code",
+            "originalCode",
+            "raw_code",
+            "rawCode",
+            "inner_code",
+            "innerCode",
+            "nested_code",
+            "nestedCode",
+            "sub_error_code",
+            "subErrorCode",
+            "child_error_code",
+            "childErrorCode",
+            "failure_status",
+            "failureStatus",
+            "fault_status",
+            "faultStatus",
+            "exception_status",
+            "exceptionStatus",
+            "error_slug",
+            "errorSlug",
+            "type_code",
+            "typeCode",
+            "type_name",
+            "typeName",
+            "code_name",
+            "codeName",
+            "code_type",
+            "codeType",
+            "status_type",
+            "statusType",
+            "status_kind",
+            "statusKind",
+            "result_status",
+            "resultStatus",
+            "result_type",
+            "resultType",
+            "failure_class",
+            "failureClass",
+            "fault_class",
+            "faultClass",
+            "exception_class",
+            "exceptionClass",
+            "cause_code",
+            "causeCode",
+            "service_status",
+            "serviceStatus",
+            "api_status",
+            "apiStatus",
+            "platform_status",
+            "platformStatus",
+            "vendor_status",
+            "vendorStatus",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -1257,6 +1417,32 @@ mod tests {
         assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
         let fields = UpstreamErrorFields::from_body(&serde_json::json!({
             "upstream_status": "invalid_api_key", "message": "bad key"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+    }
+
+    #[test]
+    fn error_fields_problem_container_and_kind_wave123() {
+        // Wave 123 batch A: the `problem` / `failure` /
+        // `child_error` containers and the kind /
+        // result-code / downstream-code typed fields
+        // stated the code where the upstream-fields
+        // reader judged nothing, as every other error
+        // reader judged them.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "problem": {"code": "rate_limit_exceeded", "message": "slow"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("rate_limit_exceeded"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "child_error": {"code": "invalid_api_key", "message": "bad key"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "kind": "insufficient_quota", "message": "quota exceeded"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "downstream_code": "invalid_api_key", "message": "bad key"
         }));
         assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
     }
