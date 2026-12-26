@@ -27,10 +27,10 @@
 host = "127.0.0.1"
 port = 20128
 # Inference API keys required from clients on `Authorization: Bearer <key>`
-# (chat/messages). Leave empty for open access on loopback. Serving
-# open on a non-loopback bind is REFUSED unless allow_open_non_loopback
-# below opts in explicitly (admin keys alone do not count as
-# inference auth).
+# (or `x-api-key: <key>`; chat/messages). Leave empty for open access
+# on loopback. Serving open on a non-loopback bind is REFUSED
+# unless allow_open_non_loopback below opts in explicitly (admin
+# keys alone do not count as inference auth).
 api_keys = []
 # Or read acceptable inference keys from environment variable names:
 # api_key_env = ["VIBE_ROUTER_API_KEY"]
@@ -41,8 +41,9 @@ api_keys = []
 # reload that would land open on a non-loopback bind without this
 # opt-in (keys removed, or the opt-in removed while open) is refused.
 # allow_open_non_loopback = false
-# Distinct admin keys for the `/api/*` dashboard surface. When set, the
-# dashboard key cannot spend inference quota (playground chat still
+# Distinct admin keys for the `/api/*` dashboard surface (same two
+# header spellings). When set, the dashboard key cannot spend
+# inference quota (playground chat still
 # needs an inference key); it is accepted on the read-only
 # GET /v1/models, GET /v1/models/{id}, and GET /v1/assignment. When
 # unset, admin routes fall back to the inference keys above.

@@ -495,6 +495,18 @@ pass() { PASS=$((PASS+1)); echo "PASS $1"; }
 fail() { FAIL=$((FAIL+1)); echo "FAIL $1"; }
 skip() { SKIP=$((SKIP+1)); echo "SKIP $1"; }
 
+# Server-derived display values (error codes, model
+# names in the assignment summary, served-by/request-id
+# headers, completion content) are printed raw below
+# (wave 117 batch C): a newline in an error code
+# injected fake PASS lines into the proof log and an
+# ESC carried terminal escapes, the same log-injection
+# class waves 110-112 refused for operator values.
+# Control characters display as `?` (tab kept).
+sanitize_display() {
+  printf '%s' "$1" | LC_ALL=C tr '\000-\010\012-\037\177' '?'
+}
+
 # Keys travel to curl through its config on stdin
 # (`-K -`), never argv, where `ps` would show them
 # (wave 91 batch C L3). The config value is quoted with
@@ -585,7 +597,7 @@ if [ "$STATUS" != 200 ]; then
 else
   SUMMARY="$(printf '%s' "$BODY" | json_get "','.join(f\"{r}={v.get('model')}[{v.get('status')}/{v.get('readiness',{}).get('basis')}]\" for r,v in sorted(d.get('roles',{}).items()))")"
   READY="$(printf '%s' "$BODY" | json_get "all(v.get('model') and v.get('status')=='ready' for v in d.get('roles',{}).values()) and bool(d.get('roles'))")"
-  echo "     $SUMMARY"
+  echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
 
@@ -613,11 +625,12 @@ REQ_ID="$(grep -i '^x-vibe-request-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')
 if [ "$STATUS" = 200 ]; then
   CONTENT="$(printf '%s' "$BODY" | json_get "(d.get('choices') or [{}])[0].get('message',{}).get('content') or ''")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
-  echo "     served_by=${SERVED:-?} request_id=${REQ_ID:-?} content=$(printf '%s' "$CONTENT" | head -c 60)"
+  CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
+  echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
   [ -n "$CONTENT" ] && pass "completion 200 with content" || fail "completion 200 but empty content"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
-  fail "completion status=$STATUS code=${CODE:-?} (upstream quota/auth is not a router pass)"
+  fail "completion status=$STATUS code=$(sanitize_display "${CODE:-?}") (upstream quota/auth is not a router pass)"
 fi
 
 # 5. Responses surface (Codex path).
@@ -627,7 +640,7 @@ if [ "$STATUS" = 200 ]; then
   [ -n "$TEXT" ] && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
-  fail "responses status=$STATUS code=${CODE:-?}"
+  fail "responses status=$STATUS code=$(sanitize_display "${CODE:-?}")"
 fi
 
 # 6. Anthropic surface (Claude Code path).
@@ -637,7 +650,7 @@ if [ "$STATUS" = 200 ]; then
   [ -n "$TEXT" ] && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
-  fail "messages status=$STATUS type=${CODE:-?}"
+  fail "messages status=$STATUS type=$(sanitize_display "${CODE:-?}")"
 fi
 
 # 7. Streaming: content arrives AND the stream terminates
@@ -737,7 +750,7 @@ except Exception:
 rows = data if isinstance(data, list) else data.get("rows") or data.get("data") or [data]
 sys.exit(0 if any(isinstance(r, dict) and r.get("request_id") == want for r in rows) else 1)
 '; then
-    pass "usage row recorded for $REQ_ID"
+    pass "usage row recorded for $(sanitize_display "$REQ_ID")"
   elif [ "$USTATUS" = 401 ] || [ "$USTATUS" = 403 ] || [ "$USTATUS" = 000 ]; then
     skip "usage row (admin API status=$USTATUS; set VIBE_ROUTER_ADMIN_KEY)"
   else

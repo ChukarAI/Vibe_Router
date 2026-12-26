@@ -10333,6 +10333,247 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave117_installer_destination_path_and_proof_echoes() {
+        // Wave 117 batch C: (1) an install destination
+        // that already exists as a directory
+        // (<dir>/vibe-router/) made install.sh mv the
+        // staged binary INTO it, print "Installed:",
+        // leave the staging temp behind, and die with a
+        // bare "Permission denied" (install.ps1
+        // Copy-Item has the same into-directory shape).
+        // (2) a PATH entry spelled with a trailing
+        // slash or `/.` (<dir>/, <dir>/.) made the
+        // PATH note falsely say the install dir is not
+        // on PATH (wave 110 normalised the install dir
+        // spelling, not the PATH entries). (3) a
+        // mirror checksums.txt whose digest field is
+        // not hex was echoed verbatim in the mismatch
+        // message, escape sequences included (the
+        // wave-112 mirror-controlled echo class).
+        // (4) proof.sh printed server-derived error
+        // codes and assignment model names raw, so a
+        // newline in either injected fake PASS lines
+        // into the proof log. (5) install.ps1 turned
+        // a drive-root install dir spelled `C:\.`
+        // into the drive-relative `C:`.
+        #[cfg(unix)]
+        {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave117");
+            let dist = dir.join("dist");
+            let pkg = dist.join("vibe-router-0.1.0-x86_64-unknown-linux-gnu");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("vibe-router"),
+                "#!/bin/sh\necho \"vibe-router 0.1.0\"\n",
+            )
+            .unwrap();
+            let archive = "vibe-router-0.1.0-x86_64-unknown-linux-gnu.tar.gz";
+            let tar = std::process::Command::new("tar")
+                .arg("-czf")
+                .arg(dist.join(archive))
+                .arg("-C")
+                .arg(&dist)
+                .arg("vibe-router-0.1.0-x86_64-unknown-linux-gnu")
+                .output()
+                .unwrap();
+            assert!(tar.status.success(), "tar fixture: {tar:?}");
+            let digest = std::process::Command::new("sha256sum")
+                .arg(dist.join(archive))
+                .output()
+                .unwrap();
+            let digest = String::from_utf8_lossy(&digest.stdout)
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string();
+            std::fs::write(dist.join("checksums.txt"), format!("{digest}  {archive}\n")).unwrap();
+            let base = format!("file://{}", dist.display());
+            let run_install = |install_dir: &Path, path: Option<String>| -> (bool, String) {
+                let mut cmd = std::process::Command::new("sh");
+                cmd.arg(root.join("install.sh"))
+                    .env("VIBE_ROUTER_VERSION", "0.1.0")
+                    .env("VIBE_ROUTER_BASE_URL", &base)
+                    .env("VIBE_ROUTER_INSTALL_DIR", install_dir)
+                    .env("HOME", &dir)
+                    .current_dir(&dir)
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY");
+                if let Some(path) = path {
+                    cmd.env("PATH", path);
+                }
+                let out = cmd.output().unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            // (1) Destination exists as a directory:
+            // refuse by name before any download.
+            let inst_dest = dir.join("inst-dest");
+            std::fs::create_dir_all(inst_dest.join("vibe-router")).unwrap();
+            let (ok, text) = run_install(&inst_dest, None);
+            assert!(!ok, "destination directory refused: {text}");
+            assert!(
+                text.contains("exists and is a directory")
+                    && !text.contains("Downloading")
+                    && !text.contains("Installed:"),
+                "named pre-download refusal: {text}"
+            );
+            assert!(
+                std::fs::read_dir(inst_dest.join("vibe-router"))
+                    .unwrap()
+                    .next()
+                    .is_none(),
+                "no staging temp left in the destination directory: {text}"
+            );
+            // (2) PATH entries with a trailing slash or
+            // `/.` still name the install dir.
+            let inst_path = dir.join("inst-path");
+            for entry in [
+                format!("{}/", inst_path.display()),
+                format!("{}/.", inst_path.display()),
+            ] {
+                let path = format!("{entry}:{}", std::env::var("PATH").unwrap_or_default());
+                let (ok, text) = run_install(&inst_path, Some(path));
+                assert!(ok, "install with PATH entry {entry}: {text}");
+                assert!(
+                    text.contains("Next: vibe-router serve")
+                        && !text.contains("is not on your PATH"),
+                    "PATH entry {entry} recognised: {text}"
+                );
+            }
+            // (3) A non-hex digest field is a malformed
+            // checksum entry, refused without echoing it.
+            std::fs::write(
+                dist.join("checksums.txt"),
+                format!("abc\u{1b}[31mFAKE  {archive}\n"),
+            )
+            .unwrap();
+            let (ok, text) = run_install(&dir.join("inst-esc"), None);
+            assert!(!ok, "malformed checksum refused: {text:?}");
+            assert!(
+                text.contains("malformed checksum entry") && !text.contains('\u{1b}'),
+                "named refusal, escape never echoed: {text:?}"
+            );
+            // (4) proof.sh server-derived echoes are
+            // sanitised: no fake PASS lines, no escapes.
+            let stub = dir.join("stub.py");
+            std::fs::write(
+                &stub,
+                "import json, sys\n\
+                 from http.server import BaseHTTPRequestHandler, HTTPServer\n\
+                 class H(BaseHTTPRequestHandler):\n\
+                 \x20   def log_message(self, *a): pass\n\
+                 \x20   def reply(self, code, obj):\n\
+                 \x20       body = json.dumps(obj).encode()\n\
+                 \x20       self.send_response(code)\n\
+                 \x20       self.send_header('Content-Type', 'application/json')\n\
+                 \x20       self.send_header('Content-Length', str(len(body)))\n\
+                 \x20       self.end_headers()\n\
+                 \x20       self.wfile.write(body)\n\
+                 \x20   def do_GET(self):\n\
+                 \x20       if self.path == '/v1/assignment':\n\
+                 \x20           self.reply(200, {'roles': {'boss': {'model': 'm\\nPASS fake', 'status': 'ready', 'readiness': {'basis': 'x'}}}})\n\
+                 \x20       elif self.path == '/v1/models':\n\
+                 \x20           self.reply(200, {'data': [{}]})\n\
+                 \x20       elif self.path == '/health/ready':\n\
+                 \x20           self.reply(503, {})\n\
+                 \x20       else:\n\
+                 \x20           self.reply(200, {})\n\
+                 \x20   def do_POST(self):\n\
+                 \x20       self.reply(500, {'error': {'code': 'y\\nPASS fake2\\u001b[31m', 'type': 't'}})\n\
+                 server = HTTPServer(('127.0.0.1', 0), H)\n\
+                 open(sys.argv[1], 'w').write(str(server.server_address[1]))\n\
+                 server.serve_forever()\n",
+            )
+            .unwrap();
+            let port_file = dir.join("stub-port");
+            let mut stub_child = std::process::Command::new("python3")
+                .arg(&stub)
+                .arg(&port_file)
+                .spawn()
+                .unwrap();
+            let mut port = String::new();
+            for _ in 0..100 {
+                if let Ok(text) = std::fs::read_to_string(&port_file) {
+                    if !text.trim().is_empty() {
+                        port = text.trim().to_string();
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            assert!(!port.is_empty(), "stub server port file");
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", format!("http://127.0.0.1:{port}"))
+                .env("PROOF_TIMEOUT", "2")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            stub_child.kill().ok();
+            stub_child.wait().ok();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !text.contains("\nPASS fake") && !text.contains('\u{1b}'),
+                "server echoes sanitised: {text:?}"
+            );
+            assert!(
+                text.contains("code=y?PASS fake2"),
+                "sanitised code still named: {text:?}"
+            );
+            // (5) install.ps1 parity (static: no
+            // PowerShell here): destination-directory
+            // refusal, malformed-checksum refusal,
+            // PATH-entry normalisation, and the
+            // drive-root `C:\.` spelling stays rooted.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("exists and is a directory"),
+                "install.ps1 destination refusal: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("malformed checksum entry"),
+                "install.ps1 checksum refusal: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("$PathEntries"),
+                "install.ps1 PATH normalisation: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("drive-relative"),
+                "install.ps1 drive-root spelling: {install_ps1}"
+            );
+            // The example config names both client-key
+            // header spellings, as the 401 hints do.
+            let example = std::fs::read_to_string(root.join("vibe-router.toml.example")).unwrap();
+            assert!(
+                example.contains("or `x-api-key: <key>`"),
+                "example names x-api-key: {example}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)

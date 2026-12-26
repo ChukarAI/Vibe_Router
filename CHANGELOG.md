@@ -6,6 +6,27 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 117 batch C first-touch**: installer
+  destination that already exists as a directory
+  refused by name before download (the rename/copy
+  landed the binary inside it, printed "Installed:",
+  and died on the version test-run); PATH entries
+  spelled with a trailing separator or `/.` no
+  longer make the installers falsely say the install
+  dir is not on PATH; a non-hex mirror checksum
+  digest is a named malformed-entry refusal instead
+  of being echoed (escape sequences included) in
+  the mismatch message; install.ps1 keeps a
+  drive-root install dir spelled `C:\.` rooted
+  instead of turning it drive-relative; proof.sh
+  sanitises server-derived error codes, assignment
+  model names, headers, and content before printing
+  (a newline injected fake PASS lines); the admin
+  401 hint and the example config now name the
+  `x-api-key` spelling the admin surface accepts.
+  Dashboard rechecked at a true 390x844 viewport,
+  English and Persian, all tabs: zero page-level
+  horizontal overflow.
 - **Wave 117 batch B load/assignment**: catalog
   snapshot late save/delete can no longer clobber a
   fresher snapshot (a save/delete stalled inside its

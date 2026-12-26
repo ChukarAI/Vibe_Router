@@ -50,9 +50,16 @@ if (-not [System.IO.Path]::IsPathRooted($InstallDir)) {
 # A trailing `\.` segment (INSTALL_DIR=.) made the
 # PATH note compare "<cwd>\." against PATH's "<cwd>"
 # and falsely say it was not on PATH (wave 111
-# batch C, install.sh parity).
-while ($InstallDir.Length -gt 3 -and ($InstallDir.EndsWith('\.') -or $InstallDir.EndsWith('/.'))) {
-    $InstallDir = $InstallDir.Substring(0, $InstallDir.Length - 2).TrimEnd('\', '/')
+# batch C, install.sh parity). A drive root spelled
+# `C:\.` (wave 117 batch C) must stay the rooted
+# `C:\`: stripping the segment left the
+# drive-relative `C:`, which names the current
+# directory on that drive, not its root.
+while ($InstallDir.Length -gt 2 -and ($InstallDir.EndsWith('\.') -or $InstallDir.EndsWith('/.'))) {
+    $candidate = $InstallDir.Substring(0, $InstallDir.Length - 2).TrimEnd('\', '/')
+    if ($candidate -match '^[A-Za-z]:$') { $InstallDir = "$candidate\"; break }
+    if (-not $candidate) { $InstallDir = '\'; break }
+    $InstallDir = $candidate
 }
 # An install dir naming an existing file downloaded
 # first, then died in New-Item with a misleading
@@ -60,6 +67,15 @@ while ($InstallDir.Length -gt 3 -and ($InstallDir.EndsWith('\.') -or $InstallDir
 # parity). Refuse by name before any download.
 if ((Test-Path $InstallDir) -and -not (Test-Path $InstallDir -PathType Container)) {
     throw "install: install directory $InstallDir exists and is not a directory; set VIBE_ROUTER_INSTALL_DIR to a directory"
+}
+# A destination that already exists as a directory
+# (wave 117 batch C, install.sh parity) made the
+# copy step land the staged binary INTO it, print
+# "Installed:", and die on the version test-run.
+# Refuse by name before any download.
+$Destination = Join-Path $InstallDir "vibe-router.exe"
+if (Test-Path $Destination -PathType Container) {
+    throw "install: install destination $Destination exists and is a directory; move it aside or set VIBE_ROUTER_INSTALL_DIR elsewhere"
 }
 $Target = "x86_64-pc-windows-msvc"
 # Only an x86_64 (AMD64) Windows binary is published. On
@@ -273,6 +289,14 @@ try {
         }
     }
     if (-not $expected) { throw "install: no checksum entry for $Archive in checksums.txt" }
+    # A digest field that is not 64 hex characters
+    # (wave 117 batch C, install.sh parity) was echoed
+    # verbatim in the mismatch message below, escape
+    # sequences included. Name the defect without
+    # printing the field.
+    if ($expected -notmatch '^[0-9a-f]{64}$') {
+        throw "install: malformed checksum entry for $Archive in checksums.txt (digest is not 64 hex characters); refusing to install"
+    }
     $actual = (Get-FileHash -Algorithm SHA256 (Join-Path $Tmp $Archive)).Hash.ToLower()
     if ($actual -ne $expected) {
         throw "install: checksum mismatch for $Archive (expected $expected, got $actual) - refusing to install"
@@ -319,7 +343,7 @@ try {
         throw "install: could not create install directory $InstallDir (permission?); set VIBE_ROUTER_INSTALL_DIR to a writable directory. ($($_.Exception.Message))"
     }
     try {
-        Copy-Item $Staged (Join-Path $InstallDir "vibe-router.exe") -Force
+        Copy-Item $Staged $Destination -Force
     } catch {
         # Upgrading over a running router: Windows locks
         # the running exe, and the raw Copy-Item error
@@ -330,7 +354,26 @@ try {
 
     Write-Host "Installed: $InstallDir\vibe-router.exe"
     & (Join-Path $InstallDir "vibe-router.exe") --version
-    if (($env:PATH -split ';') -notcontains $InstallDir) {
+    # PATH entries spelled with a trailing separator
+    # or `\.` (wave 117 batch C, install.sh parity)
+    # name the same directory, but the raw comparison
+    # falsely said the install dir was not on PATH.
+    # Normalise each entry before comparing.
+    $PathEntries = @()
+    foreach ($entry in ($env:PATH -split ';')) {
+        $normalized = $entry
+        while ($normalized.Length -gt 1) {
+            $trimmed = $normalized.TrimEnd('\', '/')
+            if ($trimmed.EndsWith('\.') -or $trimmed.EndsWith('/.')) {
+                $normalized = $trimmed.Substring(0, $trimmed.Length - 2)
+            } else {
+                $normalized = $trimmed
+                break
+            }
+        }
+        $PathEntries += $normalized
+    }
+    if ($PathEntries -notcontains $InstallDir.TrimEnd('\', '/')) {
         Write-Host "Note: $InstallDir is not on your PATH - add it, or run the binary by full path."
         # Quoted call-operator form (wave 100 batch C):
         # an unquoted path with spaces does not run in

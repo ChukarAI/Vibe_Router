@@ -265,6 +265,15 @@ done
 if { [ -e "$INSTALL_DIR" ] || [ -L "$INSTALL_DIR" ]; } && [ ! -d "$INSTALL_DIR" ]; then
   fail "install directory ${INSTALL_DIR} exists and is not a directory; set VIBE_ROUTER_INSTALL_DIR to a directory"
 fi
+# A destination that already exists as a directory
+# (wave 117 batch C) made the atomic rename move the
+# staged binary INTO it, print "Installed:", leave
+# the staging temp behind, and die with a bare
+# "Permission denied" from the version test-run.
+# Refuse by name before any download.
+if [ -d "${INSTALL_DIR}/vibe-router" ]; then
+  fail "install destination ${INSTALL_DIR}/vibe-router exists and is a directory; move it aside or set VIBE_ROUTER_INSTALL_DIR elsewhere"
+fi
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -651,6 +660,17 @@ case "$expected" in
     fail "duplicate checksum entries for ${archive} in checksums.txt; refusing to install" ;;
 esac
 [ -n "$expected" ] || fail "no checksum entry for ${archive} in checksums.txt"
+# A digest field that is not 64 hex characters
+# (wave 117 batch C) was echoed verbatim in the
+# mismatch message below, escape sequences included
+# (the wave-112 mirror-controlled echo class). Name
+# the defect without printing the field.
+case "$expected" in
+  *[!0-9a-f]*)
+    fail "malformed checksum entry for ${archive} in checksums.txt (digest is not 64 hex characters); refusing to install" ;;
+esac
+[ "${#expected}" -eq 64 ] \
+  || fail "malformed checksum entry for ${archive} in checksums.txt (digest is not 64 hex characters); refusing to install"
 if command -v sha256sum >/dev/null 2>&1; then
   actual="$(sha256sum "${tmp}/${archive}" | awk '{print $1}')"
 elif command -v shasum >/dev/null 2>&1; then
@@ -722,12 +742,31 @@ echo "Installed: ${INSTALL_DIR}/vibe-router"
 # and the dashboard port is the serve default, not a
 # promise when a config sets another port.
 quoted_dir="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
-case ":$PATH:" in
-  *":${INSTALL_DIR}:"*)
-    echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
-    ;;
-  *)
-    echo "Note: ${INSTALL_DIR} is not on your PATH — add it, or run the binary by full path."
-    echo "Next: '${quoted_dir}/vibe-router' serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
-    ;;
-esac
+# PATH entries spelled with a trailing slash or `/.`
+# (wave 117 batch C) name the same directory, but the
+# old whole-string comparison falsely said the install
+# dir was not on PATH (wave 110 normalised the install
+# dir spelling, not the PATH entries). Normalise each
+# entry the same way before comparing.
+on_path=0
+_path_rest="${PATH:-}:"
+while [ -n "$_path_rest" ]; do
+  _path_entry="${_path_rest%%:*}"
+  _path_rest="${_path_rest#*:}"
+  while [ "${#_path_entry}" -gt 1 ]; do
+    case "$_path_entry" in
+      */) _path_entry="${_path_entry%/}" ;;
+      */.) _path_entry="${_path_entry%/.}" ;;
+      *) break ;;
+    esac
+  done
+  if [ "$_path_entry" = "$INSTALL_DIR" ]; then
+    on_path=1
+  fi
+done
+if [ "$on_path" = 1 ]; then
+  echo "Next: vibe-router serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
+else
+  echo "Note: ${INSTALL_DIR} is not on your PATH — add it, or run the binary by full path."
+  echo "Next: '${quoted_dir}/vibe-router' serve   (dashboard at http://127.0.0.1:20128/ by default; serve prints the actual URL)"
+fi

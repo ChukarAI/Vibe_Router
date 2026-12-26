@@ -12299,7 +12299,10 @@ fn presented_key(headers: &axum::http::HeaderMap) -> Option<&str> {
 /// surface wanted — worst on the admin API, where a
 /// valid inference key is simply the wrong kind of key.
 /// Each surface names its header and config field;
-/// never any key material.
+/// never any key material. Wave 117 batch C: the
+/// admin hint named only Authorization: Bearer,
+/// but presented_key accepts x-api-key there too,
+/// as the inference hint already said.
 pub(crate) const INFERENCE_401_HINT: &str = "Missing or invalid API key: send \
     Authorization: Bearer <key> (or x-api-key: <key>) matching server.api_keys";
 pub(crate) const READONLY_401_HINT: &str = "Missing or invalid API key: send \
@@ -12308,8 +12311,9 @@ pub(crate) const READONLY_401_HINT: &str = "Missing or invalid API key: send \
 pub(crate) const ANTHROPIC_401_HINT: &str = "Missing or invalid API key: send \
     x-api-key: <key> (or Authorization: Bearer <key>) matching server.api_keys";
 pub(crate) const ADMIN_401_HINT: &str = "Missing or invalid admin API key: send \
-    Authorization: Bearer <key> matching server.admin_keys (or \
-    server.api_keys when no admin keys are configured)";
+    Authorization: Bearer <key> (or x-api-key: <key>) matching \
+    server.admin_keys (or server.api_keys when no admin keys are \
+    configured)";
 
 pub(crate) fn check_auth(
     state: &Arc<AppState>,

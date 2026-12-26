@@ -7704,6 +7704,18 @@ async fn unauthorized_hints_name_the_key_and_header_wave104() {
     assert!(message.contains("admin"), "{message}");
     assert!(message.contains("server.admin_keys"), "{message}");
     assert!(!message.contains("sk-inference"), "{message}");
+    // Wave 117 batch C: the admin surface accepts the
+    // x-api-key spelling too (presented_key falls
+    // through to it), but the admin hint named only
+    // Authorization: Bearer, unlike the inference hint.
+    assert!(message.contains("x-api-key"), "{message}");
+    let resp = c
+        .get(format!("{base}/api/status"))
+        .header("x-api-key", "sk-admin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
 
     // Anthropic surface, no key: x-api-key is the native
     // spelling there.
