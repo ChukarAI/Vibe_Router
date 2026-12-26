@@ -201,7 +201,10 @@ pub async fn api_metrics(
     let compute_state = state.clone();
     let result = state
         .admin_payload(crate::state::AdminSurface::Metrics, move || async move {
-            let costs = compute_state.costs_cached().await;
+            let costs = compute_state
+                .costs_cached()
+                .await
+                .map_err(|e| e.message().to_string());
             crate::state::run_on_dedicated_thread("api-metrics", move || {
                 Arc::new(crate::state::SerializedPayload::from_body(
                     axum::body::Bytes::from(render_sync(&compute_state, costs)),

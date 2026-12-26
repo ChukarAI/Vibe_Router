@@ -1471,6 +1471,39 @@ impl DailyCaches {
     }
 }
 
+/// Why a bounded storage read answered no snapshot
+/// (wave 121 batch B): a real storage failure, or a
+/// scan still computing past the caller's bound (cold
+/// claimer at the cold bound, herd waiter at the waiter
+/// bound, daily scan gate busy). The distinction is
+/// the verdict: still-computing is retryable 503 +
+/// Retry-After on the poll surfaces, exactly as the
+/// wave-119/120 cold payload verdict, while a storage
+/// failure stays the 500 persistence envelope. Before
+/// this, both flattened to a string and the totals/
+/// costs/daily polls answered terminal 500
+/// `persistence_failed` for a scan merely still
+/// running behind a wedged lock.
+#[derive(Debug, Clone)]
+pub enum StorageReadError {
+    Failed(String),
+    StillComputing(String),
+}
+
+impl StorageReadError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Failed(message) | Self::StillComputing(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for StorageReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
 /// TTL cache with true single-flight and a bounded
 /// waiter (wave 90 incident batch D), shared by the
 /// aggregates/costs/totals/daily reads. One claimer
@@ -1533,7 +1566,7 @@ struct FlightInner<T, K> {
     /// timestamp) while the refresh flight runs, and is
     /// never re-persisted as fresh evidence.
     snapshot: Option<(Instant, K, T, bool)>,
-    error: Option<(Instant, K, String)>,
+    error: Option<(Instant, K, StorageReadError)>,
     /// The flight that currently owns the fetch work, by
     /// id; cleared only by that flight's completion (or
     /// its supervisor dying), never by a caller timeout.
@@ -1642,9 +1675,9 @@ where
         timeout_error: String,
         stale_while_revalidate: bool,
         fetch: impl FnOnce() -> Fut + Send + 'static,
-    ) -> Result<T, String>
+    ) -> Result<T, StorageReadError>
     where
-        Fut: std::future::Future<Output = Result<T, String>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, StorageReadError>> + Send + 'static,
     {
         // Waiters share the flight result when it lands
         // inside the bound. Wave 93 batch B: the waiter
@@ -1698,10 +1731,10 @@ where
                             return Ok(value.clone());
                         }
                     }
-                    return Err(format!(
+                    return Err(StorageReadError::StillComputing(format!(
                         "storage read still in flight after {waiter_bound:?}; \
                          serving degraded"
-                    ));
+                    )));
                 }
                 // Claim only below the abandoned-pile
                 // bound (wave 103 batch B): at the bound
@@ -1767,7 +1800,9 @@ where
             let fetched = tokio::time::timeout(flight_cap, &mut handle).await;
             let result = match fetched {
                 Ok(Ok(result)) => result,
-                Ok(Err(e)) => Err(format!("storage read task failed: {e}")),
+                Ok(Err(e)) => Err(StorageReadError::Failed(format!(
+                    "storage read task failed: {e}"
+                ))),
                 Err(_) => {
                     // Count the abandoned scan before
                     // publishing the flight error, so no
@@ -1785,9 +1820,9 @@ where
                         drop(inner);
                         watcher_shared.done.notify_waiters();
                     });
-                    Err(format!(
+                    Err(StorageReadError::Failed(format!(
                         "storage read flight exceeded {flight_cap:?}; abandoning wedged scan"
-                    ))
+                    )))
                 }
             };
             let served = {
@@ -1883,13 +1918,15 @@ where
             // shutdown): stale if it stands, else named.
             Ok(Err(_)) => match stale {
                 Some(stale) => Ok(stale),
-                None => Err("storage read flight ended without a verdict".to_string()),
+                None => Err(StorageReadError::Failed(
+                    "storage read flight ended without a verdict".to_string(),
+                )),
             },
             // Caller bound: the flight keeps owning the
             // work; this caller degrades now.
             Err(_) => match stale {
                 Some(stale) => Ok(stale),
-                None => Err(timeout_error),
+                None => Err(StorageReadError::StillComputing(timeout_error)),
             },
         }
     }
@@ -5320,10 +5357,11 @@ impl AppState {
                         .get_model_usage_aggregates_by(MODEL_AGGREGATE_WINDOW, deadline)
                         .await
                         .map(Arc::new)
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| StorageReadError::Failed(e.to_string()))
                 },
             )
             .await
+            .map_err(|e| e.message().to_string())
     }
 
     /// Drop the cached aggregates so the next read rescans.
@@ -5375,10 +5413,11 @@ impl AppState {
                         .get_proven_model_keys_by(deadline)
                         .await
                         .map(Arc::new)
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| StorageReadError::Failed(e.to_string()))
                 },
             )
             .await
+            .map_err(|e| e.message().to_string())
     }
 
     /// The assignment/models evidence pair under one
@@ -5835,14 +5874,19 @@ impl AppState {
     /// single-flight (see `costs_cache`), bounded like
     /// [`Self::model_aggregates_cached`]: the pair fetches
     /// under one timeout, a stale pair stands on error.
-    pub async fn costs_cached(&self) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
-        self.costs_cached_bounded(STORAGE_READ_TIMEOUT).await
+    pub async fn costs_cached(
+        &self,
+    ) -> Result<(CostBreakdown, UsageMetricsSummary), StorageReadError> {
+        // Cold-poll bound (wave 121 batch B): the settled
+        // 4s cold bound, not the 10s storage bound — the
+        // flight keeps owning the scan past it.
+        self.costs_cached_bounded(PAYLOAD_COLD_WAIT_BOUND).await
     }
 
     async fn costs_cached_bounded(
         &self,
         timeout: Duration,
-    ) -> Result<(CostBreakdown, UsageMetricsSummary), String> {
+    ) -> Result<(CostBreakdown, UsageMetricsSummary), StorageReadError> {
         let backend = self.backend.clone();
         self.costs_cache
             .get_or_fetch(
@@ -5862,11 +5906,11 @@ impl AppState {
                     let breakdown = backend
                         .get_cost_breakdown_by(deadline)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| StorageReadError::Failed(e.to_string()))?;
                     let metrics = backend
                         .get_usage_metrics_by(deadline)
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| StorageReadError::Failed(e.to_string()))?;
                     Ok((breakdown, metrics))
                 },
             )
@@ -5886,11 +5930,12 @@ impl AppState {
     /// the stale total rather than a 500, and a failed
     /// flight arms the shared error backoff (key-independent
     /// now that no generation keys it).
-    pub async fn totals_cached(&self) -> Result<Totals, String> {
-        self.totals_cached_bounded(STORAGE_READ_TIMEOUT).await
+    pub async fn totals_cached(&self) -> Result<Totals, StorageReadError> {
+        // Cold-poll bound (wave 121 batch B), as costs.
+        self.totals_cached_bounded(PAYLOAD_COLD_WAIT_BOUND).await
     }
 
-    async fn totals_cached_bounded(&self, timeout: Duration) -> Result<Totals, String> {
+    async fn totals_cached_bounded(&self, timeout: Duration) -> Result<Totals, StorageReadError> {
         let sqlite = self.sqlite.clone();
         let store = self.store.clone();
         self.totals_cache
@@ -5923,11 +5968,15 @@ impl AppState {
                     // the abandoned fetch queued its
                     // obsolete scan spawn behind a flush
                     // the flight had already given up on.
-                    flush_by_deadline(&sqlite, deadline, "usage totals").await?;
+                    flush_by_deadline(&sqlite, deadline, "usage totals")
+                        .await
+                        .map_err(StorageReadError::Failed)?;
                     tokio::task::spawn_blocking(move || store.totals_by(deadline))
                         .await
-                        .map_err(|e| format!("usage totals scan task failed: {e}"))?
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| {
+                            StorageReadError::Failed(format!("usage totals scan task failed: {e}"))
+                        })?
+                        .map_err(|e| StorageReadError::Failed(e.to_string()))
                 },
             )
             .await
@@ -5944,8 +5993,9 @@ impl AppState {
         &self,
         days: u32,
         today_start_ts: i64,
-    ) -> Result<Vec<DailyUsage>, String> {
-        self.daily_usage_cached_bounded(days, today_start_ts, STORAGE_READ_TIMEOUT)
+    ) -> Result<Vec<DailyUsage>, StorageReadError> {
+        // Cold-poll bound (wave 121 batch B), as costs.
+        self.daily_usage_cached_bounded(days, today_start_ts, PAYLOAD_COLD_WAIT_BOUND)
             .await
     }
 
@@ -5954,7 +6004,7 @@ impl AppState {
         days: u32,
         today_start_ts: i64,
         timeout: Duration,
-    ) -> Result<Vec<DailyUsage>, String> {
+    ) -> Result<Vec<DailyUsage>, StorageReadError> {
         let sqlite = self.sqlite.clone();
         let store = self.store.clone();
         let from = today_start_ts - (i64::from(days) - 1) * 86_400;
@@ -6009,15 +6059,25 @@ impl AppState {
                     // scanning stale work.
                     let _permit = tokio::time::timeout(STORAGE_WAITER_BOUND, gate.acquire_owned())
                         .await
-                        .map_err(|_| "usage daily scan gate busy; serving degraded".to_string())?
-                        .map_err(|_| "usage daily scan gate closed".to_string())?;
-                    flush_by_deadline(&sqlite, deadline, "usage daily").await?;
+                        .map_err(|_| {
+                            StorageReadError::StillComputing(
+                                "usage daily scan gate busy; serving degraded".to_string(),
+                            )
+                        })?
+                        .map_err(|_| {
+                            StorageReadError::Failed("usage daily scan gate closed".to_string())
+                        })?;
+                    flush_by_deadline(&sqlite, deadline, "usage daily")
+                        .await
+                        .map_err(StorageReadError::Failed)?;
                     tokio::task::spawn_blocking(move || {
                         store.daily_usage_by(from, today_start_ts + 86_400, deadline)
                     })
                     .await
-                    .map_err(|e| format!("usage daily scan task failed: {e}"))?
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| {
+                        StorageReadError::Failed(format!("usage daily scan task failed: {e}"))
+                    })?
+                    .map_err(|e| StorageReadError::Failed(e.to_string()))
                 },
             )
             .await
@@ -9087,7 +9147,7 @@ mod tests {
                     .expect("costs read bounded")
                     .expect_err("no stale snapshot: timeout surfaces");
             assert!(
-                err.contains("timed out") || err.contains("still in flight"),
+                err.message().contains("timed out") || err.message().contains("still in flight"),
                 "{err}"
             );
         }
@@ -10484,6 +10544,39 @@ mod tests {
         );
     }
 
+    /// Wave 121 batch B (the wave-119/120 cold-poll
+    /// twin on the storage-flight polls): totals/costs/
+    /// daily are dashboard polls outside the admin
+    /// payload flights, and their cold claimer kept the
+    /// 10s storage bound, then answered a terminal 500
+    /// `persistence_failed` for a scan that was merely
+    /// still computing behind a wedged lock, while herd
+    /// waiters degraded at 2s into the same 500. The
+    /// cold claimer now answers at the settled 4s cold
+    /// bound with the still-computing verdict the
+    /// handlers map to retryable 503 + Retry-After; the
+    /// flight keeps owning the scan.
+    #[tokio::test]
+    async fn cold_costs_poll_bounded_wave121() {
+        let stub = StubBackend::new(vec![]);
+        stub.hang_costs.store(true, Ordering::Relaxed);
+        let state = state_with_stub(&stub).await;
+        let started = Instant::now();
+        let err = tokio::time::timeout(Duration::from_secs(6), state.costs_cached())
+            .await
+            .expect("cold costs poll answers at the cold bound, not the 10s storage bound")
+            .expect_err("wedged cold scan answers the still-computing verdict");
+        assert!(
+            format!("{err}").contains("timed out"),
+            "still-computing verdict names the bound: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "cold bound fires: {:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn catalog_identity_change_invalidates_assignment_ttl_wave95() {
         // Wave 95 batch B: a catalog/discovery landing
@@ -11207,7 +11300,7 @@ mod tests {
                         let calls = calls.clone();
                         async move {
                             calls.fetch_add(1, Ordering::Relaxed);
-                            Err("store down".to_string())
+                            Err(StorageReadError::Failed("store down".to_string()))
                         }
                     },
                 )
@@ -11844,8 +11937,11 @@ mod tests {
         cfg.storage.sqlite_path = String::new();
         cfg.server.auto_discover_proxies = false;
         let state = AppState::build(&cfg, None).await.expect("state builds");
-        state.totals_cache.shared.inner.lock().error =
-            Some((Instant::now(), (), "wedged totals".to_string()));
+        state.totals_cache.shared.inner.lock().error = Some((
+            Instant::now(),
+            (),
+            StorageReadError::Failed("wedged totals".to_string()),
+        ));
         let hit = UsageRecord {
             requested_model: "good/m".into(),
             served_model: "cache".into(),
@@ -11859,7 +11955,7 @@ mod tests {
             .totals_cached()
             .await
             .expect_err("backoff shares the failure despite the record");
-        assert_eq!(err, "wedged totals");
+        assert_eq!(err.message(), "wedged totals");
     }
 
     #[tokio::test]

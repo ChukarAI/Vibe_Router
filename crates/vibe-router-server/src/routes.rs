@@ -16665,10 +16665,19 @@ pub async fn api_status(
     let compute_state = state.clone();
     let result = state
         .admin_payload(crate::state::AdminSurface::Status, move || async move {
-            let totals = compute_state
-                .totals_cached()
-                .await
-                .map_err(crate::state::AdminPayloadError::Persistence)?;
+            let totals = compute_state.totals_cached().await.map_err(|e| match e {
+                // Still-computing totals (wave 121 batch
+                // B): the status poll answers the same
+                // retryable cold verdict as a cold admin
+                // payload, not a 500 persistence failure
+                // for a scan merely still running.
+                crate::state::StorageReadError::StillComputing(_) => {
+                    crate::state::AdminPayloadError::ColdComputing
+                }
+                crate::state::StorageReadError::Failed(message) => {
+                    crate::state::AdminPayloadError::Persistence(message)
+                }
+            })?;
             crate::state::run_on_dedicated_thread("api-status", move || {
                 Arc::new(crate::state::SerializedPayload::new(api_status_sync(
                     compute_state,
@@ -18431,6 +18440,45 @@ fn openai_persistence_error(msg: &str) -> Response {
     )
 }
 
+/// Answer one bounded storage-read verdict (wave 121
+/// batch B): still-computing (cold scan past the cold
+/// bound, herd waiter, daily gate busy) is retryable
+/// 503 + Retry-After while the flight lands the scan
+/// for the next poll, exactly as the wave-119/120 cold
+/// payload verdict; a real storage failure keeps the
+/// 500 persistence envelope.
+fn storage_read_error(e: &crate::state::StorageReadError) -> Response {
+    match e {
+        crate::state::StorageReadError::StillComputing(message) => {
+            let mut resp = admin_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                message,
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
+        crate::state::StorageReadError::Failed(message) => persistence_error(message),
+    }
+}
+
+/// The one-scan gate verdict for usage recent/export
+/// (wave 121 batch B): another scan in flight is a
+/// transient collision, not a persistence failure.
+fn usage_scan_gate_busy_error(message: &str) -> Response {
+    let mut resp = admin_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        message,
+        "server_error",
+        "service_unavailable",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 fn persistence_error(msg: &str) -> Response {
     admin_error(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -19141,7 +19189,7 @@ pub async fn api_usage_recent(
     // a caller timeout cannot admit a duplicate scan.
     let permit = match state.try_usage_scan_permit() {
         Ok(permit) => permit,
-        Err(e) => return persistence_error(&e),
+        Err(e) => return usage_scan_gate_busy_error(&e),
     };
     if let Err(e) = state.flush_sqlite_bounded().await {
         return persistence_error(&e);
@@ -19511,7 +19559,7 @@ pub async fn api_usage_export(
     // cannot admit a duplicate export scan.
     let permit = match state.try_usage_scan_permit() {
         Ok(permit) => permit,
-        Err(e) => return persistence_error(&e),
+        Err(e) => return usage_scan_gate_busy_error(&e),
     };
     if let Err(e) = state.flush_sqlite_bounded().await {
         return persistence_error(&e);
@@ -19604,7 +19652,7 @@ pub async fn api_usage_totals(
             "estimated_usage_rows": t.estimated_usage_rows,
         }))
         .into_response(),
-        Err(e) => persistence_error(&e),
+        Err(e) => storage_read_error(&e),
     }
 }
 
@@ -19739,7 +19787,7 @@ pub async fn api_usage_daily(
     // serving a series that silently omits dropped rows.
     let sparse = match state.daily_usage_cached(days, today_start_ts).await {
         Ok(sparse) => sparse,
-        Err(e) => return persistence_error(&e),
+        Err(e) => return storage_read_error(&e),
     };
     Json(json!({
         "days": days,
@@ -19772,7 +19820,7 @@ pub async fn api_costs(
     // dashboard polls every 5s.
     let (breakdown, metrics) = match state.costs_cached().await {
         Ok(pair) => pair,
-        Err(e) => return persistence_error(&e),
+        Err(e) => return storage_read_error(&e),
     };
     // Zero recorded requests: the stored avg/percentiles
     // are 0 by construction, not measured 0ms latencies
@@ -25256,6 +25304,42 @@ mod storage_error_tests {
         assert_eq!(entry["measured"], Value::Null, "{entry}");
     }
 
+    /// Wave 121 batch B: the one-scan gate behind
+    /// usage recent/export answered a transient
+    /// collision (another scan in flight, exactly the
+    /// saturation shape) as a terminal 500
+    /// `persistence_failed`, so a dashboard poll read a
+    /// busy scan as a broken store. The gate verdict is
+    /// retryable 503 + Retry-After, like the cold-poll
+    /// verdicts; a real storage failure stays 500.
+    #[tokio::test]
+    async fn usage_scan_gate_busy_retryable_wave121() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let permit = state
+            .try_usage_scan_permit()
+            .expect("first scan takes the permit");
+        let resp = api_usage_recent(State(state.clone()), EnvelopeQuery(vec![])).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "gate-busy is retryable, not a persistence failure"
+        );
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER).unwrap(),
+            "1",
+            "retryable verdict carries Retry-After"
+        );
+        drop(permit);
+        let resp = api_usage_recent(State(state), EnvelopeQuery(vec![])).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "permit frees for the next poll"
+        );
+    }
+
     /// Wave 97 batch B: the stored-provider list behind
     /// `/api/health` is one-scan gated. While a list is
     /// in flight (permit held, as a wedged scan behind
@@ -29628,7 +29712,9 @@ mod wave24_admin_tests {
         )
         .await
         .expect("second caller fails fast, never queues");
-        assert_eq!(second.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // Wave 121 batch B: gate-busy is retryable 503,
+        // not a terminal 500 persistence failure.
+        assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             calls.load(Ordering::Relaxed),
             1,
