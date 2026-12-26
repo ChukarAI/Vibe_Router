@@ -6,6 +6,62 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 118 numbers/deploy**: binary
+  17,273,720 bytes (17.27 MB / 16.47 MiB, sha256
+  `5fb125a3...e4e`), 2887 tests listed (batch C
+  full run 2885 pass, sole failures the sandbox
+  UDP-loopback environmental and a guardrails
+  timing flake passing isolated, so 2886 pass
+  adjusted), local models 64 entries (24 stated
+  tier: strong 8, standard 12, weak 4; 52 latency
+  p50, 53 offer), Rust 277,072 lines (crates .rs),
+  demo 12 beats exit 0. Local deploy runs the
+  wave-118 binary (sha256 verified, wave-117 kept
+  bak-pre-wave118): assignment 200, models 200,
+  all roles ready `observed_success`, bounded
+  `daily-free` exact OK in 2.47s. External VM sync
+  in the wave-118 delta.
+- **Wave 118 batch A quota/key**: standard typed
+  verdict codes (Azure request/parallel/inflight
+  limit pacing, hourly/weekly allowance quota,
+  session-expired auth, Google
+  api_key_service_blocked plus model-access, IP,
+  region, country, and location permission,
+  restricted/terminated account, declined/expired
+  payment method, missing/required subscription
+  or billing, expired credits/balance and exceeded
+  cost/usage/spend/budget caps with clear-account
+  sibling scope, maintenance/down and no-endpoints
+  overload, provider/model transient errors,
+  moderation/flagged-input content) across core
+  needle lists, clear/provider scope, config
+  pacing, in-stream, transport key marks, terminal
+  rank, and count_tokens; SOAP faultcode and
+  further container/field parity across every
+  error reader; stated waits in unit-carrying
+  range, stacked-softener, next-attempt/resend/
+  reset, and minute-field forms plus no-x windowed
+  and hour-window ratelimit headers; secret scrub
+  for further key prefixes, Twilio SK keys, and
+  subscription-key/auth-key/api-token query
+  credentials.
+- **Wave 118 batch B load/assignment**: unknown
+  names while catalog replay is pending answer
+  retryable 503 with Retry-After on the remaining
+  surfaces instead of terminal verdicts (suffixed
+  model names like `daily-free:nitro`, chained
+  suffixes, and suffixed `models[]` fallback
+  entries were terminal 404/400 on every inference
+  surface while the same name unsuffixed answered
+  503; admin combo create with a not-yet-registered
+  catalog member and alias create targeting
+  `daily-free` were terminal 400; deleting a
+  not-yet-registered catalog provider/combo/alias
+  was a terminal no-such 404 for an entity landing
+  moments later as managed 409). Honest terminal
+  verdicts return unchanged once the replay lands;
+  permanent validation verdicts stay 400 even while
+  pending.
 - **Wave 118 batch C first-touch**: the installer
   PATH note no longer falsely says the install dir
   is not on PATH for equivalent spellings (doubled
