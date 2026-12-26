@@ -91,6 +91,8 @@ impl UpstreamErrorFields {
                 "cause",
                 "metadata",
                 "extensions",
+                "error_info",
+                "errorInfo",
             ] {
                 match value.get(field) {
                     Some(child @ serde_json::Value::Object(_)) => {
@@ -162,6 +164,13 @@ impl UpstreamErrorFields {
             "failure_code",
             "failureCode",
             "fault_code",
+            // Wave 117 batch A: Apigee errorcode and
+            // subcode/reason typed field spellings.
+            "errorcode",
+            "error_subcode",
+            "subcode",
+            "failure_reason",
+            "error_reason",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -209,6 +218,10 @@ impl UpstreamErrorFields {
             "error_status",
             "errorStatus",
             "status_text",
+            // Wave 117 batch A: see the code fields.
+            "errorcode",
+            "failure_reason",
+            "error_reason",
         ]
         .iter()
         .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))

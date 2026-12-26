@@ -57,11 +57,11 @@ use vibe_router_core::{
     is_quota_account_wording, is_quota_wording, is_rate_limit_wording, key_cooldown_floor,
     key_cooldown_floor_for_status, ollama_body_usable, openai_body_usable, openai_choice_error,
     openai_choice_error_finished, openai_choice_usable, read_canonical_usage, scrub_exact_secrets,
-    scrub_upstream_error_message, token_field_unreadable, typed_numeric_status, Auth,
-    ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier, HeaderScheme, MultipartPart,
-    Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind, ProviderEventSink, SecretRef,
-    StreamEvent, TransportError, TransportErrorKind, TtftSignal, UpstreamClient, UpstreamOperation,
-    UpstreamRequest, UpstreamResponse, Usage, WireFormat,
+    scrub_upstream_error_message, token_field_unreadable, transient_upstream_status,
+    typed_numeric_status, Auth, ChoiceFrameMode, ChoiceTracker, ContactSignal, ErrorClassifier,
+    HeaderScheme, MultipartPart, Outcome, PostTerminalBound, ProviderEvent, ProviderEventKind,
+    ProviderEventSink, SecretRef, StreamEvent, TransportError, TransportErrorKind, TtftSignal,
+    UpstreamClient, UpstreamOperation, UpstreamRequest, UpstreamResponse, Usage, WireFormat,
 };
 use vibe_router_health::{
     parse_retry_after_ms, parse_retry_after_ms_value, HealthState, ObservedLimit,
@@ -2464,7 +2464,8 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 && !is_auth_wording(&detail)
                 && !is_permission_wording(&detail)
                 && !is_rate_limit_wording(&detail)
-                && !is_overloaded_wording(&detail))
+                && !is_overloaded_wording(&detail)
+                && transient_upstream_status(&detail).is_none())
         }
         // Wave 106 batch A: auth/permission wording on
         // the pacing envelope retires the key, exactly
@@ -3713,7 +3714,12 @@ impl UpstreamClient for HttpUpstream {
                 // beside it still retires; quota wording
                 // above keeps its stated mark.
                 let pacing = !quota
-                    && is_overloaded_wording(&detail)
+                    && (is_overloaded_wording(&detail)
+                        // Wave 117 batch A: a typed
+                        // transient verdict on an auth
+                        // envelope is the same pacing
+                        // mark, not an auth retirement.
+                        || transient_upstream_status(&detail).is_some())
                     && !is_auth_wording(&detail)
                     && !is_permission_wording(&detail);
                 if quota {
@@ -6159,7 +6165,8 @@ impl StreamCompletion {
                 // batch A, pre-stream parity): the pacing
                 // mark, not an auth retirement.
                 401 | 403
-                    if is_overloaded_wording(&typed.detail)
+                    if (is_overloaded_wording(&typed.detail)
+                        || transient_upstream_status(&typed.detail).is_some())
                         && !is_auth_wording(&typed.detail)
                         && !is_permission_wording(&typed.detail) =>
                 {

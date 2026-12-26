@@ -13053,3 +13053,62 @@ async fn count_tokens_quota_on_client_envelope_estimates_wave116() {
         );
     }
 }
+
+#[tokio::test]
+async fn count_tokens_transient_on_client_envelope_estimates_wave117() {
+    // Wave 117 batch A: a typed transient upstream
+    // verdict (server_error / deadline_exceeded)
+    // stated on a 400 envelope passed through as a
+    // terminal client error and recorded nothing, so
+    // every later count re-contacted the known-dead
+    // head; it estimates and records like its
+    // 502/504 twins.
+    use super::CountTokensOutcome;
+    for body in [
+        serde_json::json!({"error": {"message": "boom", "code": "server_error"}}),
+        serde_json::json!({"error": {"message": "boom", "code": "deadline_exceeded"}}),
+        serde_json::json!({"error": {"message": "boom", "code": "model_not_ready"}}),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        let registry = MapRegistry::new(chains).with_formats(formats);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(400, body.clone())]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let outcome = r
+            .count_tokens(
+                serde_json::json!({
+                    "model": "chain",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, CountTokensOutcome::Counted { native: false, .. }),
+            "{body}: advisory count estimates: {outcome:?}"
+        );
+        assert!(
+            !health.peek("a/x").is_ready(),
+            "{body}: model cooling after the recorded verdict"
+        );
+    }
+}

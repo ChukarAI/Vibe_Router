@@ -45,9 +45,9 @@ pub use classify::{
     is_permission_wording, is_quota_account_billing_wording, is_quota_account_wording,
     is_quota_wording, is_rate_limit_wording, key_cooldown_floor, key_cooldown_floor_for_status,
     parse_stated_wait, pool_less_generic_auth_outcome, pre_stream_effective_status,
-    scrub_exact_secrets, scrub_upstream_error_message, typed_numeric_status, ErrorClassifier,
-    RetryHint, ACCOUNT_BLOCKED_COOLDOWN_MS, ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS,
-    QUOTA_NEEDLES,
+    scrub_exact_secrets, scrub_upstream_error_message, transient_upstream_status,
+    typed_numeric_status, ErrorClassifier, RetryHint, ACCOUNT_BLOCKED_COOLDOWN_MS,
+    ACCOUNT_BLOCKED_NEEDLES, QUOTA_COOLDOWN_FLOOR_MS, QUOTA_NEEDLES,
 };
 pub use client_deadline::{
     parse_client_deadline_ms, ClientDeadline, DeadlineSource, CLIENT_DEADLINE_DISABLED_MESSAGE,

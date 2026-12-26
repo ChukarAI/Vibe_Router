@@ -55,7 +55,8 @@ use vibe_router_core::{
     floor_fallback_cooldown, is_auth_wording, is_content_filter_only_wording,
     is_context_overflow_only_wording, is_context_overflow_wording, is_dead_model_only_wording,
     is_invalid_model_wording, is_overloaded_wording, is_permission_wording, is_rate_limit_wording,
-    parse_stated_wait, CooldownScope, ErrorClassifier, Fallback, Outcome, RetryHint,
+    parse_stated_wait, transient_upstream_status, CooldownScope, ErrorClassifier, Fallback,
+    Outcome, RetryHint,
 };
 
 use crate::schema::{
@@ -455,7 +456,13 @@ impl ConfigClassifier {
         // fault, exactly as a 401/403); rate/overload
         // cools with backoff, as on 429/529.
         if matches!(status, 400 | 406 | 407 | 409 | 414 | 417 | 422 | 425 | 431)
-            && (is_rate_limit_wording(lower) || is_overloaded_wording(lower))
+            && (is_rate_limit_wording(lower)
+                || is_overloaded_wording(lower)
+                // Wave 117 batch A: a typed transient
+                // upstream verdict on a client envelope
+                // is the same candidate fault its
+                // 502/504 twin books.
+                || transient_upstream_status(lower).is_some())
         {
             return self.pacing_verdict(status, lower, prev_level);
         }
@@ -2945,6 +2952,75 @@ mod tests {
                 Outcome::ContextOverflow { .. }
             ),
             "context_limit_exceeded fails over to a larger window"
+        );
+    }
+
+    #[test]
+    fn standard_typed_verdict_codes_wave117() {
+        // Wave 117 batch A: the account/quota codes
+        // core learned stated only as `error.code` on
+        // a 400 stopped the chain (or cooled one model
+        // while siblings re-burned the account), where
+        // their spaced twins book the provider verdict;
+        // typed transient upstream codes stopped the
+        // chain as a terminal client error.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: billing_hard_limit_reached)",
+            "request failed (code: no_active_subscription)",
+            "request failed (code: subscription_not_active)",
+            "request failed (code: billing_not_active)",
+            "request failed (code: temporarily_blocked)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        // The per-key limit cools the candidate at
+        // model scope with the quota floor; sibling
+        // keys keep their own limit.
+        let o = c.classify(429, "Key limit exceeded (daily limit)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: tpm_limit_exceeded)",
+            "request failed (code: server_error)",
+            "request failed (code: api_error)",
+            "request failed (code: model_not_ready)",
+            "request failed (code: deadline_exceeded)",
+            "request failed (code: gateway_timeout)",
+            "request failed (code: service_unavailable)",
+        ] {
+            assert!(
+                matches!(c.classify(400, detail, 0), Outcome::Fallback(_)),
+                "{detail} fails over instead of stopping the chain"
+            );
+        }
+        for detail in [
+            "request failed (code: invalid_x_api_key)",
+            "request failed (code: invalid_grant)",
+            "request failed (code: model_not_allowed)",
+            "request failed (code: unsupported_region)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+        let o = c.classify(400, "request failed (code: engine_not_found)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "dead-candidate cooldown: {o:?}"
         );
     }
 }

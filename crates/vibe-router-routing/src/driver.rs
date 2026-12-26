@@ -597,6 +597,14 @@ fn terminal_rank(f: &TerminalFailure) -> i32 {
         5
     } else if vibe_router_core::is_overloaded_wording(&f.detail) {
         2
+    } else if vibe_router_core::transient_upstream_status(&f.detail) == Some(504) {
+        // Wave 117 batch A: a stated timeout verdict
+        // ranks just below its own 504 status, and a
+        // stated transient verdict above a generic
+        // failure, as the overload wording does.
+        3
+    } else if vibe_router_core::transient_upstream_status(&f.detail).is_some() {
+        1
     } else {
         0
     };
@@ -1920,6 +1928,14 @@ where
                             || invalid_model
                             || vibe_router_core::is_overloaded_wording(&detail)
                             || vibe_router_core::is_rate_limit_wording(&detail)
+                            // Wave 117 batch A: a typed
+                            // transient verdict on a 5xx
+                            // (or, via the effective
+                            // status, a client) envelope
+                            // records like its 502/504
+                            // twin; a generic 5xx stays
+                            // unrecorded.
+                            || vibe_router_core::transient_upstream_status(&detail).is_some()
                             // Wave 116 batch A: a pool-less
                             // auth/permission verdict on a
                             // 5xx envelope recorded
