@@ -2220,17 +2220,20 @@ impl SerializedPayload {
     }
 }
 
-/// Why an admin payload build failed, in the two
-/// shapes the handlers already answered before the
-/// flight: a storage read failure (the persistence
-/// envelope) or a build failure (the admin
-/// internal-error envelope). The flight carries the
-/// distinction so sharing a build never changes a
-/// surface's error shape.
+/// Why an admin payload build failed, in the shapes
+/// the handlers answer: a storage read failure (the
+/// persistence envelope), a build failure (the admin
+/// internal-error envelope), or a cold poll past the
+/// cold bound (wave 120 batch B: the retryable 503 +
+/// Retry-After assignment/models already answer, while
+/// the flight keeps owning the build). The flight
+/// carries the distinction so sharing a build never
+/// changes a surface's error shape.
 #[derive(Debug, Clone)]
 pub(crate) enum AdminPayloadError {
     Persistence(String),
     Build(String),
+    ColdComputing,
 }
 
 /// The admin surfaces whose payload builds
@@ -5774,6 +5777,21 @@ impl AppState {
     /// request in the handlers, before the flight: a
     /// shared payload never answers an unauthenticated
     /// or malformed poll.
+    ///
+    /// Cold bound (wave 120 batch B, the wave-119
+    /// deferred admin twin of
+    /// [`Self::assignment_payload_bounded`]): a warm poll
+    /// answers stale at the 2s wait bound, but a cold
+    /// poll — no landed payload, exactly the first
+    /// dashboard/status/metrics poll after a restart —
+    /// waited for the flight unbounded short of the 60s
+    /// compute cap and then panicked into a 500, reading
+    /// as a dead router under saturation. Past
+    /// [`PAYLOAD_COLD_WAIT_BOUND`] it answers
+    /// [`AdminPayloadError::ColdComputing`] (the
+    /// handlers' retryable 503 + Retry-After) while the
+    /// flight keeps owning the build and lands it for
+    /// the next poll. Warm polls never reach it.
     pub(crate) async fn admin_payload<Fut>(
         &self,
         surface: AdminSurface,
@@ -5784,9 +5802,12 @@ impl AppState {
             + Send
             + 'static,
     {
-        self.admin_flights[surface.index()]
-            .get_or_compute_with_generation(self.payload_generation_reader(), compute)
-            .await
+        let flight = self.admin_flights[surface.index()]
+            .get_or_compute_with_generation(self.payload_generation_reader(), compute);
+        match tokio::time::timeout(PAYLOAD_COLD_WAIT_BOUND, flight).await {
+            Ok(result) => result,
+            Err(_) => Err(AdminPayloadError::ColdComputing),
+        }
     }
 
     /// The readiness-generation token reader shared by
@@ -10395,6 +10416,69 @@ mod tests {
         assert_eq!(warm.value["n"], 1);
         assert!(
             started.elapsed() < Duration::from_secs(2),
+            "stale answer inside the cold bound: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Wave 120 batch B (the wave-119 deferred admin
+    /// twin): admin payload polls had the warm stale
+    /// answer at the 2s wait bound but no cold bound, so
+    /// a first dashboard/status/metrics poll after a
+    /// restart — no landed payload to answer stale —
+    /// hung for the whole flight compute short of the
+    /// 60s cap (then panicked into a 500), exactly the
+    /// assignment/models shape wave 119 bounded. A cold
+    /// admin poll now answers the retryable cold verdict
+    /// at the same cold bound while the flight keeps
+    /// owning the compute; a warm poll still answers the
+    /// landed payload stale, never the cold verdict.
+    #[tokio::test]
+    async fn cold_admin_poll_bounded_wave120() {
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let started = Instant::now();
+        let cold = tokio::time::timeout(
+            Duration::from_secs(6),
+            state.admin_payload(AdminSurface::Combos, || async {
+                std::future::pending::<Result<Arc<SerializedPayload>, AdminPayloadError>>().await
+            }),
+        )
+        .await
+        .expect("cold admin poll answers at the cold bound, not the 60s compute cap");
+        assert!(
+            matches!(cold, Err(AdminPayloadError::ColdComputing)),
+            "cold wedged admin compute answers the retryable cold verdict: {cold:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
+            "cold bound fires: {:?}",
+            started.elapsed()
+        );
+        // Warm: a landed payload answers stale inside
+        // the bound even when the recompute wedges.
+        let landed = state
+            .admin_payload(AdminSurface::Status, || async {
+                Ok(Arc::new(SerializedPayload::new(
+                    serde_json::json!({ "n": 1 }),
+                )))
+            })
+            .await
+            .expect("admin payload lands");
+        assert!(landed.body.starts_with(b"{"));
+        let started = Instant::now();
+        let warm = tokio::time::timeout(
+            Duration::from_secs(6),
+            state.admin_payload(AdminSurface::Status, || async {
+                std::future::pending::<Result<Arc<SerializedPayload>, AdminPayloadError>>().await
+            }),
+        )
+        .await
+        .expect("warm admin poll answers stale inside the bound")
+        .expect("warm poll answers stale, never the cold verdict");
+        assert_eq!(warm.body, landed.body);
+        assert!(
+            started.elapsed() < Duration::from_secs(6),
             "stale answer inside the cold bound: {:?}",
             started.elapsed()
         );

@@ -230,6 +230,23 @@ pub async fn api_metrics(
             "server_error",
             "internal_error",
         ),
+        // Cold scrape past the cold bound (wave 120
+        // batch B): retryable 503 + Retry-After, like
+        // the other admin surfaces; the flight lands
+        // the render for the next scrape.
+        Err(crate::state::AdminPayloadError::ColdComputing) => {
+            let mut resp = crate::routes::admin_error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "metrics payload is still computing after a cold start; retry shortly",
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+            resp
+        }
     }
 }
 

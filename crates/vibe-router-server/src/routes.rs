@@ -16629,6 +16629,21 @@ fn admin_payload_response(
             "server_error",
             "internal_error",
         ),
+        // Cold poll past the cold bound (wave 120 batch
+        // B): retryable, like the assignment/models cold
+        // verdict; the flight lands the build for the
+        // next poll.
+        Err(crate::state::AdminPayloadError::ColdComputing) => {
+            let mut resp = admin_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin payload is still computing after a cold start; retry shortly",
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
     }
 }
 

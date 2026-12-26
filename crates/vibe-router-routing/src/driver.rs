@@ -2664,20 +2664,46 @@ where
                 }
                 affinity_finalize!(None);
                 affinity_refresh_blocked!(None);
-                return Err(RouterError::PriceCeiling {
-                    requested,
-                    detail: format!(
-                        "ceiling {} excluded {} candidate(s): over_ceiling {}, \
-                         unknown_price {}; unknown price is ineligible under a \
-                         ceiling — declare a stated price at or under the ceiling, \
-                         or raise it (known-free and subscription candidates \
-                         always pass)",
-                        price_ceiling.describe(),
-                        skipped.len(),
-                        counts[0],
-                        counts[1],
-                    ),
-                });
+                let detail = format!(
+                    "ceiling {} excluded {} candidate(s): over_ceiling {}, \
+                     unknown_price {}; unknown price is ineligible under a \
+                     ceiling — declare a stated price at or under the ceiling, \
+                     or raise it (known-free and subscription candidates \
+                     always pass)",
+                    price_ceiling.describe(),
+                    skipped.len(),
+                    counts[0],
+                    counts[1],
+                );
+                // Replay-pending unknown price (wave 120
+                // batch B, the wave-119 deferred metadata
+                // verdict): the catalog overlay only fills
+                // metadata a declaration left unknown, so
+                // an unknown-price exclusion is exactly
+                // what the pending replay may state
+                // momentarily — a terminal 403 told the
+                // client to raise the ceiling moments
+                // before a stated under-ceiling price
+                // landed. While pending, and only when an
+                // unknown-price exclusion stands, the
+                // honest answer is the retryable 503
+                // unknown names already get; an
+                // over-ceiling stated price is never
+                // overwritten by the overlay, so an
+                // over-only verdict stays terminal, and
+                // the 403 returns once the replay lands.
+                if counts[1] > 0 && self.registry.catalog_replay_pending() {
+                    return Err(RouterError::AllUnavailable {
+                        requested,
+                        detail: format!(
+                            "{detail}; remote catalog replay is still pending, \
+                             so a stated price may register momentarily — retry shortly"
+                        ),
+                        retry_after_secs: Some(1),
+                        upstream: Box::default(),
+                    });
+                }
+                return Err(RouterError::PriceCeiling { requested, detail });
             }
             tracing::info!(
                 model = %requested,
@@ -3075,6 +3101,37 @@ where
                 }
                 affinity_finalize!(None);
                 affinity_refresh_blocked!(None);
+                // Replay-pending unknown free (wave 120
+                // batch B, the price-ceiling twin above):
+                // the catalog overlay only fills an
+                // unknown free flag, so a skipped
+                // unknown-free candidate may state free
+                // momentarily — the terminal budget
+                // verdict told the client to wait for UTC
+                // midnight moments before a known-free
+                // candidate landed. While pending, and
+                // only when an unknown-free candidate was
+                // skipped, answer retryable 503; stated
+                // paid is never overwritten, so an
+                // all-stated-paid verdict stays the
+                // budget error, which also returns once
+                // the replay lands.
+                if skipped
+                    .iter()
+                    .any(|c| c.free.is_none() && !c.offer_blocks_known_free())
+                    && self.registry.catalog_replay_pending()
+                {
+                    return Err(RouterError::AllUnavailable {
+                        requested,
+                        detail: "daily spend cap reached and no known-free candidate can \
+                                 serve this request yet; remote catalog replay is still \
+                                 pending, so a known-free candidate may register \
+                                 momentarily — retry shortly"
+                            .into(),
+                        retry_after_secs: Some(1),
+                        upstream: Box::default(),
+                    });
+                }
                 return Err(RouterError::BudgetExceeded {
                     requested,
                     detail: "daily spend cap reached and no known-free candidate can serve \

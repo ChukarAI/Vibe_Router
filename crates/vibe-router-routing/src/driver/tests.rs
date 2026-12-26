@@ -7459,6 +7459,117 @@ async fn side_capability_gate_retryable_while_replay_pending_wave119() {
     }
 }
 
+/// Wave 120 batch B (the wave-119 deferred metadata
+/// verdicts): the catalog overlay only fills metadata a
+/// declaration left unknown, so an unknown price and an
+/// unknown free flag are exactly what the pending replay
+/// may state momentarily. A price-ceiling verdict whose
+/// exclusions include unknown-price candidates, and a
+/// daily-budget verdict whose skipped candidates include
+/// unknown-free ones, are retryable 503 while the replay
+/// is pending instead of terminal 403/429. Stated
+/// verdicts stay terminal even while pending (an
+/// over-ceiling stated price and a stated-paid candidate
+/// are never overwritten by the overlay), and both
+/// verdicts return unchanged once the replay lands.
+#[tokio::test]
+async fn unknown_price_and_free_retryable_while_replay_pending_wave120() {
+    let ceiling = vibe_router_core::PriceCeiling {
+        prompt_micros: Some(1_500_000),
+        completion_micros: Some(6_000_000),
+    };
+    // (pending, b/y stated over-ceiling, expected status)
+    for (pending, stated_over, status) in
+        [(true, false, 503), (true, true, 403), (false, false, 403)]
+    {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let mut prices = HashMap::new();
+        if stated_over {
+            prices.insert("a/x".to_string(), stated_price(50_000_000, 1_000_000));
+            prices.insert("b/y".to_string(), stated_price(50_000_000, 1_000_000));
+        } else {
+            // a/x unknown-priced, b/y over the ceiling.
+            prices.insert("b/y".to_string(), stated_price(50_000_000, 1_000_000));
+        }
+        let registry = Arc::new(
+            MapRegistry::new(chains)
+                .with_prices(prices)
+                .with_catalog_replay_pending(pending),
+        );
+        let upstream = Arc::new(ScriptedUpstream::new(HashMap::new()));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            Policy {
+                price_ceiling: ceiling,
+                ..quick_policy()
+            },
+        );
+        let err = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            status,
+            "pending={pending} stated_over={stated_over}: price verdict: {err}"
+        );
+        if status == 503 {
+            assert_eq!(err.retry_after_secs(), Some(1), "{err}");
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
+    // Daily budget: unknown-free skipped candidate.
+    for (pending, unknown_free, status) in
+        [(true, true, 503), (true, false, 429), (false, true, 429)]
+    {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "c/z".to_string()],
+        );
+        let mut metadata = HashMap::new();
+        metadata.insert("a/x".to_string(), (None, None, Some(false)));
+        metadata.insert(
+            "c/z".to_string(),
+            (None, None, if unknown_free { None } else { Some(false) }),
+        );
+        let registry = Arc::new(
+            MapRegistry::new(chains)
+                .with_metadata(metadata)
+                .with_catalog_replay_pending(pending),
+        );
+        let upstream = Arc::new(ScriptedUpstream::new(HashMap::new()));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            quick_policy(),
+        )
+        .with_budget_gate(Arc::new(FixedBudget(true)));
+        let err = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            status,
+            "pending={pending} unknown_free={unknown_free}: budget verdict: {err}"
+        );
+        if status == 503 {
+            assert_eq!(err.retry_after_secs(), Some(1), "{err}");
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn data_policy_gate_applies_to_direct_and_side_requests() {
     use vibe_router_core::{Capability, Retention, UpstreamOperation};
