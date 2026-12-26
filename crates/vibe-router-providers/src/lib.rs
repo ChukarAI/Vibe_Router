@@ -373,6 +373,19 @@ pub struct Registry {
     /// routing input: unregistered offers never register
     /// or route anything by themselves.
     catalog_offers: Arc<RwLock<Vec<CatalogOffer>>>,
+    /// A remote-catalog snapshot replay is still pending
+    /// (wave 115 batch B, live 2026-12-26 07:02 Tehran:
+    /// a daily-free request queued through a wedge and
+    /// restart landed on the fresh process before the
+    /// replay registered the combo, and answered a
+    /// terminal 404 `model_not_found` for a model that
+    /// existed seconds later). While pending, an
+    /// unknown-model resolution is a retryable 503, not
+    /// a terminal 404: the catalog may be about to
+    /// register exactly that name. Known config errors
+    /// (alias cycle, empty combo) stay 404. Set by the
+    /// server beside its assignment-payload label.
+    catalog_replay_pending: Arc<AtomicBool>,
 }
 
 /// RAII guard returned by [`Registry::batch`]. While any guard is
@@ -481,6 +494,7 @@ impl Registry {
             rebuild_count: Arc::new(AtomicU64::new(0)),
             catalog_daily_free: Arc::new(RwLock::new(None)),
             catalog_offers: Arc::new(RwLock::new(Vec::new())),
+            catalog_replay_pending: Arc::new(AtomicBool::new(false)),
         };
         this.load(cfg);
         this
@@ -1772,6 +1786,41 @@ impl Registry {
     /// cycles honestly. A name that is a combo stops the walk:
     /// stored data where an alias shadows a combo resolves as
     /// the combo (the entry `list()` advertises), not the alias.
+    /// Mark the catalog snapshot replay pending/landed
+    /// (wave 115 batch B; see the field docs).
+    pub fn set_catalog_replay_pending(&self, pending: bool) {
+        self.catalog_replay_pending
+            .store(pending, Ordering::Relaxed);
+    }
+
+    pub fn catalog_replay_pending(&self) -> bool {
+        self.catalog_replay_pending.load(Ordering::Relaxed)
+    }
+
+    /// Unknown-model verdict (wave 115 batch B): while
+    /// the catalog replay is pending the name may
+    /// register momentarily, so the honest answer is a
+    /// retryable 503 with a short Retry-After, never a
+    /// terminal 404 a client caches as "model gone".
+    fn unknown_model(&self, model: &str, detail: String) -> RouterError {
+        if self.catalog_replay_pending() {
+            RouterError::AllUnavailable {
+                requested: model.to_string(),
+                detail: format!(
+                    "{detail}; remote catalog replay is still pending, \
+                     so the model may register momentarily — retry shortly"
+                ),
+                retry_after_secs: Some(1),
+                upstream: Box::default(),
+            }
+        } else {
+            RouterError::ModelNotFound {
+                requested: model.to_string(),
+                detail,
+            }
+        }
+    }
+
     pub fn resolve_alias(&self, model: &str) -> String {
         let mut current = model.to_string();
         // Lock order inner -> aliases, matching resolve/list/
@@ -2906,19 +2955,18 @@ impl ModelRegistry for Registry {
         // provider/model?
         if let Some((provider_id, model_id)) = target.split_once('/') {
             let Some(p) = data.providers.get(provider_id) else {
-                return Err(RouterError::ModelNotFound {
-                    requested: model.to_string(),
-                    detail: format!("no provider `{provider_id}` is configured"),
-                });
+                return Err(
+                    self.unknown_model(model, format!("no provider `{provider_id}` is configured"))
+                );
             };
             let known = p.passthrough
                 || p.models.is_empty()
                 || data.known.contains(&format!("{provider_id}/{model_id}"));
             if !known {
-                return Err(RouterError::ModelNotFound {
-                    requested: model.to_string(),
-                    detail: format!("provider `{provider_id}` does not declare model `{model_id}`"),
-                });
+                return Err(self.unknown_model(
+                    model,
+                    format!("provider `{provider_id}` does not declare model `{model_id}`"),
+                ));
             }
             let subscription = p.billing == Some(ProviderBilling::Subscription);
             let cand = Candidate::direct(target)
@@ -2944,10 +2992,10 @@ impl ModelRegistry for Registry {
             };
             return Ok(Resolution::Single(cand));
         }
-        Err(RouterError::ModelNotFound {
-            requested: model.to_string(),
-            detail: "expected `provider/model` or a configured combo name".into(),
-        })
+        Err(self.unknown_model(
+            model,
+            "expected `provider/model` or a configured combo name".into(),
+        ))
     }
 
     fn list(&self) -> Vec<ModelInfo> {
@@ -3305,6 +3353,51 @@ mod tests {
         ));
         assert!(r.resolve("openai/gpt-4o-mini").is_ok());
         assert!(r.resolve("openai/gpt-99999").is_err());
+    }
+
+    #[test]
+    fn unknown_model_retryable_while_catalog_replay_pending_wave115() {
+        // Wave 115 batch B (live 2026-12-26 07:02
+        // Tehran): a daily-free request queued through
+        // a wedge/restart landed on the fresh process
+        // before the catalog replay registered the
+        // combo and answered a terminal 404
+        // model_not_found (usage row latency 0,
+        // chain_len 0) for a model that existed seconds
+        // later. While the replay is pending an unknown
+        // name is a retryable 503; once it lands, the
+        // same name is the honest terminal 404. Known
+        // models resolve either way.
+        let r = Registry::from_config(&cfg(
+            vec![provider("openai", vec!["gpt-4o-mini"], false)],
+            vec![],
+        ));
+        for unknown in ["daily-free", "ghost/x", "openai/gpt-99999"] {
+            let err = r.resolve(unknown).expect_err("unknown before pending");
+            assert_eq!(err.status(), 404, "{unknown}: {err}");
+            assert_eq!(err.code(), "model_not_found");
+        }
+        r.set_catalog_replay_pending(true);
+        for unknown in ["daily-free", "ghost/x", "openai/gpt-99999"] {
+            let err = r.resolve(unknown).expect_err("unknown while pending");
+            assert_eq!(
+                err.status(),
+                503,
+                "{unknown} retryable while pending: {err}"
+            );
+            assert_ne!(err.code(), "model_not_found");
+        }
+        assert!(
+            r.resolve("openai/gpt-4o-mini").is_ok(),
+            "known resolves while pending"
+        );
+        r.set_catalog_replay_pending(false);
+        let err = r.resolve("daily-free").expect_err("unknown after replay");
+        assert_eq!(
+            err.status(),
+            404,
+            "terminal again once replay landed: {err}"
+        );
     }
 
     #[test]

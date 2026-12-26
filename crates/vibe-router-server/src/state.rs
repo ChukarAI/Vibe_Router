@@ -1377,6 +1377,34 @@ impl ReadinessCache {
     }
 }
 
+/// Writer flush inside a flight fetch's deadline
+/// (wave 115 batch B): the flush spends only the
+/// budget remaining to the fetch deadline, so a
+/// flush landing at the flight cap no longer starts
+/// the obsolete scan behind it — and a fetch already
+/// past its deadline (queued on the daily gate past
+/// the cap) errors with nothing queued instead of
+/// flushing and scanning for a flight the supervisor
+/// abandoned. An abandoned flush message leaves any
+/// dropped-row report pending for the first live
+/// flush, as on the plain flush.
+async fn flush_by_deadline(
+    sqlite: &SqliteStore,
+    deadline: Instant,
+    what: &'static str,
+) -> Result<(), String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!(
+            "{what} flush timed out waiting for the storage lock; nothing queued"
+        ));
+    }
+    sqlite
+        .flush_bounded(remaining)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// Per-`(days, today)` daily-series caches (see
 /// `AppState::daily_caches`), each with a last-used
 /// sequence for idle LRU eviction (wave 92 batch B).
@@ -1909,19 +1937,38 @@ impl<T, K> Drop for FlightGuard<T, K> {
 /// all are bounded by the stated staleness.
 pub(crate) const ASSIGNMENT_PAYLOAD_TTL: Duration = Duration::from_millis(400);
 
-/// How long a payload-flight waiter waits for the
-/// in-flight computation before answering the last
-/// landed payload stale (wave 96 batch B): the same 2s
-/// as the cold-evidence bound, so a slow compute under
-/// host load (live 2026-12-24 03:02 Tehran: assignment
-/// 17.989s, models 11.418s) cannot hold every poll for
-/// its whole run while a usable payload stands. The
-/// stale payload's own timestamps state its age; the
-/// flight lands for the next poll. With no landed
-/// payload (cold start) there is no honest stale
-/// answer, so the waiter waits for the flight, whose
-/// segments are individually bounded.
+/// How long an admin payload-flight waiter waits for
+/// the in-flight computation before answering the
+/// last landed payload stale (wave 96 batch B): the
+/// same 2s as the cold-evidence bound, so a slow
+/// compute under host load (live 2026-12-24 03:02
+/// Tehran: assignment 17.989s, models 11.418s) cannot
+/// hold every poll for its whole run while a usable
+/// payload stands. The stale payload's own
+/// timestamps state its age; the flight lands for
+/// the next poll. With no landed payload (cold
+/// start) there is no honest stale answer, so the
+/// waiter waits for the flight, whose segments are
+/// individually bounded.
 pub(crate) const PAYLOAD_FLIGHT_WAIT_BOUND: Duration = COLD_EVIDENCE_BOUND;
+
+/// Assignment/models waiter bound (wave 115 batch B,
+/// live 2026-12-26 06:15 Tehran: keepalive assignment
+/// 000 at its 5s timeout under load ~17, payload
+/// computes 2.5-11s): the 2s bound above still let
+/// every sequential poll pay 2s of scheduling-delayed
+/// waiting under saturation — and, with the landed
+/// payload discarded whenever the generation moved
+/// mid-compute (see the supervisor landing below),
+/// usually there was no stale payload at all and the
+/// poll paid the whole compute. A healthy compute
+/// lands in tens of milliseconds (fresh evidence,
+/// warm credential verdicts, one sync segment), so
+/// 500ms still answers fresh in normal operation;
+/// past it the pre-serialized stale payload answers
+/// and the flight lands for the next poll. Admin
+/// surfaces keep the 2s bound above.
+pub(crate) const ASSIGNMENT_FLIGHT_WAIT_BOUND: Duration = Duration::from_millis(500);
 
 /// Cap on one flight-owned payload compute itself (wave
 /// 105 batch B): the waiter bound only bounds who waits,
@@ -2246,11 +2293,16 @@ struct PayloadFlightInner<T> {
         tokio::sync::watch::Receiver<Option<T>>,
     )>,
     next_id: u64,
-    /// Last landed payload, when it landed, and the
-    /// generation it was claimed under (wave 94
+    /// Last landed payload, when it landed, the
+    /// generation it was claimed under, and whether
+    /// that generation still stood at landing (wave 94
     /// batch B TTL serving; wave 96 batch B bounded
-    /// stale answer past the wait bound).
-    last: Option<(Instant, AssignmentGeneration, T)>,
+    /// stale answer past the wait bound; wave 115
+    /// batch B always retains for the stale answer,
+    /// but a generation that moved mid-compute never
+    /// serves fresh again, even if the token flips
+    /// back to the claimed value, wave 95 batch B).
+    last: Option<(Instant, AssignmentGeneration, bool, T)>,
     /// Recent consecutive compute panics (wave 100
     /// batch B): deterministic panic made every waiter
     /// re-claim serially. Generation-independent since
@@ -2268,7 +2320,7 @@ struct PayloadFlightInner<T> {
 
 impl<T> PayloadFlight<T> {
     fn new() -> Self {
-        Self::with_ttl_wait_bound(ASSIGNMENT_PAYLOAD_TTL, PAYLOAD_FLIGHT_WAIT_BOUND)
+        Self::with_ttl_wait_bound(ASSIGNMENT_PAYLOAD_TTL, ASSIGNMENT_FLIGHT_WAIT_BOUND)
     }
 
     fn with_ttl_wait_bound(ttl: Duration, wait_bound: Duration) -> Self {
@@ -2319,8 +2371,11 @@ impl<T> PayloadFlight<T> {
     ///   change it already knows about;
     /// * a claimer whose generation moved mid-compute
     ///   still answers its own poll (and same-generation
-    ///   waiters) but does not TTL-cache the payload, so
-    ///   the next poll recomputes from the new state.
+    ///   waiters); the landed payload is retained under
+    ///   its claimed generation (wave 115 batch B), so
+    ///   fresh TTL serving never answers it past the
+    ///   change and the next poll recomputes, while it
+    ///   still stands as the bounded stale answer.
     ///
     /// A waiter accepts a landed payload whose flight
     /// was claimed after its arrival (flight ids are
@@ -2384,8 +2439,10 @@ impl<T> PayloadFlight<T> {
             let role = {
                 let mut inner = self.shared.inner.lock();
                 let cached = match &inner.last {
-                    Some((landed, claimed_generation, payload))
-                        if *claimed_generation == generation_now && landed.elapsed() < self.ttl =>
+                    Some((landed, claimed_generation, fresh_ok, payload))
+                        if *fresh_ok
+                            && *claimed_generation == generation_now
+                            && landed.elapsed() < self.ttl =>
                     {
                         Some(payload.clone())
                     }
@@ -2397,8 +2454,8 @@ impl<T> PayloadFlight<T> {
                 let stale = inner
                     .last
                     .as_ref()
-                    .filter(|(_, _, payload)| payload.stale_usable())
-                    .map(|(_, _, payload)| payload.clone());
+                    .filter(|(_, _, _, payload)| payload.stale_usable())
+                    .map(|(_, _, _, payload)| payload.clone());
                 match cached {
                     Some(payload) => Role::Cached(payload),
                     None => match &inner.flight {
@@ -2539,17 +2596,43 @@ impl<T> PayloadFlight<T> {
                                 // next single panic a shared
                                 // herd verdict.
                                 inner.panic_verdict = None;
-                                // TTL-cache only if the
-                                // generation stands where it
-                                // was claimed: a change
-                                // mid-compute means this
-                                // payload may predate it, and
-                                // the next poll must
-                                // recompute.
-                                if generation() == generation_now {
-                                    inner.last =
-                                        Some((Instant::now(), generation_now, payload.clone()));
-                                }
+                                // Always retain the landed
+                                // payload as the stale answer
+                                // (wave 115 batch B, live
+                                // 2026-12-26 06:15 Tehran
+                                // assignment 000 under load
+                                // ~17): it used to be stored
+                                // only when the generation
+                                // stood where it was claimed,
+                                // but a multi-second compute
+                                // under saturation virtually
+                                // always spans a health /
+                                // key-pool generation bump, so
+                                // `last` stayed empty forever,
+                                // no poll had a stale payload
+                                // to answer at the wait bound,
+                                // and every poll paid the
+                                // whole compute (2.5-11s in
+                                // the log) — the longer the
+                                // compute, the surer the
+                                // discard. Fresh TTL serving
+                                // still requires the claimed
+                                // generation to have stood at
+                                // landing (`fresh_ok`, wave 95
+                                // flip-back included), so a
+                                // payload claimed before a
+                                // change never serves as
+                                // fresh past it; it only
+                                // answers stale past the wait
+                                // bound, exactly as a landed
+                                // payload always could.
+                                let fresh_ok = generation() == generation_now;
+                                inner.last = Some((
+                                    Instant::now(),
+                                    generation_now,
+                                    fresh_ok,
+                                    payload.clone(),
+                                ));
                                 drop(inner);
                                 let _ = sender.send(Some(payload));
                                 shared.abandoned_done.notify_waiters();
@@ -2655,8 +2738,8 @@ impl<T> PayloadFlight<T> {
                     // re-read: a change that lands while
                     // waiting postdates arrival (the
                     // claimer answers under the same
-                    // staleness, and the payload is not
-                    // TTL-cached), while churn during a
+                    // staleness, and fresh TTL serving
+                    // judges the claimed generation), while churn during a
                     // long cold compute must not send the
                     // whole herd through a second cold
                     // wait. A flight claimed after this
@@ -5547,6 +5630,11 @@ impl AppState {
     /// change bumps the assignment generation so a
     /// TTL-cached payload never keeps the stale label.
     pub fn set_catalog_replay_pending(&self, pending: bool) {
+        // The registry judges unknown-model resolutions
+        // against the same flag (wave 115 batch B):
+        // retryable 503 while pending, terminal 404
+        // only once the replay has landed.
+        self.registry.set_catalog_replay_pending(pending);
         if self.catalog_replay_pending.swap(pending, Ordering::Relaxed) != pending {
             self.bump_assignment_generation();
         }
@@ -5733,7 +5821,14 @@ impl AppState {
                     // holding the connection mutex beside
                     // fresh scans.
                     let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
-                    sqlite.flush().await.map_err(|e| e.to_string())?;
+                    // Flush inside the same deadline
+                    // (wave 115 batch B, as daily): the
+                    // plain flush spent its own full 60s
+                    // bound past the fetch deadline, so
+                    // the abandoned fetch queued its
+                    // obsolete scan spawn behind a flush
+                    // the flight had already given up on.
+                    flush_by_deadline(&sqlite, deadline, "usage totals").await?;
                     tokio::task::spawn_blocking(move || store.totals_by(deadline))
                         .await
                         .map_err(|e| format!("usage totals scan task failed: {e}"))?
@@ -5775,6 +5870,12 @@ impl AppState {
         // and duplicated the scan the flight was running.
         let cache = self.daily_caches.lock().cache_for(days, today_start_ts);
         let gate = self.daily_scan_gate.clone();
+        // The scan deadline is the flight's own cap
+        // (wave 115 batch B): the supervisor abandons
+        // the fetch at `flight_cap`, so a deadline taken
+        // from the const could outlive the flight that
+        // owns the scan.
+        let flight_cap = cache.flight_cap;
         cache
             .get_or_fetch(
                 (),
@@ -5783,6 +5884,22 @@ impl AppState {
                 format!("usage daily query timed out after {timeout:?}"),
                 false,
                 move || async move {
+                    // Deadline from fetch start (wave 115
+                    // batch B), as totals (wave 111): it
+                    // used to start only after the gate
+                    // acquire below, and the flush then
+                    // spent its own full 60s bound, so one
+                    // fetch could hold the gate permit for
+                    // ~2x the flight cap — the supervisor
+                    // abandoned it at the cap, but the
+                    // abandoned fetch kept the permit (and
+                    // then ran its obsolete scan beside
+                    // the fresh re-claim) long after the
+                    // flight gave up, degrading every
+                    // distinct-day poll at the gate.
+                    // Gate queue and flush now spend the
+                    // same budget the scan deadline sees.
+                    let deadline = Instant::now() + flight_cap;
                     // One daily scan at a time across keys
                     // (wave 93 batch B): distinct-day
                     // flights queue here on an async
@@ -5799,10 +5916,7 @@ impl AppState {
                         .await
                         .map_err(|_| "usage daily scan gate busy; serving degraded".to_string())?
                         .map_err(|_| "usage daily scan gate closed".to_string())?;
-                    // Deadline from fetch start, as
-                    // totals (wave 111 batch B).
-                    let deadline = Instant::now() + STORAGE_FLIGHT_CAP;
-                    sqlite.flush().await.map_err(|e| e.to_string())?;
+                    flush_by_deadline(&sqlite, deadline, "usage daily").await?;
                     tokio::task::spawn_blocking(move || {
                         store.daily_usage_by(from, today_start_ts + 86_400, deadline)
                     })
@@ -9441,6 +9555,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn assignment_flight_generation_churn_keeps_stale_bounded_wave115() {
+        // Wave 115 batch B (live 2026-12-26 06:15
+        // Tehran: keepalive assignment 000 at its 5s
+        // timeout under load ~17, computes 2.5-11s):
+        // a landed payload was retained only when the
+        // generation stood where it was claimed, but a
+        // multi-second compute under saturation
+        // virtually always spans a health/key-pool
+        // generation bump, so `last` stayed empty, no
+        // poll had a stale payload to answer at the
+        // wait bound, and every poll paid the whole
+        // compute. The landed payload now always
+        // stands as the stale answer (fresh TTL
+        // serving still judges the claimed
+        // generation), and the assignment/models wait
+        // bound is 500ms: a herd behind a wedged
+        // compute answers the pre-serialized stale
+        // payload bounded, never the compute's run.
+        let flight = Arc::new(PayloadFlight::<Arc<serde_json::Value>>::new());
+        let generation = Arc::new(AtomicU64::new(1));
+        let computes = Arc::new(AtomicUsize::new(0));
+        // First compute: generation moves mid-compute,
+        // as health records do under traffic.
+        let first = flight
+            .get_or_compute_with_generation(
+                {
+                    let generation = generation.clone();
+                    move || (generation.load(Ordering::Relaxed), 0, 0, false)
+                },
+                {
+                    let generation = generation.clone();
+                    let computes = computes.clone();
+                    move || async move {
+                        computes.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        generation.store(2, Ordering::Relaxed);
+                        Arc::new(serde_json::json!({ "n": 1 }))
+                    }
+                },
+            )
+            .await;
+        assert_eq!(first["n"], 1);
+        // Herd behind a wedged second compute: every
+        // poll answers the landed payload stale inside
+        // the bound instead of waiting out the wedge.
+        let released = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let flight = flight.clone();
+            let generation = generation.clone();
+            let computes = computes.clone();
+            let released = released.clone();
+            handles.push(tokio::spawn(async move {
+                flight
+                    .get_or_compute_with_generation(
+                        move || (generation.load(Ordering::Relaxed), 0, 0, false),
+                        move || async move {
+                            computes.fetch_add(1, Ordering::Relaxed);
+                            while !released.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            Arc::new(serde_json::json!({ "n": 2 }))
+                        },
+                    )
+                    .await
+            }));
+        }
+        let herd = tokio::time::timeout(Duration::from_secs(4), async {
+            let mut out = Vec::new();
+            for handle in handles {
+                out.push(handle.await.expect("poll task"));
+            }
+            out
+        })
+        .await;
+        let wall = started.elapsed();
+        released.store(true, Ordering::Relaxed);
+        let herd = herd.expect("herd answers stale bounded behind a wedged compute");
+        assert!(
+            herd.iter().all(|p| p["n"] == 1),
+            "stale payload answers the herd: {herd:?}"
+        );
+        assert!(
+            wall < Duration::from_secs(2),
+            "bounded stale answer under saturation, not seconds: {wall:?}"
+        );
+        // The wedged compute lands; its payload (claimed
+        // under the standing generation) serves fresh
+        // inside the TTL with no duplicate compute.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let next = flight
+            .get_or_compute_with_generation(
+                {
+                    let generation = generation.clone();
+                    move || (generation.load(Ordering::Relaxed), 0, 0, false)
+                },
+                {
+                    let computes = computes.clone();
+                    move || async move {
+                        computes.fetch_add(1, Ordering::Relaxed);
+                        Arc::new(serde_json::json!({ "n": 3 }))
+                    }
+                },
+            )
+            .await;
+        assert_eq!(next["n"], 2, "landed compute serves the next poll");
+        assert_eq!(computes.load(Ordering::Relaxed), 2, "no duplicate compute");
+    }
+
+    #[tokio::test]
     async fn assignment_flight_claimer_disconnect_owns_work_wave96() {
         // Wave 96 batch B: the claimer owned the compute,
         // so a claimer disconnect (client timeout under
@@ -10081,6 +10306,148 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn daily_scan_queued_past_flight_cap_runs_nothing_wave115() {
+        // Wave 115 batch B: the daily fetch took its
+        // scan deadline only after acquiring the
+        // one-scan gate, then flushed on the flush's
+        // own 60s bound, so a fetch queued on the gate
+        // past the flight cap still flushed and ran
+        // its obsolete scan when the gate freed —
+        // holding the permit beside the fresh
+        // re-claim for a flight the supervisor had
+        // abandoned. The deadline now starts at fetch
+        // start and the flush spends only what
+        // remains: past it, nothing queues.
+        use vibe_router_storage::{
+            ComboStore, ProviderStore, RuntimeCombo, RuntimeProvider, StorageResult, StoredUsage,
+            UsageStore,
+        };
+        struct RecordingStore {
+            daily_calls: Arc<AtomicUsize>,
+        }
+        fn unused<T>() -> StorageResult<T> {
+            Err(vibe_router_storage::StorageError::Backend("unused".into()))
+        }
+        impl UsageStore for RecordingStore {
+            fn append(&self, _r: UsageRecord) {}
+            fn recent(&self, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                unused()
+            }
+            fn recent_by_request_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                unused()
+            }
+            fn recent_by_trace_id(&self, _id: &str, _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                unused()
+            }
+            fn recent_by_tags(&self, _t: &[String], _l: u32) -> StorageResult<Vec<StoredUsage>> {
+                unused()
+            }
+            fn export_range(
+                &self,
+                _f: Option<i64>,
+                _t: Option<i64>,
+                _l: u32,
+            ) -> StorageResult<Vec<StoredUsage>> {
+                unused()
+            }
+            fn totals(&self) -> StorageResult<Totals> {
+                unused()
+            }
+            fn daily_usage(&self, _f: i64, _t: i64) -> StorageResult<Vec<DailyUsage>> {
+                self.daily_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(Vec::new())
+            }
+        }
+        impl ProviderStore for RecordingStore {
+            fn list_providers(&self) -> StorageResult<Vec<RuntimeProvider>> {
+                unused()
+            }
+            fn upsert_provider(&self, _p: &RuntimeProvider) -> StorageResult<()> {
+                unused()
+            }
+            fn delete_provider(&self, _id: &str) -> StorageResult<bool> {
+                unused()
+            }
+        }
+        impl ComboStore for RecordingStore {
+            fn list_combos(&self) -> StorageResult<Vec<RuntimeCombo>> {
+                unused()
+            }
+            fn upsert_combo(&self, _c: &RuntimeCombo) -> StorageResult<()> {
+                unused()
+            }
+            fn delete_combo(&self, _n: &str) -> StorageResult<bool> {
+                unused()
+            }
+        }
+        let daily_calls = Arc::new(AtomicUsize::new(0));
+        let stub = StubBackend::new(vec![]);
+        let mut state = AppState::build(
+            &{
+                let mut cfg = AppConfig::minimal();
+                cfg.storage.sqlite_path = String::new();
+                cfg.server.auto_discover_proxies = false;
+                cfg
+            },
+            None,
+        )
+        .await
+        .expect("state builds");
+        state.backend = stub.as_backend();
+        state.store = Arc::new(RecordingStore {
+            daily_calls: daily_calls.clone(),
+        });
+        let today = utc_day_start(now_unix_secs());
+        // Shrink this key's flight cap so the gate
+        // queue outlives it inside the test.
+        {
+            let mut caches = state.daily_caches.lock();
+            caches.cache_for(7, today);
+            caches
+                .entries
+                .get_mut(&(7, today))
+                .expect("daily cache minted")
+                .0
+                .flight_cap = Duration::from_millis(300);
+        }
+        let state = Arc::new(state);
+        let permit = state
+            .daily_scan_gate
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("gate permit");
+        let read_state = state.clone();
+        let read = tokio::spawn(async move {
+            read_state
+                .daily_usage_cached_bounded(7, today, Duration::from_secs(5))
+                .await
+        });
+        // Past the flight cap: the supervisor abandons
+        // the queued fetch and the claimer answers the
+        // cap error while the gate is still held.
+        let answered = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("claimer answers at the flight cap")
+            .expect("read task");
+        assert!(answered.is_err(), "abandoned flight errors: {answered:?}");
+        // Free the gate: the abandoned fetch wakes,
+        // sees its deadline already past, and must
+        // neither flush-scan nor hold the permit.
+        drop(permit);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            daily_calls.load(Ordering::Relaxed),
+            0,
+            "scan queued past the flight cap ran no obsolete work"
+        );
+        assert!(
+            state.daily_scan_gate.clone().try_acquire_owned().is_ok(),
+            "gate permit returned by the abandoned fetch"
+        );
     }
 
     #[tokio::test]

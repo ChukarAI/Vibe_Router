@@ -19112,6 +19112,51 @@ fn usage_export_csv_cell(value: &Value) -> String {
     }
 }
 
+/// Render export rows to the response body, judging
+/// the caller's deadline as it goes (wave 115 batch
+/// B, see the handler): the deadline is checked
+/// before the first row and every 512 rows, so a
+/// render that crosses the caller bound errors and
+/// frees the one-scan permit instead of finishing
+/// obsolete CPU for a caller that already timed out.
+fn render_usage_export(
+    values: &[Value],
+    format: &str,
+    deadline: Instant,
+) -> Result<(&'static str, &'static str, String), String> {
+    before_store_deadline(deadline, "usage export")?;
+    if format == "csv" {
+        let mut body = USAGE_EXPORT_FIELDS.join(",");
+        body.push('\n');
+        for (index, value) in values.iter().enumerate() {
+            if index % 512 == 511 {
+                before_store_deadline(deadline, "usage export")?;
+            }
+            let cells: Vec<String> = USAGE_EXPORT_FIELDS
+                .iter()
+                .map(|field| usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null)))
+                .collect();
+            body.push_str(&cells.join(","));
+            body.push('\n');
+        }
+        Ok(("text/csv; charset=utf-8", "vibe-router-usage.csv", body))
+    } else {
+        let mut body = String::new();
+        for (index, value) in values.iter().enumerate() {
+            if index % 512 == 511 {
+                before_store_deadline(deadline, "usage export")?;
+            }
+            body.push_str(&value.to_string());
+            body.push('\n');
+        }
+        Ok((
+            "application/x-ndjson; charset=utf-8",
+            "vibe-router-usage.jsonl",
+            body,
+        ))
+    }
+}
+
 /// `GET /api/usage/export?format=csv|jsonl&from_ms=&to_ms=&limit=`
 /// (wave 53 batch B) — usage/audit export behind the
 /// `/api/*` admin guard (an admin key when
@@ -19241,33 +19286,18 @@ pub async fn api_usage_export(
             let retention_truncated = store
                 .export_folded_in_range_by(from_ms, to_ms, deadline)
                 .map_err(|e| e.to_string())?;
+            // Render inside the same deadline (wave 115
+            // batch B): the scans bounded only their
+            // lock waits, so a scan landing at the
+            // caller bound still rendered up to 10k
+            // rows past it, holding the one-scan permit
+            // for a caller that had already timed out
+            // and degrading the next recent/export poll
+            // behind obsolete CPU. Past the deadline
+            // the render errors and the permit frees.
+            before_store_deadline(deadline, "usage export")?;
             let values: Vec<Value> = rows.iter().map(usage_export_row).collect();
-            let (content_type, filename, body) = if format == "csv" {
-                let mut body = USAGE_EXPORT_FIELDS.join(",");
-                body.push('\n');
-                for value in &values {
-                    let cells: Vec<String> = USAGE_EXPORT_FIELDS
-                        .iter()
-                        .map(|field| {
-                            usage_export_csv_cell(value.get(field).unwrap_or(&Value::Null))
-                        })
-                        .collect();
-                    body.push_str(&cells.join(","));
-                    body.push('\n');
-                }
-                ("text/csv; charset=utf-8", "vibe-router-usage.csv", body)
-            } else {
-                let mut body = String::new();
-                for value in &values {
-                    body.push_str(&value.to_string());
-                    body.push('\n');
-                }
-                (
-                    "application/x-ndjson; charset=utf-8",
-                    "vibe-router-usage.jsonl",
-                    body,
-                )
-            };
+            let (content_type, filename, body) = render_usage_export(&values, format, deadline)?;
             Ok::<_, String>((
                 content_type,
                 filename,
@@ -27865,6 +27895,32 @@ mod wave24_admin_tests {
                 "scan permit returned after the skipped task"
             );
         });
+    }
+
+    /// Wave 115 batch B: the export scans bounded
+    /// only their lock waits, so a scan landing at
+    /// the caller bound still rendered up to 10k
+    /// rows past it, holding the one-scan permit
+    /// for a caller that had already timed out. The
+    /// render now judges the same deadline and
+    /// errors past it, freeing the permit; inside
+    /// the deadline it renders whole.
+    #[test]
+    fn usage_export_render_judges_deadline_wave115() {
+        let values: Vec<Value> = (0..2_000).map(|i| json!({ "id": i })).collect();
+        let past = Instant::now() - std::time::Duration::from_secs(1);
+        for format in ["csv", "jsonl"] {
+            let rendered = render_usage_export(&values, format, past);
+            assert!(
+                rendered.is_err(),
+                "{format} render past the deadline errors instead of finishing obsolete CPU"
+            );
+        }
+        let future = Instant::now() + std::time::Duration::from_secs(30);
+        let (_, _, body) = render_usage_export(&values, "jsonl", future).expect("renders");
+        assert_eq!(body.lines().count(), 2_000, "in-deadline render is whole");
+        let (_, _, body) = render_usage_export(&values, "csv", future).expect("renders");
+        assert_eq!(body.lines().count(), 2_001, "csv header plus every row");
     }
 
     /// Wave 111 batch B: the health rollup bounds its

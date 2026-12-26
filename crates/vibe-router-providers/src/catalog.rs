@@ -2133,6 +2133,23 @@ fn merge_keyless_id_assignments(
 /// The dedupe key is exactly what the SSRF verdict depends
 /// on — scheme, userinfo presence, host — never path/query,
 /// so sharing a verdict cannot change an accept/reject.
+///
+/// Wave 115 batch B: one total deadline for the whole
+/// prevalidation ([`CATALOG_PREVALIDATE_TOTAL`]). Each
+/// check is bounded (3s DNS) and concurrency is bounded
+/// (16), but the group count is feed-sized (up to the
+/// 2,000-per-collection caps), so a wedged resolver
+/// stretched one replay/sync's prevalidation toward
+/// twenty minutes: the catalog loop claimed nothing
+/// new, the replay-pending label stood, and no later
+/// sync could start. Groups the deadline leaves
+/// unchecked read unsafe — fail-closed, never the
+/// unresolvable-reads-safe verdict, because their
+/// synchronous literal checks (scheme, userinfo,
+/// blocked host) never ran either. The deferral
+/// self-heals: checked entries register and take the
+/// steady-state skip next sync, so the unchecked tail
+/// gets the next window.
 async fn prevalidate_catalog_urls<F, Fut>(
     catalog: &RemoteCatalog,
     registry: &Registry,
@@ -2140,6 +2157,37 @@ async fn prevalidate_catalog_urls<F, Fut>(
     providers_models_cut: &[bool],
     catalog_models_cut: &[bool],
     keyless_models_cut: &[bool],
+    check: F,
+) -> CatalogUrlSafety
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send + 'static,
+{
+    prevalidate_catalog_urls_bounded(
+        catalog,
+        registry,
+        tracked,
+        providers_models_cut,
+        catalog_models_cut,
+        keyless_models_cut,
+        CATALOG_PREVALIDATE_TOTAL,
+        check,
+    )
+    .await
+}
+
+/// [`prevalidate_catalog_urls`] with the total bound
+/// explicit, so the deadline path is testable without
+/// waiting out the production total.
+#[allow(clippy::too_many_arguments)]
+async fn prevalidate_catalog_urls_bounded<F, Fut>(
+    catalog: &RemoteCatalog,
+    registry: &Registry,
+    tracked: &CatalogTracked,
+    providers_models_cut: &[bool],
+    catalog_models_cut: &[bool],
+    keyless_models_cut: &[bool],
+    total: Duration,
     check: F,
 ) -> CatalogUrlSafety
 where
@@ -2286,21 +2334,49 @@ where
     let mut verdicts: Vec<Option<bool>> = vec![None; groups.len()];
     let mut in_flight = tokio::task::JoinSet::new();
     let mut next_group = 0usize;
+    // Total deadline from the first check spawn (wave
+    // 115 batch B, see the fn docs): queueing behind
+    // the concurrency bound counts against it, exactly
+    // as the per-check DNS budget counts its gate wait.
+    let deadline = tokio::time::Instant::now() + total;
     while next_group < groups.len() || !in_flight.is_empty() {
-        while next_group < groups.len() && in_flight.len() < CATALOG_PREVALIDATE_CONCURRENCY {
+        while next_group < groups.len()
+            && in_flight.len() < CATALOG_PREVALIDATE_CONCURRENCY
+            && tokio::time::Instant::now() < deadline
+        {
             let group = next_group;
             next_group += 1;
             let check = check.clone();
             let url = groups[group].0.clone();
             in_flight.spawn(async move { (group, check(url).await) });
         }
-        match in_flight.join_next().await {
-            Some(Ok((group, safe))) => verdicts[group] = Some(safe),
+        if in_flight.is_empty() {
+            break;
+        }
+        match tokio::time::timeout_at(deadline, in_flight.join_next()).await {
+            Ok(Some(Ok((group, safe)))) => verdicts[group] = Some(safe),
             // A panicked check task carries no group id;
             // its group stays `None` and reads unsafe
             // below. Other groups are unaffected.
-            Some(Err(_)) => {}
-            None => break,
+            Ok(Some(Err(_))) => {}
+            Ok(None) => break,
+            Err(_) => {
+                // Past the total: abort the checks still
+                // running (their DNS gate permits free
+                // when the blocking lookups answer or
+                // skip at their own deadlines) and leave
+                // every unchecked group `None`, reading
+                // unsafe below.
+                let unchecked = verdicts.iter().filter(|v| v.is_none()).count();
+                tracing::warn!(
+                    unchecked,
+                    groups = groups.len(),
+                    "catalog URL prevalidation exceeded its {total:?} total; \
+                     unchecked entries defer to the next sync"
+                );
+                in_flight.abort_all();
+                break;
+            }
         }
     }
     for ((_, entries), verdict) in groups.into_iter().zip(verdicts) {
@@ -2322,6 +2398,13 @@ where
 /// serial DNS window, small enough not to stampede the
 /// resolver with a whole feed at once.
 const CATALOG_PREVALIDATE_CONCURRENCY: usize = 16;
+
+/// Total wall-clock budget for one catalog
+/// prevalidation (wave 115 batch B, see
+/// `prevalidate_catalog_urls`): generous beside the
+/// real feed (tens of hosts, one 3s DNS wave), finite
+/// beside a wedged resolver over a cap-sized feed.
+const CATALOG_PREVALIDATE_TOTAL: Duration = Duration::from_secs(60);
 
 /// Dedupe key for one prevalidation check: exactly the
 /// inputs [`catalog_url_is_safe`]'s verdict depends on
@@ -5036,6 +5119,62 @@ mod prevalidation_tests {
         assert!(
             wall < Duration::from_millis(900),
             "32 serial 100ms checks would take 3.2s, took {wall:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prevalidation_total_deadline_defers_unchecked_wave115() {
+        // Wave 115 batch B: per-check (3s) and
+        // concurrency (16) bounds left the total
+        // feed-sized, so a wedged resolver stretched
+        // one replay/sync's prevalidation toward
+        // twenty minutes over a cap-sized feed and no
+        // later sync could start. Past the total the
+        // unchecked groups defer fail-closed (their
+        // literal scheme/userinfo/host checks never
+        // ran, so unresolvable-reads-safe must not
+        // apply) and the call answers at the bound.
+        let registry = Registry::from_config(&AppConfig::minimal());
+        let providers: Vec<serde_json::Value> = (0..4)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("p{i}"),
+                    "base_url": format!("https://93.184.216.{}/v1/chat/completions", 10 + i),
+                    "models": [{"id": "m1"}]
+                })
+            })
+            .collect();
+        let catalog = feed(serde_json::json!({ "providers": providers }));
+        let tracked = CatalogTracked::default();
+        let started = std::time::Instant::now();
+        let safety = tokio::time::timeout(
+            Duration::from_secs(5),
+            prevalidate_catalog_urls_bounded(
+                &catalog,
+                &registry,
+                &tracked,
+                &[false; 4],
+                &[],
+                &[],
+                Duration::from_millis(200),
+                |_url: String| async move {
+                    // Wedged resolver: far past the total.
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    true
+                },
+            ),
+        )
+        .await
+        .expect("prevalidation answers at its total deadline");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "total deadline bounds the call, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            safety.legacy,
+            vec![Some(false); 4],
+            "unchecked entries defer fail-closed, never register unchecked"
         );
     }
 }

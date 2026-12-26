@@ -633,17 +633,6 @@ fn prefetch_credentials(
     deadline: std::time::Instant,
 ) -> HashMap<String, CredentialServability> {
     let registry = state.registry.clone();
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    if remaining.is_zero() {
-        // Expired payload deadline starts no new judging
-        // (wave 94 batch B), known verdicts included:
-        // the sync segment's missing pass reads
-        // Unavailable for this payload exactly as before.
-        return provider_ids
-            .into_iter()
-            .map(|id| (id, CredentialServability::Unavailable))
-            .collect();
-    }
     // Known verdicts judge inline on this dedicated
     // thread (wave 104 batch B): warm env/literal/
     // cached-file verdicts are lookups, and spawning a
@@ -654,6 +643,15 @@ fn prefetch_credentials(
     // verdicts — unknown, refresh claimed by the
     // known pass — spend judge threads, in the same
     // role-first order, under the same deadline.
+    // Wave 115 batch B: an expired deadline still
+    // judges the known verdicts inline (lookups, no
+    // file IO, no judge threads) and reads only the
+    // unknown remainder Unavailable. The old expired
+    // arm returned Unavailable for every provider, so
+    // a prefetch thread starved past its deadline
+    // under saturation flipped every role unavailable
+    // for the payload even though every verdict was
+    // warm in cache.
     let mut verdicts: HashMap<String, CredentialServability> =
         HashMap::with_capacity(provider_ids.len());
     let mut unknown: Vec<String> = Vec::new();
@@ -672,6 +670,18 @@ fn prefetch_credentials(
     }
     if !unknown.is_empty() {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            // Past the deadline no cold wait starts
+            // (wave 94 batch B): unknown verdicts read
+            // Unavailable for this payload while their
+            // background refresh lands for the next.
+            verdicts.extend(
+                unknown
+                    .into_iter()
+                    .map(|id| (id, CredentialServability::Unavailable)),
+            );
+            return verdicts;
+        }
         verdicts.extend(judge_credentials_parallel(unknown, remaining, move |id| {
             registry
                 .provider(id)
@@ -1349,6 +1359,89 @@ pub async fn get_assignment(
 /// never queues behind storage scans on the shared
 /// blocking pool (timers, health, and inference keep
 /// moving).
+/// Grace the credential prefetch gets after the
+/// evidence pair lands (wave 115 batch B, live
+/// 2026-12-26 06:15 Tehran assignment 000 under load
+/// ~17): the join used to wait the prefetch's whole
+/// 2s deadline even when evidence was fresh and
+/// instant, so a prefetch thread starved by host
+/// saturation pushed every payload compute to
+/// seconds (evidence_ms 2-3s in the log beside
+/// aggregates_state="fresh", credential deadline
+/// misses) — and the longer the compute, the surer
+/// a generation bump discarded its landed payload.
+/// Warm verdicts land in milliseconds; cold secret
+/// verdicts still overlap the cold evidence wait
+/// itself, which is the window they were designed
+/// for. Past evidence + this grace the compute
+/// proceeds: the sync segment's missing pass judges
+/// known verdicts inline and reads only unknown
+/// ones Unavailable, exactly as a deadline miss
+/// always read.
+const CREDENTIAL_PREFETCH_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Join the evidence pair and the credential
+/// prefetch (wave 115 batch B, see
+/// [`CREDENTIAL_PREFETCH_GRACE`]): whichever lands
+/// first, the other gets only its remaining budget —
+/// evidence keeps its own cold bound inside its
+/// future, credentials get until the earlier of
+/// their deadline and evidence-landing + `grace`.
+/// Returns the evidence, the verdicts (empty on a
+/// prefetch miss/failure), and the effective
+/// credential deadline for the sync segment's
+/// missing pass: the original deadline when the
+/// prefetch landed, already-expired when it missed,
+/// so the missing pass never stacks a second wait
+/// behind the miss.
+async fn join_evidence_and_credentials<E, FutE, FutC>(
+    evidence: FutE,
+    credential: FutC,
+    credential_deadline: std::time::Instant,
+    grace: std::time::Duration,
+) -> (
+    E,
+    HashMap<String, CredentialServability>,
+    std::time::Instant,
+)
+where
+    FutE: std::future::Future<Output = E>,
+    FutC: std::future::Future<Output = Result<HashMap<String, CredentialServability>, String>>,
+{
+    tokio::pin!(evidence);
+    tokio::pin!(credential);
+    tokio::select! {
+        landed = &mut credential => {
+            let verdicts = match landed {
+                Ok(verdicts) => verdicts,
+                Err(e) => {
+                    tracing::warn!("assignment credential prefetch failed: {e}");
+                    HashMap::new()
+                }
+            };
+            (evidence.await, verdicts, credential_deadline)
+        }
+        evidence = &mut evidence => {
+            let wait_until = credential_deadline.min(std::time::Instant::now() + grace);
+            let wait = wait_until.saturating_duration_since(std::time::Instant::now());
+            match tokio::time::timeout(wait, &mut credential).await {
+                Ok(Ok(verdicts)) => (evidence, verdicts, credential_deadline),
+                Ok(Err(e)) => {
+                    tracing::warn!("assignment credential prefetch failed: {e}");
+                    (evidence, HashMap::new(), credential_deadline)
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "assignment credential prefetch missed its deadline; \
+                         missing providers read unavailable for this payload"
+                    );
+                    (evidence, HashMap::new(), std::time::Instant::now())
+                }
+            }
+        }
+    }
+}
+
 async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<crate::state::AssignmentPayload> {
     let started = std::time::Instant::now();
     // Credential providers from the standing registry /
@@ -1411,22 +1504,13 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<crate::state::A
     // its flight lands the snapshot for the next poll;
     // a standing snapshot serves stale immediately.
     let evidence_started = std::time::Instant::now();
-    let credential_wait = credential_deadline.saturating_duration_since(std::time::Instant::now());
-    let (evidence, credential_verdicts) = tokio::join!(state.model_evidence_cached(), async {
-        match tokio::time::timeout(credential_wait, credential_task).await {
-            Ok(Ok(verdicts)) => verdicts,
-            Ok(Err(e)) => {
-                tracing::warn!("assignment credential prefetch failed: {e}");
-                HashMap::new()
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "assignment credential prefetch missed its deadline;                      missing providers read unavailable for this payload"
-                );
-                HashMap::new()
-            }
-        }
-    });
+    let (evidence, credential_verdicts, credential_deadline) = join_evidence_and_credentials(
+        state.model_evidence_cached(),
+        credential_task,
+        credential_deadline,
+        CREDENTIAL_PREFETCH_GRACE,
+    )
+    .await;
     let evidence_ms = evidence_started.elapsed().as_millis() as u64;
     let crate::state::ModelEvidence {
         aggregates,
@@ -4977,15 +5061,22 @@ mod tests {
         // prefetch took a fresh 2s deadline behind the
         // first pass's 2s, so the cold cap was not a
         // payload bound. Both passes now share one
-        // payload deadline: past it, a missing provider
-        // reads Unavailable for this payload instead of
-        // starting a new cold wait; inside it, verdicts
-        // judge normally.
+        // payload deadline: past it, no new cold wait
+        // starts. Wave 115 batch B: known verdicts
+        // still judge inline past the deadline (warm
+        // lookups only) instead of every provider
+        // reading Unavailable because the prefetch
+        // thread starved; only unknown verdicts read
+        // Unavailable.
         let state = readiness_state().await;
         let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
         let started = std::time::Instant::now();
         let verdicts = prefetch_credentials(&state, vec!["p".to_string()], past);
-        assert_eq!(verdicts["p"], CredentialServability::Unavailable);
+        assert_eq!(
+            verdicts["p"],
+            CredentialServability::Servable,
+            "known verdict judges inline past the deadline"
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_millis(500),
             "expired payload deadline starts no new cold wait"
@@ -4993,6 +5084,74 @@ mod tests {
         let future = std::time::Instant::now() + CREDENTIAL_JUDGE_DEADLINE;
         let verdicts = prefetch_credentials(&state, vec!["p".to_string()], future);
         assert_eq!(verdicts["p"], CredentialServability::Servable);
+    }
+
+    #[tokio::test]
+    async fn credential_prefetch_never_pushes_compute_to_seconds_wave115() {
+        // Wave 115 batch B (live 2026-12-26 06:15
+        // Tehran assignment 000 under load ~17): the
+        // evidence/credential join waited the
+        // prefetch's whole 2s deadline even when
+        // evidence was fresh and instant, so a
+        // starved prefetch thread pushed every compute
+        // to seconds. The prefetch now gets only a
+        // short grace after evidence lands; a miss
+        // proceeds with an expired effective deadline
+        // so the sync missing pass stacks no second
+        // wait. Cold evidence still overlaps the cold
+        // credential wait it was designed for.
+        let deadline = std::time::Instant::now() + CREDENTIAL_JUDGE_DEADLINE;
+        // Fresh evidence, wedged prefetch: bounded by
+        // the grace, not the 2s deadline.
+        let started = std::time::Instant::now();
+        let (evidence, verdicts, effective) = join_evidence_and_credentials(
+            async { "fresh" },
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok(HashMap::new())
+            },
+            deadline,
+            CREDENTIAL_PREFETCH_GRACE,
+        )
+        .await;
+        assert_eq!(evidence, "fresh");
+        assert!(verdicts.is_empty(), "missed prefetch yields no verdicts");
+        assert!(
+            effective <= std::time::Instant::now(),
+            "miss expires the effective deadline for the missing pass"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "wedged prefetch bounded by grace, not seconds: {:?}",
+            started.elapsed()
+        );
+        // Cold evidence, credential lands inside the
+        // overlap: verdicts used, deadline unchanged.
+        let started = std::time::Instant::now();
+        let (evidence, verdicts, effective) = join_evidence_and_credentials(
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                "cold"
+            },
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Ok(HashMap::from([(
+                    "p".to_string(),
+                    CredentialServability::Servable,
+                )]))
+            },
+            deadline,
+            CREDENTIAL_PREFETCH_GRACE,
+        )
+        .await;
+        assert_eq!(evidence, "cold");
+        assert_eq!(verdicts["p"], CredentialServability::Servable);
+        assert_eq!(effective, deadline, "landed prefetch keeps its deadline");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "overlap waits the slower side only: {:?}",
+            started.elapsed()
+        );
     }
 
     async fn barrier_state() -> (Arc<AppState>, Arc<BarrierEvidenceBackend>) {
