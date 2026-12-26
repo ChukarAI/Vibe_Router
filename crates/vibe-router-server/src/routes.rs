@@ -17377,11 +17377,38 @@ async fn store_list_providers_by(
 /// whenever the pool starts it; the bound is the
 /// caller's own (wave 111 batch B: health's cold
 /// bound, not the admin bound it used to inherit).
+/// Why a gated stored-provider list answered no rows
+/// (wave 122 batch B): still computing behind a wedged
+/// storage lock / saturated pool (retryable on the
+/// providers poll, degraded on health), or a real
+/// storage failure (the persistence envelope). The
+/// distinction is the verdict, exactly as
+/// `StorageReadError` on the totals/costs/daily polls:
+/// flattening both to a string landed the providers
+/// flight as a terminal 500 `persistence_failed` for a
+/// list merely still queued behind a wedged holder.
+#[derive(Debug)]
+enum ProviderListError {
+    StillComputing,
+    Failed(String),
+}
+
+impl std::fmt::Display for ProviderListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StillComputing => {
+                f.write_str("provider list timed out waiting for the storage lock")
+            }
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
 async fn store_list_providers_gated(
     state: &AppState,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
     deadline: Instant,
-) -> Result<Vec<vibe_router_storage::RuntimeProvider>, String> {
+) -> Result<Vec<vibe_router_storage::RuntimeProvider>, ProviderListError> {
     let store = state.store.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -17397,9 +17424,19 @@ async fn store_list_providers_gated(
     // until the queued task starts and skips.
     let remaining = deadline.saturating_duration_since(Instant::now());
     match tokio::time::timeout(remaining, task).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(e)) => Err(format!("provider list task failed: {e}")),
-        Err(_) => Err("provider list timed out".to_string()),
+        Ok(Ok(Ok(stored))) => Ok(stored),
+        // The lock-wait deadline inside the task (pool
+        // queue past it, or a wedged connection holder)
+        // is still-computing, not a storage failure:
+        // both producers state it in the same words.
+        Ok(Ok(Err(message))) if message.contains("timed out waiting for the storage lock") => {
+            Err(ProviderListError::StillComputing)
+        }
+        Ok(Ok(Err(message))) => Err(ProviderListError::Failed(message)),
+        Ok(Err(e)) => Err(ProviderListError::Failed(format!(
+            "provider list task failed: {e}"
+        ))),
+        Err(_) => Err(ProviderListError::StillComputing),
     }
 }
 
@@ -17557,14 +17594,20 @@ pub async fn api_providers(
             // is single-flight coalesced, and a tab opened
             // while the Status poll's health rollup held
             // the permit sat on a stale 500 until reopened.
+            // Wave 122 batch B: a permit holder wedged
+            // past the bounded wait, and a list still
+            // computing behind a wedged storage lock,
+            // are the retryable cold verdict — the poll
+            // waiting when this flight lands must not
+            // read a transient scan collision as a
+            // terminal 500 `persistence_failed` (the
+            // wave-121 usage-gate verdict on this
+            // surface). A real storage failure keeps
+            // the persistence envelope.
             let permit = compute_state
                 .provider_list_permit_bounded()
                 .await
-                .ok_or_else(|| {
-                    crate::state::AdminPayloadError::Persistence(
-                        "provider list already in flight".to_string(),
-                    )
-                })?;
+                .ok_or(crate::state::AdminPayloadError::ColdComputing)?;
             let stored = tokio::time::timeout(
                 crate::state::STORAGE_READ_TIMEOUT,
                 store_list_providers_gated(
@@ -17574,10 +17617,13 @@ pub async fn api_providers(
                 ),
             )
             .await
-            .map_err(|_| {
-                crate::state::AdminPayloadError::Persistence("provider list timed out".to_string())
-            })?
-            .map_err(crate::state::AdminPayloadError::Persistence)?;
+            .map_err(|_| crate::state::AdminPayloadError::ColdComputing)?
+            .map_err(|e| match e {
+                ProviderListError::StillComputing => crate::state::AdminPayloadError::ColdComputing,
+                ProviderListError::Failed(message) => {
+                    crate::state::AdminPayloadError::Persistence(message)
+                }
+            })?;
             crate::state::run_on_dedicated_thread("api-providers", move || {
                 Arc::new(crate::state::SerializedPayload::new(api_providers_sync(
                     &compute_state,
@@ -25410,6 +25456,62 @@ mod storage_error_tests {
             resp.status(),
             StatusCode::OK,
             "transient permit collision is not a 500"
+        );
+    }
+
+    /// Wave 122 batch B: a permit holder wedged past the
+    /// bounded wait (a stored-provider list parked behind
+    /// a wedged storage lock) landed the providers flight
+    /// as a terminal 500 `persistence_failed`, so the poll
+    /// waiting when the flight landed read a transient
+    /// scan collision as a broken store — the wave-121
+    /// usage-gate verdict on the providers surface. The
+    /// landed verdict is retryable 503 + Retry-After,
+    /// exactly as the cold poll that preceded it; a real
+    /// storage failure stays 500.
+    #[tokio::test]
+    async fn api_providers_wedged_list_permit_retryable_wave122() {
+        let mut cfg = vibe_router_config::AppConfig::minimal();
+        cfg.storage.sqlite_path = String::new();
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        let permit = state
+            .try_provider_list_permit()
+            .expect("wedged list takes the permit first");
+        // Claim the flight: the cold poll answers the
+        // retryable cold verdict at its bound while the
+        // flight keeps waiting on the permit.
+        let cold = api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))).await;
+        assert_eq!(cold.status(), StatusCode::SERVICE_UNAVAILABLE, "cold poll");
+        // A poll arriving before the flight lands shares
+        // its landed verdict: still-computing, not a
+        // terminal persistence failure. Arrive inside
+        // the landing window (permit bound 10s, cold
+        // bound 4s) so this poll is still waiting when
+        // the flight lands instead of cold-timing-out
+        // ahead of it.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            api_providers(State(state.clone()), OriginalUri(Uri::from_static("/"))),
+        )
+        .await
+        .expect("providers answers when the flight lands");
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "wedged list permit is retryable, not a persistence failure"
+        );
+        assert_eq!(
+            resp.headers().get(header::RETRY_AFTER).unwrap(),
+            "1",
+            "retryable verdict carries Retry-After"
+        );
+        drop(permit);
+        let resp = api_providers(State(state), OriginalUri(Uri::from_static("/"))).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "permit frees for the next poll"
         );
     }
 
