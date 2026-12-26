@@ -20,7 +20,7 @@ use axum::extract::{FromRequest, FromRequestParts, OriginalUri, Path, Query, Req
 use axum::http::request::Parts;
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{any, delete, get, post};
 use axum::{middleware, Json, Router};
 use serde_json::{json, Value};
 use vibe_router_core::{
@@ -22000,7 +22000,79 @@ fn endpoint_hint(path: &str) -> Option<String> {
     if KNOWN_ENDPOINTS.contains(&trimmed) {
         return Some(trimmed.to_string());
     }
+    // One-slip typo (wave 120 batch C): `/v1/audio/speec`
+    // and `/v1/assignmen` earned a bare 404 while the
+    // singular/plural twin above and the CLI typo (wave
+    // 119) earn a did-you-mean. The same hand-rolled
+    // edit distance as the CLI tip, over the known
+    // endpoints plus the dashboard assets: distance 1
+    // always, 2 for longer paths, and only a unique
+    // closest candidate is named — a tie or anything
+    // further stays a bare 404 rather than a wrong
+    // suggestion. The length cap keeps a huge unknown
+    // path out of the quadratic table.
+    if trimmed.len() <= 64 {
+        let mut best: Option<(usize, &str)> = None;
+        let mut tied = false;
+        for candidate in KNOWN_ENDPOINTS.iter().copied().chain([
+            "/index.html",
+            "/app.js",
+            "/app.css",
+            "/logo.png",
+        ]) {
+            let distance = endpoint_edit_distance(trimmed, candidate);
+            let plausible = distance <= 1 || (distance == 2 && trimmed.len() >= 10);
+            if !plausible {
+                continue;
+            }
+            match best {
+                Some((best_distance, _)) if distance > best_distance => {}
+                Some((best_distance, _)) if distance == best_distance => tied = true,
+                _ => {
+                    best = Some((distance, candidate));
+                    tied = false;
+                }
+            }
+        }
+        if !tied {
+            if let Some((_, candidate)) = best {
+                return Some(candidate.to_string());
+            }
+        }
+    }
     None
+}
+
+/// Optimal-string-alignment edit distance (Levenshtein
+/// plus one adjacent transposition), the CLI did-you-mean
+/// twin (wave 119 batch C) for endpoint spellings. The
+/// server cannot reuse the CLI crate's copy (the CLI
+/// depends on the server, not the other way round).
+fn endpoint_edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut rows: Vec<Vec<usize>> = (0..=a.len())
+        .map(|i| {
+            let mut row = vec![0; b.len() + 1];
+            row[0] = i;
+            row
+        })
+        .collect();
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let substitution = usize::from(a[i - 1] != b[j - 1]);
+            rows[i][j] = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + substitution);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                rows[i][j] = rows[i][j].min(rows[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    rows[a.len()][b.len()]
 }
 
 /// The one 404 message every unknown-path surface uses:
@@ -22234,6 +22306,35 @@ async fn admin_not_found(
         "not_found_error",
         "not_found",
     )
+}
+
+/// The wildcard route's one handler, every method
+/// (wave 120 batch C): GET/HEAD serve the embedded
+/// asset (or its JSON 404), every other method is the
+/// unknown-path verdict. Registered through `any`, not
+/// a method router with a fallback: axum stamps the
+/// registered methods as `Allow` onto a method-router
+/// fallback's response, so an unregistered verb
+/// (OPTIONS without a preflight, TRACE, a custom
+/// method) on an unknown path answered 404 with
+/// `Allow: GET,HEAD,POST,PUT,PATCH,DELETE` — six
+/// methods advertised on a path that does not exist,
+/// the wave-77 misleading-Allow shape, and no layer
+/// can strip it (the stamp lands outside every
+/// per-endpoint layer). `any` skips the stamp; a known
+/// asset's 405 sets its own `Allow` in `unknown_path`.
+async fn wildcard_dispatch(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    headers: axum::http::HeaderMap,
+    uri: Uri,
+    path: EnvelopePath,
+) -> Response {
+    if method == Method::GET || method == Method::HEAD {
+        asset(State(state), headers, path).await
+    } else {
+        unknown_path(State(state), method, headers, uri).await
+    }
 }
 
 /// Unknown path, any method, outside the known routes: a JSON
@@ -22481,30 +22582,21 @@ pub fn router(state: Arc<AppState>) -> Router {
         // The wildcard asset route is registered after this on
         // purpose: unknown paths are 404s, not 405s.)
         .method_not_allowed_fallback(method_not_allowed)
-        // Explicit non-GET methods beside the asset GET:
-        // through a method-router fallback axum advertised
-        // `Allow: GET, HEAD` on the unknown-path 404 for a
-        // path that does not exist (wave 77 batch B). A
-        // known asset hit with a wrong method still earns
-        // its 405 + Allow inside `unknown_path`. Wave 86
-        // batch B: the method-router fallback is
-        // `unknown_path` itself, so a non-registered
-        // method (OPTIONS without a preflight, TRACE, a
-        // custom verb) on an unknown `/v1/*` path answers
-        // the same JSON 404 instead of axum's empty 405
-        // with no envelope. Known paths keep their own
-        // method routers and the JSON 405 above; an
-        // allowlisted CORS preflight is answered by the
-        // CORS layer before routing either way.
-        .route(
-            "/*path",
-            get(asset)
-                .post(unknown_path)
-                .put(unknown_path)
-                .patch(unknown_path)
-                .delete(unknown_path)
-                .fallback(unknown_path),
-        )
+        // The wildcard is one `any` dispatch (wave 120
+        // batch C, see `wildcard_dispatch`): the old
+        // method-router-plus-fallback shape let axum
+        // stamp `Allow: GET,HEAD,POST,PUT,PATCH,DELETE`
+        // onto the unknown-path 404 for an unregistered
+        // verb (OPTIONS without a preflight, TRACE, a
+        // custom method) — the wave-77 misleading Allow
+        // on the methods wave 86 added. A known asset
+        // hit with a wrong method still earns its 405 +
+        // Allow inside `unknown_path`; known paths keep
+        // their own method routers and the JSON 405
+        // above; an allowlisted CORS preflight is
+        // answered by the CORS layer before routing
+        // either way.
+        .route("/*path", any(wildcard_dispatch))
         .fallback(unknown_path);
     outer_layers(app, &state).with_state(state)
 }
@@ -24594,6 +24686,89 @@ mod wave76_batch_b_tests {
                     "{method} {path}: body names {named}, allow: {allow}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_path_404_has_no_allow_and_one_slip_typo_earns_hint_wave120() {
+        // Wave 120 batch C: an unregistered method
+        // (OPTIONS without a preflight, TRACE, a custom
+        // verb) on an unknown path answered the JSON 404
+        // but carried axum's method-router `Allow:
+        // GET,HEAD,POST,PUT,PATCH,DELETE` — advertising
+        // six methods on a path that does not exist, the
+        // wave-77 misleading-Allow shape on the methods
+        // wave 86 added. And a one-slip endpoint typo
+        // (`/v1/audio/speec`, `/v1/assignmen`) earned a
+        // bare 404 while the singular/plural twin and
+        // the CLI typo (wave 119) earn a did-you-mean.
+        let state = open_state().await;
+        for (method, path) in [
+            ("OPTIONS", "/nope"),
+            ("TRACE", "/v1/nope"),
+            ("BREW", "/api/nope"),
+            ("OPTIONS", "/api/nope"),
+        ] {
+            let resp = request(
+                state.clone(),
+                method,
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            assert!(
+                resp.headers().get(header::ALLOW).is_none(),
+                "{method} {path}: 404 must not advertise Allow: {:?}",
+                resp.headers().get(header::ALLOW)
+            );
+        }
+        // A known path's 405 keeps its Allow.
+        let resp = request(state.clone(), "OPTIONS", "/v1/models", &[], Value::Null).await;
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(
+            resp.headers().get(header::ALLOW).is_some(),
+            "405 keeps Allow"
+        );
+        for (path, hint) in [
+            ("/v1/audio/speec", "/v1/audio/speech"),
+            ("/v1/assignmen", "/v1/assignment"),
+            ("/v1/reran", "/v1/rerank"),
+            ("/api/usage/expor", "/api/usage/export"),
+            ("/api/alerts/tes", "/api/alerts/test"),
+            ("/logo.pnng", "/logo.png"),
+        ] {
+            let resp = request(
+                state.clone(),
+                "GET",
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(&format!("did you mean {hint}?")),
+                "{path}: {message}"
+            );
+        }
+        // Nothing plausible: no invented suggestion.
+        for path in ["/nope", "/v1/chat", "/api/cache", "/xyzzy"] {
+            let resp = request(
+                state.clone(),
+                "GET",
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(!message.contains("did you mean"), "{path}: {message}");
         }
     }
 

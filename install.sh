@@ -52,6 +52,21 @@ REPO="ChukarAI/Vibe_Router"
 # died with a bare "curl: not found" (wave 100 batch C).
 command -v curl >/dev/null 2>&1 \
   || { echo "install: curl is required but not found; install curl, or build from source instead (see README Install)" >&2; exit 1; }
+# The rest of the tool chain, named up front (wave 120
+# batch C): a missing sha256sum/shasum was discovered
+# only after downloading, and a missing tar/gzip read
+# as "the archive is corrupt; the mirror is serving a
+# bad archive" — a wrong diagnosis blaming the release
+# for a local gap. Every tool the script runs is
+# checked here, before any download.
+for tool in uname sed tr awk cat head mktemp mkdir chmod mv rm install tar gzip; do
+  command -v "$tool" >/dev/null 2>&1 \
+    || { echo "install: $tool is required but not found; install $tool, or build from source instead (see README Install)" >&2; exit 1; }
+done
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+  echo "install: sha256sum or shasum is required to verify the download but neither was found; install one, or build from source instead (see README Install)" >&2
+  exit 1
+fi
 
 fail() { echo "install: $*" >&2; exit 1; }
 
@@ -703,7 +718,11 @@ curl -fsSL "$@" "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
 # and read as a malformed entry, and a `.\archive`
 # filename (the Windows path spelling) read as no
 # entry (wave 118 batch C, install.ps1 parity).
-expected="$(awk -v f="$archive" '{if (substr($1, 1, 3) == "\357\273\277") $1 = substr($1, 4); sub(/\r$/, "", $2); sub(/^\.\//, "", $2); sub(/^\.\\/, "", $2); sub(/^\*/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
+# Wave 120 batch C: the `sha256sum -b ./file` spelling
+# combines both prefixes (`*./archive`); stripping
+# `./` before `*` left `./archive` unmatched and read
+# as no entry. Strip the binary marker first.
+expected="$(awk -v f="$archive" '{if (substr($1, 1, 3) == "\357\273\277") $1 = substr($1, 4); sub(/\r$/, "", $2); sub(/^\*/, "", $2); sub(/^\.\//, "", $2); sub(/^\.\\/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
 # Duplicate entries for the archive (wave 111 batch
 # C) failed closed, but as a "checksum mismatch"
 # whose expected and got digests were identical when

@@ -243,8 +243,12 @@ command -v curl >/dev/null || { echo "error: curl is required" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "error: python3 is required (mock upstream)" >&2; exit 1; }
 
 # The demo talks to loopback only; a proxy from the environment must
-# never see (or break) these requests.
-export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}"
+# never see (or break) these requests. Merge the uppercase
+# NO_PROXY entries too (wave 120 batch C, proof.sh parity):
+# overwriting NO_PROXY from the lowercase variable alone
+# dropped a user's uppercase-only bypass list for the
+# router child this script starts.
+export no_proxy="127.0.0.1,localhost${no_proxy:+,$no_proxy}${NO_PROXY:+,$NO_PROXY}"
 export NO_PROXY="$no_proxy"
 
 beat() { printf '\n== %s ==\n' "$*"; }

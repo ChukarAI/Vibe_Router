@@ -9006,6 +9006,248 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave120_installer_tools_checksums_proof_env() {
+        // Wave 120 batch C: (1) install.sh discovered a
+        // missing sha256sum/shasum only after downloading,
+        // and a missing tar/gzip read as "the archive is
+        // corrupt; the mirror is serving a bad archive" —
+        // a wrong diagnosis blaming the release. Required
+        // tools are now named before any download, like
+        // curl (wave 100). (2) A checksums.txt entry in
+        // the `sha256sum -b ./file` spelling (`*./name`,
+        // binary marker plus ./ prefix) read as "no
+        // checksum entry": wave 102 normalised each
+        // prefix alone, never the combination, in both
+        // installers. (3) install.ps1 refused a file://
+        // mirror base (Invoke-WebRequest cannot do it)
+        // with a generic "not a valid base URL" that
+        // never named the actual defect or the HTTP
+        // remedy the release checklist states. (4)
+        // proof.sh/demo.sh rebuilt no_proxy from the
+        // lowercase variable only and overwrote
+        // NO_PROXY, dropping a user's uppercase-only
+        // bypass entries (curl ignores the uppercase
+        // form once the lowercase one is set, so a
+        // remote proof base the user had bypassed went
+        // through the proxy). (5) proof.sh validated
+        // CR/LF in API keys but let other control
+        // characters through, so an ESC-carrying key
+        // failed every step with a bare 400 instead of
+        // a named setup error.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let dir = temp_dir("first-touch-wave120");
+
+        // (1) Missing tar: named before any download.
+        let fakebin = dir.join("fakebin");
+        std::fs::create_dir_all(&fakebin).unwrap();
+        for tool in [
+            "curl",
+            "uname",
+            "sed",
+            "tr",
+            "awk",
+            "cat",
+            "mktemp",
+            "mkdir",
+            "chmod",
+            "mv",
+            "rm",
+            "install",
+            "gzip",
+            "sha256sum",
+            "head",
+            "getconf",
+        ] {
+            for prefix in ["/usr/bin", "/bin"] {
+                let src = Path::new(prefix).join(tool);
+                if src.exists() {
+                    std::os::unix::fs::symlink(&src, fakebin.join(tool)).unwrap();
+                    break;
+                }
+            }
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg(root.join("install.sh"))
+            .env("PATH", &fakebin)
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", "file:///nonexistent-dist")
+            .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "missing tar refused: {text}");
+        assert!(
+            text.contains("tar is required"),
+            "missing tool named: {text}"
+        );
+        assert!(
+            !text.contains("Downloading"),
+            "refused before any download: {text}"
+        );
+
+        // (2) `*./name` checksum entry installs.
+        let dist = dir.join("dist");
+        let staged = dist.join("vibe-router-1.0.0-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(&staged).unwrap();
+        let fake = staged.join("vibe-router");
+        std::fs::write(&fake, "#!/bin/sh\necho \"vibe-router 1.0.0\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = "vibe-router-1.0.0-x86_64-unknown-linux-gnu.tar.gz";
+        let tar = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(dist.join(archive))
+            .arg("-C")
+            .arg(&dist)
+            .arg("vibe-router-1.0.0-x86_64-unknown-linux-gnu")
+            .output()
+            .unwrap();
+        assert!(tar.status.success(), "tar fixture: {tar:?}");
+        let digest = std::process::Command::new("sha256sum")
+            .arg(dist.join(archive))
+            .output()
+            .unwrap();
+        let digest = String::from_utf8_lossy(&digest.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            dist.join("checksums.txt"),
+            format!("{digest} *./{archive}\n"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", format!("file://{}", dist.display()))
+            .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst2"))
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("Installed:"),
+            "*./ checksum entry installs: {text}"
+        );
+        // install.ps1 parity (static: no PowerShell in
+        // this VM): the binary marker strips before the
+        // ./ prefix, and a file:// base is refused by
+        // name with the HTTP remedy.
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("-replace '^\\*', '' -replace '^\\./', ''"),
+            "ps1 strips * before ./ in checksum entries"
+        );
+        assert!(
+            install_ps1.contains("does not support a file:// base URL"),
+            "ps1 names the file:// defect"
+        );
+
+        // (4)+(5) proof.sh: uppercase NO_PROXY entries
+        // survive the merge, and a control-carrying key
+        // is a named setup error before any request.
+        // A stub curl records the no_proxy it inherits.
+        let stubbin = dir.join("stubbin");
+        std::fs::create_dir_all(&stubbin).unwrap();
+        let curl_stub = stubbin.join("curl");
+        std::fs::write(
+            &curl_stub,
+            "#!/bin/sh\nprintf '%s' \"$no_proxy\" > \"$(dirname \"$0\")/no_proxy.txt\"\nprintf '\\n000'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            stubbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("bash")
+            .arg(root.join("scripts/proof.sh"))
+            .env("PATH", &path_env)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+            .env_remove("no_proxy")
+            .env("NO_PROXY", "router.example")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let inherited = std::fs::read_to_string(stubbin.join("no_proxy.txt")).unwrap_or_default();
+        assert!(
+            inherited.contains("router.example"),
+            "uppercase NO_PROXY entry merged, not dropped: {inherited} ({text})"
+        );
+        let out = std::process::Command::new("bash")
+            .arg(root.join("scripts/proof.sh"))
+            .env("PATH", &path_env)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+            .env("VIBE_ROUTER_API_KEY", "bad\u{1b}key")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!out.status.success(), "control key refused: {text}");
+        assert!(
+            text.contains("FAIL setup: API key contains control characters"),
+            "named setup error: {text}"
+        );
+        assert!(
+            !text.contains("== Vibe Router proof:"),
+            "refused before the proof run: {text}"
+        );
+        // demo.sh carries the same merge (static: the
+        // demo's own base is always 127.0.0.1, so the
+        // dropped entry only bites the router child).
+        let demo = read("examples/demo/demo.sh");
+        assert!(
+            demo.contains("${NO_PROXY:+,$NO_PROXY}"),
+            "demo merges uppercase NO_PROXY"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn banner_title_centers_over_the_final_box_width() {
         // Wave 119 batch C: serve pre-padded the title

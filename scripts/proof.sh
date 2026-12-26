@@ -460,8 +460,14 @@ DISPLAY_BASE="$(redact_base)"
 # listed too (wave 118 batch C): curl auto-bypasses
 # 127.0.0.1/localhost but not [::1], and the bare
 # `::1` entry (not `[::1]`) is the spelling its
-# no_proxy matching accepts.
-export no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}"
+# no_proxy matching accepts. Wave 120 batch C: merge
+# the uppercase NO_PROXY entries too — rebuilding from
+# the lowercase variable only and overwriting NO_PROXY
+# dropped a user's uppercase-only bypass list, and
+# curl ignores the uppercase form once the lowercase
+# one is set, so a remote base the user had bypassed
+# went through the proxy.
+export no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}${NO_PROXY:+,$NO_PROXY}"
 export NO_PROXY="$no_proxy"
 
 for tool in curl python3; do
@@ -516,7 +522,10 @@ sanitize_display() {
 # (wave 91 batch C L3). The config value is quoted with
 # backslash/quote escaped; a key carrying CR/LF cannot
 # be a header at all and is a named setup error (the
-# key itself is never printed).
+# key itself is never printed). Wave 120 batch C: any
+# other control character is the same defect — an
+# ESC-carrying key passed setup and failed every step
+# with a bare 400. Tab stays legal (header whitespace).
 curl_config_for_key() { # $1 = key (may be empty); config on stdout
   local key="$1" escaped
   [ -n "$key" ] || return 0
@@ -526,6 +535,10 @@ curl_config_for_key() { # $1 = key (may be empty); config on stdout
       exit 1
       ;;
   esac
+  if [[ "$key" =~ [$'\x01'-$'\x08'$'\x0b'$'\x0c'$'\x0e'-$'\x1f'$'\x7f'] ]]; then
+    echo "FAIL setup: API key contains control characters; cannot send it as a header" >&2
+    exit 1
+  fi
   escaped="${key//\\/\\\\}"
   escaped="${escaped//\"/\\\"}"
   printf 'header = "Authorization: Bearer %s"\n' "$escaped"

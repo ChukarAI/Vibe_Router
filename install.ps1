@@ -177,6 +177,14 @@ while ($BaseUrl.EndsWith('/') -and -not $BaseUrl.EndsWith('://')) {
 if ($BaseUrl -match '[?#\s\x00-\x1F\x7F]') {
     throw "install: VIBE_ROUTER_BASE_URL must not contain a query string, fragment, whitespace, or control characters; give the bare release-asset base URL"
 }
+if ($BaseUrl -match '^(?i)file://') {
+    # install.sh accepts a file:// mirror base (curl
+    # does); Invoke-WebRequest does not, and the generic
+    # "not a valid base URL" below never named that
+    # (wave 120 batch C). Name the defect and the HTTP
+    # remedy the release checklist states.
+    throw "install: VIBE_ROUTER_BASE_URL does not support a file:// base URL on Windows (Invoke-WebRequest cannot fetch it); serve the release-asset directory over local HTTP and give that http:// base instead"
+}
 if ($BaseUrl -notmatch '^(?i)https?://[^/]') {
     throw "install: VIBE_ROUTER_BASE_URL is not a valid base URL (expected e.g. https://github.com/$Repo/releases/download/v$Version)"
 }
@@ -324,7 +332,10 @@ try {
         # A mirror checksums.txt may spell the filename
         # `./name` or `*name` (wave 102 batch C,
         # install.sh parity); normalise before matching.
-        $entry = if ($parts.Count -ge 2) { $parts[1] -replace '^\./', '' -replace '^\.\\', '' -replace '^\*', '' } else { $null }
+        # Wave 120 batch C: the combined `*./name`
+        # spelling (`sha256sum -b ./file`) needs the
+        # binary marker stripped before the ./ prefix.
+        $entry = if ($parts.Count -ge 2) { $parts[1] -replace '^\*', '' -replace '^\./', '' -replace '^\.\\', '' } else { $null }
         if ($entry -eq $Archive) {
             # Duplicate entries (wave 111 batch C):
             # install.sh fails closed on them; taking
