@@ -189,7 +189,12 @@ impl ObservedLimit {
                 // Wave 108 batch A: Cerebras-style
                 // window-suffixed spellings.
                 | "x-ratelimit-limit-requests-day"
-                | "x-ratelimit-limit-requests-minute" => {
+                | "x-ratelimit-limit-requests-minute"
+                // Wave 118 batch A: no-`x-` windowed
+                // spellings and the hour window suffix.
+                | "ratelimit-limit-requests"
+                | "rate-limit-limit-requests"
+                | "x-ratelimit-limit-requests-hour" => {
                     // Most constrained stated limit wins,
                     // like remaining (wave 108 batch A:
                     // input/output token limits state two
@@ -208,7 +213,10 @@ impl ObservedLimit {
                 | "x-ratelimit-requests-remaining"
                 | "x-rate-limit-requests-remaining"
                 | "x-ratelimit-remaining-requests-day"
-                | "x-ratelimit-remaining-requests-minute" => {
+                | "x-ratelimit-remaining-requests-minute"
+                | "ratelimit-remaining-requests"
+                | "rate-limit-remaining-requests"
+                | "x-ratelimit-remaining-requests-hour" => {
                     // Most constrained stated remaining wins
                     // (wave 96 batch A), like the token
                     // windows below: a duplicate `0` beside a
@@ -236,7 +244,10 @@ impl ObservedLimit {
                 | "anthropic-ratelimit-input-tokens-limit"
                 | "anthropic-ratelimit-output-tokens-limit"
                 | "x-ratelimit-limit-tokens-minute"
-                | "x-ratelimit-limit-tokens-day" => {
+                | "x-ratelimit-limit-tokens-day"
+                | "ratelimit-limit-tokens"
+                | "rate-limit-limit-tokens"
+                | "x-ratelimit-limit-tokens-hour" => {
                     if let Some(parsed) = parse_count(value) {
                         limit_tokens =
                             Some(limit_tokens.map_or(parsed, |cur| cur.min(parsed)));
@@ -250,7 +261,10 @@ impl ObservedLimit {
                 | "x-ratelimit-tokens-remaining"
                 | "x-rate-limit-tokens-remaining"
                 | "x-ratelimit-remaining-tokens-minute"
-                | "x-ratelimit-remaining-tokens-day" => {
+                | "x-ratelimit-remaining-tokens-day"
+                | "ratelimit-remaining-tokens"
+                | "rate-limit-remaining-tokens"
+                | "x-ratelimit-remaining-tokens-hour" => {
                     // Most constrained stated token window.
                     if let Some(parsed) = parse_count(value) {
                         remaining_tokens =
@@ -268,7 +282,10 @@ impl ObservedLimit {
                 | "x-rate-limit-reset-after"
                 // Wave 108 batch A: window-suffixed twins.
                 | "x-ratelimit-reset-requests-day"
-                | "x-ratelimit-reset-requests-minute" => {
+                | "x-ratelimit-reset-requests-minute"
+                | "ratelimit-reset-requests"
+                | "rate-limit-reset-requests"
+                | "x-ratelimit-reset-requests-hour" => {
                     reset_ms = reset_ms.max(parse_reset_ms(value, now_ms));
                 }
                 "x-ratelimit-reset" | "x-rate-limit-reset" | "ratelimit-reset" => {
@@ -282,7 +299,10 @@ impl ObservedLimit {
                 | "anthropic-ratelimit-input-tokens-reset"
                 | "anthropic-ratelimit-output-tokens-reset"
                 | "x-ratelimit-reset-tokens-minute"
-                | "x-ratelimit-reset-tokens-day" => {
+                | "x-ratelimit-reset-tokens-day"
+                | "ratelimit-reset-tokens"
+                | "rate-limit-reset-tokens"
+                | "x-ratelimit-reset-tokens-hour" => {
                     reset_tokens_ms = reset_tokens_ms.max(parse_reset_ms(value, now_ms));
                 }
                 // Wave 103 batch A: the `x-` prefixed
@@ -1885,5 +1905,38 @@ mod tests {
         assert_eq!(o.limit_requests, Some(100));
         assert_eq!(o.remaining_requests, Some(0));
         assert_eq!(o.reset_after_ms, Some(90_000));
+    }
+
+    #[test]
+    fn ratelimit_header_dialects_wave118() {
+        // Wave 118 batch A: the no-`x-` windowed
+        // ratelimit spellings stated the same window
+        // the generic no-`x-` forms already read, and
+        // the hour window suffix beside day/minute
+        // paced nothing.
+        let o = parse(vec![
+            ("ratelimit-limit-requests", "500"),
+            ("ratelimit-remaining-requests", "0"),
+            ("ratelimit-reset-requests", "90"),
+        ])
+        .expect("no-x windowed headers parse");
+        assert_eq!(o.limit_requests, Some(500));
+        assert_eq!(o.remaining_requests, Some(0));
+        assert_eq!(o.reset_after_ms, Some(90_000));
+        let o = parse(vec![
+            ("rate-limit-limit-tokens", "1000"),
+            ("rate-limit-remaining-tokens", "0"),
+            ("rate-limit-reset-tokens", "45"),
+        ])
+        .expect("hyphenated no-x token headers parse");
+        assert_eq!(o.limit_tokens, Some(1000));
+        assert_eq!(o.remaining_tokens, Some(0));
+        assert_eq!(o.reset_tokens_after_ms, Some(45_000));
+        let o = parse(vec![("x-ratelimit-reset-requests-hour", "120")])
+            .expect("hour window reset parses");
+        assert_eq!(o.reset_after_ms, Some(120_000));
+        let o = parse(vec![("x-ratelimit-reset-tokens-hour", "60")])
+            .expect("hour token window reset parses");
+        assert_eq!(o.reset_tokens_after_ms, Some(60_000));
     }
 }

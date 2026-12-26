@@ -93,6 +93,17 @@ impl UpstreamErrorFields {
                 "extensions",
                 "error_info",
                 "errorInfo",
+                // Wave 118 batch A: camelCase and
+                // root-cause container spellings.
+                "innerError",
+                "errorDetails",
+                "errorDetail",
+                "sub_error",
+                "subError",
+                "root_cause",
+                "rootCause",
+                "caused_by",
+                "causedBy",
             ] {
                 match value.get(field) {
                     Some(child @ serde_json::Value::Object(_)) => {
@@ -171,6 +182,11 @@ impl UpstreamErrorFields {
             "subcode",
             "failure_reason",
             "error_reason",
+            // Wave 118 batch A: SOAP faultcode and
+            // camelCase status-text typed fields.
+            "faultcode",
+            "faultCode",
+            "statusText",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -189,14 +205,21 @@ impl UpstreamErrorFields {
                 .map(|f| serde_json::Value::from(f as u64)),
             _ => None,
         });
-        let param = ["param", "parameter"]
-            .iter()
-            .find_map(|key| error.get(key).and_then(serde_json::Value::as_str))
-            .and_then(|param| {
-                bounded_token(param, 128, |c| {
-                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-')
-                })
-            });
+        // Wave 118 batch A: param-name spellings.
+        let param = [
+            "param",
+            "parameter",
+            "param_name",
+            "parameter_name",
+            "field_name",
+        ]
+        .iter()
+        .find_map(|key| error.get(key).and_then(serde_json::Value::as_str))
+        .and_then(|param| {
+            bounded_token(param, 128, |c| {
+                c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-')
+            })
+        });
         let err_type = [
             "type",
             "status",
@@ -222,6 +245,10 @@ impl UpstreamErrorFields {
             "errorcode",
             "failure_reason",
             "error_reason",
+            // Wave 118 batch A: see the code fields.
+            "faultcode",
+            "faultCode",
+            "statusText",
         ]
         .iter()
         .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))
@@ -1028,5 +1055,32 @@ mod tests {
         }));
         assert_eq!(fields.stated_code().as_deref(), Some("401"));
         assert_eq!(fields.err_type.as_deref(), Some("invalid_api_key"));
+    }
+
+    #[test]
+    fn error_fields_container_and_spelling_parity_wave118() {
+        // Wave 118 batch A: the SOAP faultcode and
+        // camelCase container spellings stated the
+        // code/type where the upstream-fields reader
+        // judged nothing, and the param-name spellings
+        // destroyed the rejected field name.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "fault": {"faultstring": "slow", "faultcode": "insufficient_quota"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"innerError": {"code": "invalid_api_key", "statusText": "authentication_error"}}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+        assert_eq!(fields.err_type.as_deref(), Some("authentication_error"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"root_cause": {"code": "insufficient_quota", "param_name": "temperature"}}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        assert_eq!(fields.param.as_deref(), Some("temperature"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error": {"code": "invalid_request", "field_name": "messages"}
+        }));
+        assert_eq!(fields.param.as_deref(), Some("messages"));
     }
 }

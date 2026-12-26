@@ -3023,4 +3023,65 @@ mod tests {
             "dead-candidate cooldown: {o:?}"
         );
     }
+
+    #[test]
+    fn standard_typed_verdict_codes_wave118() {
+        // Wave 118 batch A: the account codes core
+        // learned stated only as `error.code` on a 400
+        // stopped the chain (or cooled one model while
+        // siblings re-burned the account), where their
+        // spaced twins book the provider verdict; the
+        // hourly allowance window took the short pacing
+        // mark; pacing/overload/transient typed codes
+        // stopped the chain as a terminal client error.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: account_restricted)",
+            "request failed (code: card_declined)",
+            "request failed (code: subscription_not_found)",
+            "request failed (code: billing_required)",
+            "request failed (code: credits_expired)",
+            "request failed (code: cost_limit_exceeded)",
+            "request failed (code: budget_limit_reached)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        let o = c.classify(429, "request failed (code: hourly_limit_exceeded)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: request_rate_too_large)",
+            "request failed (code: under_maintenance)",
+            "request failed (code: provider_error)",
+            "request failed (code: model_timeout)",
+            "request failed (code: unimplemented)",
+        ] {
+            assert!(
+                matches!(c.classify(400, detail, 0), Outcome::Fallback(_)),
+                "{detail} fails over instead of stopping the chain"
+            );
+        }
+        for detail in [
+            "request failed (code: session_expired)",
+            "request failed (code: api_key_service_blocked)",
+            "request failed (code: ip_not_allowed)",
+            "request failed (code: region_blocked)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+    }
 }
