@@ -6,6 +6,33 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 116 numbers/deploy**: binary
+  17,190,232 bytes (17.19 MB / 16.39 MiB, sha256
+  `de6db3ff...36d`), 2875 tests listed (batch C
+  full run 2874 pass, sole failure the sandbox
+  UDP-loopback environmental), local models 64
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 52 latency p50, 53 offer), Rust 273,541
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-116 binary (sha256 verified,
+  wave-115 kept bak-pre-wave116): assignment 200,
+  models 200, all roles ready `observed_success`.
+  Honest: bounded `daily-free` exact OK not
+  obtained, free chain exhausted upstream (429
+  quota). External VM sync in the wave-116 delta.
+- **Wave 116 batch A quota/key**: standard typed
+  verdict codes (throttling/concurrency pacing,
+  login/missing-credentials/revoked-key auth,
+  permission, gateway-overloaded/no-capacity
+  overload, account-expired/trial-exhausted/
+  payment-method account with clear-account sibling
+  scope, free-tier-exhausted quota, dead-model,
+  overflow, content) and container/field parity
+  across every error reader, stated waits in
+  softened/negated/field/ISO-8601/protobuf forms,
+  secret scrub shapes, terminal rank judging the
+  stated wording verdict, count_tokens 409/422
+  parity.
 - **Wave 116 batch C first-touch**: all-numeric dotted
   hosts judged as URL IPv4 spellings in installer and
   proof base URLs (`999.1.1.1`, `1.2.3.4.5`, `08.1.1.1`,
