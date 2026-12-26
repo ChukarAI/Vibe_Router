@@ -125,6 +125,14 @@ impl UpstreamErrorFields {
                 "originalError",
                 "nested_error",
                 "nestedError",
+                "error_response",
+                "errorResponse",
+                "inner_exception",
+                "innerException",
+                "gateway_error",
+                "gatewayError",
+                "downstream_error",
+                "downstreamError",
             ] {
                 match value.get(field) {
                     Some(child @ serde_json::Value::Object(_)) => {
@@ -234,6 +242,32 @@ impl UpstreamErrorFields {
             "httpResponseCode",
             "response_status",
             "responseStatus",
+            "err_type",
+            "errType",
+            "upstream_status",
+            "upstreamStatus",
+            "upstream_code",
+            "upstreamCode",
+            "provider_code",
+            "providerCode",
+            "provider_status",
+            "providerStatus",
+            "gateway_code",
+            "gatewayCode",
+            "reason_code",
+            "reasonCode",
+            "fault_type",
+            "faultType",
+            "exception_code",
+            "exceptionCode",
+            "exception_name",
+            "exceptionName",
+            "http_error_code",
+            "httpErrorCode",
+            "upstream_status_code",
+            "upstreamStatusCode",
+            "provider_status_code",
+            "providerStatusCode",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -1192,6 +1226,37 @@ mod tests {
         assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
         let fields = UpstreamErrorFields::from_body(&serde_json::json!({
             "error_class": "invalid_api_key", "message": "bad key"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+    }
+
+    #[test]
+    fn error_fields_error_response_and_err_type_wave122() {
+        // Wave 122 batch A: the `error_response` /
+        // `inner_exception` / `gateway_error`
+        // containers and the err-type /
+        // upstream-status typed fields stated the
+        // code where the upstream-fields reader
+        // judged nothing, as every other error
+        // reader judged them.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error_response": {"code": "rate_limit_exceeded", "message": "slow"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("rate_limit_exceeded"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "inner_exception": {"code": "invalid_api_key", "message": "bad key"}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "gateway_error": {"type": "insufficient_quota", "message": "quota exceeded"}
+        }));
+        assert_eq!(fields.err_type.as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "err_type": "insufficient_quota", "message": "quota exceeded"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "upstream_status": "invalid_api_key", "message": "bad key"
         }));
         assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
     }
