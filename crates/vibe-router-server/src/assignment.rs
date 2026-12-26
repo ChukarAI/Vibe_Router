@@ -125,7 +125,8 @@ use vibe_router_routing::BudgetGate;
 use vibe_router_storage::ModelUsageAggregate;
 
 use crate::routes::{
-    check_auth_readonly_surface, offer_json, reject_unknown_query, surface_of, Surface,
+    admin_error, check_auth_readonly_surface, offer_json, openai_error_code, reject_unknown_query,
+    surface_of, Surface,
 };
 use crate::state::AppState;
 
@@ -1329,12 +1330,50 @@ pub async fn get_assignment(
     // serves sequential polls for a short stated TTL
     // (400ms) unless health moved since it was claimed
     // (wave 94 batch B; see `AssignmentFlight`).
-    let payload = state
-        .assignment_payload({
-            let state = state.clone();
-            move || async move { compute_assignment_payload(state).await }
-        })
-        .await;
+    // Cold poll bound (wave 119 batch B): with no
+    // landed payload to answer stale at the 500ms wait
+    // bound — the window after every restart — the
+    // poll used to hang for the whole compute (60s cap)
+    // and read as a dead router at the client's 5s
+    // timeout under saturation. Past the cold bound it
+    // answers retryable 503 + Retry-After in the
+    // surface envelope while the flight lands the
+    // payload for the next poll.
+    let payload = match state
+        .assignment_payload_bounded(
+            {
+                let state = state.clone();
+                move || async move { compute_assignment_payload(state).await }
+            },
+            crate::state::PAYLOAD_COLD_WAIT_BOUND,
+        )
+        .await
+    {
+        Some(payload) => payload,
+        None => {
+            let message = "assignment payload is still computing after a cold start; \
+                           retry shortly";
+            let mut resp = if admin_surface {
+                admin_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    message,
+                    "server_error",
+                    "service_unavailable",
+                )
+            } else {
+                openai_error_code(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    message,
+                    "service_unavailable",
+                )
+            };
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+            return resp;
+        }
+    };
     // Pre-serialized body (wave 97 batch B): a poll herd
     // answers refcounted bytes instead of deep-cloning
     // and re-serializing the payload on a tokio worker

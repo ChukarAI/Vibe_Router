@@ -1970,6 +1970,28 @@ pub(crate) const PAYLOAD_FLIGHT_WAIT_BOUND: Duration = COLD_EVIDENCE_BOUND;
 /// surfaces keep the 2s bound above.
 pub(crate) const ASSIGNMENT_FLIGHT_WAIT_BOUND: Duration = Duration::from_millis(500);
 
+/// Cold assignment/models poll bound (wave 119 batch
+/// B, live 2026-12-26 16:30 Tehran: keepalive
+/// assignment 000 at its 5s timeout after a watchdog
+/// recovery restart, payload computes 2.7-3.5s under
+/// load ~9.8): the stale answer bounds a warm poll at
+/// [`ASSIGNMENT_FLIGHT_WAIT_BOUND`], but a cold poll
+/// — no landed payload yet, exactly the window after
+/// every restart — waited for the flight unbounded
+/// short of the 60s compute cap, so under saturation
+/// it hung past the client's own timeout and read as
+/// a dead router (000) instead of an honest retryable
+/// answer, and the watchdog counted the recovery
+/// window as sustained unresponsiveness. A healthy
+/// cold compute lands inside the 2s cold-evidence
+/// bound plus its sync segment; past this bound the
+/// handler answers retryable 503 + Retry-After while
+/// the flight keeps owning the compute and lands it
+/// for the next poll (flight-owns-work: dropping the
+/// handler future cancels nothing). Warm polls never
+/// reach it — the stale answer fires at 500ms.
+pub(crate) const PAYLOAD_COLD_WAIT_BOUND: Duration = Duration::from_secs(4);
+
 /// Cap on one flight-owned payload compute itself (wave
 /// 105 batch B): the waiter bound only bounds who waits,
 /// never the compute, so a compute that hangs outright
@@ -5676,6 +5698,27 @@ impl AppState {
             .await
     }
 
+    /// [`Self::assignment_payload`] under the cold poll
+    /// bound (wave 119 batch B; see
+    /// [`PAYLOAD_COLD_WAIT_BOUND`]): `None` past the
+    /// bound, which only a cold poll (no landed payload
+    /// to answer stale at the 500ms wait bound) can
+    /// reach. The flight keeps owning the compute; the
+    /// handler answers retryable and the next poll
+    /// reads the landed payload.
+    pub(crate) async fn assignment_payload_bounded<Fut>(
+        &self,
+        compute: impl FnOnce() -> Fut + Send + 'static,
+        bound: Duration,
+    ) -> Option<Arc<AssignmentPayload>>
+    where
+        Fut: std::future::Future<Output = Arc<AssignmentPayload>> + Send + 'static,
+    {
+        tokio::time::timeout(bound, self.assignment_payload(compute))
+            .await
+            .ok()
+    }
+
     /// Unfiltered models listing through the
     /// single-flight (wave 96 batch B; see
     /// [`ModelsFlight`]): concurrent listing/retrieve
@@ -5696,6 +5739,26 @@ impl AppState {
         self.models_flight
             .get_or_compute_with_generation(self.payload_generation_reader(), compute)
             .await
+    }
+
+    /// [`Self::models_listing`] under the cold poll
+    /// bound (wave 119 batch B; see
+    /// [`PAYLOAD_COLD_WAIT_BOUND`]): the listing twin
+    /// of [`Self::assignment_payload_bounded`] — a cold
+    /// listing/retrieve poll past the bound answers
+    /// retryable instead of hanging past the client's
+    /// timeout while the flight lands the build.
+    pub(crate) async fn models_listing_bounded<Fut>(
+        &self,
+        compute: impl FnOnce() -> Fut + Send + 'static,
+        bound: Duration,
+    ) -> Option<Result<Arc<ModelsListing>, String>>
+    where
+        Fut: std::future::Future<Output = Result<Arc<ModelsListing>, String>> + Send + 'static,
+    {
+        tokio::time::timeout(bound, self.models_listing(compute))
+            .await
+            .ok()
     }
 
     /// One admin surface's payload through its
@@ -10278,6 +10341,63 @@ mod tests {
             .await;
         assert_eq!(third["n"], 2, "steady generation caches inside TTL");
         assert_eq!(computes.load(Ordering::Relaxed), 2);
+    }
+
+    /// Wave 119 batch B (live 2026-12-26 16:30 Tehran:
+    /// keepalive assignment 000 at its 5s timeout after
+    /// a watchdog recovery restart, computes 2.7-3.5s
+    /// under load ~9.8): a cold poll — no landed
+    /// payload to answer stale at the 500ms wait bound —
+    /// waited for the flight unbounded short of the 60s
+    /// compute cap, so a wedged/saturated cold compute
+    /// hung past the client's timeout and read as a
+    /// dead router. The bounded cold poll answers
+    /// `None` (the handler's retryable 503) at its
+    /// bound while the flight keeps owning the compute;
+    /// a warm poll still answers the landed payload
+    /// stale inside the bound, never the cold verdict.
+    #[tokio::test]
+    async fn cold_assignment_poll_bounded_wave119() {
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let started = Instant::now();
+        let cold = state
+            .assignment_payload_bounded(
+                || async { std::future::pending::<Arc<AssignmentPayload>>().await },
+                Duration::from_millis(100),
+            )
+            .await;
+        assert!(cold.is_none(), "cold wedged compute answers at the bound");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cold bound fires, not the 60s compute cap: {:?}",
+            started.elapsed()
+        );
+        // Warm: a landed payload answers stale inside
+        // the bound even when the recompute wedges.
+        let stub = StubBackend::new(vec![]);
+        let state = state_with_stub(&stub).await;
+        let landed = state
+            .assignment_payload(|| async {
+                Arc::new(AssignmentPayload::new(serde_json::json!({ "n": 1 })))
+            })
+            .await;
+        assert_eq!(landed.value["n"], 1);
+        state.bump_assignment_generation();
+        let started = Instant::now();
+        let warm = state
+            .assignment_payload_bounded(
+                || async { std::future::pending::<Arc<AssignmentPayload>>().await },
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("warm poll answers stale, never the cold verdict");
+        assert_eq!(warm.value["n"], 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "stale answer inside the cold bound: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

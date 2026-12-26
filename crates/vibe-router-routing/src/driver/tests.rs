@@ -69,6 +69,9 @@ pub struct MapRegistry {
     /// (wave 101 batch B: cold file-secret verdict);
     /// the non-parking verdict answers false at once.
     credential_parking_providers: Vec<String>,
+    /// Catalog snapshot replay still pending (wave 119
+    /// batch B): capability metadata may land momentarily.
+    catalog_replay_pending: bool,
 }
 
 impl MapRegistry {
@@ -92,7 +95,13 @@ impl MapRegistry {
             require_unmetered_models: Vec::new(),
             credential_blocked_providers: Vec::new(),
             credential_parking_providers: Vec::new(),
+            catalog_replay_pending: false,
         }
+    }
+
+    pub fn with_catalog_replay_pending(mut self, pending: bool) -> Self {
+        self.catalog_replay_pending = pending;
+        self
     }
 
     pub fn with_pool_less_providers(mut self, providers: Vec<String>) -> Self {
@@ -261,6 +270,10 @@ impl ModelRegistry for MapRegistry {
 
     fn list(&self) -> Vec<ModelInfo> {
         Vec::new()
+    }
+
+    fn catalog_replay_pending(&self) -> bool {
+        self.catalog_replay_pending
     }
 
     fn measured_stats(&self, model: &str) -> Option<MeasuredStats> {
@@ -7394,6 +7407,56 @@ async fn count_tokens_native_forward_obeys_member_cap_wave98() {
         other => panic!("expected counted, got {other:?}"),
     }
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Wave 119 batch B: the side-endpoint capability gate
+/// judged a candidate whose capability only the catalog
+/// states (the gate's own message names the catalog as
+/// the source) with a terminal 404 while the catalog
+/// snapshot replay was still pending — the wave-118
+/// deferred residual of the waves-115/116 unknown-name
+/// shape. The model resolves; only its capability
+/// metadata has not landed. While pending the honest
+/// answer is the retryable 503 + Retry-After; once the
+/// replay lands, the same unstated capability is the
+/// honest terminal 404 again, with zero upstream
+/// contact either way.
+#[tokio::test]
+async fn side_capability_gate_retryable_while_replay_pending_wave119() {
+    use vibe_router_core::UpstreamOperation;
+    for (pending, status, retry_after) in [(true, 503, Some(1)), (false, 404, None)] {
+        let registry =
+            Arc::new(MapRegistry::new(HashMap::new()).with_catalog_replay_pending(pending));
+        let upstream = Arc::new(ScriptedUpstream::new(HashMap::new()));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let mut explain = None;
+        let err = r
+            .route_operation(
+                serde_json::json!({"model": "a/x", "input": "hi"}),
+                UpstreamOperation::Embeddings,
+                None,
+                &mut explain,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.status(),
+            status,
+            "pending={pending}: capability verdict while replay pending: {err}"
+        );
+        assert_eq!(
+            err.retry_after_secs(),
+            retry_after,
+            "pending={pending}: {err}"
+        );
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]

@@ -2851,14 +2851,38 @@ where
             }
             candidates = eligible;
             if candidates.is_empty() {
-                return Err(RouterError::ModelNotFound {
-                    requested,
-                    detail: format!(
-                        "no candidate states the `{}` capability required by POST /v1/{}; declare capabilities on a provider model (or state it in the catalog) — capability is never inferred from a model id",
-                        required.as_str(),
-                        operation.name(),
-                    ),
-                });
+                let detail = format!(
+                    "no candidate states the `{}` capability required by POST /v1/{}; declare capabilities on a provider model (or state it in the catalog) — capability is never inferred from a model id",
+                    required.as_str(),
+                    operation.name(),
+                );
+                // Replay-pending capability verdict
+                // (wave 119 batch B, the wave-118
+                // deferred residual): the candidate
+                // resolved, but its capability may be
+                // stated only by the catalog snapshot
+                // whose replay is still pending — the
+                // gate's own message names the catalog
+                // as a source. A terminal 404 told the
+                // client the model is gone moments
+                // before the capability landed; while
+                // pending the honest answer is the
+                // retryable 503 unknown names already
+                // get (wave 115 batch B), and the
+                // terminal verdict returns once the
+                // replay lands.
+                if self.registry.catalog_replay_pending() {
+                    return Err(RouterError::AllUnavailable {
+                        requested,
+                        detail: format!(
+                            "{detail}; remote catalog replay is still pending, \
+                             so the capability may register momentarily — retry shortly"
+                        ),
+                        retry_after_secs: Some(1),
+                        upstream: Box::default(),
+                    });
+                }
+                return Err(RouterError::ModelNotFound { requested, detail });
             }
         }
         // Capability filter: a request that carries tools (or image

@@ -87,7 +87,7 @@ fn openai_error(status: StatusCode, message: &str) -> Response {
     openai_error_code(status, message, "invalid_request")
 }
 
-fn openai_error_code(status: StatusCode, message: &str, code: &str) -> Response {
+pub(crate) fn openai_error_code(status: StatusCode, message: &str, code: &str) -> Response {
     openai_error_param(status, message, code, None)
 }
 
@@ -15884,12 +15884,31 @@ async fn models_data(
     filters: &ModelFilters,
 ) -> Result<Arc<crate::state::ModelsListing>, Box<Response>> {
     let compute_state = state.clone();
+    // Cold poll bound (wave 119 batch B, the assignment
+    // twin): no landed listing to answer stale, the
+    // poll hung for the whole build past the client's
+    // timeout under saturation. Past the bound it
+    // answers retryable 503 + Retry-After while the
+    // flight lands the build for the next poll.
     let listing = match state
-        .models_listing(move || async move { compute_models_data(compute_state).await })
+        .models_listing_bounded(
+            move || async move { compute_models_data(compute_state).await },
+            crate::state::PAYLOAD_COLD_WAIT_BOUND,
+        )
         .await
     {
-        Ok(listing) => listing,
-        Err(e) => return Err(Box::new(openai_persistence_error(&e))),
+        Some(Ok(listing)) => listing,
+        Some(Err(e)) => return Err(Box::new(openai_persistence_error(&e))),
+        None => {
+            let mut resp = openai_error_code(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "models listing is still computing after a cold start; retry shortly",
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            return Err(Box::new(resp));
+        }
     };
     if filters.listing_unfiltered() {
         return Ok(listing);
@@ -19945,17 +19964,6 @@ pub async fn api_rate_create(
         return bad_request("model is required");
     }
     let _mutation = state.admin_mutations.lock().await;
-    let known = concrete_models(&state).iter().any(|info| {
-        info.id == model
-            || vibe_router_storage::price_keys_for(&info.owned_by, &info.id).contains(&model)
-    });
-    if !known {
-        return bad_request(&format!(
-            "model `{model}` does not resolve to a concrete registry model \
-             (or a bare id pricing would match for one); combos and aliases \
-             price through their members"
-        ));
-    }
     let rates = vibe_router_storage::Rates {
         prompt_micros: input.prompt_micros,
         completion_micros: input.completion_micros,
@@ -19966,8 +19974,32 @@ pub async fn api_rate_create(
         transcription_second_micros: input.transcription_second_micros,
         search_unit_micros: input.search_unit_micros,
     };
+    // Permanent validation first (wave 119 batch B): an
+    // invalid rate is a 400 even while the catalog
+    // replay is pending, exactly as combo-create's
+    // permanent verdicts stay 400 (wave 118 batch B).
     if let Err(e) = rates.validate() {
         return bad_request(&e);
+    }
+    let known = concrete_models(&state).iter().any(|info| {
+        info.id == model
+            || vibe_router_storage::price_keys_for(&info.owned_by, &info.id).contains(&model)
+    });
+    if !known {
+        // The concrete model may be a catalog model the
+        // replay has not registered yet (wave 119 batch
+        // B, the remaining admin-write twin of wave
+        // 118): retryable while pending, never a
+        // terminal 400 moments before it lands.
+        let message = format!(
+            "model `{model}` does not resolve to a concrete registry model \
+             (or a bare id pricing would match for one); combos and aliases \
+             price through their members"
+        );
+        if state.catalog_replay_pending() {
+            return replay_pending_admin_error(message);
+        }
+        return bad_request(&message);
     }
     if let Err(e) = state.backend.set_rate(&model, rates).await {
         return persistence_error(&e.to_string());
@@ -25455,6 +25487,62 @@ mod health_probe_tests {
         ] {
             assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         }
+    }
+
+    /// Wave 119 batch B: rate create was the remaining
+    /// admin write judging a not-yet-registered catalog
+    /// model terminal — a 400 "does not resolve" moments
+    /// before the replay registered the concrete model
+    /// the rate prices, while combo-member and
+    /// alias-target creates already answered the
+    /// retryable 503 (wave 118). While pending it is the
+    /// same 503 + Retry-After; a permanently invalid
+    /// rate stays 400 while pending, and once the replay
+    /// lands the unknown model is the honest 400 again.
+    #[tokio::test]
+    async fn rate_create_unknown_model_retryable_while_replay_pending_wave119() {
+        let state = keyed_state("127.0.0.1").await;
+        state.set_catalog_replay_pending(true);
+        let input: RateInput = serde_json::from_value(
+            json!({"model": "cat/m", "prompt_micros": 1000, "completion_micros": 2000}),
+        )
+        .unwrap();
+        let resp = api_rate_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "rate create for a replay-pending catalog model is retryable"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // Permanent validation stays terminal while pending.
+        let input: RateInput = serde_json::from_value(json!({
+            "model": "cat/m",
+            "prompt_micros": u64::MAX,
+            "completion_micros": 2000
+        }))
+        .unwrap();
+        let resp = api_rate_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "an invalid rate is a permanent 400 even while pending"
+        );
+        state.set_catalog_replay_pending(false);
+        let input: RateInput = serde_json::from_value(
+            json!({"model": "cat/m", "prompt_micros": 1000, "completion_micros": 2000}),
+        )
+        .unwrap();
+        let resp = api_rate_create(State(state), AdminJson(input)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "after the replay the unknown model is the honest 400"
+        );
     }
 
     /// The image healthcheck probes readiness, not the

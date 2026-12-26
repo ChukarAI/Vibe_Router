@@ -249,4 +249,17 @@ pub trait ModelRegistry: Send + Sync {
         let (provider, _) = candidate.model.split_once('/')?;
         Some(provider.to_string())
     }
+
+    /// Whether the remote-catalog snapshot replay is
+    /// still pending (wave 119 batch B): while it is,
+    /// a verdict judging metadata only the catalog
+    /// states (a side-endpoint capability, say) may
+    /// flip the moment the replay lands, so the driver
+    /// answers it retryable instead of terminal, the
+    /// same honesty `resolve` already gives unknown
+    /// names (wave 115 batch B). Default `false`:
+    /// registries with no catalog replay state nothing.
+    fn catalog_replay_pending(&self) -> bool {
+        false
+    }
 }

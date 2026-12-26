@@ -2783,6 +2783,14 @@ fn synthesized_member_info(
 }
 
 impl ModelRegistry for Registry {
+    fn catalog_replay_pending(&self) -> bool {
+        // Inherent flag the server sets beside its own
+        // label (wave 115 batch B); the driver judges
+        // catalog-stated metadata verdicts against it
+        // (wave 119 batch B).
+        Registry::catalog_replay_pending(self)
+    }
+
     fn resolve(&self, model: &str) -> Result<Resolution, RouterError> {
         let data = self.inner.read();
         // Checked alias walk: a stored cycle or over-long chain
