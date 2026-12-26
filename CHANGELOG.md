@@ -6,6 +6,57 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 121 numbers/deploy**: binary
+  17,395,608 bytes (17.40 MB / 16.59 MiB, sha256
+  `6e85c6df...733`), 2914 tests listed (batch C
+  full run 2912 pass, failures the sandbox
+  UDP-loopback environmental plus one timing flake
+  passing isolated; adjusted 2913 pass), local
+  models 64 entries (24 stated tier: strong 8,
+  standard 12, weak 4; 52 latency p50, 53 offer),
+  Rust 282,073 lines (crates .rs), demo 12 beats
+  exit 0. Local deploy runs the wave-121 binary
+  (sha256 verified): assignment 200, models 200,
+  all roles ready `observed_success`, bounded
+  `daily-free` exact OK in 2.71s. External VM sync
+  in the wave-121 delta.
+- **Wave 121 batch A quota/key**: a typed candidate
+  numeric code beside a quota/auth verdict no
+  longer governs the generating walk, count_tokens,
+  or transport key accounting; the wording verdict
+  books 429/401 and rotates/marks the tried key as
+  the in-stream twin does, clear-account keeps
+  mark-without-rotation. Standard missing-scope,
+  operation-not-allowed, consumer-suspended,
+  gateway/tls/ssl-error, queue/concurrent-limit,
+  token-balance, expired-card, authorization/login/
+  key-revoked, geo-restricted, model-forbidden,
+  timeout, capacity and connection-failure codes;
+  suffixed dead-model/overflow/content codes;
+  Responses `response.error` and gateway
+  `upstream_error`/`provider_error` containers,
+  string containers, exception-type fields and the
+  OData message object across every error reader;
+  cooldown-until/retry-after-at stated waits;
+  wider secret scrub prefixes.
+- **Wave 121 batch B load/assignment**: cold
+  totals/costs/daily polls bounded at the settled
+  4s cold bound with retryable 503 + Retry-After
+  instead of hanging the 10s storage bound into a
+  terminal 500 for a scan still computing behind a
+  wedged lock; usage recent/export scan-gate busy
+  is the same retryable verdict; real storage
+  failures keep the 500 persistence envelope.
+- **Wave 121 batch C first-touch**: clap error
+  rendering no longer echoes control-carrying argv
+  raw (fake-line/terminal-escape injection), config
+  path echoes sanitized alike; did-you-mean is
+  unique-closest only and case-slip short flags
+  earn a tip; proof.sh loopback proxy bypass
+  covers every loopback spelling and whitespace-
+  only answers no longer score PASS; installers
+  judge mapped-loopback mirrors and repeated `././`
+  checksum entries; 405 body names GET or HEAD.
 - **Wave 120 numbers/deploy**: binary
   17,356,856 bytes (17.36 MB / 16.55 MiB, sha256
   `4795fa44...5ae`), 2906 tests listed (batch C
