@@ -730,6 +730,14 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "free-tier-limit-reached",
         "free.tier.limit.reached",
         "freetierlimitreached",
+        // Wave 119 batch A: the exceeded-current-
+        // quota account state, as its current-quota
+        // twin above.
+        "exceeded current quota",
+        "exceeded_current_quota",
+        "exceeded-current-quota",
+        "exceeded.current.quota",
+        "exceededcurrentquota",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -3074,6 +3082,62 @@ mod tests {
             "request failed (code: api_key_service_blocked)",
             "request failed (code: ip_not_allowed)",
             "request failed (code: region_blocked)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+    }
+
+    #[test]
+    fn standard_typed_verdict_codes_wave119() {
+        // Wave 119 batch A: the account codes core
+        // learned stated only as `error.code` on a 400
+        // stopped the chain (or cooled one model while
+        // siblings re-burned the account), the allocation
+        // quota window took the short pacing mark, and
+        // pacing/overload/transient/permission/content
+        // typed codes stopped the chain as a terminal
+        // client error.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: Arrearage)",
+            "request failed (code: exceeded_current_quota_error)",
+            "request failed (code: project_archived)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        let o = c.classify(429, "request failed (code: allocation_quota)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: throttling)",
+            "request failed (code: out_of_capacity)",
+            "request failed (code: model_stream_error)",
+            "request failed (code: connection_timed_out)",
+        ] {
+            assert!(
+                matches!(c.classify(400, detail, 0), Outcome::Fallback(_)),
+                "{detail} fails over instead of stopping the chain"
+            );
+        }
+        for detail in [
+            "request failed (code: api_key_http_referrer_blocked)",
+            "request failed (code: service_disabled)",
+            "request failed (code: gated_repo)",
+            "request failed (code: data_inspection_failed)",
         ] {
             assert!(
                 matches!(

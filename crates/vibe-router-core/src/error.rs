@@ -104,6 +104,10 @@ impl UpstreamErrorFields {
                 "rootCause",
                 "caused_by",
                 "causedBy",
+                // Wave 119 batch A: capitalised
+                // Tencent/Alibaba envelope containers.
+                "Response",
+                "Error",
             ] {
                 match value.get(field) {
                     Some(child @ serde_json::Value::Object(_)) => {
@@ -187,6 +191,10 @@ impl UpstreamErrorFields {
             "faultcode",
             "faultCode",
             "statusText",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Type",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -249,6 +257,10 @@ impl UpstreamErrorFields {
             "faultcode",
             "faultCode",
             "statusText",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Type",
         ]
         .iter()
         .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))
@@ -1082,5 +1094,23 @@ mod tests {
             "error": {"code": "invalid_request", "field_name": "messages"}
         }));
         assert_eq!(fields.param.as_deref(), Some("messages"));
+    }
+
+    #[test]
+    fn error_fields_capitalised_envelope_parity_wave119() {
+        // Wave 119 batch A: the capitalised
+        // Tencent/Alibaba `Response.Error.Code` envelope
+        // (and the top-level `Code` spelling) stated the
+        // code/type where the upstream-fields reader
+        // judged nothing, as every other error reader
+        // judged it.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "Response": {"Error": {"Code": "insufficient_quota", "Message": "quota exceeded"}}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "Code": "invalid_api_key", "Message": "bad key"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
     }
 }

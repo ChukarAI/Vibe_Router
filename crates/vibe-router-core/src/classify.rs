@@ -222,6 +222,13 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "cooldown ends in ",
         "unlocks in ",
         "reopens in ",
+        // Wave 119 batch A: check-again / try-back /
+        // hold-on verbs state the same wait.
+        "check again in ",
+        "check again after ",
+        "try back in ",
+        "try back after ",
+        "hold on for ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -935,6 +942,13 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "flagged-input",
         "flagged.input",
         "flaggedinput",
+        // Wave 119 batch A: DashScope's data-
+        // inspection refusal is the content verdict.
+        "data inspection failed",
+        "data_inspection_failed",
+        "data-inspection-failed",
+        "data.inspection.failed",
+        "datainspectionfailed",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -1086,6 +1100,11 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "responseCode",
             "httpStatusCode",
             "status_text",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Message",
+            "Type",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 texts.push(text);
@@ -1110,6 +1129,8 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                         "faultcode",
                         "faultCode",
                         "statusText",
+                        "Code",
+                        "Message",
                     ] {
                         if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
                             texts.push(text);
@@ -1136,6 +1157,8 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                     "faultcode",
                     "faultCode",
                     "statusText",
+                    "Code",
+                    "Message",
                 ] {
                     if let Some(text) = detail.get(field).and_then(serde_json::Value::as_str) {
                         texts.push(text);
@@ -1181,6 +1204,10 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "rootCause",
             "caused_by",
             "causedBy",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba envelope containers.
+            "Response",
+            "Error",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => push_fields(texts, child),
@@ -1238,6 +1265,10 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                 | "IMAGE_SAFETY"
                 | "IMAGE_PROHIBITED_CONTENT"
                 | "RECITATION"
+                // Wave 119 batch A: Gemini SPII and
+                // image-recitation block reasons.
+                | "SPII"
+                | "IMAGE_RECITATION"
         ) {
             return true;
         }
@@ -1881,6 +1912,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "rootCause",
             "caused_by",
             "causedBy",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba envelope containers.
+            "Response",
+            "Error",
             "error_details",
             "innererror",
             "inner_error",
@@ -1993,6 +2028,42 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     }
                     serde_json::Value::String(text) => match text.trim().parse::<f64>() {
                         Ok(minutes) => clamped(minutes * 60.0),
+                        Err(_) => duration_string(text),
+                    },
+                    _ => None,
+                };
+                consider(wait);
+            }
+        }
+        // Wave 119 batch A: hour spellings beside
+        // the minute fields they mirror; a plain
+        // count is hours, a duration string states
+        // its own unit.
+        for field in [
+            "retry_after_hours",
+            "retryAfterHours",
+            "retry_in_hours",
+            "retryInHours",
+            "wait_hours",
+            "waitHours",
+            "cooldown_hours",
+            "cooldownHours",
+            "reset_in_hours",
+            "resetInHours",
+            "try_again_in_hours",
+            "tryAgainInHours",
+            "delay_hours",
+            "delayHours",
+            "backoff_hours",
+            "backoffHours",
+        ] {
+            if let Some(value) = container.get(field) {
+                let wait = match value {
+                    serde_json::Value::Number(n) => {
+                        n.as_f64().and_then(|hours| clamped(hours * 3600.0))
+                    }
+                    serde_json::Value::String(text) => match text.trim().parse::<f64>() {
+                        Ok(hours) => clamped(hours * 3600.0),
                         Err(_) => duration_string(text),
                     },
                     _ => None,
@@ -2127,6 +2198,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     "faultString",
                     "fault_string",
                     "reason",
+                    // Wave 119 batch A: capitalised
+                    // Tencent/Alibaba message spelling.
+                    "Message",
                 ] {
                     if let Some(message) = detail.get(field).and_then(serde_json::Value::as_str) {
                         consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
@@ -2163,6 +2237,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "faultString",
             "fault_string",
             "reason",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba message spelling.
+            "Message",
         ] {
             if let Some(message) = container.get(field).and_then(serde_json::Value::as_str) {
                 consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
@@ -2445,6 +2522,10 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "faultcode",
             "faultCode",
             "statusText",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Type",
         ] {
             if let Some(raw) = value.get(field).and_then(serde_json::Value::as_str) {
                 // `com.amazonaws...#ThrottlingException`
@@ -2494,6 +2575,10 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "faultcode",
             "faultCode",
             "statusText",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Type",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 numeric_codes.push(code);
@@ -2521,6 +2606,9 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "errorMsg",
             "faultString",
             "fault_string",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba message spelling.
+            "Message",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 messages.push(text.to_string());
@@ -2558,6 +2646,10 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "rootCause",
             "caused_by",
             "causedBy",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba envelope containers.
+            "Response",
+            "Error",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -3171,6 +3263,20 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("glrt-", 20),
         ("gldt-", 20),
         ("glsoat-", 20),
+        // Wave 119 batch A: ElevenLabs/Cartesia,
+        // Linear, Notion, Figma, Docker, Grafana,
+        // Sentry, Postman, Tavily, and Atlassian key
+        // prefixes leaked bare.
+        ("sk_", 20),
+        ("lin_api_", 20),
+        ("ntn_", 20),
+        ("figd_", 20),
+        ("dckr_pat_", 20),
+        ("glsa_", 20),
+        ("sntrys_", 20),
+        ("PMAK-", 20),
+        ("tvly-", 20),
+        ("ATATT3xFfGF0", 20),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -5190,6 +5296,22 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "budget-limit-reached",
     "budget.limit.reached",
     "budgetlimitreached",
+    // Wave 119 batch A: DashScope's arrearage
+    // billing state and OpenAI's archived project
+    // state the same account fault as the
+    // suspended/deactivated forms above.
+    "arrearage",
+    "in arrears",
+    "account arrears",
+    "account_arrears",
+    "account-arrears",
+    "account.arrears",
+    "accountarrears",
+    "project archived",
+    "project_archived",
+    "project-archived",
+    "project.archived",
+    "projectarchived",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -5416,6 +5538,20 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "quota-limit-reached",
     "quota.limit.reached",
     "quotalimitreached",
+    // Wave 119 batch A: Moonshot's exceeded-
+    // current-quota code and DashScope's
+    // allocation quota state the same quota
+    // verdict as `insufficient_quota`.
+    "exceeded current quota",
+    "exceeded_current_quota",
+    "exceeded-current-quota",
+    "exceeded.current.quota",
+    "exceededcurrentquota",
+    "allocation quota",
+    "allocation_quota",
+    "allocation-quota",
+    "allocation.quota",
+    "allocationquota",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -5722,6 +5858,12 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "too-many-parallel-requests",
         "too.many.parallel.requests",
         "toomanyparallelrequests",
+        // Wave 119 batch A: DashScope's bare
+        // `Throttling` code (and its dotted
+        // `Throttling.RateQuota`/`BurstRate` forms)
+        // is the pacing verdict its
+        // `throttling_error` twin already states.
+        "throttling",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -5991,6 +6133,14 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "no-endpoint-available",
         "no.endpoint.available",
         "noendpointavailable",
+        // Wave 119 batch A: the out-of-capacity
+        // verdict states the same transient
+        // candidate fault as `no_capacity`.
+        "out of capacity",
+        "out_of_capacity",
+        "out-of-capacity",
+        "out.of.capacity",
+        "outofcapacity",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -6071,6 +6221,27 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "model-timeout-exception",
         "model.timeout.exception",
         "modeltimeoutexception",
+        // Wave 119 batch A: the timed-out spelling
+        // (Cloudflare `connection_timed_out`, a
+        // stated "request timed out") and the
+        // pool/write timeout shapes are the timeout
+        // verdict their `*_timeout` twins state.
+        "timed out",
+        "timed_out",
+        "timed-out",
+        "timed.out",
+        "timedout",
+        "pool timeout",
+        "pool_timeout",
+        "pool-timeout",
+        "pool.timeout",
+        "pooltimeout",
+        "write timeout",
+        "write_timeout",
+        "write-timeout",
+        "write.timeout",
+        "writetimeout",
+        "etimedout",
     ];
     const TRANSIENT: &[&str] = &[
         "model not ready",
@@ -6166,6 +6337,78 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "data-loss",
         "data.loss",
         "dataloss",
+        // Wave 119 batch A: Bedrock's model-stream
+        // error, the unknown-error code, Cloudflare
+        // origin verdicts, and the connection-
+        // reset/refused/closed transport shapes (with
+        // their Node errno spellings) book the same
+        // candidate fault as `connection_error`.
+        "model stream error",
+        "model_stream_error",
+        "model-stream-error",
+        "model.stream.error",
+        "modelstreamerror",
+        "unknown error",
+        "unknown_error",
+        "unknown-error",
+        "unknown.error",
+        "unknownerror",
+        "web server is down",
+        "web_server_is_down",
+        "web-server-is-down",
+        "web.server.is.down",
+        "webserverisdown",
+        "origin is unreachable",
+        "origin_is_unreachable",
+        "origin-is-unreachable",
+        "origin.is.unreachable",
+        "originisunreachable",
+        "ssl handshake failed",
+        "ssl_handshake_failed",
+        "ssl-handshake-failed",
+        "ssl.handshake.failed",
+        "sslhandshakefailed",
+        "origin dns error",
+        "origin_dns_error",
+        "origin-dns-error",
+        "origin.dns.error",
+        "origindnserror",
+        "connection reset",
+        "connection_reset",
+        "connection-reset",
+        "connection.reset",
+        "connectionreset",
+        "connection refused",
+        "connection_refused",
+        "connection-refused",
+        "connection.refused",
+        "connectionrefused",
+        "connection closed",
+        "connection_closed",
+        "connection-closed",
+        "connection.closed",
+        "connectionclosed",
+        "broken pipe",
+        "broken_pipe",
+        "broken-pipe",
+        "broken.pipe",
+        "brokenpipe",
+        "server disconnected",
+        "server_disconnected",
+        "server-disconnected",
+        "server.disconnected",
+        "serverdisconnected",
+        "connect error",
+        "connect_error",
+        "connect-error",
+        "connect.error",
+        "connecterror",
+        "econnreset",
+        "econnrefused",
+        "econnaborted",
+        "epipe",
+        "ehostunreach",
+        "enetunreach",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -6758,6 +7001,63 @@ pub fn is_permission_wording(text: &str) -> bool {
         "country-restricted",
         "country.restricted",
         "countryrestricted",
+        // Wave 119 batch A: Google's remaining
+        // API-key restriction reasons beside
+        // `api_key_service_blocked`, the
+        // service/API-not-enabled project state,
+        // the gated-model permission verdict, and
+        // the user-location code spelling state the
+        // same permission fault.
+        "api key http referrer blocked",
+        "api_key_http_referrer_blocked",
+        "api-key-http-referrer-blocked",
+        "api.key.http.referrer.blocked",
+        "apikeyhttpreferrerblocked",
+        "api key android app blocked",
+        "api_key_android_app_blocked",
+        "api-key-android-app-blocked",
+        "api.key.android.app.blocked",
+        "apikeyandroidappblocked",
+        "api key ios app blocked",
+        "api_key_ios_app_blocked",
+        "api-key-ios-app-blocked",
+        "api.key.ios.app.blocked",
+        "apikeyiosappblocked",
+        "service disabled",
+        "service_disabled",
+        "service-disabled",
+        "service.disabled",
+        "servicedisabled",
+        "api disabled",
+        "api_disabled",
+        "api-disabled",
+        "api.disabled",
+        "apidisabled",
+        "service not enabled",
+        "service_not_enabled",
+        "service-not-enabled",
+        "service.not.enabled",
+        "servicenotenabled",
+        "api not enabled",
+        "api_not_enabled",
+        "api-not-enabled",
+        "api.not.enabled",
+        "apinotenabled",
+        "gated repo",
+        "gated_repo",
+        "gated-repo",
+        "gated.repo",
+        "gatedrepo",
+        "gated model",
+        "gated_model",
+        "gated-model",
+        "gated.model",
+        "gatedmodel",
+        "user location not supported",
+        "user_location_not_supported",
+        "user-location-not-supported",
+        "user.location.not.supported",
+        "userlocationnotsupported",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7281,6 +7581,10 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "faultcode",
             "faultCode",
             "statusText",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Type",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
@@ -7337,6 +7641,10 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "rootCause",
             "caused_by",
             "causedBy",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba envelope containers.
+            "Response",
+            "Error",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -7979,6 +8287,22 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "budget-limit-reached",
         "budget.limit.reached",
         "budgetlimitreached",
+        // Wave 119 batch A: the arrearage billing
+        // state and exceeded-current-quota account
+        // state every sibling shares, as their
+        // billing/current-quota twins above.
+        "arrearage",
+        "in arrears",
+        "account arrears",
+        "account_arrears",
+        "account-arrears",
+        "account.arrears",
+        "accountarrears",
+        "exceeded current quota",
+        "exceeded_current_quota",
+        "exceeded-current-quota",
+        "exceeded.current.quota",
+        "exceededcurrentquota",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -8192,6 +8516,9 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "throttle-error",
         "throttle.error",
         "throttleerror",
+        // Wave 119 batch A: bare `throttling`, as
+        // the rate-limit verdict judges it.
+        "throttling",
     ];
     let lower = text.to_ascii_lowercase();
     // Wave 114 batch A: every account-blocked /
@@ -8327,6 +8654,10 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "faultcode",
             "faultCode",
             "statusText",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba field spellings.
+            "Code",
+            "Type",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(raw)) => {
@@ -8401,6 +8732,8 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 "faultcode",
                 "faultCode",
                 "statusText",
+                "Code",
+                "Message",
             ] {
                 if let Some(token) = detail
                     .get(field)
@@ -8450,6 +8783,10 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "rootCause",
             "caused_by",
             "causedBy",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba envelope containers.
+            "Response",
+            "Error",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -8500,6 +8837,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errorMsg",
             "faultString",
             "fault_string",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba message spelling.
+            "Message",
         ]
         .iter()
         .find_map(|field| value.get(field).and_then(serde_json::Value::as_str))
@@ -8534,6 +8874,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errorMsg",
             "faultString",
             "fault_string",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba message spelling.
+            "Message",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 texts.push(text);
@@ -8580,6 +8923,10 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "rootCause",
             "caused_by",
             "causedBy",
+            // Wave 119 batch A: capitalised
+            // Tencent/Alibaba envelope containers.
+            "Response",
+            "Error",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(text))
@@ -8654,7 +9001,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             error
                 .get("message")
                 .and_then(serde_json::Value::as_str)
+                .or_else(|| error.get("Message").and_then(serde_json::Value::as_str))
                 .or_else(|| body.get("message").and_then(serde_json::Value::as_str))
+                .or_else(|| body.get("Message").and_then(serde_json::Value::as_str))
         }
         Some(serde_json::Value::String(text)) => {
             push_tokens(&mut tokens, body, status);
@@ -8664,7 +9013,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         _ => {
             push_tokens(&mut tokens, body, status);
             push_secondary(&mut secondary, body);
-            body.get("message").and_then(serde_json::Value::as_str)
+            body.get("message")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| body.get("Message").and_then(serde_json::Value::as_str))
         }
     };
     // A verdict stated only in a container message
@@ -12572,5 +12923,234 @@ mod in_stream_error_status_tests {
         let scrubbed = scrub_upstream_error_message(&twilio);
         assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
         assert!(!scrubbed.contains("0123456789abcdef"), "{scrubbed}");
+    }
+
+    #[test]
+    fn standard_typed_verdict_containers_and_waits_wave119() {
+        // Wave 119 batch A: standard provider verdict
+        // codes stated only as `error.code` on a generic
+        // envelope read as a terminal client error or a
+        // generic fault (DashScope bare `Throttling` and
+        // allocation quota, Moonshot
+        // `exceeded_current_quota_error`, DashScope
+        // `Arrearage` billing and `DataInspectionFailed`
+        // content, OpenAI `project_archived`, Google
+        // API-key restriction reasons beside
+        // `api_key_service_blocked` and `SERVICE_DISABLED`,
+        // gated-model permission, out-of-capacity
+        // overload, Bedrock model-stream and Cloudflare
+        // origin transient errors, timed-out and
+        // connection-reset/refused transport verdicts),
+        // the capitalised Tencent/Alibaba
+        // `Response.Error.Code`/`Message` envelope stated
+        // the verdict where no reader judged it, Gemini
+        // SPII/image-recitation block reasons read as no
+        // content verdict, hour-unit stated-wait fields
+        // paced nothing beside their minute twins, and
+        // ElevenLabs/Linear/Notion/Figma/Docker/Grafana/
+        // Sentry/Postman/Tavily/Atlassian key shapes
+        // leaked through the scrubber.
+        for detail in [
+            "request failed (code: throttling)",
+            "request failed (code: Throttling.RateQuota)",
+            "request failed (code: Throttling.BurstRate)",
+        ] {
+            assert!(super::is_rate_limit_wording(detail), "{detail}");
+            assert!(super::is_quota_account_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                429,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: exceeded_current_quota_error)",
+            "request failed (code: exceeded_current_quota)",
+            "request failed (code: allocation_quota)",
+            "request failed (code: Throttling.AllocationQuota)",
+        ] {
+            assert!(super::is_quota_wording(detail), "{detail}");
+        }
+        assert!(super::is_clear_account_wording(
+            "request failed (code: exceeded_current_quota_error)"
+        ));
+        for detail in ["request failed (code: Arrearage)", "account in arrears"] {
+            assert!(super::is_account_billing_wording(detail), "{detail}");
+            assert!(super::is_clear_account_wording(detail), "{detail}");
+            assert!(super::is_quota_account_wording(detail), "{detail}");
+        }
+        assert!(super::is_account_billing_wording(
+            "request failed (code: project_archived)"
+        ));
+        assert!(super::is_quota_account_wording(
+            "request failed (code: project_archived)"
+        ));
+        for detail in [
+            "request failed (code: api_key_http_referrer_blocked)",
+            "request failed (code: ApiKeyHttpReferrerBlocked)",
+            "request failed (code: api_key_android_app_blocked)",
+            "request failed (code: api_key_ios_app_blocked)",
+            "request failed (code: service_disabled)",
+            "request failed (code: api_not_enabled)",
+            "request failed (code: gated_repo)",
+            "request failed (code: gated_model)",
+            "request failed (code: user_location_not_supported)",
+        ] {
+            assert!(super::is_permission_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                403,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: out_of_capacity)",
+            "out of capacity, try again later",
+        ] {
+            assert!(super::is_overloaded_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                529,
+                "{detail}"
+            );
+        }
+        for (detail, want) in [
+            ("request failed (code: model_stream_error)", 502),
+            ("ModelStreamErrorException", 502),
+            ("request failed (code: unknown_error)", 502),
+            ("request failed (code: web_server_is_down)", 502),
+            ("request failed (code: origin_is_unreachable)", 502),
+            ("request failed (code: ssl_handshake_failed)", 502),
+            ("request failed (code: origin_dns_error)", 502),
+            ("request failed (code: connection_reset)", 502),
+            ("connection reset by peer", 502),
+            ("connection refused", 502),
+            ("request failed (code: econnreset)", 502),
+            ("server disconnected without sending a response", 502),
+            ("request failed (code: connect_error)", 502),
+            ("request failed (code: connection_timed_out)", 504),
+            ("request timed out", 504),
+            ("request failed (code: timed_out)", 504),
+            ("request failed (code: pool_timeout)", 504),
+            ("request failed (code: write_timeout)", 504),
+            ("request failed (code: etimedout)", 504),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                want,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: data_inspection_failed)",
+            "request failed (code: DataInspectionFailed)",
+        ] {
+            assert!(super::is_content_filter_wording(detail), "{detail}");
+            assert!(super::is_content_filter_only_wording(detail), "{detail}");
+        }
+        assert!(super::is_content_filter_error(&json!({
+            "promptFeedback": {"blockReason": "SPII"}
+        })));
+        assert!(super::is_content_filter_error(&json!({
+            "promptFeedback": {"blockReason": "IMAGE_RECITATION"}
+        })));
+        for (error, want) in [
+            (json!({"type": "throttling"}), 429),
+            (json!({"type": "exceeded_current_quota_error"}), 429),
+            (json!({"type": "Arrearage"}), 402),
+            (json!({"type": "project_archived"}), 402),
+            (json!({"type": "api_key_http_referrer_blocked"}), 403),
+            (json!({"type": "service_disabled"}), 403),
+            (json!({"type": "gated_repo"}), 403),
+            (json!({"type": "out_of_capacity"}), 529),
+            (json!({"code": 400, "type": "model_stream_error"}), 502),
+            (json!({"code": 400, "type": "connection_timed_out"}), 504),
+            (json!({"type": "data_inspection_failed"}), 403),
+            // Capitalised Tencent/Alibaba envelope.
+            (
+                json!({"Response": {"Error": {"Code": "insufficient_quota", "Message": "quota exceeded"}}}),
+                429,
+            ),
+            (
+                json!({"Response": {"Error": {"Code": "invalid_api_key", "Message": "bad key"}}}),
+                401,
+            ),
+            (
+                json!({"Code": "rate_limit_exceeded", "Message": "slow"}),
+                429,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        // The detail, typed-numeric, content, and
+        // stated-wait readers judge the capitalised
+        // envelope the same way.
+        let body = json!({"Response": {"Error": {"Code": "insufficient_quota", "Message": "quota exceeded, retry in 60 seconds"}}});
+        assert!(
+            super::error_detail(&body, 400).contains("insufficient_quota"),
+            "{}",
+            super::error_detail(&body, 400)
+        );
+        assert_eq!(
+            super::body_stated_wait(&body),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            super::typed_numeric_status(&json!({"Response": {"Error": {"Code": 429}}})),
+            Some(429)
+        );
+        assert!(super::is_content_filter_error(&json!({
+            "Response": {"Error": {"Code": "content_filter", "Message": "blocked"}}
+        })));
+        // Hour-unit stated-wait fields beside the
+        // minute twins.
+        for (body, want) in [
+            (json!({"error": {"retry_after_hours": 2}}), 7200),
+            (json!({"error": {"retryAfterHours": 1}}), 3600),
+            (json!({"error": {"wait_hours": 1}}), 3600),
+            (json!({"error": {"cooldown_hours": 1}}), 3600),
+            (json!({"error": {"reset_in_hours": 1}}), 3600),
+            (json!({"error": {"try_again_in_hours": 1}}), 3600),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(want)),
+                "{body}"
+            );
+        }
+        for (text, want) in [
+            ("check again in 60 seconds", 60),
+            ("try back in 60 seconds", 60),
+            ("hold on for 60 seconds", 60),
+        ] {
+            assert_eq!(
+                parse_stated_wait(text),
+                Some(Duration::from_secs(want)),
+                "{text}"
+            );
+        }
+        // Split so the fake shapes are not themselves
+        // contiguous credential-shaped strings in the
+        // source (push protection flags them).
+        for prefix in [
+            "sk_",
+            "lin_api_",
+            "ntn_",
+            "figd_",
+            "dckr_pat_",
+            "glsa_",
+            "sntrys_",
+            "PMAK-",
+            "tvly-",
+            "ATATT3xFfGF0",
+        ] {
+            let input = format!("key {prefix}{}", "abcdefghij0123456789klmnop");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
+            assert!(
+                !scrubbed.contains("abcdefghij0123"),
+                "{input} -> {scrubbed}"
+            );
+        }
     }
 }
