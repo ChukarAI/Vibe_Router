@@ -6,6 +6,55 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 115 numbers/deploy**: binary
+  17,144,984 bytes (17.14 MB / 16.35 MiB, sha256
+  `bd109d97...2222`), 2868 tests listed (batch C
+  full run 2867 pass, sole failure the sandbox
+  UDP-loopback environmental), local models 64
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 52 latency p50, 53 offer), Rust 271,907
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-115 binary (sha256 verified,
+  wave-114 kept bak-pre-wave115): assignment 200,
+  models 200, all roles ready `observed_success`.
+  Bounded `daily-free` exact `OK` in 2.43 s.
+  External VM sync in the wave-115 delta.
+- **Wave 115 batch C first-touch**: strict
+  bracket-IPv6 grammar in installer and proof base
+  URLs (short, nine-group, five-hex-digit,
+  doubled-compression, lone-colon and garbage
+  IPv4-tail literals refused by name before
+  download/request; install.ps1 TryParse parity)
+  and leading-zero numeric prerelease versions
+  refused by name (build-metadata leading zeros
+  stay valid).
+- **Wave 115 batch B load/assignment**: bounded
+  stale assignment/models under saturation (landed
+  payload always retained as the stale answer with
+  fresh-ok generation judgement, 500 ms
+  assignment/models flight wait bound, credential
+  prefetch 250 ms grace after evidence, known
+  verdicts judge inline past deadline), daily-free
+  unknown-model retryable 503 while catalog replay
+  is pending instead of terminal 404, daily scan
+  deadline from fetch start, usage export render
+  judges the caller deadline, catalog URL
+  prevalidation 60 s total deadline fail-closed.
+- **Wave 115 batch A quota/key**: deferred
+  unambiguous verdict codes and in-stream
+  vocabulary parity (`slow_down`/throttle/
+  concurrency pacing, `server_busy`/
+  `insufficient_capacity`/`model_unavailable`
+  overload, subscription/trial/plan expired and
+  budget/spending-limit account verdicts with
+  clear-account sibling scope,
+  `usage_exceeded`/`allowance_exceeded` quota,
+  `safety_violation` content, wrong/revoked/
+  disabled key auth, `insufficient_scope`
+  permission, not-deployed/disabled/retired dead
+  model, context/message too-long overflow);
+  in-stream arms judge the shared wording helpers
+  instead of a narrower substring list.
 - **Wave 114 numbers/deploy**: binary
   17,090,424 bytes (17.09 MB / 16.30 MiB, sha256
   `ceea0995...8c0c`), 2859 tests listed (batch C
