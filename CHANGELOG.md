@@ -6,6 +6,79 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 119 numbers/deploy**: binary
+  17,311,992 bytes (17.31 MB / 16.51 MiB, sha256
+  `c7cbc85e...468`), 2898 tests listed (batch C
+  full run 2896 pass, sole failures the sandbox
+  UDP-loopback environmental and a resolver flake
+  passing isolated, so 2897 pass adjusted), local
+  models 64 entries (24 stated tier: strong 8,
+  standard 12, weak 4; 52 latency p50, 53 offer),
+  Rust 278,666 lines (crates .rs), demo 12 beats
+  exit 0. Local deploy runs the wave-119 binary
+  (sha256 verified, wave-118 kept bak-pre-wave119):
+  assignment 200, models 200, all roles ready
+  `observed_success`, bounded `daily-free` exact
+  OK in 2.36s. External VM sync in the wave-119
+  delta.
+- **Wave 119 batch A quota/key**: standard typed
+  verdict codes (DashScope bare throttling and
+  allocation quota, Moonshot
+  exceeded_current_quota_error with clear-account
+  and provider scope, DashScope arrearage billing
+  with clear-account sibling scope, OpenAI
+  project_archived, Google
+  api_key_http_referrer/android_app/ios_app_blocked
+  restriction reasons plus service_disabled and
+  api_not_enabled project state, gated repo/model
+  permission, out-of-capacity overload, Bedrock
+  model_stream_error, unknown_error and Cloudflare
+  origin transient verdicts, connection
+  reset/refused/closed transport shapes with Node
+  errno spellings, timed-out spelling with pool and
+  write timeouts as 504, DashScope
+  data_inspection_failed content plus Gemini SPII
+  and image-recitation block reasons) across core
+  needle lists, clear/provider scope, config
+  pacing, in-stream, transport key marks, terminal
+  rank, and count_tokens; capitalised Tencent and
+  Alibaba `Response.Error.Code`/`Message` envelope
+  across every error reader; hour-unit stated-wait
+  fields beside the minute twins and
+  check-again/try-back/hold-on wait verbs; secret
+  scrub for further key prefixes (ElevenLabs and
+  Cartesia `sk_`, Linear, Notion, Figma, Docker,
+  Grafana, Sentry, Postman, Tavily, Atlassian).
+- **Wave 119 batch B load/assignment**: cold
+  assignment/models polls (no landed payload to
+  answer stale, exactly the window after a watchdog
+  recovery restart) bounded at 4s with retryable
+  503 and Retry-After instead of hanging for the
+  whole flight compute short of the 60s cap; the
+  flight keeps owning the compute and lands it for
+  the next poll, warm polls still answer stale at
+  the 500ms wait bound. Side-endpoint capability
+  gate answers retryable 503 while catalog replay
+  is pending instead of terminal 404 for a
+  candidate whose capability only the catalog
+  states, and admin rate create for a
+  not-yet-registered catalog model answers
+  retryable 503 while pending instead of terminal
+  400, with permanent validation verdicts staying
+  400. Honest terminal verdicts return unchanged
+  once the replay lands.
+- **Wave 119 batch C first-touch**: 405 bodies
+  name the allowed method(s) on every surface
+  instead of leaving the remedy in the Allow
+  header alone; CLI typos earn a did-you-mean tip
+  computed from clap's error context and command
+  tree with a hand-rolled edit distance, no new
+  dependency; install.ps1 PATH note resolves
+  junction and symlink targets before comparing;
+  installers refuse arguments by name with
+  `--help` printing usage instead of silently
+  ignoring them and downloading; the startup
+  banner title centres over the final box width.
 - **Wave 118 numbers/deploy**: binary
   17,273,720 bytes (17.27 MB / 16.47 MiB, sha256
   `5fb125a3...e4e`), 2887 tests listed (batch C
