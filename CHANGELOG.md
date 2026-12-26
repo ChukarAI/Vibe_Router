@@ -6,6 +6,65 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 123 numbers/deploy**: binary
+  17,624,664 bytes (17.62 MB / 16.81 MiB, sha256
+  `6d79ea53...592`), 2923 tests listed (batch C
+  full run 2922 pass, sole failure the sandbox
+  UDP-loopback environmental), local models 62
+  entries (22 stated tier: strong 7; 50 latency
+  p50, 51 offer), Rust 288,543 lines (crates
+  .rs), demo 12 beats exit 0. Local deploy runs
+  the wave-123 binary (sha256 verified):
+  assignment 200, models 200, all roles ready
+  `observed_success`, bounded `daily-free` exact
+  OK in 2.41s. External VM sync in the wave-123
+  delta.
+- **Wave 123 batch A quota/key**: parity breaks
+  where the in-stream vocabulary already booked a
+  verdict (`quota_reached`, `*_unavailable`,
+  timeout family, billing/payment-limit) stopped
+  terminal pre-stream with no key rotation,
+  cooldown, or sibling skip; the reverse
+  transient verdict stated only in an in-stream
+  message booked generic 502 instead of 504/502.
+  Remaining standard pacing, quota, account/
+  billing, auth, permission, overload, transient,
+  and content codes now classify in every layer
+  with all spelling twins and clear-account
+  sibling-skip twins; problem/failure/wrapped
+  envelope containers and kind/result typed
+  fields read by every reader; stated-wait and
+  secret-scrub gaps closed, including short
+  one-time codes stated with a colon. Bare
+  `upgrade_required`, bare `limit_exceeded`,
+  gRPC FAILED_PRECONDITION, `stream_error`, and
+  bare `policy_blocked` stay deferred.
+- **Wave 123 batch B load/assignment**: the
+  uncached usage reads (recent/export) answered
+  their own flush and scan timeouts as terminal
+  500 while the gate collision ahead of the scan
+  answers retryable 503 for the same wedged
+  store; inside the storage flight a
+  cap-abandoned wedged scan landed as a Failed
+  verdict, so polls inside the armed error
+  backoff read a transient wedge as a broken
+  store. Flush, scan, flight-cap abandonment,
+  and fetch-internal deadline errors now carry
+  the typed still-computing verdict (503 +
+  Retry-After); real storage failures keep the
+  500 persistence envelope.
+- **Wave 123 batch C first-touch**: proof.sh
+  scored 9/9 against a stub answering a
+  terminal/error state beside a plausible
+  payload on every surface, demo.sh completed
+  all 12 beats the same way, and
+  docker-healthcheck.sh judged status only.
+  Every surface now refuses the error/terminal
+  verdict beside the payload: clean finish/stop
+  labels only, completed Responses only,
+  successful usage row only, type-exact priced
+  zero, exact dashboard title, exact ready
+  body. The honest proof still passes 9/9.
 - **Wave 122 numbers/deploy**: binary
   17,438,552 bytes (17.44 MB / 16.63 MiB, sha256
   `ed24ae93...0cc`), 2918 tests listed (batch C
