@@ -234,6 +234,9 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "back in ",
         "return after ",
         "try once more in ",
+        // Wave 121 batch A: the retry-once-more
+        // spelling beside try-once-more.
+        "retry once more in ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -977,6 +980,27 @@ pub fn is_content_filter_wording(text: &str) -> bool {
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
 }
 
+/// Wave 121 batch A: a machine code carrying an
+/// error/exception suffix (`model_deprecated_error`,
+/// `content_filtered_exception`, `prompt.too.long.
+/// error`) states the same verdict as the bare code;
+/// the bounded checks refused it on the suffix word
+/// byte, where a parameter suffix must still refuse.
+/// `rest` is the text right after the phrase.
+fn verdict_suffix(rest: &str) -> bool {
+    let Some(tail) = rest.strip_prefix(['_', '-', '.', ' ']) else {
+        return false;
+    };
+    ["error", "exception"].iter().any(|suffix| {
+        tail.strip_prefix(suffix).is_some_and(|after| {
+            after
+                .bytes()
+                .next()
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_')
+        })
+    })
+}
+
 /// `needle` occurs in `lower` at a token boundary (no word
 /// byte directly before or after it) and is not followed
 /// by a parameter-shaped word.
@@ -990,7 +1014,8 @@ fn bounded_needle(lower: &str, needle: &str) -> bool {
         let start = from + pos;
         let end = start + needle.len();
         let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
-        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        let after_ok =
+            end == bytes.len() || !is_word_byte(bytes[end]) || verdict_suffix(&lower[end..]);
         if before_ok && after_ok {
             let rest = &lower[end..];
             // Wave 111 batch A: a hyphen parameter
@@ -1135,8 +1160,31 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "errorCategory",
             "decline_code",
             "declineCode",
+            // Wave 121 batch A: exception-type /
+            // error-class typed fields state the
+            // same verdict as `error_type`.
+            "exception_type",
+            "exceptionType",
+            "error_class",
+            "errorClass",
+            "error_kind",
+            "errorKind",
+            "sub_status",
+            "subStatus",
+            "http_response_code",
+            "httpResponseCode",
+            "response_status",
+            "responseStatus",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
+                texts.push(text);
+            }
+            // Wave 121 batch A: OData message object.
+            if let Some(text) = value
+                .get(field)
+                .and_then(|message| message.get("value"))
+                .and_then(serde_json::Value::as_str)
+            {
                 texts.push(text);
             }
         }
@@ -1238,6 +1286,23 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             // Tencent/Alibaba envelope containers.
             "Response",
             "Error",
+            // Wave 121 batch A: the Responses-API
+            // `response.error` and gateway
+            // `upstream_error`/`provider_error`
+            // envelope containers state the verdict
+            // in their entries, as `Response.Error`
+            // already did.
+            "response",
+            "upstream_error",
+            "upstreamError",
+            "provider_error",
+            "providerError",
+            "raw_error",
+            "rawError",
+            "original_error",
+            "originalError",
+            "nested_error",
+            "nestedError",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => push_fields(texts, child),
@@ -1251,18 +1316,51 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                     }
                 }
                 Some(serde_json::Value::String(text))
+                    // Wave 121 batch A: a string
+                    // container states the verdict as
+                    // its object/array twin does
+                    // (`details: "insufficient_quota"`
+                    // read as a generic fault).
                     if matches!(
                         field,
                         "detail"
+                            | "details"
+                            | "errors"
                             | "error"
+                            | "error_details"
+                            | "innererror"
+                            | "inner_error"
+                            | "data"
+                            | "result"
                             | "fault"
+                            | "exception"
                             | "cause"
+                            | "metadata"
+                            | "extensions"
+                            | "error_info"
+                            | "errorInfo"
+                            | "innerError"
+                            | "errorDetails"
+                            | "errorDetail"
+                            | "sub_error"
+                            | "subError"
                             | "root_cause"
                             | "rootCause"
                             | "caused_by"
                             | "causedBy"
-                            | "sub_error"
-                            | "subError"
+                            | "Response"
+                            | "Error"
+                            | "response"
+                            | "upstream_error"
+                            | "upstreamError"
+                            | "provider_error"
+                            | "providerError"
+                            | "raw_error"
+                            | "rawError"
+                            | "original_error"
+                            | "originalError"
+                            | "nested_error"
+                            | "nestedError"
                     ) =>
                 {
                     texts.push(text);
@@ -1983,6 +2081,23 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             // Tencent/Alibaba envelope containers.
             "Response",
             "Error",
+            // Wave 121 batch A: the Responses-API
+            // `response.error` and gateway
+            // `upstream_error`/`provider_error`
+            // envelope containers state the verdict
+            // in their entries, as `Response.Error`
+            // already did.
+            "response",
+            "upstream_error",
+            "upstreamError",
+            "provider_error",
+            "providerError",
+            "raw_error",
+            "rawError",
+            "original_error",
+            "originalError",
+            "nested_error",
+            "nestedError",
             "error_details",
             "innererror",
             "inner_error",
@@ -1997,9 +2112,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                 Some(child @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
                     collect_containers(child, depth + 1, containers, texts);
                 }
-                Some(serde_json::Value::String(text))
-                    if matches!(field, "error" | "detail" | "fault" | "cause") =>
-                {
+                // Wave 121 batch A: a string container
+                // states the wait as its object twin
+                // does.
+                Some(serde_json::Value::String(text)) => {
                     texts.push(text);
                 }
                 _ => {}
@@ -2077,6 +2193,17 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "nextRetryInSeconds",
             "next_retry_in",
             "nextRetryIn",
+            // Wave 121 batch A: the window-reset /
+            // cooldown-remaining spellings state the
+            // same wait in seconds.
+            "window_reset_in",
+            "windowResetIn",
+            "cooldown_remaining_seconds",
+            "cooldownRemainingSeconds",
+            "remaining_cooldown_seconds",
+            "remainingCooldownSeconds",
+            "cooldown_remaining",
+            "cooldownRemaining",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -2243,6 +2370,23 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "reset_at_ms",
             "resets_at_ms",
             "available_at_ms",
+            // Wave 121 batch A: the cooldown-until /
+            // retry-after-at / next-available instant
+            // spellings beside `available_at`.
+            "cooldown_until",
+            "cooldownUntil",
+            "retry_after_at",
+            "retryAfterAt",
+            "next_available_at",
+            "nextAvailableAt",
+            "try_again_at",
+            "tryAgainAt",
+            "wait_until",
+            "waitUntil",
+            "unavailable_until",
+            "unavailableUntil",
+            "blocked_until",
+            "blockedUntil",
         ] {
             if let Some(value) = container.get(field) {
                 consider(instant_value(value, now_unix_secs));
@@ -2320,6 +2464,14 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     if let Some(message) = detail.get(field).and_then(serde_json::Value::as_str) {
                         consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
                     }
+                    // Wave 121 batch A: OData message object.
+                    if let Some(message) = detail
+                        .get(field)
+                        .and_then(|message| message.get("value"))
+                        .and_then(serde_json::Value::as_str)
+                    {
+                        consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+                    }
                 }
             }
         }
@@ -2357,6 +2509,14 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "Message",
         ] {
             if let Some(message) = container.get(field).and_then(serde_json::Value::as_str) {
+                consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+            }
+            // Wave 121 batch A: OData message object.
+            if let Some(message) = container
+                .get(field)
+                .and_then(|message| message.get("value"))
+                .and_then(serde_json::Value::as_str)
+            {
                 consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
             }
         }
@@ -2648,6 +2808,21 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "errorCategory",
             "decline_code",
             "declineCode",
+            // Wave 121 batch A: exception-type /
+            // error-class typed fields state the
+            // same verdict as `error_type`.
+            "exception_type",
+            "exceptionType",
+            "error_class",
+            "errorClass",
+            "error_kind",
+            "errorKind",
+            "sub_status",
+            "subStatus",
+            "http_response_code",
+            "httpResponseCode",
+            "response_status",
+            "responseStatus",
         ] {
             if let Some(raw) = value.get(field).and_then(serde_json::Value::as_str) {
                 // `com.amazonaws...#ThrottlingException`
@@ -2701,6 +2876,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             // Tencent/Alibaba field spellings.
             "Code",
             "Type",
+            // Wave 121 batch A: numeric twins of
+            // the response-status typed fields.
+            "http_response_code",
+            "httpResponseCode",
+            "response_status",
+            "responseStatus",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 numeric_codes.push(code);
@@ -2733,6 +2914,16 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "Message",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
+                messages.push(text.to_string());
+            }
+            // Wave 121 batch A: the OData message
+            // object (`message: {lang, value}`) states
+            // the message in its `value`.
+            if let Some(text) = value
+                .get(field)
+                .and_then(|message| message.get("value"))
+                .and_then(serde_json::Value::as_str)
+            {
                 messages.push(text.to_string());
             }
         }
@@ -2772,6 +2963,23 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             // Tencent/Alibaba envelope containers.
             "Response",
             "Error",
+            // Wave 121 batch A: the Responses-API
+            // `response.error` and gateway
+            // `upstream_error`/`provider_error`
+            // envelope containers state the verdict
+            // in their entries, as `Response.Error`
+            // already did.
+            "response",
+            "upstream_error",
+            "upstreamError",
+            "provider_error",
+            "providerError",
+            "raw_error",
+            "rawError",
+            "original_error",
+            "originalError",
+            "nested_error",
+            "nestedError",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -2783,18 +2991,51 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     }
                 }
                 Some(serde_json::Value::String(text))
+                    // Wave 121 batch A: a string
+                    // container states the verdict as
+                    // its object/array twin does
+                    // (`details: "insufficient_quota"`
+                    // read as a generic fault).
                     if matches!(
                         field,
                         "detail"
+                            | "details"
+                            | "errors"
                             | "error"
+                            | "error_details"
+                            | "innererror"
+                            | "inner_error"
+                            | "data"
+                            | "result"
                             | "fault"
+                            | "exception"
                             | "cause"
+                            | "metadata"
+                            | "extensions"
+                            | "error_info"
+                            | "errorInfo"
+                            | "innerError"
+                            | "errorDetails"
+                            | "errorDetail"
+                            | "sub_error"
+                            | "subError"
                             | "root_cause"
                             | "rootCause"
                             | "caused_by"
                             | "causedBy"
-                            | "sub_error"
-                            | "subError"
+                            | "Response"
+                            | "Error"
+                            | "response"
+                            | "upstream_error"
+                            | "upstreamError"
+                            | "provider_error"
+                            | "providerError"
+                            | "raw_error"
+                            | "rawError"
+                            | "original_error"
+                            | "originalError"
+                            | "nested_error"
+                            | "nestedError"
                     ) =>
                 {
                     messages.push(text.clone());
@@ -3420,6 +3661,16 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("rpa_", 20),
         ("ak-", 20),
         ("as-", 20),
+        // Wave 121 batch A: Square, Brevo, Fly.io,
+        // Heroku, and Facebook access-token prefixes
+        // leaked bare.
+        ("sq0atp-", 20),
+        ("sq0csp-", 20),
+        ("xkeysib-", 20),
+        ("fo1_", 20),
+        ("fm1_", 20),
+        ("HRKU-", 20),
+        ("EAACEdEose0cBA", 20),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -3821,6 +4072,9 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "privatekey",
         "password",
         "passwd",
+        // Wave 121 batch A: the `pwd` password
+        // label beside `passwd`.
+        "pwd",
         "cookie",
         // Wave 101 batch A: the hyphenated header
         // spellings of the names above, and `Set-Cookie`
@@ -4226,6 +4480,8 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("access_key_id", false),
         ("oauth_token", false),
         ("passwd", true),
+        // Wave 121 batch A: see the field list.
+        ("pwd", true),
         ("session", true),
         ("csrf_token", false),
         ("x-signature", true),
@@ -5504,6 +5760,38 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "requires-an-upgraded-plan",
     "requires.an.upgraded.plan",
     "requiresanupgradedplan",
+    // Wave 121 batch A: the Google consumer
+    // suspended/blocked account state (bare
+    // `consumer_invalid` stays deferred), the
+    // token-balance / out-of-balance forms beside
+    // `insufficient_balance` / `out_of_credits`,
+    // and Stripe's expired-card decline beside
+    // `card_declined`.
+    "consumer suspended",
+    "consumer_suspended",
+    "consumer-suspended",
+    "consumer.suspended",
+    "consumersuspended",
+    "consumer blocked",
+    "consumer_blocked",
+    "consumer-blocked",
+    "consumer.blocked",
+    "consumerblocked",
+    "insufficient token balance",
+    "insufficient_token_balance",
+    "insufficient-token-balance",
+    "insufficient.token.balance",
+    "insufficienttokenbalance",
+    "out of balance",
+    "out_of_balance",
+    "out-of-balance",
+    "out.of.balance",
+    "outofbalance",
+    "expired card",
+    "expired_card",
+    "expired-card",
+    "expired.card",
+    "expiredcard",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -6107,6 +6395,23 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "connection-limit-reached",
         "connection.limit.reached",
         "connectionlimitreached",
+        // Wave 121 batch A: the queue/concurrency
+        // limit forms beside `concurrency_limit`.
+        "queue limit exceeded",
+        "queue_limit_exceeded",
+        "queue-limit-exceeded",
+        "queue.limit.exceeded",
+        "queuelimitexceeded",
+        "concurrent limit exceeded",
+        "concurrent_limit_exceeded",
+        "concurrent-limit-exceeded",
+        "concurrent.limit.exceeded",
+        "concurrentlimitexceeded",
+        "max concurrency exceeded",
+        "max_concurrency_exceeded",
+        "max-concurrency-exceeded",
+        "max.concurrency.exceeded",
+        "maxconcurrencyexceeded",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -6398,6 +6703,41 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "too-many-connections",
         "too.many.connections",
         "toomanyconnections",
+        // Wave 121 batch A: the capacity-limit /
+        // no-server-capacity / all-servers-busy /
+        // model-warming forms beside `capacity_
+        // exceeded` / `no_capacity` / `server_busy` /
+        // `model_loading`.
+        "capacity limit exceeded",
+        "capacity_limit_exceeded",
+        "capacity-limit-exceeded",
+        "capacity.limit.exceeded",
+        "capacitylimitexceeded",
+        "no server capacity",
+        "no_server_capacity",
+        "no-server-capacity",
+        "no.server.capacity",
+        "noservercapacity",
+        "all servers busy",
+        "all_servers_busy",
+        "all-servers-busy",
+        "all.servers.busy",
+        "allserversbusy",
+        "workers busy",
+        "workers_busy",
+        "workers-busy",
+        "workers.busy",
+        "workersbusy",
+        "model warming up",
+        "model_warming_up",
+        "model-warming-up",
+        "model.warming.up",
+        "modelwarmingup",
+        "model initializing",
+        "model_initializing",
+        "model-initializing",
+        "model.initializing",
+        "modelinitializing",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -6499,6 +6839,30 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "write.timeout",
         "writetimeout",
         "etimedout",
+        // Wave 121 batch A: the provider/inference/
+        // generation/queue timeout forms (in-stream
+        // already booked any `timeout` vocabulary as
+        // 504; pre-stream they stopped the chain).
+        "provider timeout",
+        "provider_timeout",
+        "provider-timeout",
+        "provider.timeout",
+        "providertimeout",
+        "inference timeout",
+        "inference_timeout",
+        "inference-timeout",
+        "inference.timeout",
+        "inferencetimeout",
+        "generation timeout",
+        "generation_timeout",
+        "generation-timeout",
+        "generation.timeout",
+        "generationtimeout",
+        "queue timeout",
+        "queue_timeout",
+        "queue-timeout",
+        "queue.timeout",
+        "queuetimeout",
     ];
     const TRANSIENT: &[&str] = &[
         "model not ready",
@@ -6690,6 +7054,55 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "currently-loading-model",
         "currently.loading.model",
         "currentlyloadingmodel",
+        // Wave 121 batch A: the gateway/tls/ssl
+        // error and connection/dns failure forms
+        // beside `bad_gateway` / `ssl_handshake_
+        // failed` / `connection_error`.
+        "gateway error",
+        "gateway_error",
+        "gateway-error",
+        "gateway.error",
+        "gatewayerror",
+        "tls error",
+        "tls_error",
+        "tls-error",
+        "tls.error",
+        "tlserror",
+        "ssl error",
+        "ssl_error",
+        "ssl-error",
+        "ssl.error",
+        "sslerror",
+        "connection failed",
+        "connection_failed",
+        "connection-failed",
+        "connection.failed",
+        "connectionfailed",
+        "connect failed",
+        "connect_failed",
+        "connect-failed",
+        "connect.failed",
+        "connectfailed",
+        "dns resolution failed",
+        "dns_resolution_failed",
+        "dns-resolution-failed",
+        "dns.resolution.failed",
+        "dnsresolutionfailed",
+        "name resolution failed",
+        "name_resolution_failed",
+        "name-resolution-failed",
+        "name.resolution.failed",
+        "nameresolutionfailed",
+        "upstream read error",
+        "upstream_read_error",
+        "upstream-read-error",
+        "upstream.read.error",
+        "upstreamreaderror",
+        "stream interrupted",
+        "stream_interrupted",
+        "stream-interrupted",
+        "stream.interrupted",
+        "streaminterrupted",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -7099,6 +7512,36 @@ pub fn is_auth_wording(text: &str) -> bool {
         "oauth-token-expired",
         "oauth.token.expired",
         "oauthtokenexpired",
+        // Wave 121 batch A: the authorization-
+        // required, login-expired, and bare key
+        // revoked/disabled/expired forms beside
+        // `authentication_required` / `session_
+        // expired` / `api_key_revoked`.
+        "authorization required",
+        "authorization_required",
+        "authorization-required",
+        "authorization.required",
+        "authorizationrequired",
+        "login expired",
+        "login_expired",
+        "login-expired",
+        "login.expired",
+        "loginexpired",
+        "key revoked",
+        "key_revoked",
+        "key-revoked",
+        "key.revoked",
+        "keyrevoked",
+        "key disabled",
+        "key_disabled",
+        "key-disabled",
+        "key.disabled",
+        "keydisabled",
+        "key expired",
+        "key_expired",
+        "key-expired",
+        "key.expired",
+        "keyexpired",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7375,6 +7818,43 @@ pub fn is_permission_wording(text: &str) -> bool {
         "insufficient-privilege",
         "insufficient.privilege",
         "insufficientprivilege",
+        // Wave 121 batch A: HubSpot/Slack missing-
+        // scope, Firebase operation-not-allowed,
+        // access-revoked, geo-restricted, and model-
+        // forbidden forms beside `insufficient_scope`
+        // / `geo_blocked` / `access_forbidden`
+        // (in-stream already booked `model_forbidden`
+        // as 403 via the forbidden substring).
+        "missing scopes",
+        "missing_scopes",
+        "missing-scopes",
+        "missing.scopes",
+        "missingscopes",
+        "missing scope",
+        "missing_scope",
+        "missing-scope",
+        "missing.scope",
+        "missingscope",
+        "operation not allowed",
+        "operation_not_allowed",
+        "operation-not-allowed",
+        "operation.not.allowed",
+        "operationnotallowed",
+        "access revoked",
+        "access_revoked",
+        "access-revoked",
+        "access.revoked",
+        "accessrevoked",
+        "geo restricted",
+        "geo_restricted",
+        "geo-restricted",
+        "geo.restricted",
+        "georestricted",
+        "model forbidden",
+        "model_forbidden",
+        "model-forbidden",
+        "model.forbidden",
+        "modelforbidden",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -7769,7 +8249,8 @@ pub fn bounded_phrase(lower: &str, phrase: &str) -> bool {
         let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
         let after_ok = phrase.bytes().last().is_none_or(|b| !is_word_byte(b))
             || end == bytes.len()
-            || !is_word_byte(bytes[end]);
+            || !is_word_byte(bytes[end])
+            || verdict_suffix(&lower[end..]);
         if before_ok && after_ok && !followed_by_parameter_word(&lower[end..]) {
             return true;
         }
@@ -7934,6 +8415,12 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             // Tencent/Alibaba field spellings.
             "Code",
             "Type",
+            // Wave 121 batch A: numeric twins of
+            // the response-status typed fields.
+            "http_response_code",
+            "httpResponseCode",
+            "response_status",
+            "responseStatus",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
@@ -7994,6 +8481,23 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             // Tencent/Alibaba envelope containers.
             "Response",
             "Error",
+            // Wave 121 batch A: the Responses-API
+            // `response.error` and gateway
+            // `upstream_error`/`provider_error`
+            // envelope containers state the verdict
+            // in their entries, as `Response.Error`
+            // already did.
+            "response",
+            "upstream_error",
+            "upstreamError",
+            "provider_error",
+            "providerError",
+            "raw_error",
+            "rawError",
+            "original_error",
+            "originalError",
+            "nested_error",
+            "nestedError",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -8727,6 +9231,25 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "free-quota-exceeded",
         "free.quota.exceeded",
         "freequotaexceeded",
+        // Wave 121 batch A: the consumer-suspended
+        // and out-of-balance account states every
+        // sibling shares, as in ACCOUNT_BLOCKED_
+        // NEEDLES above.
+        "consumer suspended",
+        "consumer_suspended",
+        "consumer-suspended",
+        "consumer.suspended",
+        "consumersuspended",
+        "consumer blocked",
+        "consumer_blocked",
+        "consumer-blocked",
+        "consumer.blocked",
+        "consumerblocked",
+        "out of balance",
+        "out_of_balance",
+        "out-of-balance",
+        "out.of.balance",
+        "outofbalance",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -8971,6 +9494,24 @@ pub fn is_quota_account_wording(text: &str) -> bool {
         "connection-limit-reached",
         "connection.limit.reached",
         "connectionlimitreached",
+        // Wave 121 batch A: the queue/concurrency
+        // pacing verdict on an auth envelope, as
+        // `bandwidth_limit_exceeded` already states.
+        "queue limit exceeded",
+        "queue_limit_exceeded",
+        "queue-limit-exceeded",
+        "queue.limit.exceeded",
+        "queuelimitexceeded",
+        "concurrent limit exceeded",
+        "concurrent_limit_exceeded",
+        "concurrent-limit-exceeded",
+        "concurrent.limit.exceeded",
+        "concurrentlimitexceeded",
+        "max concurrency exceeded",
+        "max_concurrency_exceeded",
+        "max-concurrency-exceeded",
+        "max.concurrency.exceeded",
+        "maxconcurrencyexceeded",
     ];
     let lower = text.to_ascii_lowercase();
     // Wave 114 batch A: every account-blocked /
@@ -9117,6 +9658,21 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errorCategory",
             "decline_code",
             "declineCode",
+            // Wave 121 batch A: exception-type /
+            // error-class typed fields state the
+            // same verdict as `error_type`.
+            "exception_type",
+            "exceptionType",
+            "error_class",
+            "errorClass",
+            "error_kind",
+            "errorKind",
+            "sub_status",
+            "subStatus",
+            "http_response_code",
+            "httpResponseCode",
+            "response_status",
+            "responseStatus",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(raw)) => {
@@ -9246,6 +9802,23 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // Tencent/Alibaba envelope containers.
             "Response",
             "Error",
+            // Wave 121 batch A: the Responses-API
+            // `response.error` and gateway
+            // `upstream_error`/`provider_error`
+            // envelope containers state the verdict
+            // in their entries, as `Response.Error`
+            // already did.
+            "response",
+            "upstream_error",
+            "upstreamError",
+            "provider_error",
+            "providerError",
+            "raw_error",
+            "rawError",
+            "original_error",
+            "originalError",
+            "nested_error",
+            "nestedError",
         ] {
             match value.get(field) {
                 Some(child @ serde_json::Value::Object(_)) => {
@@ -9301,7 +9874,18 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "Message",
         ]
         .iter()
-        .find_map(|field| value.get(field).and_then(serde_json::Value::as_str))
+        .find_map(|field| {
+            value
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    // Wave 121 batch A: OData message object.
+                    value
+                        .get(field)
+                        .and_then(|message| message.get("value"))
+                        .and_then(serde_json::Value::as_str)
+                })
+        })
     }
     /// Secondary verdict text beside the message: a
     /// `detail` string or an `errors[]` entry message
@@ -9386,21 +9970,71 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // Tencent/Alibaba envelope containers.
             "Response",
             "Error",
+            // Wave 121 batch A: the Responses-API
+            // `response.error` and gateway
+            // `upstream_error`/`provider_error`
+            // envelope containers state the verdict
+            // in their entries, as `Response.Error`
+            // already did.
+            "response",
+            "upstream_error",
+            "upstreamError",
+            "provider_error",
+            "providerError",
+            "raw_error",
+            "rawError",
+            "original_error",
+            "originalError",
+            "nested_error",
+            "nestedError",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(text))
+                    // Wave 121 batch A: a string
+                    // container states the verdict as
+                    // its object/array twin does
+                    // (`details: "insufficient_quota"`
+                    // read as a generic fault).
                     if matches!(
                         field,
                         "detail"
+                            | "details"
+                            | "errors"
                             | "error"
+                            | "error_details"
+                            | "innererror"
+                            | "inner_error"
+                            | "data"
+                            | "result"
                             | "fault"
+                            | "exception"
                             | "cause"
+                            | "metadata"
+                            | "extensions"
+                            | "error_info"
+                            | "errorInfo"
+                            | "innerError"
+                            | "errorDetails"
+                            | "errorDetail"
+                            | "sub_error"
+                            | "subError"
                             | "root_cause"
                             | "rootCause"
                             | "caused_by"
                             | "causedBy"
-                            | "sub_error"
-                            | "subError"
+                            | "Response"
+                            | "Error"
+                            | "response"
+                            | "upstream_error"
+                            | "upstreamError"
+                            | "provider_error"
+                            | "providerError"
+                            | "raw_error"
+                            | "rawError"
+                            | "original_error"
+                            | "originalError"
+                            | "nested_error"
+                            | "nestedError"
                     ) =>
                 {
                     texts.push(text);
@@ -9457,12 +10091,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             push_tokens(&mut tokens, body, status);
             push_secondary(&mut secondary, error);
             push_secondary(&mut secondary, body);
-            error
-                .get("message")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| error.get("Message").and_then(serde_json::Value::as_str))
-                .or_else(|| body.get("message").and_then(serde_json::Value::as_str))
-                .or_else(|| body.get("Message").and_then(serde_json::Value::as_str))
+            message_of(error).or_else(|| message_of(body))
         }
         Some(serde_json::Value::String(text)) => {
             push_tokens(&mut tokens, body, status);
@@ -9472,9 +10101,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         _ => {
             push_tokens(&mut tokens, body, status);
             push_secondary(&mut secondary, body);
-            body.get("message")
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| body.get("Message").and_then(serde_json::Value::as_str))
+            message_of(body)
         }
     };
     // A verdict stated only in a container message
@@ -13846,5 +14473,238 @@ mod in_stream_error_status_tests {
                 "{input} -> {scrubbed}"
             );
         }
+    }
+
+    #[test]
+    fn typed_candidate_numeric_and_standard_codes_wave121() {
+        // Wave 121 batch A: a typed candidate numeric
+        // code (404/410/…) beside a quota/auth verdict
+        // governed pre-stream and in transport key
+        // accounting, where the in-stream twin books
+        // the wording verdict (429/401) — the driver
+        // and count twins now judge the wording over
+        // the typed candidate code exactly as
+        // `pre_stream_effective_status` states it, and
+        // the transport rotates/marks for it. Standard
+        // missing-scope / operation-not-allowed /
+        // consumer-suspended / gateway-error /
+        // queue-and-concurrency-limit / token-balance /
+        // expired-card / authorization-required /
+        // login-expired / geo-restricted /
+        // model-forbidden / provider-timeout /
+        // capacity-limit / connection-failed codes
+        // stated no verdict; suffixed dead-model /
+        // overflow / content codes (`model_deprecated_
+        // error`, `prompt_too_long_error`,
+        // `content_filtered_error`) fell off the
+        // bounded phrase check; the Responses-API
+        // `response.error` and gateway `upstream_error`
+        // containers, string container forms, and
+        // exception-type/error-class typed fields
+        // stated the verdict where no reader judged
+        // it; cooldown-until / window-reset stated
+        // waits paced nothing; and Square/Brevo/Fly/
+        // Heroku/Facebook key prefixes leaked through
+        // the scrubber. Bare `upgrade_required` and
+        // spaced deprecation prose stay deferred.
+        for (error, want) in [
+            (
+                json!({"error": {"code": 404, "type": "insufficient_quota", "message": "quota exceeded"}}),
+                429u16,
+            ),
+            (
+                json!({"error": {"code": 410, "type": "invalid_api_key", "message": "bad key"}}),
+                401,
+            ),
+            (
+                json!({"error": {"code": 503, "type": "insufficient_quota", "message": "quota exceeded"}}),
+                503,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+            let detail = super::error_detail(&error, 503);
+            let typed = super::typed_numeric_status(&error).unwrap();
+            assert_eq!(
+                super::pre_stream_effective_status(typed, &detail),
+                want,
+                "{error} detail {detail}"
+            );
+        }
+        for (detail, want) in [
+            ("request failed (code: missing_scopes)", 403u16),
+            ("request failed (code: MISSING_SCOPES)", 403),
+            ("request failed (code: operation_not_allowed)", 403),
+            ("request failed (code: consumer_suspended)", 402),
+            ("request failed (code: consumer_blocked)", 402),
+            ("request failed (code: gateway_error)", 502),
+            ("request failed (code: tls_error)", 502),
+            ("request failed (code: queue_limit_exceeded)", 429),
+            ("request failed (code: concurrent_limit_exceeded)", 429),
+            ("request failed (code: max_concurrency_exceeded)", 429),
+            ("request failed (code: insufficient_token_balance)", 402),
+            ("request failed (code: out_of_balance)", 402),
+            ("request failed (code: expired_card)", 402),
+            ("request failed (code: authorization_required)", 401),
+            ("request failed (code: login_expired)", 401),
+            ("request failed (code: key_revoked)", 401),
+            ("request failed (code: access_revoked)", 403),
+            ("request failed (code: geo_restricted)", 403),
+            ("request failed (code: model_forbidden)", 403),
+            ("request failed (code: provider_timeout)", 504),
+            ("request failed (code: inference_timeout)", 504),
+            ("request failed (code: capacity_limit_exceeded)", 529),
+            ("request failed (code: no_server_capacity)", 529),
+            ("request failed (code: all_servers_busy)", 529),
+            ("request failed (code: model_warming_up)", 529),
+            ("request failed (code: connection_failed)", 502),
+            ("request failed (code: dns_resolution_failed)", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                want,
+                "{detail}"
+            );
+            assert_eq!(
+                super::pre_stream_effective_status(404, detail),
+                want,
+                "{detail}"
+            );
+        }
+        assert!(super::is_clear_account_wording(
+            "request failed (code: consumer_suspended)"
+        ));
+        assert!(super::is_clear_account_wording(
+            "request failed (code: out_of_balance)"
+        ));
+        for detail in [
+            "request failed (code: model_deprecated_error)",
+            "request failed (code: model_sunset_exception)",
+            "request failed (code: model_retired_error)",
+            "request failed (code: repository_not_found_error)",
+        ] {
+            assert!(super::is_dead_model_only_wording(detail), "{detail}");
+        }
+        assert!(super::is_context_overflow_only_wording(
+            "request failed (code: prompt_too_long_error)"
+        ));
+        assert!(super::is_context_overflow_only_wording(
+            "request failed (code: context_length_exceeded_error)"
+        ));
+        assert!(super::is_content_filter_only_wording(
+            "request failed (code: content_filtered_error)"
+        ));
+        assert!(!super::is_dead_model_only_wording(
+            "request failed (code: model_deprecated_parameter)"
+        ));
+        // Envelope containers and typed fields every
+        // reader judges alike.
+        for (body, want) in [
+            (
+                json!({"response": {"error": {"code": "rate_limit_exceeded", "message": "slow"}}}),
+                429u16,
+            ),
+            (
+                json!({"upstream_error": {"type": "insufficient_quota", "message": "quota exceeded"}}),
+                429,
+            ),
+            (
+                json!({"provider_error": {"type": "invalid_api_key", "message": "bad key"}}),
+                401,
+            ),
+            (json!({"details": "insufficient_quota"}), 429),
+            (json!({"errors": "rate limit exceeded"}), 429),
+            (json!({"exception": "invalid_api_key"}), 401),
+            (
+                json!({"exception_type": "insufficient_quota", "message": "quota exceeded"}),
+                429,
+            ),
+            (
+                json!({"error_class": "invalid_api_key", "message": "bad key"}),
+                401,
+            ),
+            (
+                json!({"error": {"code": "insufficient_quota", "message": {"lang": "en", "value": "quota exceeded"}}}),
+                429,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&body).0, want, "{body}");
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "{body} detail {detail}"
+            );
+            assert!(!detail.starts_with('{'), "{body} detail {detail}");
+        }
+        assert_eq!(
+            super::typed_numeric_status(&json!({
+                "response": {"error": {"code": 429, "message": "slow"}}
+            })),
+            Some(429)
+        );
+        assert_eq!(
+            super::typed_numeric_status(&json!({
+                "http_response_code": 429, "message": "slow"
+            })),
+            Some(429)
+        );
+        assert!(super::is_content_filter_error(&json!({
+            "response": {"error": {"code": "content_filtered", "message": "blocked"}}
+        })));
+        assert!(super::is_content_filter_error(&json!({
+            "details": "content_filtered"
+        })));
+        // Stated waits: instant and remaining fields,
+        // and the retry-once-more verb.
+        let now = 1_800_000_000u64;
+        for body in [
+            json!({"error": {"message": "slow", "cooldown_until": now + 60}}),
+            json!({"error": {"message": "slow", "retry_after_at": now + 60}}),
+            json!({"error": {"message": "slow", "next_available_at": now + 60}}),
+            json!({"error": {"message": "slow", "blocked_until": now + 60}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, now),
+                Some(Duration::from_secs(60)),
+                "{body}"
+            );
+        }
+        for body in [
+            json!({"error": {"message": "slow", "window_reset_in": 60}}),
+            json!({"error": {"message": "slow", "cooldown_remaining_seconds": 60}}),
+            json!({"error": {"message": "slow", "remaining_cooldown_seconds": 60}}),
+            json!({"response": {"error": {"message": "slow", "retry_after": 60}}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, now),
+                Some(Duration::from_secs(60)),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parse_stated_wait("retry once more in 60 seconds"),
+            Some(Duration::from_secs(60))
+        );
+        // Split so the fake shapes are not themselves
+        // contiguous credential-shaped strings in the
+        // source (push protection flags them).
+        for prefix in ["sq0atp-", "sq0csp-", "xkeysib-", "fo1_", "fm1_", "HRKU-"] {
+            let input = format!("key {prefix}{}", "abcdefghij0123456789klmnop");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
+            assert!(
+                !scrubbed.contains("abcdefghij0123"),
+                "{input} -> {scrubbed}"
+            );
+        }
+        let input = format!("key {}{}", "EAACEdEose0cBA", "abcdefghij0123456789klmnop");
+        let scrubbed = scrub_upstream_error_message(&input);
+        assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
+        assert!(
+            !scrubbed.contains("abcdefghij0123"),
+            "{input} -> {scrubbed}"
+        );
+        let scrubbed = scrub_upstream_error_message("pwd=hunter2hunter2 end");
+        assert!(!scrubbed.contains("hunter2"), "{scrubbed}");
     }
 }

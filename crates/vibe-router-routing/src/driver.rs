@@ -1881,9 +1881,18 @@ where
                     if *status == 402 {
                         *status
                     } else {
-                        typed_status.unwrap_or_else(|| {
-                            vibe_router_core::pre_stream_effective_status(*status, &detail)
-                        })
+                        // Wave 121 batch A: a typed
+                        // candidate numeric code beside
+                        // a quota/auth verdict states
+                        // the wording verdict over it,
+                        // as the in-stream twin books
+                        // it; a typed 429/401/503 keeps
+                        // its stated status through the
+                        // same helper.
+                        vibe_router_core::pre_stream_effective_status(
+                            typed_status.unwrap_or(*status),
+                            &detail,
+                        )
                     }
                 });
                 effective_status = Some(effective);
@@ -7005,9 +7014,14 @@ fn classify_response(resp: &UpstreamResponse) -> ResponseClass {
                     if *status == 402 {
                         *status
                     } else {
-                        typed_status.unwrap_or_else(|| {
-                            vibe_router_core::pre_stream_effective_status(*status, &message)
-                        })
+                        // Wave 121 batch A: see the
+                        // count twin above — the wording
+                        // verdict governs over a typed
+                        // candidate numeric code.
+                        vibe_router_core::pre_stream_effective_status(
+                            typed_status.unwrap_or(*status),
+                            &message,
+                        )
                     }
                 });
                 let fields = UpstreamErrorFields::from_body(body);

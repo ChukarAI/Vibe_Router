@@ -1372,6 +1372,50 @@ async fn typed_numeric_on_odd_envelope_judged_as_stated_wave102() {
 }
 
 #[tokio::test]
+async fn typed_candidate_numeric_wording_governs_wave121() {
+    // Wave 121 batch A: a typed candidate numeric
+    // code (404/410) beside a quota/auth verdict
+    // governed the generating walk (terminal 404/410
+    // dead-candidate verdict), where the in-stream
+    // twin books 429/401. A typed 503 beside quota
+    // wording keeps its stated verdict, and a 402
+    // envelope keeps its billing verdict.
+    for (status, body, want) in [
+        (
+            503u16,
+            serde_json::json!({"error": {"code": 404, "type": "insufficient_quota", "message": "quota exceeded"}}),
+            429u16,
+        ),
+        (
+            503,
+            serde_json::json!({"error": {"code": 410, "type": "invalid_api_key", "message": "bad key"}}),
+            401,
+        ),
+        (
+            400,
+            serde_json::json!({"error": {"code": 503, "message": "quota exceeded"}}),
+            503,
+        ),
+        (
+            402,
+            serde_json::json!({"error": {"code": 404, "type": "insufficient_quota", "message": "quota exceeded"}}),
+            402,
+        ),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body)]);
+        let r = router_with(chains, scripts, quick_policy());
+        let err = r
+            .route(serde_json::json!({"model": "chain", "messages": []}))
+            .await
+            .expect_err("single dead candidate fails");
+        assert_eq!(err.status(), want, "{status} envelope wording governs");
+    }
+}
+
+#[tokio::test]
 async fn pooled_clear_account_wording_skips_sibling_wave91() {
     // Wave 91 batch A (H2): clear account wording
     // (insufficient_quota / free allowance / billing) on

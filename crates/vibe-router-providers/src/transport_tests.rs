@@ -8629,3 +8629,77 @@ async fn quota_only_client_envelope_rotates_and_marks_wave120() {
         );
     }
 }
+
+#[tokio::test]
+async fn typed_candidate_numeric_wording_rotates_and_marks_wave121() {
+    // Wave 121 batch A: a typed candidate numeric
+    // code (404/410) beside a quota/auth verdict
+    // governed transport key accounting, so the
+    // tried key was neither rotated past nor marked,
+    // where the in-stream twin books 429/401 and
+    // marks the serving key. A typed 503 beside
+    // quota wording keeps its stated verdict (no
+    // rotation), and clear-account wording beside a
+    // typed candidate code marks without rotating.
+    for (status, body, rotates, healthy) in [
+        (
+            503u16,
+            r#"{"error":{"code":404,"message":"request failed","type":"quota_exceeded"}}"#,
+            true,
+            1usize,
+        ),
+        (
+            503,
+            r#"{"error":{"code":410,"message":"request failed","type":"invalid_api_key"}}"#,
+            true,
+            1,
+        ),
+        (
+            429,
+            r#"{"error":{"code":404,"message":"request failed","type":"quota_exceeded"}}"#,
+            true,
+            1,
+        ),
+        (
+            400,
+            r#"{"error":{"code":503,"message":"quota exceeded"}}"#,
+            false,
+            2,
+        ),
+        (
+            503,
+            r#"{"error":{"code":404,"message":"insufficient_quota: no quota left"}}"#,
+            false,
+            1,
+        ),
+    ] {
+        let mock = MockUpstream::sequence(vec![
+            crate::mock::Reply::Json(status, body.into()),
+            crate::mock::Reply::Json(200, OK_JSON.into()),
+        ])
+        .await;
+        let registry = registry_for(pooled_provider("mock", &mock.url(), vec!["k1", "k2"]));
+        let resp = HttpUpstream::new(registry.clone())
+            .execute(req("mock", false, Duration::from_secs(5)))
+            .await;
+        let pool = &registry.provider("mock").unwrap().key_pool;
+        if rotates {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: 200, .. }),
+                "{status} {body} rotates to the healthy key: {resp:?}"
+            );
+            assert_eq!(mock.wait_for_requests(2).await, 2, "{status} {body}");
+        } else {
+            assert!(
+                matches!(resp, UpstreamResponse::Json { status: s, .. } if s == status),
+                "{status} {body} surfaces without rotation: {resp:?}"
+            );
+            assert_eq!(mock.request_count(), 1, "{status} {body}: one request");
+        }
+        assert_eq!(
+            pool.healthy_keys(),
+            healthy,
+            "{status} {body}: tried key marking"
+        );
+    }
+}

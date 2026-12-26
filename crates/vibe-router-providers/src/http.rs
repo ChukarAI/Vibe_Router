@@ -2276,6 +2276,43 @@ fn is_rate_limited(resp: &UpstreamResponse) -> bool {
     // rotates (owner decision), typed code or not.
     match typed_numeric_status(body) {
         Some(429) if *status != 429 => return *status != 402,
+        // Wave 121 batch A: a typed candidate numeric
+        // code (404/410/…) beside a rate/quota verdict
+        // is the pacing fault the in-stream twin books
+        // as 429; judged at the typed code the tried
+        // key was neither rotated past nor marked.
+        // Clear-account wording keeps its
+        // mark-without-rotation policy below, except
+        // on a genuine pacing envelope, where it
+        // rotates as the same wording without the
+        // typed code does.
+        Some(typed)
+            if typed != *status
+                && matches!(
+                    typed,
+                    404 | 405
+                        | 406
+                        | 407
+                        | 410
+                        | 413
+                        | 414
+                        | 415
+                        | 417
+                        | 421
+                        | 424
+                        | 425
+                        | 426
+                        | 431
+                        | 451
+                ) =>
+        {
+            return *status != 402
+                && (is_rate_limit_wording(&detail)
+                    || (is_quota_wording(&detail)
+                        && (*status == 429
+                            || (!is_clear_account_wording(&detail)
+                                && !is_account_billing_wording(&detail)))));
+        }
         // Any other typed verdict (auth, overload,
         // billing, a plain 5xx) governs over a
         // contradicting envelope: it is not pacing,
@@ -2436,6 +2473,51 @@ fn is_key_fault(resp: &UpstreamResponse) -> bool {
                 return *status != 402
                     && !is_content_filter_only_wording(&error_detail(body, *status));
             }
+            // Wave 121 batch A: a typed candidate
+            // numeric code beside an auth/permission
+            // verdict is the dead-key fault the
+            // in-stream twin books as 401/403; judged
+            // at the typed code no key retired. A
+            // rate/quota verdict beside it keeps the
+            // pacing arm above (the rotation loop's
+            // order), and clear-account wording on an
+            // auth envelope rotates with its quota
+            // mark as the same wording without the
+            // typed code does.
+            Some(typed)
+                if typed != *status
+                    && matches!(
+                        typed,
+                        404 | 405
+                            | 406
+                            | 407
+                            | 410
+                            | 413
+                            | 414
+                            | 415
+                            | 417
+                            | 421
+                            | 424
+                            | 425
+                            | 426
+                            | 431
+                            | 451
+                    ) =>
+            {
+                let detail = error_detail(body, *status);
+                let pacing = is_rate_limit_wording(&detail)
+                    || (is_quota_wording(&detail)
+                        && !is_clear_account_wording(&detail)
+                        && !is_account_billing_wording(&detail));
+                return *status != 402
+                    && !is_content_filter_only_wording(&detail)
+                    && !pacing
+                    && (is_auth_wording(&detail)
+                        || is_permission_wording(&detail)
+                        || (matches!(*status, 401 | 403)
+                            && (is_clear_account_wording(&detail)
+                                || is_account_billing_wording(&detail))));
+            }
             // Any other typed verdict (pacing, overload,
             // billing, a plain 5xx) governs over a
             // contradicting envelope: no key retires
@@ -2588,6 +2670,35 @@ fn is_clear_account_error(resp: &UpstreamResponse) -> bool {
     // the tried key, rotate nothing.
     if let UpstreamResponse::Json { body, .. } = resp {
         if typed_numeric_status(body) == Some(402) {
+            return true;
+        }
+        // Wave 121 batch A: clear-account/billing
+        // wording beside a typed candidate numeric
+        // code marks the tried key on any envelope
+        // (a 429/401 envelope carrying it marked
+        // nothing, where the in-stream twin books
+        // the account verdict and marks the serving
+        // key); rotation policy is unchanged.
+        if matches!(
+            typed_numeric_status(body),
+            Some(
+                404 | 405
+                    | 406
+                    | 407
+                    | 410
+                    | 413
+                    | 414
+                    | 415
+                    | 417
+                    | 421
+                    | 424
+                    | 425
+                    | 426
+                    | 431
+                    | 451
+            )
+        ) && (is_clear_account_wording(&detail) || is_account_billing_wording(&detail))
+        {
             return true;
         }
     }

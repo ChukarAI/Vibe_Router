@@ -108,6 +108,23 @@ impl UpstreamErrorFields {
                 // Tencent/Alibaba envelope containers.
                 "Response",
                 "Error",
+                // Wave 121 batch A: the Responses-API
+                // `response.error` and gateway
+                // `upstream_error`/`provider_error`
+                // envelope containers state the verdict
+                // in their entries, as `Response.Error`
+                // already did.
+                "response",
+                "upstream_error",
+                "upstreamError",
+                "provider_error",
+                "providerError",
+                "raw_error",
+                "rawError",
+                "original_error",
+                "originalError",
+                "nested_error",
+                "nestedError",
             ] {
                 match value.get(field) {
                     Some(child @ serde_json::Value::Object(_)) => {
@@ -202,6 +219,21 @@ impl UpstreamErrorFields {
             "errorCategory",
             "decline_code",
             "declineCode",
+            // Wave 121 batch A: exception-type /
+            // error-class typed fields state the
+            // same verdict as `error_type`.
+            "exception_type",
+            "exceptionType",
+            "error_class",
+            "errorClass",
+            "error_kind",
+            "errorKind",
+            "sub_status",
+            "subStatus",
+            "http_response_code",
+            "httpResponseCode",
+            "response_status",
+            "responseStatus",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -1135,5 +1167,32 @@ mod tests {
             "error": {"decline_code": "insufficient_funds", "message": "declined"}
         }));
         assert_eq!(fields.stated_code().as_deref(), Some("insufficient_funds"));
+    }
+
+    #[test]
+    fn error_fields_response_and_exception_type_wave121() {
+        // Wave 121 batch A: the Responses-API
+        // `response.error` and gateway `upstream_error`
+        // containers, and the exception-type /
+        // error-class typed fields, stated the code
+        // where the upstream-fields reader judged
+        // nothing, as every other error reader judged
+        // them.
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "response": {"error": {"code": "rate_limit_exceeded", "message": "slow"}}
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("rate_limit_exceeded"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "upstream_error": {"type": "insufficient_quota", "message": "quota exceeded"}
+        }));
+        assert_eq!(fields.err_type.as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "exception_type": "insufficient_quota", "message": "quota exceeded"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("insufficient_quota"));
+        let fields = UpstreamErrorFields::from_body(&serde_json::json!({
+            "error_class": "invalid_api_key", "message": "bad key"
+        }));
+        assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
     }
 }
