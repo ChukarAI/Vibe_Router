@@ -686,8 +686,27 @@ esac
 set --
 base_host_lower="$(printf '%s' "$base_host" | tr '[:upper:]' '[:lower:]')"
 case "$base_host_lower" in
-  '[::1]'|'[0:0:0:0:0:0:0:1]'|'[::ffff:127.0.0.1]'|localhost|localhost.|127.*|0.0.0.0)
+  '[::1]'|'[0:0:0:0:0:0:0:1]'|'[::]'|'[0:0:0:0:0:0:0:0]'|\
+  '[::ffff:127.'*']'|'[0:0:0:0:0:ffff:127.'*']'|\
+  '[::ffff:7f'??':'*']'|'[0:0:0:0:0:ffff:7f'??':'*']'|\
+  '[::ffff:0.0.0.0]'|'[::ffff:0:0]'|\
+  '[0:0:0:0:0:ffff:0.0.0.0]'|'[0:0:0:0:0:ffff:0:0]'|\
+  localhost|localhost.)
     set -- --noproxy '*'
+    ;;
+  127.*|0.*)
+    # Numeric only (wave 121 batch C): a hostname
+    # spelled 127.example.com is a remote mirror,
+    # not loopback, and bypassing the proxy for it
+    # breaks the download the proxy exists for. The
+    # mapped spellings above are the same class:
+    # [::ffff:7f00:1] / [::ffff:127.0.0.2] went
+    # through the proxy and blamed unpublished
+    # assets.
+    case "$base_host_lower" in
+      *[!0-9.]*) ;;
+      *) set -- --noproxy '*' ;;
+    esac
     ;;
 esac
 archive="vibe-router-${version}-${target}.tar.gz"
@@ -722,7 +741,7 @@ curl -fsSL "$@" "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
 # combines both prefixes (`*./archive`); stripping
 # `./` before `*` left `./archive` unmatched and read
 # as no entry. Strip the binary marker first.
-expected="$(awk -v f="$archive" '{if (substr($1, 1, 3) == "\357\273\277") $1 = substr($1, 4); sub(/\r$/, "", $2); sub(/^\*/, "", $2); sub(/^\.\//, "", $2); sub(/^\.\\/, "", $2)} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
+expected="$(awk -v f="$archive" '{if (substr($1, 1, 3) == "\357\273\277") $1 = substr($1, 4); sub(/\r$/, "", $2); sub(/^\*/, "", $2); while (sub(/^\.\//, "", $2) || sub(/^\.\\/, "", $2)) {}} $2 == f {print tolower($1)}' "${tmp}/checksums.txt")"
 # Duplicate entries for the archive (wave 111 batch
 # C) failed closed, but as a "checksum mismatch"
 # whose expected and got digests were identical when

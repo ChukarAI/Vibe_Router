@@ -20,14 +20,14 @@ pub enum ConfigError {
 impl ConfigError {
     pub fn read(path: &str, source: impl std::fmt::Display) -> Self {
         ConfigError::Read {
-            path: path.to_string(),
+            path: sanitize_error_path(path),
             reason: source.to_string(),
         }
     }
 
     pub fn parse(path: &str, source: impl std::fmt::Display) -> Self {
         ConfigError::Parse {
-            path: path.to_string(),
+            path: sanitize_error_path(path),
             reason: redact_parse_reason(&source.to_string()),
         }
     }
@@ -45,6 +45,26 @@ impl ConfigError {
 }
 
 pub type ConfigResult<T> = Result<T, ConfigError>;
+
+/// A config path is operator-supplied text echoed in
+/// startup errors (wave 121 batch C): a newline/ESC in
+/// the file name injected fake lines / terminal
+/// escapes into the log. Control and bidi/zero-width
+/// format characters display as `?`, matching the
+/// CLI's terminal sanitizer.
+pub(crate) fn sanitize_error_path(path: &str) -> String {
+    path.chars()
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 
 impl From<toml::de::Error> for ConfigError {
     fn from(e: toml::de::Error) -> Self {
@@ -148,6 +168,23 @@ fn redact_parse_reason(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_paths_never_echo_control_characters_wave121() {
+        // Wave 121 batch C: a config path carrying a
+        // newline/ESC was echoed raw in read/parse
+        // errors, injecting fake lines / terminal
+        // escapes into the startup log (the CLI
+        // config-not-found twin).
+        for err in [
+            ConfigError::read("x\nPASS fake.toml", "boom"),
+            ConfigError::parse("x\u{1b}[31m.toml", "boom"),
+        ] {
+            let text = err.to_string();
+            assert!(!text.contains("\nPASS fake"), "{text:?}");
+            assert!(!text.contains('\u{1b}'), "{text:?}");
+        }
+    }
 
     #[test]
     fn parse_errors_never_echo_secret_values_wave84() {

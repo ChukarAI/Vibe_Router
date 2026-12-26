@@ -499,7 +499,30 @@ pub fn run() -> Result<()> {
 /// names every candidate. A hand-rolled edit distance
 /// over those candidates is the whole feature.
 fn render_cli_error(err: &clap::Error, argv: &[String]) -> String {
-    let text = err.render().to_string();
+    // Clap echoes the rejected token/value verbatim
+    // (wave 121 batch C): a newline in a subcommand or
+    // `--port=` value injected fake lines into the
+    // error log and an ESC carried terminal escapes,
+    // the class every script surface already refuses.
+    // Replace each control-carrying argv piece (the
+    // whole token and its `=value` half, which clap
+    // echoes alone) with its inert spelling, then
+    // sweep any remaining control/bidi characters;
+    // the render's own newlines/tabs survive.
+    let mut text = err.render().to_string();
+    for token in argv.iter().skip(1) {
+        let value = token.split_once('=').map(|(_, v)| v).unwrap_or("");
+        for piece in [token.as_str(), value] {
+            if !piece.is_empty() && piece.chars().any(|c| {
+                c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            }) && text.contains(piece)
+            {
+                text = text.replace(piece, &sanitize_terminal(piece));
+            }
+        }
+    }
+    let text = sanitize_terminal_multiline(&text);
     let Some(tip) = cli_error_tip(err, argv) else {
         return text;
     };
@@ -551,7 +574,30 @@ fn cli_error_tip(err: &clap::Error, argv: &[String]) -> Option<String> {
         }
         ErrorKind::UnknownArgument => {
             let invalid = context_string(ContextKind::InvalidArg)?;
-            let long = invalid.strip_prefix("--")?.split('=').next()?;
+            let Some(long) = invalid.strip_prefix("--") else {
+                // A case-slip short flag (`-P` for `-p`,
+                // wave 121 batch C) earned no tip while
+                // its long twin did. Only the case slip
+                // is named: any other single letter is
+                // one edit from every short flag, so
+                // naming one would be a coin flip.
+                let short = invalid.strip_prefix('-')?;
+                let mut chars = short.chars();
+                let letter = chars.next()?;
+                if chars.next().is_some() || !letter.is_ascii_alphabetic() {
+                    return None;
+                }
+                let mut matches = cmd
+                    .get_arguments()
+                    .filter_map(|arg| arg.get_short())
+                    .filter(|short| short.eq_ignore_ascii_case(&letter) && *short != letter);
+                let only = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                return Some(format!("a similar argument exists: '-{only}'"));
+            };
+            let long = long.split('=').next()?;
             if long.is_empty() {
                 return None;
             }
@@ -632,6 +678,7 @@ fn command_at<'a>(root: &'a clap::Command, argv: &[String]) -> &'a clap::Command
 fn closest_name<'a>(input: &str, candidates: &'a [String]) -> Option<&'a str> {
     let lowered = input.to_ascii_lowercase();
     let mut best: Option<(usize, &str)> = None;
+    let mut tied = false;
     for candidate in candidates {
         if candidate == input {
             continue;
@@ -644,11 +691,28 @@ fn closest_name<'a>(input: &str, candidates: &'a [String]) -> Option<&'a str> {
             distance = distance.min(1);
         }
         let plausible = distance <= 1 || (distance == 2 && lowered.len() >= 4);
-        if plausible && best.is_none_or(|(best_distance, _)| distance < best_distance) {
-            best = Some((distance, candidate));
+        if !plausible {
+            continue;
+        }
+        // Unique closest only (wave 121 batch C, the
+        // endpoint-hint rule): `--post` is one slip
+        // from both `--host` and `--port`, and naming
+        // whichever candidate came first sent the
+        // operator to the wrong flag half the time.
+        match best {
+            Some((best_distance, _)) if distance > best_distance => {}
+            Some((best_distance, _)) if distance == best_distance => tied = true,
+            _ => {
+                best = Some((distance, candidate));
+                tied = false;
+            }
         }
     }
-    best.map(|(_, name)| name)
+    if tied {
+        None
+    } else {
+        best.map(|(_, name)| name)
+    }
 }
 
 /// Optimal-string-alignment edit distance (Levenshtein
@@ -1098,7 +1162,7 @@ fn config_path_str(path: &Path) -> Result<&str> {
     path.to_str().ok_or_else(|| {
         anyhow::anyhow!(
             "config path {} is not valid UTF-8; rename it or pass a UTF-8 path",
-            path.display()
+            sanitize_terminal(&path.display().to_string())
         )
     })
 }
@@ -1140,15 +1204,22 @@ fn load_config_or_default_with_overrides(
                 anyhow::bail!(
                     "config file {} is a broken symlink (its target does not exist); \
                      fix the link or remove it to start with the empty configuration",
-                    path.display()
+                    sanitize_terminal(&path.display().to_string())
                 );
             }
-            AppConfig::load(config_path_str(path)?)
-                .with_context(|| format!("Failed to load config from {}", path.display()))
+            AppConfig::load(config_path_str(path)?).with_context(|| {
+                format!(
+                    "Failed to load config from {}",
+                    sanitize_terminal(&path.display().to_string())
+                )
+            })
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if path != Path::new(DEFAULT_CONFIG) {
-                anyhow::bail!("Config file not found: {}", path.display());
+                anyhow::bail!(
+                    "Config file not found: {}",
+                    sanitize_terminal(&path.display().to_string())
+                );
             }
             // warn_line, not tracing: non-serve commands never init
             // tracing, so a tracing::warn here was invisible and the
@@ -1156,7 +1227,10 @@ fn load_config_or_default_with_overrides(
             warn_line(&no_config_warning(path, host, port));
             Ok(AppConfig::minimal())
         }
-        Err(e) => anyhow::bail!("cannot stat config file {}: {e}", path.display()),
+        Err(e) => anyhow::bail!(
+            "cannot stat config file {}: {e}",
+            sanitize_terminal(&path.display().to_string())
+        ),
     }
 }
 
@@ -4593,7 +4667,7 @@ fn validate_missing_default_config(path: &Path) -> Result<String> {
         format!(
             "no config file at {}; the minimal empty configuration \
              serve would start with is not startable",
-            path.display()
+            sanitize_terminal(&path.display().to_string())
         )
     };
     validate_sqlite_path(&cfg.storage.sqlite_path).with_context(context)?;
@@ -4635,22 +4709,42 @@ fn cmd_config_validate(args: ValidateArgs) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound
     ) {
         if args.config != Path::new(DEFAULT_CONFIG) {
-            anyhow::bail!("Config file not found: {}", args.config.display());
+            anyhow::bail!(
+                "Config file not found: {}",
+                sanitize_terminal(&args.config.display().to_string())
+            );
         }
         return emit(&validate_missing_default_config(&args.config)?);
     }
-    let mut cfg = AppConfig::load(config_path_str(&args.config)?)
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+    let mut cfg = AppConfig::load(config_path_str(&args.config)?).with_context(|| {
+        format!(
+            "Configuration invalid in {}",
+            sanitize_terminal(&args.config.display().to_string())
+        )
+    })?;
     // Same {{PORTABLE_ROOT}} expansion serve applies, so the
     // reported storage path is the one that will be opened.
     let hardware = vibe_router_core::HardwareProfile::detect(None);
     cfg.storage.sqlite_path = expand_config_path(&hardware, &args.config, &cfg.storage.sqlite_path);
-    validate_sqlite_path(&cfg.storage.sqlite_path)
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
-    validate_serve_startable(&cfg, vibe_router_core::lookup_env_var)
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
-    let secrets = validate_secrets(&cfg, &vibe_router_core::lookup_env_var, strict)
-        .with_context(|| format!("Configuration invalid in {}", args.config.display()))?;
+    validate_sqlite_path(&cfg.storage.sqlite_path).with_context(|| {
+        format!(
+            "Configuration invalid in {}",
+            sanitize_terminal(&args.config.display().to_string())
+        )
+    })?;
+    validate_serve_startable(&cfg, vibe_router_core::lookup_env_var).with_context(|| {
+        format!(
+            "Configuration invalid in {}",
+            sanitize_terminal(&args.config.display().to_string())
+        )
+    })?;
+    let secrets =
+        validate_secrets(&cfg, &vibe_router_core::lookup_env_var, strict).with_context(|| {
+            format!(
+                "Configuration invalid in {}",
+                sanitize_terminal(&args.config.display().to_string())
+            )
+        })?;
 
     // Names/paths are config-supplied: sanitize before they hit
     // the terminal, and build one string so a closed pipe is a
@@ -9159,8 +9253,12 @@ mod tests {
         // ./ prefix, and a file:// base is refused by
         // name with the HTTP remedy.
         let install_ps1 = read("install.ps1");
+        // Wave 121 batch C: the ./ strip became a
+        // repeated-prefix loop; the * still strips
+        // first, before that loop.
         assert!(
-            install_ps1.contains("-replace '^\\*', '' -replace '^\\./', ''"),
+            install_ps1.contains("$parts[1] -replace '^\\*', ''")
+                && install_ps1.contains("while ($entry -and ($entry.StartsWith('./')"),
             "ps1 strips * before ./ in checksum entries"
         );
         assert!(
@@ -9244,6 +9342,306 @@ mod tests {
         assert!(
             demo.contains("${NO_PROXY:+,$NO_PROXY}"),
             "demo merges uppercase NO_PROXY"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave121_cli_echo_proof_pass_installer_loopback() {
+        // Wave 121 batch C: (1) clap error rendering
+        // echoed control-carrying argv raw, so a
+        // newline in a subcommand/value injected fake
+        // lines (and ESC carried terminal escapes)
+        // into the error log — every script surface
+        // refuses that class, the CLI did not. The
+        // did-you-mean tip also named the first of two
+        // equally close flags (`--post` -> `--host`,
+        // `--port` is one slip too; the endpoint twin
+        // requires a unique closest), and a case-slip
+        // short flag (`-P`) earned no tip at all.
+        // (2) proof.sh loopback proxy bypass listed
+        // only 127.0.0.1/localhost/::1, so a base on
+        // 127.0.0.2, 0.0.0.0, or an IPv4-mapped IPv6
+        // loopback went through the environment proxy
+        // (curl canonicalises the numeric spellings to
+        // 127.0.0.1, but not these). (3) proof.sh
+        // PASSed whitespace-only completion/responses/
+        // messages/stream content, a whitespace model
+        // with no readiness basis, and a catalog entry
+        // with no id: a stub answering blanks scored
+        // 9/9. (4) install.sh loopback-mirror bypass
+        // missed the mapped spellings (`[::ffff:7f00:1]`,
+        // `[::ffff:127.0.0.2]`, expanded forms), and a
+        // repeated `././name` checksum entry read as
+        // no entry in both installers.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let render = |argv: &[&str]| {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let err = match Cli::try_parse_from(argv) {
+                Ok(_) => panic!("{argv:?} must not parse"),
+                Err(err) => err,
+            };
+            render_cli_error(&err, &owned)
+        };
+        // (1) Control-carrying argv is inert in errors.
+        for argv in [
+            &["vibe-router", "servee\nPASS fake"][..],
+            &["vibe-router", "--port=12\nPASS fake"][..],
+            &["vibe-router", "\u{1b}[31mred"][..],
+        ] {
+            let text = render(argv);
+            assert!(!text.contains("\nPASS fake"), "{argv:?}: {text:?}");
+            assert!(!text.contains('\u{1b}'), "{argv:?}: {text:?}");
+            assert!(text.contains("error:"), "{argv:?}: {text}");
+        }
+        // Ambiguous tip: no suggestion rather than a
+        // coin-flip one; case-slip short flag: tip.
+        let text = render(&["vibe-router", "serve", "--post", "20128"]);
+        assert!(!text.contains("tip:"), "--post is ambiguous: {text}");
+        let text = render(&["vibe-router", "-P", "20128"]);
+        assert!(
+            text.contains("tip: a similar argument exists: '-p'"),
+            "-P case slip: {text}"
+        );
+        // Config-not-found path echo is inert too.
+        let err = load_config_or_default(Path::new("x\nPASS fake.toml")).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(!text.contains("\nPASS fake"), "config path echo: {text:?}");
+
+        let dir = temp_dir("first-touch-wave121");
+        // Stub curl: records no_proxy, answers every
+        // proof step with blanks (3).
+        let stubbin = dir.join("stubbin");
+        std::fs::create_dir_all(&stubbin).unwrap();
+        let curl_stub = stubbin.join("curl");
+        std::fs::write(
+            &curl_stub,
+            r#"#!/bin/sh
+printf '%s' "$no_proxy" > "$(dirname "$0")/no_proxy.txt"
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+case "$url" in
+  */health/live|*/health/ready) out='{"ok":true}' ;;
+  */v1/assignment) out='{"roles":{"boss":{"model":" ","status":"ready"}}}' ;;
+  */v1/models) out='{"data":[{}]}' ;;
+  */api/usage/recent*) out='{"rows":[{"request_id":"req-1"}]}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf 'data: {"choices":[{"delta":{"content":" "},"finish_reason":null}]}\n\ndata: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n' > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out='{"choices":[{"message":{"content":" "}}]}' ;;
+    esac
+    ;;
+  */v1/responses) out='{"output_text":"  "}' ;;
+  */v1/messages) out='{"content":[{"type":"text","text":"  "}]}' ;;
+  *) out='{}' ;;
+esac
+printf '%s\n200' "$out"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            stubbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let run_proof = |base: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("PATH", &path_env)
+                .env("VIBE_ROUTER_URL", base)
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        // (3) Blanks never PASS.
+        let (ok, text) = run_proof("http://127.0.0.1:20128");
+        assert!(!ok, "whitespace proof must fail: {text}");
+        for step in [
+            "FAIL assignment",
+            "FAIL catalog",
+            "FAIL completion",
+            "FAIL responses",
+            "FAIL messages",
+            "FAIL stream",
+        ] {
+            assert!(text.contains(step), "want {step}: {text}");
+        }
+        // (2) Every loopback spelling bypasses the
+        // proxy by its exact host token; a remote base
+        // does not (the proxy is the environment's
+        // intent there).
+        for (base, token) in [
+            ("http://127.0.0.2:20128", "127.0.0.2"),
+            ("http://0.0.0.0:20128", "0.0.0.0"),
+            ("http://[::ffff:7f00:1]:20128", "::ffff:7f00:1"),
+            (
+                "http://[0:0:0:0:0:ffff:127.0.0.2]:20128",
+                "0:0:0:0:0:ffff:127.0.0.2",
+            ),
+        ] {
+            let _ = run_proof(base);
+            let inherited =
+                std::fs::read_to_string(stubbin.join("no_proxy.txt")).unwrap_or_default();
+            assert!(
+                inherited.split(',').any(|entry| entry == token),
+                "{base}: exact host {token} in no_proxy: {inherited}"
+            );
+        }
+        let _ = run_proof("http://router.example:20128");
+        let inherited = std::fs::read_to_string(stubbin.join("no_proxy.txt")).unwrap_or_default();
+        assert!(
+            !inherited.split(',').any(|entry| entry == "router.example"),
+            "remote base keeps the proxy: {inherited}"
+        );
+
+        // (4a) install.sh loopback mirror: the mapped
+        // spelling downloads with --noproxy.
+        let instbin = dir.join("instbin");
+        std::fs::create_dir_all(&instbin).unwrap();
+        let inst_curl = instbin.join("curl");
+        std::fs::write(
+            &inst_curl,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/curl_args.txt\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&inst_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inst_path = format!(
+            "{}:{}",
+            instbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("PATH", &inst_path)
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", "http://[::ffff:7f00:1]:9/dist")
+            .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "stub download fails");
+        let args = std::fs::read_to_string(instbin.join("curl_args.txt")).unwrap_or_default();
+        assert!(
+            args.lines().any(|line| line == "--noproxy"),
+            "mapped loopback mirror bypasses proxy: {args}"
+        );
+
+        // A hostname spelled 127.example.com is a
+        // remote mirror: no proxy bypass.
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("PATH", &inst_path)
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", "http://127.example.com:9/dist")
+            .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "stub download fails");
+        let args = std::fs::read_to_string(instbin.join("curl_args.txt")).unwrap_or_default();
+        assert!(
+            !args.lines().any(|line| line == "--noproxy"),
+            "127.* hostname keeps the proxy: {args}"
+        );
+
+        // (4b) Repeated ././ checksum entry installs.
+        let dist = dir.join("dist");
+        let staged = dist.join("vibe-router-1.0.0-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(&staged).unwrap();
+        let fake = staged.join("vibe-router");
+        std::fs::write(&fake, "#!/bin/sh\necho \"vibe-router 1.0.0\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = "vibe-router-1.0.0-x86_64-unknown-linux-gnu.tar.gz";
+        let tar = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(dist.join(archive))
+            .arg("-C")
+            .arg(&dist)
+            .arg("vibe-router-1.0.0-x86_64-unknown-linux-gnu")
+            .output()
+            .unwrap();
+        assert!(tar.status.success(), "tar fixture: {tar:?}");
+        let digest = std::process::Command::new("sha256sum")
+            .arg(dist.join(archive))
+            .output()
+            .unwrap();
+        let digest = String::from_utf8_lossy(&digest.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            dist.join("checksums.txt"),
+            format!("{digest} *././{archive}\n"),
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", format!("file://{}", dist.display()))
+            .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst2"))
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains("Installed:"),
+            "*././ checksum entry installs: {text}"
+        );
+        // install.ps1 parity (static: no PowerShell in
+        // this VM): mapped loopback mirrors and the
+        // repeated-prefix checksum strip.
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("::ffff:"),
+            "ps1 mapped loopback mirror bypass"
+        );
+        assert!(
+            install_ps1.contains("while ($entry -and ($entry.StartsWith('./')"),
+            "ps1 repeated ./ checksum strip"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -15394,8 +15792,10 @@ id = "m"
         ] {
             assert!(install_ps1.contains(needle), "install.ps1: {needle}");
         }
+        // Wave 121 batch C: the ./ strip is a
+        // repeated-prefix StartsWith loop now.
         assert!(
-            install_ps1.contains("-replace '^\\./', ''"),
+            install_ps1.contains("while ($entry -and ($entry.StartsWith('./')"),
             "install.ps1 strips a ./ checksum prefix: {install_ps1}"
         );
     }

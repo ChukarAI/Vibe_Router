@@ -555,6 +555,10 @@ fn resolve_secret_ref(value: &mut String, dir: &Path) {
 
 impl RouterConfig {
     pub fn load(path: &str) -> ConfigResult<Self> {
+        // Error messages echo the path; keep a
+        // control-carrying file name inert (wave 121
+        // batch C). The open below uses the raw path.
+        let shown_path = crate::error::sanitize_error_path(path);
         // Open through the shared regular-file opener
         // (wave 87 batch C): metadata-check-then-open left
         // a TOCTOU window where a config path swapped for
@@ -570,7 +574,7 @@ impl RouterConfig {
         let file = vibe_router_core::open_regular_file(Path::new(path)).map_err(|e| {
             if e.kind() == std::io::ErrorKind::InvalidData {
                 ConfigError::invalid(format!(
-                    "config `{path}` is not a regular file; a regular file is required \
+                    "config `{shown_path}` is not a regular file; a regular file is required \
                      (a FIFO, device, or directory cannot be loaded as config)"
                 ))
             } else {
@@ -580,7 +584,7 @@ impl RouterConfig {
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         if len > MAX_CONFIG_BYTES {
             return Err(ConfigError::invalid(format!(
-                "config `{path}` is {len} bytes, over the 4 MiB cap"
+                "config `{shown_path}` is {len} bytes, over the 4 MiB cap"
             )));
         }
         let raw = {
@@ -591,7 +595,7 @@ impl RouterConfig {
                 .map_err(|e| ConfigError::read(path, e))?;
             if raw.len() as u64 > MAX_CONFIG_BYTES {
                 return Err(ConfigError::invalid(format!(
-                    "config `{path}` is over the 4 MiB cap"
+                    "config `{shown_path}` is over the 4 MiB cap"
                 )));
             }
             raw

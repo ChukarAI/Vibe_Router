@@ -22216,13 +22216,17 @@ fn serve_asset(data: impl AsRef<[u8]>, mime: &'static str) -> Response {
 /// clients never print. Mirrors the route table in
 /// `router()` below (parameterised routes by prefix);
 /// `None` keeps the bare message rather than inventing a
-/// method for a path this table does not know.
+/// method for a path this table does not know. GET
+/// routes name HEAD too (wave 121 batch C): axum's
+/// `get` serves HEAD and the `Allow` header said so,
+/// while the body said only GET — the asset 405
+/// already named both.
 fn allowed_methods(path: &str) -> Option<&'static str> {
     // Parameterised routes first: their prefixes share
     // spellings with exact routes below (`/api/rates`
     // itself is GET/POST, `/api/rates/{model}` DELETE).
     for (prefix, methods) in [
-        ("/v1/models/", "GET"),
+        ("/v1/models/", "GET or HEAD"),
         ("/api/providers/", "DELETE"),
         ("/api/combos/", "DELETE"),
         ("/api/aliases/", "DELETE"),
@@ -22277,7 +22281,7 @@ fn allowed_methods(path: &str) -> Option<&'static str> {
         | "/api/usage/export"
         | "/api/usage/totals"
         | "/api/usage/daily"
-        | "/api/cache/stats" => "GET",
+        | "/api/cache/stats" => "GET or HEAD",
         _ => return None,
     })
 }
@@ -24686,10 +24690,10 @@ mod wave76_batch_b_tests {
         for (method, path, remedy) in [
             ("GET", "/v1/chat/completions", "(use POST)"),
             ("GET", "/v1/messages", "(use POST)"),
-            ("DELETE", "/v1/models", "(use GET)"),
-            ("POST", "/v1/models/p%2Fm", "(use GET)"),
-            ("POST", "/", "(use GET)"),
-            ("POST", "/health/ready", "(use GET)"),
+            ("DELETE", "/v1/models", "(use GET or HEAD)"),
+            ("POST", "/v1/models/p%2Fm", "(use GET or HEAD)"),
+            ("POST", "/", "(use GET or HEAD)"),
+            ("POST", "/health/ready", "(use GET or HEAD)"),
             ("PUT", "/api/providers", "(use GET or POST)"),
             ("GET", "/api/providers/some-id", "(use DELETE)"),
             ("GET", "/api/rates/p/m", "(use DELETE)"),

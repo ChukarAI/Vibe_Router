@@ -467,7 +467,37 @@ DISPLAY_BASE="$(redact_base)"
 # curl ignores the uppercase form once the lowercase
 # one is set, so a remote base the user had bypassed
 # went through the proxy.
-export no_proxy="127.0.0.1,localhost,::1${no_proxy:+,$no_proxy}${NO_PROXY:+,$NO_PROXY}"
+# The exact host token joins the list when the base
+# host is loopback in a spelling curl does not
+# canonicalise to 127.0.0.1/localhost/::1 (wave 121
+# batch C): 127.0.0.2, 0.0.0.0, and IPv4-mapped IPv6
+# loopbacks ([::ffff:7f00:1] and kin) went through
+# the environment proxy and every step failed
+# against a healthy local router, while the numeric
+# spellings (0177.0.0.1, 2130706433, 127.1) already
+# canonicalise in curl. A remote base adds nothing:
+# the proxy is the environment's intent there.
+LOOPBACK_HOST=""
+if command -v python3 >/dev/null 2>&1; then
+  LOOPBACK_HOST="$(python3 -c '
+import ipaddress, sys
+host = sys.argv[1].strip("[]").lower()
+if host in ("localhost", "localhost."):
+    print(host)
+    raise SystemExit
+try:
+    ip = ipaddress.ip_address(host)
+except ValueError:
+    raise SystemExit
+mapped = ip.ipv4_mapped if isinstance(ip, ipaddress.IPv6Address) else None
+v4 = mapped or (ip if isinstance(ip, ipaddress.IPv4Address) else None)
+if ip.is_loopback or ip.is_unspecified or (
+    v4 is not None and (v4.is_loopback or str(v4).startswith("0."))
+):
+    print(host)
+' "$host_part" 2>/dev/null)" || LOOPBACK_HOST=""
+fi
+export no_proxy="127.0.0.1,localhost,::1${LOOPBACK_HOST:+,$LOOPBACK_HOST}${no_proxy:+,$no_proxy}${NO_PROXY:+,$NO_PROXY}"
 export NO_PROXY="$no_proxy"
 
 for tool in curl python3; do
@@ -502,6 +532,17 @@ fi
 
 PASS=0; FAIL=0; SKIP=0
 pass() { PASS=$((PASS+1)); echo "PASS $1"; }
+# Whitespace-only content is not content (wave 121
+# batch C): a stub answering blanks on every surface
+# scored 9/9, because each step judged non-empty
+# rather than non-whitespace. The prompt asks for
+# exactly OK; a blank reply proves nothing.
+has_text() {
+  case "$1" in
+    *[![:space:]]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 fail() { FAIL=$((FAIL+1)); echo "FAIL $1"; }
 skip() { SKIP=$((SKIP+1)); echo "SKIP $1"; }
 
@@ -616,7 +657,7 @@ if [ "$STATUS" != 200 ]; then
   fail "assignment status=$STATUS"
 else
   SUMMARY="$(printf '%s' "$BODY" | json_get "','.join(f\"{r}={v.get('model')}[{v.get('status')}/{v.get('readiness',{}).get('basis')}]\" for r,v in sorted(d.get('roles',{}).items()))")"
-  READY="$(printf '%s' "$BODY" | json_get "all(v.get('model') and v.get('status')=='ready' for v in d.get('roles',{}).values()) and bool(d.get('roles'))")"
+  READY="$(printf '%s' "$BODY" | json_get "all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values()) and bool(d.get('roles'))")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -632,7 +673,7 @@ else
   # unknown is null, never zero.
   COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[]))} models, tier {sum(1 for m in d.get('data',[]) if m.get('tier') is not None)}, latency {sum(1 for m in d.get('data',[]) if m.get('latency_p50_ms') is not None)}\"")"
   echo "     $COUNTS"
-  N="$(printf '%s' "$BODY" | json_get "len(d.get('data',[]))")"
+  N="$(printf '%s' "$BODY" | json_get "sum(1 for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip())")"
   [ "${N:-0}" -gt 0 ] 2>/dev/null && pass "catalog non-empty" || fail "catalog empty"
 fi
 
@@ -647,7 +688,7 @@ if [ "$STATUS" = 200 ]; then
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
-  [ -n "$CONTENT" ] && pass "completion 200 with content" || fail "completion 200 but empty content"
+  has_text "$CONTENT" && pass "completion 200 with content" || fail "completion 200 but empty content"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "completion status=$STATUS code=$(sanitize_display "${CODE:-?}") (upstream quota/auth is not a router pass)"
@@ -657,7 +698,7 @@ fi
 BODY="$(req POST /v1/responses "$(json_body responses)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
   TEXT="$(printf '%s' "$BODY" | json_get "d.get('output_text') or ''.join(c.get('text','') for o in d.get('output',[]) for c in o.get('content',[]) if isinstance(c,dict))")"
-  [ -n "$TEXT" ] && pass "responses 200 with text" || fail "responses 200 but empty text"
+  has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "responses status=$STATUS code=$(sanitize_display "${CODE:-?}")"
@@ -667,7 +708,7 @@ fi
 BODY="$(req POST /v1/messages "$(json_body messages)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
   TEXT="$(printf '%s' "$BODY" | json_get "''.join(b.get('text','') for b in d.get('content',[]) if isinstance(b,dict))")"
-  [ -n "$TEXT" ] && pass "messages 200 with text" || fail "messages 200 but empty text"
+  has_text "$TEXT" && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
   fail "messages status=$STATUS type=$(sanitize_display "${CODE:-?}")"
@@ -690,7 +731,8 @@ try:
     text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 except Exception:
     print("unreadable"); sys.exit(0)
-content = finish = done = error = False
+content_text = ""
+finish = done = error = False
 for line in text.splitlines():
     line = line.strip()
     if not line.startswith("data:"):
@@ -718,8 +760,8 @@ for line in text.splitlines():
             error = True
         delta = choice.get("delta") or {}
         if isinstance(delta, dict):
-            if delta.get("content"):
-                content = True
+            if isinstance(delta.get("content"), str):
+                content_text += delta["content"]
             if delta.get("error"):
                 error = True
         reason = choice.get("finish_reason")
@@ -727,6 +769,7 @@ for line in text.splitlines():
             error = True
         elif reason:
             finish = True
+content = bool(content_text.strip())
 if error:
     print("error-frame")
 elif content and (finish or done):
