@@ -15197,9 +15197,16 @@ impl ModelFilters {
     /// exclusively and must name an entry of the
     /// *filtered* listing — an unknown cursor is a loud
     /// error naming the parameter, never a silently
-    /// empty or full page. Returns the page and whether
-    /// entries remain after it inside the window.
-    fn paginate(&self, data: Vec<Value>) -> Result<(Vec<Value>, bool), String> {
+    /// empty or full page. Returns the page range and
+    /// whether entries remain after it inside the
+    /// window. Borrows the listing (wave 117 batch
+    /// B): the handler used to deep-clone the whole
+    /// entry vector on a tokio worker per paginated
+    /// poll, so `?limit=1` paid a full-listing clone
+    /// beside the flight the herd shares; the page
+    /// now serializes from the landed entries by
+    /// reference.
+    fn paginate(&self, data: &[Value]) -> Result<(std::ops::Range<usize>, bool), String> {
         let position = |param: &str, cursor: &str| -> Result<usize, String> {
             data.iter()
                 .position(|entry| entry["id"].as_str() == Some(cursor))
@@ -15227,12 +15234,7 @@ impl ModelFilters {
         });
         let page_end = start.saturating_add(take).min(window_end);
         let has_more = page_end < window_end;
-        let page = data
-            .into_iter()
-            .skip(start)
-            .take(page_end - start)
-            .collect();
-        Ok((page, has_more))
+        Ok((start..page_end, has_more))
     }
 }
 
@@ -15418,9 +15420,10 @@ mod model_filter_tests {
         let page_ids = |query: &str| {
             let filters = ModelFilters::parse(Some(query)).unwrap();
             assert!(filters.paginated(), "{query}");
-            let (page, has_more) = filters.paginate(data.clone()).unwrap();
+            let (page, has_more) = filters.paginate(&data).unwrap();
             (
-                page.iter()
+                data[page]
+                    .iter()
                     .map(|entry| entry["id"].as_str().unwrap().to_string())
                     .collect::<Vec<_>>(),
                 has_more,
@@ -15474,7 +15477,7 @@ mod model_filter_tests {
         // Unknown cursors are loud, naming the parameter.
         for query in ["after_id=nope", "before_id=nope", "limit=1&after_id=x/y"] {
             let filters = ModelFilters::parse(Some(query)).unwrap();
-            let err = filters.paginate(data.clone()).unwrap_err();
+            let err = filters.paginate(&data).unwrap_err();
             assert!(
                 err.contains("after_id") || err.contains("before_id"),
                 "{query}: {err}"
@@ -15497,6 +15500,66 @@ mod model_filter_tests {
         // unchanged.
         assert!(!ModelFilters::parse(Some("tools=true")).unwrap().paginated());
         assert!(!ModelFilters::parse(None).unwrap().paginated());
+    }
+
+    #[tokio::test]
+    async fn models_entries_response_matches_json_body_wave117() {
+        // Wave 117 batch B: filtered/paginated polls
+        // serialize borrowed entries instead of
+        // deep-cloning the listing per poll; the wire
+        // bytes stay the `json!` body's, key order
+        // included.
+        let entries = vec![json!({"id": "a/m"}), json!({"id": "b/m"})];
+        let body = axum::body::to_bytes(
+            models_entries_response(&entries, None).into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&json!({"object": "list", "data": entries}))
+                .unwrap()
+                .as_slice()
+        );
+        let first = json!("a/m");
+        let body = axum::body::to_bytes(
+            models_entries_response(&entries[..1], Some((true, Some(&first), Some(&first))))
+                .into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&json!({
+                "object": "list",
+                "data": &entries[..1],
+                "has_more": true,
+                "first_id": "a/m",
+                "last_id": "a/m",
+            }))
+            .unwrap()
+            .as_slice()
+        );
+        let body = axum::body::to_bytes(
+            models_entries_response(&[], Some((false, None, None))).into_body(),
+            usize::MAX,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            body.as_ref(),
+            serde_json::to_vec(&json!({
+                "object": "list",
+                "data": [],
+                "has_more": false,
+                "first_id": null,
+                "last_id": null,
+            }))
+            .unwrap()
+            .as_slice()
+        );
     }
 
     #[test]
@@ -15597,6 +15660,44 @@ mod model_filter_tests {
     }
 }
 
+/// Serialize a models-listing answer from borrowed
+/// entries (wave 117 batch B; see the handler): the
+/// entry slice serializes in place, never cloned into
+/// a fresh `Value` tree per poll. Key order matches
+/// the `json!` body this replaces (serde_json maps
+/// sort keys without preserve_order), so the wire
+/// bytes are unchanged. `page` carries the pagination
+/// verdict (`has_more`, `first_id`, `last_id`) when
+/// the request paginated.
+fn models_entries_response(
+    entries: &[Value],
+    page: Option<(bool, Option<&Value>, Option<&Value>)>,
+) -> Response {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"{\"data\":");
+    if serde_json::to_writer(&mut body, entries).is_err() {
+        body = b"{\"data\":[]".to_vec();
+    }
+    if let Some((has_more, first_id, last_id)) = page {
+        body.extend_from_slice(b",\"first_id\":");
+        let _ = serde_json::to_writer(&mut body, &first_id);
+        body.extend_from_slice(if has_more {
+            b",\"has_more\":true,\"last_id\":".as_slice()
+        } else {
+            b",\"has_more\":false,\"last_id\":".as_slice()
+        });
+        let _ = serde_json::to_writer(&mut body, &last_id);
+    }
+    body.extend_from_slice(b",\"object\":\"list\"}");
+    let mut resp = Response::new(axum::body::Body::from(body));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    resp
+}
+
 /// `GET /v1/models` — every addressable id: concrete provider/model entries
 /// plus combo names, exactly what resolution accepts.
 /// Operator-authored passthrough members (combo members,
@@ -15668,27 +15769,30 @@ pub async fn models(
                 );
                 return resp;
             }
-            let data = (*listing.entries).clone();
+            // Filtered/paginated polls serialize the
+            // landed entries by reference (wave 117
+            // batch B): the handler deep-cloned the
+            // whole entry vector on a tokio worker per
+            // poll (on top of the filtered selection's
+            // clone), so a herd varying `limit` or a
+            // filter value multiplied exactly the CPU
+            // the shared flight exists to share, and
+            // `?limit=1` cloned every entry to answer
+            // one. Only the answered page serializes.
             if !filters.paginated() {
-                return Json(json!({"object": "list", "data": data})).into_response();
+                return models_entries_response(&listing.entries, None);
             }
             // Pagination over the filtered listing (wave 83
             // batch A): same `{object, data}` shape, plus
             // Anthropic's `has_more` / `first_id` /
             // `last_id` (null on an empty page) so a paging
             // client can walk the list honestly.
-            match filters.paginate(data) {
+            match filters.paginate(&listing.entries) {
                 Ok((page, has_more)) => {
-                    let first_id = page.first().map(|entry| entry["id"].clone());
-                    let last_id = page.last().map(|entry| entry["id"].clone());
-                    Json(json!({
-                        "object": "list",
-                        "data": page,
-                        "has_more": has_more,
-                        "first_id": first_id,
-                        "last_id": last_id,
-                    }))
-                    .into_response()
+                    let entries = &listing.entries[page];
+                    let first_id = entries.first().map(|entry| &entry["id"]);
+                    let last_id = entries.last().map(|entry| &entry["id"]);
+                    models_entries_response(entries, Some((has_more, first_id, last_id)))
                 }
                 Err(message) => openai_error_param(
                     StatusCode::BAD_REQUEST,

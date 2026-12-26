@@ -6,6 +6,20 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 117 batch B load/assignment**: catalog
+  snapshot late save/delete can no longer clobber a
+  fresher snapshot (a save/delete stalled inside its
+  SQLite execute past the caller bound landed after
+  the catalog loop moved on: the older save overwrote
+  the newer row and the late delete erased it, so a
+  restart replayed delisted providers or started
+  empty; supersede guard like the wave-113 evidence
+  seed, equal stamp still lands), and filtered/
+  paginated `/v1/models` polls serialize the landed
+  entries by reference instead of deep-cloning the
+  whole listing on a tokio worker per poll
+  (`?limit=1` cloned every entry to answer one;
+  wire bytes unchanged).
 - **Wave 116 numbers/deploy**: binary
   17,190,232 bytes (17.19 MB / 16.39 MiB, sha256
   `de6db3ff...36d`), 2875 tests listed (batch C

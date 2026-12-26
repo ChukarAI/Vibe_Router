@@ -4929,22 +4929,38 @@ impl StorageBackend for SqliteStore {
             self.snapshot_storage_timeout,
             move || {
                 let conn = lock_conn_bounded(&conn, lock_deadline, "catalog snapshot save")?;
-                conn.execute(
-                    "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
+                // Supersede guard (wave 117 batch B,
+                // the wave-113 evidence-seed shape):
+                // the lock-wait bound stops a queued
+                // task landing late, but a task that
+                // acquired the connection and stalled
+                // inside the execute (wedged disk)
+                // still lands after the caller bound,
+                // when a newer sync may already have
+                // saved a fresher snapshot. An upsert
+                // older than the standing row skips
+                // whole; an equal stamp (a same-second
+                // re-save) lands.
+                let changed = conn
+                    .execute(
+                        "INSERT INTO catalog_snapshot (id, url, generated_at, saved_at, payload)
                  VALUES (1, ?1, ?2, ?3, ?4)
                  ON CONFLICT(id) DO UPDATE SET
-                    url = ?1, generated_at = ?2, saved_at = ?3, payload = ?4",
-                    rusqlite::params![
-                        snapshot.url,
-                        snapshot.generated_at,
-                        snapshot.saved_at,
-                        snapshot.payload
-                    ],
-                )
-                .map_err(|e| BackendError::Query(e.to_string()))?;
+                    url = ?1, generated_at = ?2, saved_at = ?3, payload = ?4
+                 WHERE excluded.saved_at >= catalog_snapshot.saved_at",
+                        rusqlite::params![
+                            snapshot.url,
+                            snapshot.generated_at,
+                            snapshot.saved_at,
+                            snapshot.payload
+                        ],
+                    )
+                    .map_err(|e| BackendError::Query(e.to_string()))?;
                 drop(conn);
-                // Portable mode must snapshot the catalog row to disk too.
-                dirty.store(true, Ordering::Relaxed);
+                if changed > 0 {
+                    // Portable mode must snapshot the catalog row to disk too.
+                    dirty.store(true, Ordering::Relaxed);
+                }
                 Ok(())
             },
         )
@@ -4957,6 +4973,12 @@ impl StorageBackend for SqliteStore {
         // must not park an async worker behind a scan.
         let conn = self.conn.clone();
         let dirty = self.dirty.clone();
+        // Delete claim stamp (wave 117 batch B, see
+        // the save guard beside it): a delete stalled
+        // inside its execute past the caller bound
+        // must not erase a snapshot a newer sync
+        // saved after this claim.
+        let claimed_at = now_secs();
         // Bounded lock wait, no late delete (wave 108
         // batch B; see the load beside it).
         let lock_deadline = Instant::now() + self.snapshot_storage_timeout / 2;
@@ -4966,8 +4988,11 @@ impl StorageBackend for SqliteStore {
             move || {
                 let changed = {
                     let conn = lock_conn_bounded(&conn, lock_deadline, "catalog snapshot delete")?;
-                    conn.execute("DELETE FROM catalog_snapshot WHERE id = 1", [])
-                        .map_err(|e| BackendError::Query(e.to_string()))?
+                    conn.execute(
+                        "DELETE FROM catalog_snapshot WHERE id = 1 AND saved_at <= ?1",
+                        [claimed_at],
+                    )
+                    .map_err(|e| BackendError::Query(e.to_string()))?
                 };
                 if changed > 0 {
                     // Portable mode must drop the catalog row on
@@ -7441,6 +7466,73 @@ mod tests {
             store.get_catalog_snapshot().await.unwrap(),
             Some(catalog),
             "timed-out delete queued no late delete behind the wedge"
+        );
+    }
+
+    /// Wave 117 batch B: the wave-108 lock-wait bound
+    /// stops a catalog save/delete queued behind a
+    /// wedged holder from landing late, but a task
+    /// that acquires the connection and then stalls
+    /// inside the SQLite execute itself (wedged disk)
+    /// still lands after the caller bound, by which
+    /// time the catalog loop has moved on and a newer
+    /// sync may have saved a fresher snapshot. The
+    /// late save overwrote it with the stale payload
+    /// and the late delete erased it, so a restart
+    /// replayed delisted providers or started empty
+    /// despite a fresh snapshot having landed. Like
+    /// the wave-113 evidence seed, an upsert older
+    /// than the standing row now skips whole, and a
+    /// delete only removes a row saved no later than
+    /// the delete claim; an equal stamp still lands.
+    #[tokio::test]
+    async fn catalog_snapshot_late_save_delete_never_clobber_newer_wave117() {
+        let store = SqliteStore::open_sync(":memory:").unwrap();
+        let newer = CatalogSnapshot {
+            url: "https://example.invalid/catalog.json".into(),
+            generated_at: Some(1_700_000_200),
+            saved_at: 1_700_000_200,
+            payload: "{\"fresh\":true}".into(),
+        };
+        store.save_catalog_snapshot(&newer).await.unwrap();
+        let older = CatalogSnapshot {
+            saved_at: 1_700_000_100,
+            payload: "{\"fresh\":false}".into(),
+            ..newer.clone()
+        };
+        store
+            .save_catalog_snapshot(&older)
+            .await
+            .expect("superseded save skips, not errors");
+        assert_eq!(
+            store.get_catalog_snapshot().await.unwrap(),
+            Some(newer.clone()),
+            "late older save must not overwrite the fresher standing row"
+        );
+        // Equal stamp: a same-second re-save still lands.
+        let retry = CatalogSnapshot {
+            payload: "{\"fresh\":\"retry\"}".into(),
+            ..newer.clone()
+        };
+        store.save_catalog_snapshot(&retry).await.unwrap();
+        assert_eq!(store.get_catalog_snapshot().await.unwrap(), Some(retry));
+        // A delete claimed before a fresher save landed
+        // must not erase that save: a row stamped after
+        // the delete claim survives it.
+        let future = CatalogSnapshot {
+            saved_at: now_secs() + 3600,
+            payload: "{\"fresh\":\"future\"}".into(),
+            ..newer.clone()
+        };
+        store.save_catalog_snapshot(&future).await.unwrap();
+        store
+            .delete_catalog_snapshot()
+            .await
+            .expect("superseded delete skips, not errors");
+        assert_eq!(
+            store.get_catalog_snapshot().await.unwrap(),
+            Some(future),
+            "late delete must not erase a snapshot saved after its claim"
         );
     }
 
