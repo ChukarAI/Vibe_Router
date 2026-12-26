@@ -72,71 +72,39 @@ impl UpstreamErrorFields {
             if depth > 4 {
                 return;
             }
-            match value.get("detail") {
-                Some(detail @ serde_json::Value::Object(_)) => {
-                    merge(fields, UpstreamErrorFields::from_error_value(detail));
-                    containers(fields, detail, depth + 1);
-                }
-                // Wave 107 batch A: `detail` as an
-                // array states the fields in its
-                // entries.
-                Some(serde_json::Value::Array(details)) => {
-                    for detail in details {
-                        merge(fields, UpstreamErrorFields::from_error_value(detail));
-                        containers(fields, detail, depth + 1);
-                    }
-                }
-                _ => {}
-            }
-            match value.get("details") {
-                Some(serde_json::Value::Array(details)) => {
-                    for detail in details {
-                        merge(fields, UpstreamErrorFields::from_error_value(detail));
-                        containers(fields, detail, depth + 1);
-                    }
-                }
-                Some(detail @ serde_json::Value::Object(_)) => {
-                    merge(fields, UpstreamErrorFields::from_error_value(detail));
-                    containers(fields, detail, depth + 1);
-                }
-                _ => {}
-            }
-            match value.get("errors") {
-                Some(serde_json::Value::Array(errors)) => {
-                    for entry in errors {
-                        merge(fields, UpstreamErrorFields::from_error_value(entry));
-                        containers(fields, entry, depth + 1);
-                    }
-                }
-                // Wave 107 batch A: `errors` as one
-                // object is the same container.
-                Some(errors @ serde_json::Value::Object(_)) => {
-                    merge(fields, UpstreamErrorFields::from_error_value(errors));
-                    containers(fields, errors, depth + 1);
-                }
-                _ => {}
-            }
-            // Wave 109 batch A: a double-nested
-            // `error.error`, `error` as an array, the
-            // GraphQL `extensions` container, and a
-            // top-level array state the fields in their
+            // Wave 116 batch A: the Azure
+            // `innererror` and the other standard
+            // containers state the fields in their
             // entries, as every other reader judges.
-            match value.get("error") {
-                Some(error @ serde_json::Value::Object(_)) => {
-                    merge(fields, UpstreamErrorFields::from_error_value(error));
-                    containers(fields, error, depth + 1);
-                }
-                Some(serde_json::Value::Array(errors)) => {
-                    for entry in errors {
-                        merge(fields, UpstreamErrorFields::from_error_value(entry));
-                        containers(fields, entry, depth + 1);
+            for field in [
+                "detail",
+                "details",
+                "errors",
+                "error",
+                "error_details",
+                "innererror",
+                "inner_error",
+                "data",
+                "result",
+                "fault",
+                "exception",
+                "cause",
+                "metadata",
+                "extensions",
+            ] {
+                match value.get(field) {
+                    Some(child @ serde_json::Value::Object(_)) => {
+                        merge(fields, UpstreamErrorFields::from_error_value(child));
+                        containers(fields, child, depth + 1);
                     }
+                    Some(serde_json::Value::Array(entries)) => {
+                        for entry in entries {
+                            merge(fields, UpstreamErrorFields::from_error_value(entry));
+                            containers(fields, entry, depth + 1);
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
-                merge(fields, UpstreamErrorFields::from_error_value(extensions));
-                containers(fields, extensions, depth + 1);
             }
             if let Some(entries) = value.as_array() {
                 for entry in entries {
@@ -179,6 +147,21 @@ impl UpstreamErrorFields {
             "err_code",
             "http_code",
             "httpCode",
+            // Wave 116 batch A: the remaining typed
+            // field spellings.
+            "errCode",
+            "error-code",
+            "error_name",
+            "errorName",
+            "http_status_code",
+            "httpStatusCode",
+            "error_status",
+            "errorStatus",
+            "response_code",
+            "responseCode",
+            "failure_code",
+            "failureCode",
+            "fault_code",
         ]
         .iter()
         .find_map(|key| match error.get(key) {
@@ -197,9 +180,9 @@ impl UpstreamErrorFields {
                 .map(|f| serde_json::Value::from(f as u64)),
             _ => None,
         });
-        let param = error
-            .get("param")
-            .and_then(serde_json::Value::as_str)
+        let param = ["param", "parameter"]
+            .iter()
+            .find_map(|key| error.get(key).and_then(serde_json::Value::as_str))
             .and_then(|param| {
                 bounded_token(param, 128, |c| {
                     c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '[' | ']' | '-')
@@ -220,6 +203,12 @@ impl UpstreamErrorFields {
             // typed field and Google's `reason`.
             "name",
             "reason",
+            // Wave 116 batch A: typed field spellings.
+            "error_name",
+            "errorName",
+            "error_status",
+            "errorStatus",
+            "status_text",
         ]
         .iter()
         .filter_map(|key| error.get(key).and_then(serde_json::Value::as_str))

@@ -12841,3 +12841,215 @@ fn terminal_rank_529_overload_not_masked_by_generic_wave106() {
     // Generic failures keep last-wins among themselves.
     assert_eq!(winner(&[502, 503]), 503);
 }
+
+#[test]
+fn terminal_rank_stated_wording_not_masked_wave116() {
+    // Wave 116 batch A: a stated quota/auth/rate
+    // verdict riding a generic envelope (503 rate
+    // wording, 400 quota wording, 503 auth wording)
+    // ranked by its envelope alone, so a later
+    // generic 502/503 replaced it as the terminal
+    // verdict and masked the actionable signal the
+    // in-stream twin books as 429/401/402. The
+    // wording verdict ranks just below the same
+    // verdict stated as its own status.
+    fn failure(status: u16, detail: &str) -> super::TerminalFailure {
+        super::TerminalFailure {
+            status,
+            detail: detail.to_string(),
+            malformed: false,
+            budget: false,
+            format_mismatch: false,
+            context_overflow: false,
+            retry_after: None,
+            upstream: vibe_router_core::UpstreamErrorFields::default(),
+        }
+    }
+    let winner = |failures: Vec<super::TerminalFailure>| {
+        let mut best = None;
+        let mut count = 0;
+        let mut all_malformed = true;
+        let mut all_format = true;
+        for f in failures {
+            super::record_failure(
+                &mut best,
+                &mut count,
+                &mut all_malformed,
+                &mut all_format,
+                f,
+            );
+        }
+        best.expect("a winner").status
+    };
+    // Rate/quota wording on a generic envelope is
+    // not masked by a later generic failure, and
+    // still yields to a real 429.
+    assert_eq!(
+        winner(vec![
+            failure(503, "rate limit exceeded, retry in 60 seconds"),
+            failure(502, "bad gateway"),
+        ]),
+        503
+    );
+    assert_eq!(
+        winner(vec![
+            failure(400, "insufficient_quota: no quota left"),
+            failure(503, "service unavailable"),
+        ]),
+        400
+    );
+    assert_eq!(
+        winner(vec![
+            failure(503, "rate limit exceeded"),
+            failure(429, "too many requests"),
+        ]),
+        429
+    );
+    // Auth wording on a generic envelope outranks
+    // generic and explicit-4xx failures, yields to
+    // a real 401.
+    assert_eq!(
+        winner(vec![
+            failure(503, "invalid api key"),
+            failure(502, "bad gateway"),
+        ]),
+        503
+    );
+    assert_eq!(
+        winner(vec![
+            failure(503, "invalid api key"),
+            failure(404, "model_not_found: x"),
+        ]),
+        503
+    );
+    assert_eq!(
+        winner(vec![
+            failure(503, "invalid api key"),
+            failure(401, "unauthorized"),
+        ]),
+        401
+    );
+    // Billing wording outranks a timeout, yields
+    // to a real 402; overload wording ranks with
+    // the explicit refusals.
+    assert_eq!(
+        winner(vec![
+            failure(503, "billing_error: payment required"),
+            failure(504, "timed out"),
+        ]),
+        503
+    );
+    assert_eq!(
+        winner(vec![
+            failure(503, "billing_error: payment required"),
+            failure(402, "payment required"),
+        ]),
+        402
+    );
+    assert_eq!(
+        winner(vec![
+            failure(503, "overloaded_error: model overloaded"),
+            failure(502, "bad gateway"),
+        ]),
+        503
+    );
+    // Generic failures keep last-wins among
+    // themselves, wording-free.
+    assert_eq!(
+        winner(vec![
+            failure(502, "bad gateway"),
+            failure(503, "unavailable")
+        ]),
+        503
+    );
+}
+
+#[tokio::test]
+async fn count_tokens_quota_on_client_envelope_estimates_wave116() {
+    // Wave 116 batch A: a quota/account verdict
+    // stated on a 409/422 envelope estimates like
+    // its 402/429/503 twins, a generic 409/422
+    // client error passes through like its 400
+    // twin, and a pool-less
+    // auth verdict on a 503 recorded nothing, so
+    // every later count re-contacted the dead head.
+    use super::CountTokensOutcome;
+    // (status, body, pool_empty, want_upstream_error, cooling)
+    for (status, body, pool_empty, upstream_error, cooling) in [
+        (
+            422u16,
+            err_body("insufficient_quota: no quota left"),
+            false,
+            false,
+            true,
+        ),
+        (
+            409,
+            err_body("billing_error: payment required"),
+            false,
+            false,
+            true,
+        ),
+        (422, err_body("bad params"), true, true, false),
+        (409, err_body("bad params"), true, true, false),
+        (503, err_body("invalid api key"), true, false, true),
+        // Pooled auth on a 503: the transport marks
+        // the tried key; the model must not cool.
+        (503, err_body("invalid api key"), false, false, false),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert("chain".to_string(), vec!["a/x".to_string()]);
+        let mut formats = HashMap::new();
+        formats.insert("a/x".to_string(), vibe_router_core::WireFormat::Anthropic);
+        let mut registry = MapRegistry::new(chains).with_formats(formats);
+        if pool_empty {
+            registry = registry
+                .with_pool_less_providers(vec!["a".to_string()])
+                .with_pool_empty_providers(vec!["a".to_string()]);
+        }
+        let mut scripts = HashMap::new();
+        scripts.insert("x".to_string(), vec![Script::Json(status, body.clone())]);
+        let upstream = Arc::new(ScriptedUpstream::new(scripts));
+        let health = Arc::new(vibe_router_health::HealthState::new(
+            Duration::from_secs(30),
+            Duration::from_secs(1800),
+        ));
+        let r = Router::new(
+            Arc::new(registry),
+            health.clone(),
+            Arc::new(GenericAuthClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let outcome = r
+            .count_tokens(
+                serde_json::json!({
+                    "model": "chain",
+                    "messages": [{"role": "user", "content": "hello"}]
+                }),
+                None,
+                vibe_router_core::DataPolicyRequirement::default(),
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        if upstream_error {
+            assert!(
+                matches!(outcome, CountTokensOutcome::UpstreamError { status: s, .. } if s == status),
+                "{status} {body}: generic client error passes through: {outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(outcome, CountTokensOutcome::Counted { native: false, .. }),
+                "{status} {body}: advisory count estimates: {outcome:?}"
+            );
+        }
+        assert_eq!(
+            !health.peek("a/x").is_ready(),
+            cooling,
+            "{status} {body} pool_empty={pool_empty}: model cooling"
+        );
+    }
+}

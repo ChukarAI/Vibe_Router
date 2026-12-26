@@ -552,21 +552,55 @@ fn terminal_rank(f: &TerminalFailure) -> i32 {
         // not an upstream's explicit refusal.
         return 0;
     }
-    match f.status {
-        429 => 5,
-        401 | 403 => 4,
-        402 => 3,
-        504 | 408 => 2,
+    // Doubled scale: a stated wording verdict ranks
+    // just below the same verdict stated as its own
+    // status (wave 116 batch A).
+    let status_rank = match f.status {
+        429 => 10,
+        401 | 403 => 8,
+        402 => 6,
+        504 | 408 => 4,
         // Wave 106 batch A: a 529 overload is an
         // explicit candidate refusal (Anthropic
         // `overloaded_error`), ranked with the explicit
         // 4xx refusals — ranked generic, a later
         // 502/503 replaced it as the terminal verdict
         // and masked the overload signal.
-        529 => 1,
-        400..=428 | 430..=499 => 1,
+        529 => 2,
+        400..=428 | 430..=499 => 2,
         _ => 0,
-    }
+    };
+    // Wave 116 batch A: a stated quota/auth/rate/
+    // billing/overload verdict riding a generic
+    // envelope (503 rate wording, 400 quota
+    // wording, 503 auth wording) ranked by its
+    // envelope alone, so a later generic failure
+    // replaced it as the terminal verdict and
+    // masked the actionable signal the in-stream
+    // twin books as 429/401/402/529. The wording
+    // verdict ranks just below its own status; a
+    // content-only verdict states no such fault
+    // and keeps its envelope rank.
+    let wording_rank = if vibe_router_core::is_content_filter_only_wording(&f.detail) {
+        0
+    } else if vibe_router_core::is_quota_wording(&f.detail)
+        || vibe_router_core::is_rate_limit_wording(&f.detail)
+    {
+        9
+    } else if vibe_router_core::is_auth_wording(&f.detail)
+        || vibe_router_core::is_permission_wording(&f.detail)
+    {
+        7
+    } else if vibe_router_core::is_clear_account_wording(&f.detail)
+        || vibe_router_core::is_account_billing_wording(&f.detail)
+    {
+        5
+    } else if vibe_router_core::is_overloaded_wording(&f.detail) {
+        2
+    } else {
+        0
+    };
+    status_rank.max(wording_rank)
 }
 
 /// Fold one failure into the running terminal selection.
@@ -1805,6 +1839,7 @@ where
         // on a generating attempt.
         let mut effective_status = None;
         let mut invalid_model = false;
+        let mut account_verdict = false;
         if let UpstreamResponse::Json {
             status,
             body,
@@ -1866,6 +1901,7 @@ where
                 let account_wording = vibe_router_core::is_quota_wording(&detail)
                     || vibe_router_core::is_clear_account_wording(&detail)
                     || vibe_router_core::is_account_billing_wording(&detail);
+                account_verdict = account_wording;
                 invalid_model = matches!(effective, 400 | 409 | 422)
                     && vibe_router_core::is_invalid_model_wording(&detail);
                 let record = match effective {
@@ -1884,6 +1920,17 @@ where
                             || invalid_model
                             || vibe_router_core::is_overloaded_wording(&detail)
                             || vibe_router_core::is_rate_limit_wording(&detail)
+                            // Wave 116 batch A: a pool-less
+                            // auth/permission verdict on a
+                            // 5xx envelope recorded
+                            // nothing, so every later
+                            // count re-contacted the dead
+                            // head; pooled, the transport
+                            // marks the tried key and the
+                            // model must not cool.
+                            || (selected.provider_pool_empty
+                                && (vibe_router_core::is_auth_wording(&detail)
+                                    || vibe_router_core::is_permission_wording(&detail)))
                     }
                     _ => account_wording || invalid_model,
                 };
@@ -2003,8 +2050,15 @@ where
             }
             UpstreamResponse::Json {
                 status, body: resp, ..
-            } if (status == 400 || status == 413)
+            } if matches!(status, 400 | 409 | 413 | 422)
                 && !invalid_model
+                // Wave 116 batch A: a generic 409/422
+                // passes through like its 400 twin;
+                // a quota/account verdict on those
+                // envelopes estimates like its
+                // 402/429/503 twins (the 400/413
+                // relay stands as pinned).
+                && (matches!(status, 400 | 413) || !account_verdict)
                 && effective_status.is_none_or(|effective| effective == status) =>
             {
                 Ok(CountTokensOutcome::UpstreamError { status, body: resp })

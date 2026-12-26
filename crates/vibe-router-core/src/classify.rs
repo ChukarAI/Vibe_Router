@@ -180,6 +180,23 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "blocked for ",
         "unavailable for ",
         "pause for ",
+        // Wave 116 batch A: the negated-retry and
+        // field-spelling forms state the same wait.
+        "do not retry for ",
+        "don't retry for ",
+        "no retries for ",
+        "retry_after_seconds=",
+        "retry_after_seconds:",
+        "retry_in_seconds:",
+        "retry_in_seconds=",
+        "wait_seconds:",
+        "wait_seconds=",
+        "cooldown_seconds:",
+        "cooldown_seconds=",
+        "retryafterseconds:",
+        "retryafterseconds=",
+        "backoff:",
+        "back-off for ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -189,6 +206,17 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "approx ",
         "~",
         "in ",
+        // Wave 116 batch A: a stated minimum /
+        // approximate wait floors the cooldown the
+        // same way ("retry in at least 60 seconds"
+        // paced nothing).
+        "at least ",
+        "around ",
+        "roughly ",
+        "nearly ",
+        "more than ",
+        "over ",
+        "+",
     ];
     // Wave 101 batch A: millisecond spellings too
     // ("retry in 90000ms" stated no wait at all, where
@@ -241,9 +269,12 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                 // Comma grouping only between digits:
                 // "1,000" is one number, "1, 30 minutes"
                 // is a compound separator after a unit.
-                b',' if seen_digit
-                    && !seen_dot
-                    && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) =>
+                // Wave 116 batch A: underscore
+                // grouping states the same count.
+                b',' | b'_'
+                    if seen_digit
+                        && !seen_dot
+                        && bytes.get(i + 1).is_some_and(|b| b.is_ascii_digit()) =>
                 {
                     i += 1;
                 }
@@ -257,7 +288,7 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         if !seen_digit {
             return None;
         }
-        let value: f64 = rest[..i].replace(',', "").parse().ok()?;
+        let value: f64 = rest[..i].replace([',', '_'], "").parse().ok()?;
         if !value.is_finite() || value <= 0.0 {
             return None;
         }
@@ -310,6 +341,97 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
             // following word ("3 attempts") is not a wait,
             // and a stated unit takes the compound path.
             if component(rest).is_none() {
+                // Wave 116 batch A: an ISO-8601
+                // duration stated in message text
+                // ("retry after PT5M") is the wait the
+                // body-field parser already reads.
+                {
+                    let token_end = rest
+                        .bytes()
+                        .position(|b| !(b.is_ascii_alphanumeric() || b == b'.'))
+                        .unwrap_or(rest.len());
+                    let token = &rest[..token_end];
+                    if token.len() > 2 && token.starts_with('p') {
+                        let body = &token[1..];
+                        let (date, time) = match body.split_once('t') {
+                            Some((date, time)) => (date, time),
+                            None => (body, ""),
+                        };
+                        let date_ok = date
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'w' | b'd'));
+                        let time_ok = time
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'h' | b'm' | b's'));
+                        if date_ok && time_ok && !(date.is_empty() && time.is_empty()) {
+                            let mut total = 0.0f64;
+                            let mut valid = true;
+                            for part in [date, time] {
+                                let bytes = part.as_bytes();
+                                let mut i = 0;
+                                while i < bytes.len() {
+                                    let start = i;
+                                    while i < bytes.len()
+                                        && (bytes[i].is_ascii_digit() || bytes[i] == b'.')
+                                    {
+                                        i += 1;
+                                    }
+                                    let Ok(value) = part[start..i].parse::<f64>() else {
+                                        valid = false;
+                                        break;
+                                    };
+                                    let Some(unit) = bytes.get(i) else {
+                                        valid = false;
+                                        break;
+                                    };
+                                    total += value
+                                        * match unit {
+                                            b'w' => 604_800.0,
+                                            b'd' => 86_400.0,
+                                            b'h' => 3_600.0,
+                                            b'm' => 60.0,
+                                            b's' => 1.0,
+                                            _ => {
+                                                valid = false;
+                                                0.0
+                                            }
+                                        };
+                                    i += 1;
+                                }
+                            }
+                            if valid && total > 0.0 {
+                                let wait = Duration::from_secs_f64(total.min(7.0 * 86_400.0));
+                                best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Wave 116 batch A: "half an hour" /
+                // "half a minute" state the same wait
+                // the article count states.
+                if let Some(half_rest) = rest
+                    .strip_prefix("half an ")
+                    .or_else(|| rest.strip_prefix("half a "))
+                {
+                    let mut units: Vec<&(&str, f64)> = UNITS.iter().collect();
+                    units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
+                    for (unit, secs) in units {
+                        if let Some(tail) = half_rest.strip_prefix(unit) {
+                            if tail
+                                .bytes()
+                                .next()
+                                .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                            {
+                                continue;
+                            }
+                            let wait = Duration::from_secs_f64((0.5 * secs).min(7.0 * 86_400.0));
+                            best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 // Word-number unit (wave 102 batch A):
                 // "retry in an hour" / "try again in a
                 // minute" states the same wait with the
@@ -406,7 +528,9 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                 let mut digits = 0;
                 while digits < bytes.len()
                     && (bytes[digits].is_ascii_digit()
-                        || ((bytes[digits] == b',' || bytes[digits] == b'.')
+                        || ((bytes[digits] == b','
+                            || bytes[digits] == b'_'
+                            || bytes[digits] == b'.')
                             && bytes
                                 .get(digits + 1)
                                 .is_some_and(|next| next.is_ascii_digit())))
@@ -418,7 +542,7 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
                     let clause_end = tail.is_empty()
                         || tail.starts_with(['.', ',', ';', ':', ')', ']', '}', '"', '\'']);
                     if clause_end {
-                        if let Ok(value) = rest[..digits].replace(',', "").parse::<f64>() {
+                        if let Ok(value) = rest[..digits].replace([',', '_'], "").parse::<f64>() {
                             if value.is_finite() && value > 0.0 {
                                 let wait = Duration::from_secs_f64(value.min(7.0 * 86_400.0));
                                 best = Some(best.map_or(wait, |b: Duration| b.max(wait)));
@@ -655,6 +779,39 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "flagged-as-harmful",
         "flagged.as.harmful",
         "flaggedasharmful",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "response blocked",
+        "response_blocked",
+        "response-blocked",
+        "response.blocked",
+        "responseblocked",
+        "safety rejected",
+        "safety_rejected",
+        "safety-rejected",
+        "safety.rejected",
+        "safetyrejected",
+        "blocked content",
+        "blocked_content",
+        "blocked-content",
+        "blocked.content",
+        "blockedcontent",
+        "moderation rejected",
+        "moderation_rejected",
+        "moderation-rejected",
+        "moderation.rejected",
+        "moderationrejected",
+        "flagged content",
+        "flagged_content",
+        "flagged-content",
+        "flagged.content",
+        "flaggedcontent",
+        "response flagged",
+        "response_flagged",
+        "response-flagged",
+        "response.flagged",
+        "responseflagged",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -727,6 +884,17 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "error_message",
             "errorMessage",
             "error_description",
+            // Wave 116 batch A: message/typed field
+            // spellings, as every other reader judges.
+            "msg",
+            "description",
+            "title",
+            "errCode",
+            "error-code",
+            "error_name",
+            "errorName",
+            "error_status",
+            "errorStatus",
             "name",
             "err_code",
             "http_code",
@@ -797,57 +965,43 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
         // already judges both); stated only there, a
         // content block cooled the model as a provider
         // fault instead of failing over.
-        match value.get("detail") {
-            Some(serde_json::Value::String(text)) => texts.push(text),
-            Some(detail @ serde_json::Value::Object(_)) => push_fields(texts, detail),
-            // Wave 107 batch A: `detail` as an array
-            // (the FastAPI shape) and `errors` as one
-            // object state the same verdict as their
-            // object/array twins.
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    match detail {
-                        serde_json::Value::Object(_) => push_fields(texts, detail),
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
+        // Wave 116 batch A: the Azure `innererror`
+        // and the other standard containers state it
+        // in their entries too.
+        for field in [
+            "detail",
+            "details",
+            "errors",
+            "error",
+            "error_details",
+            "innererror",
+            "inner_error",
+            "data",
+            "result",
+            "fault",
+            "exception",
+            "cause",
+            "metadata",
+            "extensions",
+        ] {
+            match value.get(field) {
+                Some(child @ serde_json::Value::Object(_)) => push_fields(texts, child),
+                Some(serde_json::Value::Array(entries)) => {
+                    for entry in entries {
+                        match entry {
+                            serde_json::Value::Object(_) => push_fields(texts, entry),
+                            serde_json::Value::String(text) => texts.push(text),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            _ => {}
-        }
-        match value.get("errors") {
-            Some(serde_json::Value::Array(errors)) => {
-                for error in errors {
-                    match error {
-                        serde_json::Value::Object(_) => push_fields(texts, error),
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
-                    }
+                Some(serde_json::Value::String(text))
+                    if matches!(field, "detail" | "error" | "fault" | "cause") =>
+                {
+                    texts.push(text);
                 }
+                _ => {}
             }
-            Some(errors @ serde_json::Value::Object(_)) => push_fields(texts, errors),
-            _ => {}
-        }
-        // Wave 108 batch A: a double-nested
-        // `error.error`, `error` as an array, and the
-        // GraphQL `extensions` container state the same
-        // verdict as the plain error object.
-        match value.get("error") {
-            Some(error @ serde_json::Value::Object(_)) => push_fields(texts, error),
-            Some(serde_json::Value::Array(errors)) => {
-                for error in errors {
-                    match error {
-                        serde_json::Value::Object(_) => push_fields(texts, error),
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
-                    }
-                }
-            }
-            Some(serde_json::Value::String(text)) => texts.push(text),
-            _ => {}
-        }
-        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
-            push_fields(texts, extensions);
         }
         if let Some(entries) = value.as_array() {
             for entry in entries {
@@ -1037,6 +1191,44 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "context-too-long",
         "context.too.long",
         "contexttoolong",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "context limit exceeded",
+        "context_limit_exceeded",
+        "context-limit-exceeded",
+        "context.limit.exceeded",
+        "contextlimitexceeded",
+        "max context exceeded",
+        "max_context_exceeded",
+        "max-context-exceeded",
+        "max.context.exceeded",
+        "maxcontextexceeded",
+        "context window limit exceeded",
+        "context_window_limit_exceeded",
+        "context-window-limit-exceeded",
+        "context.window.limit.exceeded",
+        "contextwindowlimitexceeded",
+        "input length exceeded",
+        "input_length_exceeded",
+        "input-length-exceeded",
+        "input.length.exceeded",
+        "inputlengthexceeded",
+        "max input length exceeded",
+        "max_input_length_exceeded",
+        "max-input-length-exceeded",
+        "max.input.length.exceeded",
+        "maxinputlengthexceeded",
+        "input token limit exceeded",
+        "input_token_limit_exceeded",
+        "input-token-limit-exceeded",
+        "input.token.limit.exceeded",
+        "inputtokenlimitexceeded",
+        "maximum input length exceeded",
+        "maximum_input_length_exceeded",
+        "maximum-input-length-exceeded",
+        "maximum.input.length.exceeded",
+        "maximuminputlengthexceeded",
     ];
     let lower = text.to_ascii_lowercase();
     PHRASES.iter().any(|phrase| bounded_phrase(&lower, phrase))
@@ -1330,6 +1522,20 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         if epoch_shaped {
             return instant_value(value, now_unix_secs);
         }
+        // Wave 116 batch A: a protobuf Duration
+        // object (`{"seconds": 60, "nanos": …}`)
+        // states the same wait as its string form.
+        if let serde_json::Value::Object(map) = value {
+            let secs = map.get("seconds").and_then(serde_json::Value::as_f64);
+            let nanos = map
+                .get("nanos")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or(0.0);
+            if let Some(secs) = secs {
+                return clamped(secs + nanos / 1_000_000_000.0);
+            }
+            return None;
+        }
         match value {
             serde_json::Value::Number(n) => clamped(n.as_f64()?),
             serde_json::Value::String(s) => {
@@ -1343,6 +1549,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         }
     }
     fn millis_value(value: &serde_json::Value, now_unix_secs: u64) -> Option<Duration> {
+        if value.is_object() {
+            return seconds_value(value, now_unix_secs);
+        }
         let ms = match value {
             serde_json::Value::Number(n) => n.as_f64()?,
             // Wave 107 batch A: a duration-suffixed
@@ -1439,12 +1648,31 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
         // their bare `retryDelay` string keeps its
         // duration-only reading in the per-container
         // loop below (a bare "57" states no wait).
-        for field in ["error", "detail", "errors", "extensions"] {
+        // Wave 116 batch A: the Azure `innererror`
+        // and the other standard containers state
+        // the wait in the same fields.
+        for field in [
+            "error",
+            "detail",
+            "errors",
+            "extensions",
+            "error_details",
+            "innererror",
+            "inner_error",
+            "data",
+            "result",
+            "fault",
+            "exception",
+            "cause",
+            "metadata",
+        ] {
             match value.get(field) {
                 Some(child @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
                     collect_containers(child, depth + 1, containers, texts);
                 }
-                Some(serde_json::Value::String(text)) if field == "error" => {
+                Some(serde_json::Value::String(text))
+                    if matches!(field, "error" | "detail" | "fault" | "cause") =>
+                {
                     texts.push(text);
                 }
                 _ => {}
@@ -1615,8 +1843,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                         consider(instant_value(value, now_unix_secs));
                     }
                 }
-                if let Some(message) = detail.get("message").and_then(serde_json::Value::as_str) {
-                    consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+                for field in ["message", "msg", "description", "title", "reason"] {
+                    if let Some(message) = detail.get(field).and_then(serde_json::Value::as_str) {
+                        consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
+                    }
                 }
             }
         }
@@ -1629,6 +1859,13 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "error_message",
             "errorMessage",
             "error_description",
+            // Wave 116 batch A: the remaining
+            // message-field spellings, and a prose
+            // `reason` stating the wait.
+            "msg",
+            "description",
+            "title",
+            "reason",
         ] {
             if let Some(message) = container.get(field).and_then(serde_json::Value::as_str) {
                 consider(parse_stated_wait(message).and_then(|d| clamped(d.as_secs_f64())));
@@ -1885,6 +2122,22 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "httpStatus",
             "__type",
             "@type",
+            // Wave 116 batch A: the remaining typed
+            // field spellings.
+            "errCode",
+            "error-code",
+            "error_name",
+            "errorName",
+            "http_status_code",
+            "httpStatusCode",
+            "error_status",
+            "errorStatus",
+            "response_code",
+            "responseCode",
+            "failure_code",
+            "failureCode",
+            "fault_code",
+            "status_text",
         ] {
             if let Some(raw) = value.get(field).and_then(serde_json::Value::as_str) {
                 // `com.amazonaws...#ThrottlingException`
@@ -1912,6 +2165,19 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "err_code",
             "http_code",
             "httpCode",
+            // Wave 116 batch A: numeric twins of the
+            // typed field spellings above.
+            "errCode",
+            "error-code",
+            "http_status_code",
+            "httpStatusCode",
+            "error_status",
+            "errorStatus",
+            "response_code",
+            "responseCode",
+            "failure_code",
+            "failureCode",
+            "fault_code",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 numeric_codes.push(code);
@@ -1922,66 +2188,51 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "error_message",
             "errorMessage",
             "error_description",
+            // Wave 116 batch A: message-field spellings.
+            "msg",
+            "description",
+            "title",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 messages.push(text.to_string());
             }
         }
-        match value.get("detail") {
-            Some(serde_json::Value::String(text)) => messages.push(text.clone()),
-            Some(detail @ serde_json::Value::Object(_)) => {
-                collect(detail, depth + 1, vocabulary, messages, numeric_codes);
-            }
-            // Wave 107 batch A: `detail` as an array
-            // states the verdict in its entries.
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    collect(detail, depth + 1, vocabulary, messages, numeric_codes);
+        // Wave 116 batch A: the Azure `innererror`
+        // and the other standard containers state
+        // the verdict in their entries, as
+        // `detail`/`details`/`errors` already did.
+        for field in [
+            "detail",
+            "details",
+            "errors",
+            "error",
+            "error_details",
+            "innererror",
+            "inner_error",
+            "data",
+            "result",
+            "fault",
+            "exception",
+            "cause",
+            "metadata",
+            "extensions",
+        ] {
+            match value.get(field) {
+                Some(child @ serde_json::Value::Object(_)) => {
+                    collect(child, depth + 1, vocabulary, messages, numeric_codes);
                 }
-            }
-            _ => {}
-        }
-        match value.get("details") {
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    collect(detail, depth + 1, vocabulary, messages, numeric_codes);
+                Some(serde_json::Value::Array(entries)) => {
+                    for entry in entries {
+                        collect(entry, depth + 1, vocabulary, messages, numeric_codes);
+                    }
                 }
-            }
-            Some(detail @ serde_json::Value::Object(_)) => {
-                collect(detail, depth + 1, vocabulary, messages, numeric_codes);
-            }
-            _ => {}
-        }
-        match value.get("errors") {
-            Some(serde_json::Value::Array(errors)) => {
-                for entry in errors {
-                    collect(entry, depth + 1, vocabulary, messages, numeric_codes);
+                Some(serde_json::Value::String(text))
+                    if matches!(field, "detail" | "error" | "fault" | "cause") =>
+                {
+                    messages.push(text.clone());
                 }
+                _ => {}
             }
-            // Wave 107 batch A: `errors` as one object
-            // is the same container as the array.
-            Some(errors @ serde_json::Value::Object(_)) => {
-                collect(errors, depth + 1, vocabulary, messages, numeric_codes);
-            }
-            _ => {}
-        }
-        match value.get("error") {
-            Some(nested @ serde_json::Value::Object(_)) => {
-                collect(nested, depth + 1, vocabulary, messages, numeric_codes);
-            }
-            // Wave 108 batch A: `error` as an array and
-            // the GraphQL `extensions` container state
-            // the verdict in their entries/fields.
-            Some(serde_json::Value::Array(errors)) => {
-                for entry in errors {
-                    collect(entry, depth + 1, vocabulary, messages, numeric_codes);
-                }
-            }
-            Some(serde_json::Value::String(text)) => messages.push(text.clone()),
-            _ => {}
-        }
-        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
-            collect(extensions, depth + 1, vocabulary, messages, numeric_codes);
         }
     }
     let mut vocabulary_parts: Vec<String> = Vec::new();
@@ -2075,6 +2326,20 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         ("tokenexpired", "token_expired"),
         ("expiredtoken", "expired_token"),
         ("apikeyrevoked", "api_key_revoked"),
+        // Wave 116 batch A: squashed twins of the
+        // standard codes core learned.
+        ("loginrequired", "login_required"),
+        ("missingcredentials", "missing_credentials"),
+        ("permissionrequired", "permission_required"),
+        ("authorizationdenied", "authorization_denied"),
+        ("gatewayoverloaded", "gateway_overloaded"),
+        ("accountexpired", "account_expired"),
+        ("trialexhausted", "trial_exhausted"),
+        ("freetierexhausted", "free_tier_exhausted"),
+        ("unsupportedmodel", "unsupported_model"),
+        ("contextlimitexceeded", "context_limit_exceeded"),
+        ("responseblocked", "response_blocked"),
+        ("throttlingexception", "throttling_exception"),
     ] {
         if vocabulary.contains(squashed) {
             vocabulary = vocabulary.replace(squashed, canonical);
@@ -2483,6 +2748,9 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("dop_v1_", 20),
         ("shpat_", 20),
         ("xapp-", 10),
+        // Wave 116 batch A: a Slack rotation token
+        // beside the `xoxb-` family.
+        ("xoxe-", 10),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -2732,6 +3000,24 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             }
         }
     }
+    // Wave 116 batch A: a Google OAuth refresh
+    // token (`1//0…`) echoed beside the `ya29.`
+    // access token above.
+    for (start, _) in text.match_indices("1//") {
+        if !boundary_before(start) {
+            continue;
+        }
+        let mut end = start + 3;
+        while end < text.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-'))
+        {
+            end += 1;
+        }
+        let tail = &text[start + 3..end];
+        if tail.len() >= 20 && !placeholder_tail(tail) {
+            spans.push((start, end));
+        }
+    }
     // Credential field/header echoes (wave 97 batch A,
     // generalized wave 98 batch A): `x-api-key: <value>`,
     // the JSON echo `"api_key": "<value>"`, and friends
@@ -2923,6 +3209,12 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "googleaccessid",
         "-signature",
         "-credential",
+        // Wave 116 batch A: the AWS secret-access-key
+        // field beside `secret_key` / `access_key`.
+        "secret_access_key",
+        "secret-access-key",
+        "secretaccesskey",
+        "_secret_access_key",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -3191,6 +3483,8 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("googleaccessid", false),
         ("private_key_id", false),
         ("api_key_id", false),
+        ("secret_access_key", false),
+        ("secretaccesskey", false),
     ] {
         for (start, _) in lower.match_indices(name) {
             let value_start = start + name.len();
@@ -4045,6 +4339,119 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "trial has expired",
     "plan has expired",
     "free trial has expired",
+    // Wave 116 batch A: standard typed codes
+    // whose spaced twins already booked this
+    // verdict read as a generic fault.
+    "account expired",
+    "account_expired",
+    "account-expired",
+    "account.expired",
+    "accountexpired",
+    "account not active",
+    "account_not_active",
+    "account-not-active",
+    "account.not.active",
+    "accountnotactive",
+    "org suspended",
+    "org_suspended",
+    "org-suspended",
+    "org.suspended",
+    "orgsuspended",
+    "org disabled",
+    "org_disabled",
+    "org-disabled",
+    "org.disabled",
+    "orgdisabled",
+    "org blocked",
+    "org_blocked",
+    "org-blocked",
+    "org.blocked",
+    "orgblocked",
+    "org banned",
+    "org_banned",
+    "org-banned",
+    "org.banned",
+    "orgbanned",
+    "org deactivated",
+    "org_deactivated",
+    "org-deactivated",
+    "org.deactivated",
+    "orgdeactivated",
+    "org inactive",
+    "org_inactive",
+    "org-inactive",
+    "org.inactive",
+    "orginactive",
+    "organization inactive",
+    "organization_inactive",
+    "organization-inactive",
+    "organization.inactive",
+    "organizationinactive",
+    "organisation inactive",
+    "organisation_inactive",
+    "organisation-inactive",
+    "organisation.inactive",
+    "organisationinactive",
+    "workspace inactive",
+    "workspace_inactive",
+    "workspace-inactive",
+    "workspace.inactive",
+    "workspaceinactive",
+    "project inactive",
+    "project_inactive",
+    "project-inactive",
+    "project.inactive",
+    "projectinactive",
+    "user inactive",
+    "user_inactive",
+    "user-inactive",
+    "user.inactive",
+    "userinactive",
+    "trial exhausted",
+    "trial_exhausted",
+    "trial-exhausted",
+    "trial.exhausted",
+    "trialexhausted",
+    "free trial exhausted",
+    "free_trial_exhausted",
+    "free-trial-exhausted",
+    "free.trial.exhausted",
+    "freetrialexhausted",
+    "credits ran out",
+    "credits_ran_out",
+    "credits-ran-out",
+    "credits.ran.out",
+    "creditsranout",
+    "ran out of credits",
+    "ran_out_of_credits",
+    "ran-out-of-credits",
+    "ran.out.of.credits",
+    "ranoutofcredits",
+    "payment method required",
+    "payment_method_required",
+    "payment-method-required",
+    "payment.method.required",
+    "paymentmethodrequired",
+    "payment method missing",
+    "payment_method_missing",
+    "payment-method-missing",
+    "payment.method.missing",
+    "paymentmethodmissing",
+    "no payment method",
+    "no_payment_method",
+    "no-payment-method",
+    "no.payment.method",
+    "nopaymentmethod",
+    "billing not enabled",
+    "billing_not_enabled",
+    "billing-not-enabled",
+    "billing.not.enabled",
+    "billingnotenabled",
+    "billing not setup",
+    "billing_not_setup",
+    "billing-not-setup",
+    "billing.not.setup",
+    "billingnotsetup",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -4205,6 +4612,18 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "allowance.exceeded",
     "allowanceexceeded",
     "monthly_usage_limit",
+    // Wave 116 batch A: the exhausted free tier
+    // is the free-allowance verdict.
+    "free tier exhausted",
+    "free_tier_exhausted",
+    "free-tier-exhausted",
+    "free.tier.exhausted",
+    "freetierexhausted",
+    "free tier limit reached",
+    "free_tier_limit_reached",
+    "free-tier-limit-reached",
+    "free.tier.limit.reached",
+    "freetierlimitreached",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -4257,6 +4676,8 @@ fn is_model_scoped_wording(lower: &str) -> bool {
         // account reading.
         "allowance exceeded for this model",
         "allowance_exceeded_for_this_model",
+        "free tier exhausted for this model",
+        "free_tier_exhausted_for_this_model",
     ];
     MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
 }
@@ -4388,6 +4809,30 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "concurrencylimitexceeded",
         "rate limit is exceeded",
         "exceeded token rate limit",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "throttling_exception",
+        "concurrent request limit",
+        "concurrent_request_limit",
+        "concurrent-request-limit",
+        "concurrent.request.limit",
+        "concurrentrequestlimit",
+        "max concurrent requests",
+        "max_concurrent_requests",
+        "max-concurrent-requests",
+        "max.concurrent.requests",
+        "maxconcurrentrequests",
+        "concurrency limit",
+        "concurrency_limit",
+        "concurrency-limit",
+        "concurrency.limit",
+        "concurrencylimit",
+        "concurrent requests limit",
+        "concurrent_requests_limit",
+        "concurrent-requests-limit",
+        "concurrent.requests.limit",
+        "concurrentrequestslimit",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -4550,6 +4995,49 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "model is unavailable",
         "experiencing high demand",
         "temporarily unable to process your request",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "gateway overloaded",
+        "gateway_overloaded",
+        "gateway-overloaded",
+        "gateway.overloaded",
+        "gatewayoverloaded",
+        "no_capacity",
+        "no-capacity",
+        "no.capacity",
+        "nocapacity",
+        "no capacity available",
+        "no capacity remaining",
+        "has no capacity",
+        "at_capacity",
+        "at-capacity",
+        "at.capacity",
+        "atcapacity",
+        "server at capacity",
+        "system at capacity",
+        "is at capacity",
+        "over_capacity",
+        "over-capacity",
+        "over.capacity",
+        "overcapacity",
+        "is over capacity",
+        "too busy",
+        "too_busy",
+        "too-busy",
+        "too.busy",
+        "toobusy",
+        "high_load",
+        "high-load",
+        "high.load",
+        "highload",
+        "under high load",
+        "experiencing high load",
+        "temporarily busy",
+        "temporarily_busy",
+        "temporarily-busy",
+        "temporarily.busy",
+        "temporarilybusy",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -4815,6 +5303,74 @@ pub fn is_auth_wording(text: &str) -> bool {
         "invalid-authorization",
         "invalid.authorization",
         "invalidauthorization",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "auth failure",
+        "auth_failure",
+        "auth-failure",
+        "auth.failure",
+        "authfailure",
+        "login required",
+        "login_required",
+        "login-required",
+        "login.required",
+        "loginrequired",
+        "missing credentials",
+        "missing_credentials",
+        "missing-credentials",
+        "missing.credentials",
+        "missingcredentials",
+        "credentials missing",
+        "credentials_missing",
+        "credentials-missing",
+        "credentials.missing",
+        "credentialsmissing",
+        "missing credential",
+        "missing_credential",
+        "missing-credential",
+        "missing.credential",
+        "missingcredential",
+        "credential missing",
+        "credential_missing",
+        "credential-missing",
+        "credential.missing",
+        "credentialmissing",
+        "no api key",
+        "no_api_key",
+        "no-api-key",
+        "no.api.key",
+        "noapikey",
+        "api key required",
+        "api_key_required",
+        "api-key-required",
+        "api.key.required",
+        "apikeyrequired",
+        "expired access token",
+        "expired_access_token",
+        "expired-access-token",
+        "expired.access.token",
+        "expiredaccesstoken",
+        "revoked api key",
+        "revoked_api_key",
+        "revoked-api-key",
+        "revoked.api.key",
+        "revokedapikey",
+        "disabled api key",
+        "disabled_api_key",
+        "disabled-api-key",
+        "disabled.api.key",
+        "disabledapikey",
+        "suspended api key",
+        "suspended_api_key",
+        "suspended-api-key",
+        "suspended.api.key",
+        "suspendedapikey",
+        "blocked api key",
+        "blocked_api_key",
+        "blocked-api-key",
+        "blocked.api.key",
+        "blockedapikey",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -4891,6 +5447,24 @@ pub fn is_permission_wording(text: &str) -> bool {
         "forbidden-access",
         "forbidden.access",
         "forbiddenaccess",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "permission required",
+        "permission_required",
+        "permission-required",
+        "permission.required",
+        "permissionrequired",
+        "authorization denied",
+        "authorization_denied",
+        "authorization-denied",
+        "authorization.denied",
+        "authorizationdenied",
+        "no access to model",
+        "no_access_to_model",
+        "no-access-to-model",
+        "no.access.to.model",
+        "noaccesstomodel",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -5064,6 +5638,64 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "endpoint-not-found",
         "endpoint.not.found",
         "endpointnotfound",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "unsupported_model",
+        "unsupported-model",
+        "unsupported.model",
+        "unsupportedmodel",
+        "model unsupported",
+        "model_unsupported",
+        "model-unsupported",
+        "model.unsupported",
+        "modelunsupported",
+        "no_such_model",
+        "no-such-model",
+        "no.such.model",
+        "nosuchmodel",
+        "model_does_not_exist",
+        "model-does-not-exist",
+        "model.does.not.exist",
+        "modeldoesnotexist",
+        "unknown_deployment",
+        "unknown-deployment",
+        "unknown.deployment",
+        "unknowndeployment",
+        "invalid_deployment",
+        "invalid-deployment",
+        "invalid.deployment",
+        "invaliddeployment",
+        "deployment not available",
+        "deployment_not_available",
+        "deployment-not-available",
+        "deployment.not.available",
+        "deploymentnotavailable",
+        "deployment inactive",
+        "deployment_inactive",
+        "deployment-inactive",
+        "deployment.inactive",
+        "deploymentinactive",
+        "model not active",
+        "model_not_active",
+        "model-not-active",
+        "model.not.active",
+        "modelnotactive",
+        "model inactive",
+        "model_inactive",
+        "model-inactive",
+        "model.inactive",
+        "modelinactive",
+        "unknown endpoint",
+        "unknown_endpoint",
+        "unknown-endpoint",
+        "unknown.endpoint",
+        "unknownendpoint",
+        "invalid endpoint",
+        "invalid_endpoint",
+        "invalid-endpoint",
+        "invalid.endpoint",
+        "invalidendpoint",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -5091,6 +5723,12 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "model_not_deployed",
         "model_disabled",
         "endpoint_not_found",
+        // Wave 116 batch A: suffixed forms of the
+        // unsupported/unknown codes above.
+        "unsupported_model",
+        "no_such_model",
+        "unknown_deployment",
+        "model_inactive",
     ];
     if CODES.iter().any(|code| {
         ["_id", "_error", "_exception", "_code"]
@@ -5116,6 +5754,10 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "model.not.deployed",
         "model.disabled",
         "endpoint.not.found",
+        "unsupported.model",
+        "no.such.model",
+        "unknown.deployment",
+        "model.inactive",
     ];
     DOTTED_CODES.iter().any(|code| {
         [".id", ".error", ".exception", ".code"]
@@ -5139,6 +5781,10 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "modelnotdeployed",
         "modeldisabled",
         "endpointnotfound",
+        "unsupportedmodel",
+        "nosuchmodel",
+        "unknowndeployment",
+        "modelinactive",
     ]
     .iter()
     .any(|code| {
@@ -5309,6 +5955,19 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "err_code",
             "http_code",
             "httpCode",
+            // Wave 116 batch A: numeric twins of the
+            // typed field spellings.
+            "errCode",
+            "error-code",
+            "http_status_code",
+            "httpStatusCode",
+            "error_status",
+            "errorStatus",
+            "response_code",
+            "responseCode",
+            "failure_code",
+            "failureCode",
+            "fault_code",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
                 if (400..=599).contains(&code) && !matches!(code, 400 | 409 | 422) {
@@ -5327,6 +5986,9 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
         // GraphQL `extensions` container, and a
         // top-level array state the verdict in their
         // entries/fields.
+        // Wave 116 batch A: the Azure `innererror`
+        // and the other standard containers state
+        // the numeric verdict in their entries too.
         if let Some(entries) = value.as_array() {
             for entry in entries {
                 if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
@@ -5334,74 +5996,37 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
                 }
             }
         }
-        match value.get("error") {
-            Some(error @ serde_json::Value::Object(_)) => {
-                if let Some(code) = stated(error).or_else(|| nested(error, depth + 1)) {
-                    return Some(code);
-                }
-            }
-            Some(serde_json::Value::Array(errors)) => {
-                for entry in errors {
-                    if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
+        for field in [
+            "detail",
+            "details",
+            "errors",
+            "error",
+            "error_details",
+            "innererror",
+            "inner_error",
+            "data",
+            "result",
+            "fault",
+            "exception",
+            "cause",
+            "metadata",
+            "extensions",
+        ] {
+            match value.get(field) {
+                Some(child @ serde_json::Value::Object(_)) => {
+                    if let Some(code) = stated(child).or_else(|| nested(child, depth + 1)) {
                         return Some(code);
                     }
                 }
-            }
-            _ => {}
-        }
-        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
-            if let Some(code) = stated(extensions).or_else(|| nested(extensions, depth + 1)) {
-                return Some(code);
-            }
-        }
-        match value.get("detail") {
-            Some(detail @ serde_json::Value::Object(_)) => {
-                if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
-                    return Some(code);
-                }
-            }
-            // Wave 107 batch A: `detail` as an array
-            // states the verdict in its entries.
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
-                        return Some(code);
+                Some(serde_json::Value::Array(entries)) => {
+                    for entry in entries {
+                        if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
+                            return Some(code);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        match value.get("details") {
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
-                        return Some(code);
-                    }
-                }
-            }
-            Some(detail @ serde_json::Value::Object(_)) => {
-                if let Some(code) = stated(detail).or_else(|| nested(detail, depth + 1)) {
-                    return Some(code);
-                }
-            }
-            _ => {}
-        }
-        match value.get("errors") {
-            Some(serde_json::Value::Array(errors)) => {
-                for entry in errors {
-                    if let Some(code) = stated(entry).or_else(|| nested(entry, depth + 1)) {
-                        return Some(code);
-                    }
-                }
-            }
-            // Wave 107 batch A: `errors` as one object
-            // is the same container as the array.
-            Some(errors @ serde_json::Value::Object(_)) => {
-                if let Some(code) = stated(errors).or_else(|| nested(errors, depth + 1)) {
-                    return Some(code);
-                }
-            }
-            _ => {}
         }
         None
     }
@@ -5822,6 +6447,59 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "trial has expired",
         "plan has expired",
         "free trial has expired",
+        // Wave 116 batch A: standard typed codes
+        // whose spaced twins already booked this
+        // verdict read as a generic fault.
+        "trial exhausted",
+        "trial_exhausted",
+        "trial-exhausted",
+        "trial.exhausted",
+        "trialexhausted",
+        "free trial exhausted",
+        "free_trial_exhausted",
+        "free-trial-exhausted",
+        "free.trial.exhausted",
+        "freetrialexhausted",
+        "credits ran out",
+        "credits_ran_out",
+        "credits-ran-out",
+        "credits.ran.out",
+        "creditsranout",
+        "ran out of credits",
+        "ran_out_of_credits",
+        "ran-out-of-credits",
+        "ran.out.of.credits",
+        "ranoutofcredits",
+        "payment method required",
+        "payment_method_required",
+        "payment-method-required",
+        "payment.method.required",
+        "paymentmethodrequired",
+        "payment method missing",
+        "payment_method_missing",
+        "payment-method-missing",
+        "payment.method.missing",
+        "paymentmethodmissing",
+        "no payment method",
+        "no_payment_method",
+        "no-payment-method",
+        "no.payment.method",
+        "nopaymentmethod",
+        "billing not enabled",
+        "billing_not_enabled",
+        "billing-not-enabled",
+        "billing.not.enabled",
+        "billingnotenabled",
+        "billing not setup",
+        "billing_not_setup",
+        "billing-not-setup",
+        "billing.not.setup",
+        "billingnotsetup",
+        "free tier exhausted",
+        "free_tier_exhausted",
+        "free-tier-exhausted",
+        "free.tier.exhausted",
+        "freetierexhausted",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -6144,6 +6822,22 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "err_code",
             "http_code",
             "httpCode",
+            // Wave 116 batch A: the remaining typed
+            // field spellings.
+            "errCode",
+            "error-code",
+            "error_name",
+            "errorName",
+            "http_status_code",
+            "httpStatusCode",
+            "error_status",
+            "errorStatus",
+            "response_code",
+            "responseCode",
+            "failure_code",
+            "failureCode",
+            "fault_code",
+            "status_text",
         ] {
             match value.get(field) {
                 Some(serde_json::Value::String(raw)) => {
@@ -6201,6 +6895,11 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 "errorCode",
                 "__type",
                 "@type",
+                "errCode",
+                "error_name",
+                "errorName",
+                "error_status",
+                "errorStatus",
             ] {
                 if let Some(token) = detail
                     .get(field)
@@ -6219,55 +6918,38 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         // readers judge both); a generic message beside
         // an `errors[]` quota code classified terminal
         // and stopped the chain.
-        match value.get("detail") {
-            Some(detail @ serde_json::Value::Object(_)) => {
-                push_tokens(tokens, detail, status);
-            }
-            // Wave 107 batch A: `detail` as an array
-            // and `errors` as one object state the
-            // verdict in the same containers.
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    if detail.is_object() {
-                        push_tokens(tokens, detail, status);
+        // Wave 116 batch A: the Azure `innererror`
+        // and the other standard containers state it
+        // in their entries too.
+        for field in [
+            "detail",
+            "details",
+            "errors",
+            "error",
+            "error_details",
+            "innererror",
+            "inner_error",
+            "data",
+            "result",
+            "fault",
+            "exception",
+            "cause",
+            "metadata",
+            "extensions",
+        ] {
+            match value.get(field) {
+                Some(child @ serde_json::Value::Object(_)) => {
+                    push_tokens(tokens, child, status);
+                }
+                Some(serde_json::Value::Array(entries)) => {
+                    for entry in entries {
+                        if entry.is_object() {
+                            push_tokens(tokens, entry, status);
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
-        }
-        match value.get("errors") {
-            Some(serde_json::Value::Array(errors)) => {
-                for error in errors {
-                    if error.is_object() {
-                        push_tokens(tokens, error, status);
-                    }
-                }
-            }
-            Some(errors @ serde_json::Value::Object(_)) => {
-                push_tokens(tokens, errors, status);
-            }
-            _ => {}
-        }
-        // Wave 108 batch A: a double-nested
-        // `error.error`, `error` as an array, the
-        // GraphQL `extensions` container, and a
-        // top-level array state the typed verdict in
-        // their entries/fields.
-        match value.get("error") {
-            Some(error @ serde_json::Value::Object(_)) => {
-                push_tokens(tokens, error, status);
-            }
-            Some(serde_json::Value::Array(errors)) => {
-                for error in errors {
-                    if error.is_object() {
-                        push_tokens(tokens, error, status);
-                    }
-                }
-            }
-            _ => {}
-        }
-        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
-            push_tokens(tokens, extensions, status);
         }
         if let Some(entries) = value.as_array() {
             for entry in entries {
@@ -6287,6 +6969,10 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "error_message",
             "errorMessage",
             "error_description",
+            // Wave 116 batch A: message-field spellings.
+            "msg",
+            "description",
+            "title",
         ]
         .iter()
         .find_map(|field| value.get(field).and_then(serde_json::Value::as_str))
@@ -6299,89 +6985,77 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         // spelling beside the primary message (the
         // OAuth `error_description` beside a string
         // `error` code) is secondary verdict text.
-        for field in ["error_description", "error_message", "errorMessage"] {
+        for field in [
+            "error_description",
+            "error_message",
+            "errorMessage",
+            // Wave 116 batch A: message-field
+            // spellings beside the primary message.
+            "msg",
+            "description",
+            "title",
+        ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
                 texts.push(text);
             }
         }
-        match value.get("detail") {
-            Some(serde_json::Value::String(text)) => texts.push(text),
-            // Wave 109 batch A: a `detail` object's own
-            // message is secondary verdict text, as its
-            // array twin's entries already were; stated
-            // only there it rendered as raw JSON.
-            Some(detail @ serde_json::Value::Object(_)) => {
-                if let Some(text) = message_of(detail) {
-                    texts.push(text);
-                }
-                push_secondary(texts, detail);
+        // Wave 116 batch A: a prose `reason` beside
+        // the message is secondary verdict text; a
+        // code-shaped reason already rides as the
+        // appended token.
+        if let Some(text) = value.get("reason").and_then(serde_json::Value::as_str) {
+            if text.contains(' ') {
+                texts.push(text);
             }
-            // Wave 107 batch A: `detail` as an array
-            // and `errors` as one object state the
-            // secondary verdict the same way.
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    match detail {
-                        serde_json::Value::Object(_) => {
-                            if let Some(text) = message_of(detail) {
-                                texts.push(text);
-                            }
-                            push_secondary(texts, detail);
-                        }
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
         }
-        match value.get("errors") {
-            Some(serde_json::Value::Array(errors)) => {
-                for error in errors {
-                    match error {
-                        serde_json::Value::Object(_) => {
-                            if let Some(text) = message_of(error) {
-                                texts.push(text);
-                            }
-                            push_secondary(texts, error);
-                        }
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
-                    }
-                }
-            }
-            Some(errors @ serde_json::Value::Object(_)) => {
-                if let Some(text) = message_of(errors) {
+        // Wave 116 batch A: every standard
+        // container states secondary verdict text
+        // in its entries, as `detail`/`errors`/
+        // `details`/`extensions` already did.
+        for field in [
+            "detail",
+            "details",
+            "errors",
+            "error",
+            "error_details",
+            "innererror",
+            "inner_error",
+            "data",
+            "result",
+            "fault",
+            "exception",
+            "cause",
+            "metadata",
+            "extensions",
+        ] {
+            match value.get(field) {
+                Some(serde_json::Value::String(text))
+                    if matches!(field, "detail" | "error" | "fault" | "cause") =>
+                {
                     texts.push(text);
                 }
-                push_secondary(texts, errors);
-            }
-            _ => {}
-        }
-        // Wave 108 batch A: nested/array error
-        // containers state secondary text the same way.
-        match value.get("error") {
-            Some(error @ serde_json::Value::Object(_)) => {
-                if let Some(text) = message_of(error) {
-                    texts.push(text);
+                Some(child @ serde_json::Value::Object(_)) => {
+                    if let Some(text) = message_of(child) {
+                        texts.push(text);
+                    }
+                    push_secondary(texts, child);
                 }
-                push_secondary(texts, error);
-            }
-            Some(serde_json::Value::Array(errors)) => {
-                for error in errors {
-                    match error {
-                        serde_json::Value::Object(_) => {
-                            if let Some(text) = message_of(error) {
-                                texts.push(text);
+                Some(serde_json::Value::Array(entries)) => {
+                    for entry in entries {
+                        match entry {
+                            serde_json::Value::Object(_) => {
+                                if let Some(text) = message_of(entry) {
+                                    texts.push(text);
+                                }
+                                push_secondary(texts, entry);
                             }
-                            push_secondary(texts, error);
+                            serde_json::Value::String(text) => texts.push(text),
+                            _ => {}
                         }
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
         if let Some(entries) = value.as_array() {
             for entry in entries {
@@ -6396,38 +7070,6 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                     _ => {}
                 }
             }
-        }
-        // Wave 109 batch A: the GraphQL `extensions`
-        // container and Google `details[]` entries state
-        // secondary verdict text the same way.
-        if let Some(extensions @ serde_json::Value::Object(_)) = value.get("extensions") {
-            if let Some(text) = message_of(extensions) {
-                texts.push(text);
-            }
-            push_secondary(texts, extensions);
-        }
-        match value.get("details") {
-            Some(serde_json::Value::Array(details)) => {
-                for detail in details {
-                    match detail {
-                        serde_json::Value::Object(_) => {
-                            if let Some(text) = message_of(detail) {
-                                texts.push(text);
-                            }
-                            push_secondary(texts, detail);
-                        }
-                        serde_json::Value::String(text) => texts.push(text),
-                        _ => {}
-                    }
-                }
-            }
-            Some(detail @ serde_json::Value::Object(_)) => {
-                if let Some(text) = message_of(detail) {
-                    texts.push(text);
-                }
-                push_secondary(texts, detail);
-            }
-            _ => {}
         }
     }
     if let Some(text) = body.as_str() {
@@ -9507,6 +10149,295 @@ mod in_stream_error_status_tests {
             (json!({"message": "server is busy, please try again"}), 529),
         ] {
             assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+    }
+
+    #[test]
+    fn standard_typed_verdict_containers_and_waits_wave116() {
+        // Wave 116 batch A: standard typed codes whose
+        // spaced twins already booked a verdict read as
+        // a generic 502 mid-stream / terminal 400
+        // pre-stream (no key rotated, paced, or
+        // retired), the Azure `innererror` and other
+        // standard containers/field spellings stated
+        // the verdict where no reader judged it, and
+        // stated waits in softened / field / ISO
+        // spellings paced nothing.
+        for detail in [
+            "request failed (code: throttling_exception)",
+            "request failed (code: concurrent_request_limit)",
+            "request failed (code: max_concurrent_requests)",
+            "request failed (code: concurrency_limit)",
+        ] {
+            assert!(super::is_rate_limit_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                429,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: auth_failure)",
+            "request failed (code: login_required)",
+            "request failed (code: missing_credentials)",
+            "request failed (code: credentials_missing)",
+            "request failed (code: no_api_key)",
+            "request failed (code: api_key_required)",
+            "request failed (code: expired_access_token)",
+            "request failed (code: revoked_api_key)",
+            "request failed (code: disabled_api_key)",
+            "request failed (code: suspended_api_key)",
+        ] {
+            assert!(super::is_auth_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                401,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: permission_required)",
+            "request failed (code: authorization_denied)",
+            "request failed (code: no_access_to_model)",
+        ] {
+            assert!(super::is_permission_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                403,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: gateway_overloaded)",
+            "request failed (code: no_capacity)",
+            "request failed (code: at_capacity)",
+            "request failed (code: over_capacity)",
+            "request failed (code: too_busy)",
+            "request failed (code: high_load)",
+            "request failed (code: temporarily_busy)",
+        ] {
+            assert!(super::is_overloaded_wording(detail), "{detail}");
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                529,
+                "{detail}"
+            );
+        }
+        for detail in [
+            "request failed (code: account_expired)",
+            "request failed (code: account_not_active)",
+            "request failed (code: org_suspended)",
+            "request failed (code: organization_inactive)",
+            "request failed (code: trial_exhausted)",
+            "request failed (code: free_trial_exhausted)",
+            "request failed (code: credits_ran_out)",
+            "request failed (code: payment_method_required)",
+            "request failed (code: no_payment_method)",
+            "request failed (code: billing_not_enabled)",
+        ] {
+            assert!(super::is_account_billing_wording(detail), "{detail}");
+            assert!(super::is_quota_account_wording(detail), "{detail}");
+        }
+        for detail in [
+            "request failed (code: trial_exhausted)",
+            "request failed (code: free_trial_exhausted)",
+            "request failed (code: credits_ran_out)",
+            "request failed (code: payment_method_required)",
+            "request failed (code: payment_method_missing)",
+            "request failed (code: no_payment_method)",
+            "request failed (code: billing_not_enabled)",
+            "request failed (code: free_tier_exhausted)",
+        ] {
+            assert!(super::is_clear_account_wording(detail), "{detail}");
+        }
+        assert!(super::is_quota_wording(
+            "request failed (code: free_tier_exhausted)"
+        ));
+        for detail in [
+            "request failed (code: unsupported_model)",
+            "request failed (code: model_unsupported)",
+            "request failed (code: no_such_model)",
+            "request failed (code: model_does_not_exist)",
+            "request failed (code: unknown_deployment)",
+            "request failed (code: invalid_deployment)",
+            "request failed (code: deployment_not_available)",
+            "request failed (code: model_not_active)",
+            "request failed (code: model_inactive)",
+            "request failed (code: unknown_endpoint)",
+        ] {
+            assert!(super::is_invalid_model_wording(detail), "{detail}");
+        }
+        assert!(!super::is_invalid_model_wording(
+            "request failed (code: unsupported_model_parameter)"
+        ));
+        for detail in [
+            "request failed (code: context_limit_exceeded)",
+            "request failed (code: max_context_exceeded)",
+            "request failed (code: input_length_exceeded)",
+            "request failed (code: max_input_length_exceeded)",
+            "request failed (code: input_token_limit_exceeded)",
+        ] {
+            assert!(super::is_context_overflow_wording(detail), "{detail}");
+        }
+        for detail in [
+            "request failed (code: response_blocked)",
+            "request failed (code: safety_rejected)",
+            "request failed (code: blocked_content)",
+            "request failed (code: moderation_rejected)",
+            "request failed (code: flagged_content)",
+        ] {
+            assert!(super::is_content_filter_wording(detail), "{detail}");
+            assert!(super::is_content_filter_only_wording(detail), "{detail}");
+        }
+        for (error, want) in [
+            (json!({"type": "throttling_exception"}), 429),
+            (json!({"type": "login_required"}), 401),
+            (json!({"type": "permission_required"}), 403),
+            (json!({"type": "gateway_overloaded"}), 529),
+            (json!({"type": "account_expired"}), 402),
+            (json!({"type": "free_tier_exhausted"}), 429),
+            (json!({"type": "unsupported_model"}), 400),
+            (json!({"type": "context_limit_exceeded"}), 400),
+            (json!({"type": "response_blocked"}), 403),
+            // Standard containers state the verdict in
+            // their entries, as `errors[]` already did.
+            (
+                json!({"error": {"innererror": {"code": "insufficient_quota"}}}),
+                429,
+            ),
+            (
+                json!({"error": {"inner_error": {"code": "invalid_api_key"}}}),
+                401,
+            ),
+            (
+                json!({"data": {"error": {"code": "rate_limit_error"}}}),
+                429,
+            ),
+            (
+                json!({"result": {"error": {"code": "insufficient_quota"}}}),
+                429,
+            ),
+            (json!({"fault": {"code": "insufficient_quota"}}), 429),
+            (json!({"exception": {"type": "rate_limit_error"}}), 429),
+            (
+                json!({"error": {"cause": {"code": "invalid_api_key"}}}),
+                401,
+            ),
+            (
+                json!({"error_details": [{"code": "insufficient_quota"}]}),
+                429,
+            ),
+            (
+                json!({"error": {"metadata": {"code": "insufficient_quota"}}}),
+                429,
+            ),
+            // Field spellings state the same typed verdict.
+            (json!({"error": {"errCode": "insufficient_quota"}}), 429),
+            (json!({"error": {"error-code": "insufficient_quota"}}), 429),
+            (json!({"error": {"error_name": "insufficient_quota"}}), 429),
+            (json!({"error": {"errorName": "rate_limit_error"}}), 429),
+            (json!({"error": {"http_status_code": 429}}), 429),
+            (json!({"error": {"error_status": 401}}), 401),
+            (json!({"error": {"errorStatus": "RESOURCE_EXHAUSTED"}}), 429),
+            (json!({"error": {"response_code": 429}}), 429),
+            // Message-field spellings carry the verdict
+            // and its stated wait.
+            (
+                json!({"error": {"msg": "quota exceeded, retry in 60 seconds"}}),
+                429,
+            ),
+            (json!({"error": {"description": "invalid api key"}}), 401),
+            (json!({"error": {"title": "Too Many Requests"}}), 429),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "{error}");
+        }
+        // The detail and typed-numeric readers judge
+        // the same containers/fields (pre-stream parity).
+        let body =
+            json!({"error": {"code": "bad_request", "innererror": {"code": "insufficient_quota"}}});
+        assert!(
+            super::error_detail(&body, 400).contains("insufficient_quota"),
+            "{}",
+            super::error_detail(&body, 400)
+        );
+        assert_eq!(
+            super::typed_numeric_status(&json!({"data": {"error": {"http_status_code": 429}}})),
+            Some(429)
+        );
+        assert_eq!(
+            super::typed_numeric_status(&json!({"error": {"innererror": {"code": 401}}})),
+            Some(401)
+        );
+        // Stated waits in the same containers, the
+        // protobuf Duration object, and a `reason`
+        // message.
+        for (body, want) in [
+            (json!({"error": {"innererror": {"retry_after": 60}}}), 60),
+            (json!({"data": {"retry_after": 60}}), 60),
+            (json!({"fault": {"retry_after": 60}}), 60),
+            (json!({"error": {"metadata": {"retry_after": 60}}}), 60),
+            (json!({"error": {"msg": "retry in 60 seconds"}}), 60),
+            (
+                json!({"error": {"reason": "quota exceeded, retry in 60 seconds"}}),
+                60,
+            ),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(want)),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            super::body_stated_wait(
+                &json!({"error": {"retry_delay": {"seconds": 60, "nanos": 500_000_000}}})
+            ),
+            Some(Duration::from_millis(60_500))
+        );
+        for (text, want) in [
+            ("retry in at least 60 seconds", 60),
+            ("retry after at least 5 minutes", 300),
+            ("wait at least 30 seconds", 30),
+            ("retry in around 60 seconds", 60),
+            ("retry in roughly 60 seconds", 60),
+            ("do not retry for 60 seconds", 60),
+            ("don't retry for 5 minutes", 300),
+            ("no retries for 60 seconds", 60),
+            ("retry_after_seconds=60", 60),
+            ("retry_in_seconds: 60", 60),
+            ("wait_seconds: 60", 60),
+            ("cooldown_seconds: 60", 60),
+            ("backoff: 60 seconds", 60),
+            ("back-off for 60 seconds", 60),
+            ("retry in 1_000 seconds", 1000),
+            ("retry in +60 seconds", 60),
+            ("retry in half an hour", 1800),
+            ("retry after PT5M", 300),
+            ("retry_delay: PT1M30S", 90),
+        ] {
+            assert_eq!(
+                parse_stated_wait(text),
+                Some(Duration::from_secs(want)),
+                "{text}"
+            );
+        }
+        // Credential shapes the scrubber leaked: the
+        // AWS secret-access-key field, a Slack
+        // rotation token, and a Google refresh token.
+        for input in [
+            "secret_access_key = wJalrXUtnFEMIK7MDENGbPxRfiCYzAbCdEfGh",
+            "aws_secret_access_key: wJalrXUtnFEMIK7MDENGbPxRfiCYzAbCdEfGh",
+            "token xoxe-abcdefghij0123456789klmnop",
+            "refresh 1//0gabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ",
+        ] {
+            let scrubbed = scrub_upstream_error_message(input);
+            assert!(scrubbed.contains("[redacted]"), "{input} -> {scrubbed}");
+            assert!(
+                !scrubbed.contains("wJalrXUtn")
+                    && !scrubbed.contains("abcdefghij0123")
+                    && !scrubbed.contains("0gabcdefghij"),
+                "{input} -> {scrubbed}"
+            );
         }
     }
 }

@@ -710,6 +710,19 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "add-payment-method",
         "add.payment.method",
         "addpaymentmethod",
+        // Wave 116 batch A: the exhausted free
+        // tier is the free-allowance account state
+        // every sibling shares.
+        "free tier exhausted",
+        "free_tier_exhausted",
+        "free-tier-exhausted",
+        "free.tier.exhausted",
+        "freetierexhausted",
+        "free tier limit reached",
+        "free_tier_limit_reached",
+        "free-tier-limit-reached",
+        "free.tier.limit.reached",
+        "freetierlimitreached",
     ];
     ACCOUNT_BLOCKED_NEEDLES
         .iter()
@@ -777,6 +790,8 @@ fn is_model_scope_wording(lower: &str) -> bool {
         // provider reading.
         "allowance exceeded for this model",
         "allowance_exceeded_for_this_model",
+        "free tier exhausted for this model",
+        "free_tier_exhausted_for_this_model",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -2860,6 +2875,76 @@ mod tests {
                 Outcome::ContextOverflow { .. }
             ),
             "message_too_long fails over to a larger window"
+        );
+    }
+
+    #[test]
+    fn standard_typed_verdict_codes_wave116() {
+        // Wave 116 batch A: the account/quota codes
+        // core learned stated only as `error.code` on
+        // a 400 stopped the chain (or cooled one model
+        // while siblings re-burned the account), where
+        // their spaced twins book the provider verdict.
+        let c = classifier(default_error_rules());
+        for detail in [
+            "request failed (code: trial_exhausted)",
+            "request failed (code: free_trial_exhausted)",
+            "request failed (code: credits_ran_out)",
+            "request failed (code: payment_method_required)",
+            "request failed (code: no_payment_method)",
+            "request failed (code: billing_not_enabled)",
+            "request failed (code: account_expired)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert_eq!(
+                fb(&o).scope,
+                vibe_router_core::CooldownScope::Provider,
+                "{detail}: {o:?}"
+            );
+        }
+        let o = c.classify(429, "request failed (code: free_tier_exhausted)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Provider);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "quota floor: {o:?}"
+        );
+        for detail in [
+            "request failed (code: throttling_exception)",
+            "request failed (code: concurrent_request_limit)",
+            "request failed (code: gateway_overloaded)",
+            "request failed (code: no_capacity)",
+        ] {
+            let o = c.classify(400, detail, 0);
+            assert!(
+                matches!(o, Outcome::Fallback(_)),
+                "{detail} paces instead of stopping the chain: {o:?}"
+            );
+        }
+        for detail in [
+            "request failed (code: login_required)",
+            "request failed (code: permission_required)",
+            "request failed (code: response_blocked)",
+        ] {
+            assert!(
+                matches!(
+                    c.classify(400, detail, 0),
+                    Outcome::FailoverNoCooldown { .. }
+                ),
+                "{detail} fails over without cooling"
+            );
+        }
+        let o = c.classify(400, "request failed (code: unsupported_model)", 0);
+        assert_eq!(fb(&o).scope, vibe_router_core::CooldownScope::Model);
+        assert!(
+            fb(&o).cooldown >= Some(Duration::from_secs(600)),
+            "dead-candidate cooldown: {o:?}"
+        );
+        assert!(
+            matches!(
+                c.classify(400, "request failed (code: context_limit_exceeded)", 0),
+                Outcome::ContextOverflow { .. }
+            ),
+            "context_limit_exceeded fails over to a larger window"
         );
     }
 }
