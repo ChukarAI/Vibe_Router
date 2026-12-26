@@ -6,6 +6,57 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 120 numbers/deploy**: binary
+  17,356,856 bytes (17.36 MB / 16.55 MiB, sha256
+  `4795fa44...5ae`), 2906 tests listed (batch C
+  full run 2905 pass, sole failure the sandbox
+  UDP-loopback environmental), local models 64
+  entries (24 stated tier: strong 8, standard 12,
+  weak 4; 52 latency p50, 53 offer), Rust 280,281
+  lines (crates .rs), demo 12 beats exit 0. Local
+  deploy runs the wave-120 binary (sha256 verified,
+  wave-119 kept bak-pre-wave120): assignment 200,
+  models 200, all roles ready `observed_success`,
+  bounded `daily-free` exact OK in 2.78s. External
+  VM sync in the wave-120 delta.
+- **Wave 120 batch A quota/key**: clearly-correct
+  deferred verdicts (typed capacity_exceeded
+  overload, bandwidth/connection-limit pacing,
+  plan-required account state, typed
+  model_deprecated/sunset/end-of-life and
+  repository-not-found dead-candidate codes);
+  quota/billing verdicts on client/candidate
+  envelopes book 429/402 pre-stream as the
+  in-stream twin does and rotate/mark the tried
+  key, clear-account wording keeps
+  mark-without-rotation; standard service-quota/
+  free-quota, content-filtered and Gemini
+  finishReason content, insufficient-access,
+  not-authed/OAuth-exception, too-many-connections
+  and model-loading codes; HubSpot category and
+  Stripe decline_code envelope fields across every
+  error reader; day-unit and estimated-time/
+  available/next-retry stated waits; wider secret
+  scrub prefixes.
+- **Wave 120 batch B load/assignment**: cold admin
+  payload polls bounded at the settled 4s cold
+  bound with retryable 503 + Retry-After instead
+  of hanging short of the 60s cap then panicking
+  into a 500; price-ceiling unknown-price and
+  daily-budget unknown-free verdicts retryable 503
+  while catalog replay pending instead of terminal
+  403/429 (stated verdicts stay terminal);
+  deploy-script cmdline reads bounded.
+- **Wave 120 batch C first-touch**: unknown-path
+  404 no longer advertises axum's method-router
+  Allow on an unregistered verb; one-slip endpoint
+  typos earn did-you-mean; install.sh names every
+  required tool before any download; both
+  installers read the combined `*./name` checksum
+  spelling; install.ps1 refuses a file:// mirror
+  by name; proof/demo merge uppercase NO_PROXY;
+  proof.sh refuses a control-carrying API key at
+  setup.
 - **Wave 119 numbers/deploy**: binary
   17,311,992 bytes (17.31 MB / 16.51 MiB, sha256
   `c7cbc85e...468`), 2898 tests listed (batch C
