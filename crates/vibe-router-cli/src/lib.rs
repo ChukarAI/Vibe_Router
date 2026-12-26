@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 use vibe_router_config::connect::{valid_env_name as is_valid_env_name, ConnectTool};
 use vibe_router_config::AppConfig;
@@ -466,7 +467,218 @@ pub struct ServeArgs {
 }
 
 pub fn run() -> Result<()> {
-    dispatch(Cli::parse())
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    match Cli::try_parse_from(&argv) {
+        Ok(cli) => dispatch(cli),
+        Err(err) => {
+            // Same rendering/exit contract as `Cli::parse`
+            // (help/version to stdout, exit 0; errors to
+            // stderr, exit 2), plus the did-you-mean tip
+            // below.
+            let lossy: Vec<String> = argv
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            let rendered = render_cli_error(&err, &lossy);
+            if err.use_stderr() {
+                eprint!("{rendered}");
+            } else {
+                print!("{rendered}");
+            }
+            std::process::exit(err.exit_code());
+        }
+    }
+}
+
+/// Clap's own did-you-mean needs its `suggestions`
+/// feature, which pulls a new third-party crate (strsim)
+/// into a zero-new-deps workspace (wave-118 batch C
+/// deferred). The same tip is computable from what clap
+/// already hands back: the error context names the
+/// rejected subcommand/argument, and the command tree
+/// names every candidate. A hand-rolled edit distance
+/// over those candidates is the whole feature.
+fn render_cli_error(err: &clap::Error, argv: &[String]) -> String {
+    let text = err.render().to_string();
+    let Some(tip) = cli_error_tip(err, argv) else {
+        return text;
+    };
+    match text.find("\n\nUsage:") {
+        Some(pos) => format!("{}\n\n  tip: {tip}{}", &text[..pos], &text[pos..]),
+        None => format!("{text}  tip: {tip}\n"),
+    }
+}
+
+fn cli_error_tip(err: &clap::Error, argv: &[String]) -> Option<String> {
+    let context_string = |kind: ContextKind| {
+        err.context().find_map(|(k, v)| match (k, v) {
+            (k, ContextValue::String(value)) if k == kind => Some(value.clone()),
+            _ => None,
+        })
+    };
+    let mut root = Cli::command();
+    root.build();
+    let cmd = command_at(&root, argv);
+    match err.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let invalid = context_string(ContextKind::InvalidSubcommand)?;
+            let mut candidates: Vec<String> = cmd
+                .get_subcommands()
+                .flat_map(|sub| {
+                    std::iter::once(sub.get_name().to_string())
+                        .chain(sub.get_all_aliases().map(str::to_string))
+                })
+                .collect();
+            // `help <typo>` walks into the generated help
+            // command, whose own subcommands are not the
+            // candidates; clap's context list is.
+            for (kind, value) in err.context() {
+                if kind == ContextKind::ValidSubcommand {
+                    if let ContextValue::Strings(list) = value {
+                        for name in list {
+                            if !candidates.contains(name) {
+                                candidates.push(name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            if !candidates.iter().any(|name| name == "help") {
+                candidates.push("help".to_string());
+            }
+            closest_name(&invalid, &candidates)
+                .map(|name| format!("a similar subcommand exists: '{name}'"))
+        }
+        ErrorKind::UnknownArgument => {
+            let invalid = context_string(ContextKind::InvalidArg)?;
+            let long = invalid.strip_prefix("--")?.split('=').next()?;
+            if long.is_empty() {
+                return None;
+            }
+            let candidates: Vec<String> = cmd
+                .get_arguments()
+                .filter_map(|arg| arg.get_long_and_visible_aliases())
+                .flatten()
+                .map(str::to_string)
+                .collect();
+            closest_name(long, &candidates)
+                .map(|name| format!("a similar argument exists: '--{name}'"))
+        }
+        _ => None,
+    }
+}
+
+/// The deepest command the argv plainly entered, for
+/// candidate selection: subcommand tokens descend, flag
+/// values are skipped (a `--config models` value is not
+/// the `models` subcommand), and the first positional
+/// that matches no subcommand stops the walk with the
+/// command already entered (`alias set <name> --confg`
+/// judges against `set`'s flags).
+fn command_at<'a>(root: &'a clap::Command, argv: &[String]) -> &'a clap::Command {
+    let mut cmd = root;
+    let mut i = 1;
+    while i < argv.len() {
+        let token = &argv[i];
+        if token == "--" {
+            break;
+        }
+        if let Some(long) = token.strip_prefix("--") {
+            if !long.contains('=') {
+                let name = long;
+                let takes_value = cmd
+                    .get_arguments()
+                    .any(|arg| arg.get_long() == Some(name) && arg.get_action().takes_values());
+                if takes_value {
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            // A short cluster whose last letter takes a
+            // value consumes the next token (`-c file`).
+            if let Some(last) = token[1..].chars().last() {
+                let takes_value = cmd
+                    .get_arguments()
+                    .any(|arg| arg.get_short() == Some(last) && arg.get_action().takes_values());
+                if takes_value {
+                    i += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        match cmd.get_subcommands().find(|sub| {
+            sub.get_name() == token || sub.get_all_aliases().any(|alias| alias == token)
+        }) {
+            Some(sub) => {
+                cmd = sub;
+                i += 1;
+            }
+            None => break,
+        }
+    }
+    cmd
+}
+
+/// The candidate a typo plainly meant, if any: edit
+/// distance 1 always, 2 for inputs of 4+ characters, or
+/// a plain prefix of 3+ characters either way
+/// (`provid` -> `providers`). Case slips count as
+/// distance 0 (`Serve` -> `serve`). Anything further is
+/// no suggestion rather than a wrong one.
+fn closest_name<'a>(input: &str, candidates: &'a [String]) -> Option<&'a str> {
+    let lowered = input.to_ascii_lowercase();
+    let mut best: Option<(usize, &str)> = None;
+    for candidate in candidates {
+        if candidate == input {
+            continue;
+        }
+        let cand_lowered = candidate.to_ascii_lowercase();
+        let mut distance = edit_distance(&lowered, &cand_lowered);
+        let prefix = lowered.len() >= 3
+            && (cand_lowered.starts_with(&lowered) || lowered.starts_with(&cand_lowered));
+        if prefix {
+            distance = distance.min(1);
+        }
+        let plausible = distance <= 1 || (distance == 2 && lowered.len() >= 4);
+        if plausible && best.is_none_or(|(best_distance, _)| distance < best_distance) {
+            best = Some((distance, candidate));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Optimal-string-alignment edit distance (Levenshtein
+/// plus one adjacent transposition, so `--prot` is one
+/// slip from `--port`, not two).
+fn edit_distance(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut rows: Vec<Vec<usize>> = (0..=a.len())
+        .map(|i| {
+            let mut row = vec![0; b.len() + 1];
+            row[0] = i;
+            row
+        })
+        .collect();
+    for (j, cell) in rows[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let substitution = usize::from(a[i - 1] != b[j - 1]);
+            rows[i][j] = (rows[i - 1][j] + 1)
+                .min(rows[i][j - 1] + 1)
+                .min(rows[i - 1][j - 1] + substitution);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                rows[i][j] = rows[i][j].min(rows[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    rows[a.len()][b.len()]
 }
 
 /// Top-level serve flags (`--host`/`--port`/`--profile` before
@@ -1181,6 +1393,29 @@ fn auth_banner_lines((inference_keyed, admin_keyed): (bool, bool)) -> [String; 2
         format!("Auth:      {inference}"),
         format!("           {admin}"),
     ]
+}
+
+/// Centre the banner title over the final box width
+/// (wave 119 batch C): serve pre-padded the title to 58
+/// cells, then measured the box width over lines
+/// including that placeholder, so the pad centred the
+/// title over 58 while the rendered box was the longest
+/// real line (49) — the title sat five cells right of
+/// centre, unlike the README example. The width is the
+/// longest non-title line (or the title itself).
+fn center_banner_title(lines: &mut [String], title: &str) {
+    if lines.is_empty() {
+        return;
+    }
+    let width = lines
+        .iter()
+        .skip(1)
+        .map(|line| display_width(line))
+        .max()
+        .unwrap_or(0)
+        .max(display_width(title));
+    let pad = width.saturating_sub(display_width(title)) / 2;
+    lines[0] = format!("{}{title}", " ".repeat(pad));
 }
 
 fn render_banner(lines: &[String]) -> String {
@@ -2351,7 +2586,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
         {
             let title = banner_title();
             let mut lines = vec![
-                format!("{title:^58}"),
+                title.clone(),
                 format!("Endpoint:  {base_url}/v1"),
                 format!("Claude:    {base_url}/v1/messages"),
                 format!("Dashboard: {base_url}/"),
@@ -2391,9 +2626,7 @@ fn cmd_serve(args: ServeArgs) -> Result<()> {
                 );
             }
             // Center the title over the final box width.
-            let width = lines.iter().map(|l| display_width(l)).max().unwrap_or(58);
-            let pad = width.saturating_sub(display_width(&title)) / 2;
-            lines[0] = format!("{}{title}", " ".repeat(pad));
+            center_banner_title(&mut lines, &title);
             // Broken pipe on the banner must not kill the server
             // (emit treats EPIPE as clean; other errors surface).
             emit(&format!("{}\n", render_banner(&lines)))?;
@@ -8618,6 +8851,193 @@ async fn execute_mcp_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_typos_earn_a_did_you_mean_tip_without_a_new_dep() {
+        // Wave 119 batch C (wave-118 deferred): clap's
+        // suggestions feature would add strsim to a
+        // zero-new-deps workspace, so `serv` / `--prot`
+        // earned a bare error. The tip is computed from
+        // clap's error context + command tree instead.
+        let render = |argv: &[&str]| {
+            let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let err = match Cli::try_parse_from(argv) {
+                Ok(_) => panic!("{argv:?} must not parse"),
+                Err(err) => err,
+            };
+            render_cli_error(&err, &owned)
+        };
+        for (argv, tip) in [
+            (
+                &["vibe-router", "serv"][..],
+                "tip: a similar subcommand exists: 'serve'",
+            ),
+            (
+                &["vibe-router", "Serve"][..],
+                "tip: a similar subcommand exists: 'serve'",
+            ),
+            (
+                &["vibe-router", "model"][..],
+                "tip: a similar subcommand exists: 'models'",
+            ),
+            (
+                &["vibe-router", "config", "validat"][..],
+                "tip: a similar subcommand exists: 'validate'",
+            ),
+            (
+                &["vibe-router", "help", "serv"][..],
+                "tip: a similar subcommand exists: 'serve'",
+            ),
+            (
+                &["vibe-router", "--prot", "20128"][..],
+                "tip: a similar argument exists: '--port'",
+            ),
+            (
+                &[
+                    "vibe-router",
+                    "models",
+                    "--endpont",
+                    "http://127.0.0.1:20128",
+                ][..],
+                "tip: a similar argument exists: '--endpoint'",
+            ),
+            (
+                &["vibe-router", "alias", "set", "a", "b", "--confg", "x.toml"][..],
+                "tip: a similar argument exists: '--config'",
+            ),
+            // A flag value spelled like a subcommand is
+            // not entered as one: the typo after it is
+            // still judged at the top level.
+            (
+                &["vibe-router", "--config", "models", "serv"][..],
+                "tip: a similar subcommand exists: 'serve'",
+            ),
+        ] {
+            let text = render(argv);
+            assert!(text.contains(tip), "{argv:?}: {text}");
+            assert!(text.contains("Usage:"), "{argv:?}: {text}");
+        }
+        // Nothing plausible: no invented suggestion.
+        for argv in [
+            &["vibe-router", "xyzzy"][..],
+            &["vibe-router", "--bogus"][..],
+            &["vibe-router", "env", "bogus"][..],
+        ] {
+            let text = render(argv);
+            assert!(!text.contains("tip:"), "{argv:?}: {text}");
+        }
+        // Help/version rendering is untouched.
+        for argv in [
+            &["vibe-router", "--help"][..],
+            &["vibe-router", "--version"][..],
+        ] {
+            let text = render(argv);
+            assert!(!text.contains("tip:"), "{argv:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn install_ps1_path_note_resolves_junction_targets() {
+        // Wave 119 batch C (wave-118 deferred, static:
+        // no PowerShell in this VM): GetFullPath does
+        // not resolve a junction/symlink, so a PATH
+        // entry through one falsely read as "not on
+        // PATH". The canonicaliser must walk reparse
+        // points to their targets before comparing.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            install_ps1.contains("function Resolve-ReparsePath"),
+            "reparse resolver present"
+        );
+        assert!(
+            install_ps1.contains("$item.LinkType") && install_ps1.contains("$item.Target"),
+            "junction/symlink target read"
+        );
+        assert!(
+            install_ps1.contains(
+                "$full = Resolve-ReparsePath ([System.IO.Path]::GetFullPath($candidate))"
+            ),
+            "canonical dir resolves reparse points"
+        );
+    }
+
+    #[test]
+    fn installer_argument_contract_wave119() {
+        // Wave 119 batch C: install.sh/install.ps1
+        // silently ignored arguments, so `--help` (or
+        // any typo'd flag) went straight to downloading
+        // and installing — the proof/demo argument
+        // contract from wave 92, missed on the
+        // installers. Help exits 0 with usage; anything
+        // else is a usage error; neither downloads.
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for (argv, want_success) in [
+            (vec!["--help"], true),
+            (vec!["-h"], true),
+            (vec!["--bogus"], false),
+            (vec!["--help", "extra"], false),
+            (vec!["1.0.0"], false),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .args(&argv)
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(out.status.success(), want_success, "{argv:?}: {text}");
+            assert!(text.contains("Usage: install.sh"), "{argv:?}: {text}");
+            assert!(!text.contains("Downloading"), "{argv:?}: {text}");
+        }
+        // install.ps1 parity (static: no PowerShell in
+        // this VM).
+        let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+        assert!(
+            install_ps1.contains("if ($args.Count -gt 0)"),
+            "ps1 argument contract present"
+        );
+        assert!(
+            install_ps1.contains("the installer takes no arguments"),
+            "ps1 refusal names the contract"
+        );
+    }
+
+    #[test]
+    fn banner_title_centers_over_the_final_box_width() {
+        // Wave 119 batch C: serve pre-padded the title
+        // to 58 cells and then measured the box width
+        // including that placeholder, centring over 58
+        // while the rendered box was 49 wide — the
+        // title sat five cells right of centre, unlike
+        // the README example the wave-92 test renders
+        // by hand. Centre over the real lines.
+        let title = "VIBE ROUTER v0.1.0";
+        let mut lines: Vec<String> = [
+            title,
+            "Endpoint:  http://127.0.0.1:20128/v1",
+            "Claude:    http://127.0.0.1:20128/v1/messages",
+            "Dashboard: http://127.0.0.1:20128/",
+            "Auth:      inference open (no API key required)",
+            "           dashboard admin open (no key required)",
+            "Profile:   workstation (RAM: 8192MB, Cores: 4)",
+            "Providers: 2",
+            "Storage:   vibe-router.db",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+        center_banner_title(&mut lines, title);
+        assert_eq!(lines[0], format!("{}VIBE ROUTER v0.1.0", " ".repeat(15)));
+        let rendered = render_banner(&lines);
+        assert!(
+            rendered.contains("│                VIBE ROUTER v0.1.0                 │"),
+            "title centred in the box:\n{rendered}"
+        );
+    }
 
     #[test]
     fn version_triple_parses_plain_versions_only() {

@@ -9,6 +9,32 @@
 #   VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
 $ErrorActionPreference = "Stop"
 
+# Argument contract first (wave 119 batch C,
+# install.sh parity): arguments were silently ignored,
+# so `install.ps1 --help` — or any typo'd flag — went
+# straight to downloading and installing. Help prints
+# usage and returns; any other argument is refused by
+# name. Neither downloads anything, and the argument
+# itself is never echoed.
+if ($args.Count -gt 0) {
+    if ($args.Count -eq 1 -and $args[0] -in @('-h', '--help', '-Help')) {
+        Write-Host @"
+Usage: install.ps1
+
+Downloads the prebuilt Vibe Router binary for Windows
+from GitHub Releases, verifies its SHA-256 checksum,
+and installs it. Takes no arguments; environment
+overrides:
+
+  VIBE_ROUTER_VERSION      version to install (default: latest release)
+  VIBE_ROUTER_INSTALL_DIR  install directory (default: %LOCALAPPDATA%\VibeRouter\bin)
+  VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
+"@
+        return
+    }
+    throw "install: unexpected argument; the installer takes no arguments (use the VIBE_ROUTER_* environment overrides)"
+}
+
 # Windows PowerShell 5.1 can default to TLS 1.0/1.1,
 # which GitHub refuses; the download then failed with
 # a generic web error the script blamed on unpublished
@@ -391,6 +417,47 @@ try {
     # does not run bare commands from the cwd), and
     # a drive root keeps its trailing separator (the
     # wave-117 drive-relative trap).
+    # Wave 119 batch C (wave-118 deferred): GetFullPath
+    # does not resolve a junction/symlink, so a PATH
+    # entry through one (C:\link\bin where C:\link is a
+    # junction to the install dir's parent) still read
+    # as a different directory and the note falsely
+    # said not on PATH — install.sh's physical-directory
+    # comparison resolved the symlink twin. Walk the
+    # components, rewriting the first reparse point
+    # found to its target (relative symlink targets
+    # resolve against the link's parent), and repeat
+    # for chained links; the hop cap keeps a link cycle
+    # bounded, falling back to the spelling comparison.
+    # Segments that do not exist yet are kept as-is, so
+    # a not-yet-created tail under a junction still
+    # resolves through its existing parent.
+    function Resolve-ReparsePath([string]$Path) {
+        for ($hop = 0; $hop -lt 40; $hop++) {
+            $root = [System.IO.Path]::GetPathRoot($Path)
+            if (-not $root) { return $Path }
+            $current = $root
+            $rewritten = $null
+            foreach ($segment in ($Path.Substring($root.Length) -split '[\\/]+' |
+                    Where-Object { $_ })) {
+                $current = Join-Path $current $segment
+                $item = Get-Item -LiteralPath $current -Force `
+                    -ErrorAction SilentlyContinue
+                if ($item -and $item.LinkType -and $item.Target) {
+                    $target = @($item.Target)[0]
+                    if (-not [System.IO.Path]::IsPathRooted($target)) {
+                        $target = Join-Path (Split-Path -Parent $current) $target
+                    }
+                    $tail = $Path.Substring($current.Length).TrimStart('\', '/')
+                    $rewritten = if ($tail) { Join-Path $target $tail } else { $target }
+                    break
+                }
+            }
+            if (-not $rewritten) { return $Path }
+            $Path = [System.IO.Path]::GetFullPath($rewritten)
+        }
+        return $Path
+    }
     function Get-CanonicalDir([string]$Path) {
         if (-not $Path) { return "" }
         try {
@@ -398,7 +465,7 @@ try {
             if (-not [System.IO.Path]::IsPathRooted($candidate)) {
                 $candidate = Join-Path (Get-Location).Path $candidate
             }
-            $full = [System.IO.Path]::GetFullPath($candidate)
+            $full = Resolve-ReparsePath ([System.IO.Path]::GetFullPath($candidate))
         } catch {
             return $Path
         }

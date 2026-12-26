@@ -11,6 +11,41 @@
 #                            override exists for mirrors and local testing)
 set -eu
 
+# Argument contract first (wave 119 batch C, proof/demo
+# parity from wave 92): arguments were silently ignored,
+# so `install.sh --help` — or any typo'd flag — went
+# straight to downloading and installing. Help prints
+# usage and exits 0; any other argument is a usage
+# error. Neither downloads anything. The argument
+# itself is never echoed (it may carry a secret or
+# control characters).
+usage() {
+  cat <<'EOF'
+Usage: install.sh
+
+Downloads the prebuilt Vibe Router binary for this
+platform from GitHub Releases, verifies its SHA-256
+checksum, and installs it. Takes no arguments;
+environment overrides:
+
+  VIBE_ROUTER_VERSION      version to install (default: latest release)
+  VIBE_ROUTER_INSTALL_DIR  install directory (default: ~/.local/bin)
+  VIBE_ROUTER_BASE_URL     release-asset base URL (mirrors / local testing)
+EOF
+}
+case "${1:-}" in
+  -h|--help)
+    [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+    usage
+    exit 0
+    ;;
+esac
+if [ "$#" -gt 0 ]; then
+  echo "install: unexpected argument; the installer takes no arguments (use the VIBE_ROUTER_* environment overrides)" >&2
+  usage >&2
+  exit 2
+fi
+
 REPO="ChukarAI/Vibe_Router"
 
 # curl is the download tool; without it the first use

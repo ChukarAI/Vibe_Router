@@ -22074,13 +22074,96 @@ fn serve_asset(data: impl AsRef<[u8]>, mime: &'static str) -> Response {
 
 // ---------------------------------------------------------------- router
 
+/// The method(s) a known path serves, for the 405 body
+/// (wave 119 batch C): the `Allow` header named them, but
+/// the body a stranger/agent actually reads named none, so
+/// the remedy meant knowing to look at a header many
+/// clients never print. Mirrors the route table in
+/// `router()` below (parameterised routes by prefix);
+/// `None` keeps the bare message rather than inventing a
+/// method for a path this table does not know.
+fn allowed_methods(path: &str) -> Option<&'static str> {
+    // Parameterised routes first: their prefixes share
+    // spellings with exact routes below (`/api/rates`
+    // itself is GET/POST, `/api/rates/{model}` DELETE).
+    for (prefix, methods) in [
+        ("/v1/models/", "GET"),
+        ("/api/providers/", "DELETE"),
+        ("/api/combos/", "DELETE"),
+        ("/api/aliases/", "DELETE"),
+        ("/api/proxies/", "DELETE"),
+        ("/api/rates/", "DELETE"),
+    ] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            // `:id` routes take one segment; the wildcard
+            // routes (`models/*id`, `rates/*model`) take
+            // the rest whole.
+            let wildcard = prefix == "/v1/models/" || prefix == "/api/rates/";
+            if !rest.is_empty() && (wildcard || !rest.contains('/')) {
+                return Some(methods);
+            }
+            return None;
+        }
+    }
+    Some(match path {
+        "/v1/chat/completions"
+        | "/v1/messages"
+        | "/v1/messages/count_tokens"
+        | "/v1/responses"
+        | "/v1/embeddings"
+        | "/v1/rerank"
+        | "/v1/moderations"
+        | "/v1/audio/speech"
+        | "/v1/audio/transcriptions"
+        | "/v1/audio/translations"
+        | "/v1/images/generations"
+        | "/v1/images/edits"
+        | "/api/cache/purge"
+        | "/api/alerts/test" => "POST",
+        "/api/providers" | "/api/combos" | "/api/aliases" | "/api/proxies" | "/api/rates" => {
+            "GET or POST"
+        }
+        "/"
+        | "/v1/models"
+        | "/v1/assignment"
+        | "/health/live"
+        | "/healthz"
+        | "/health/ready"
+        | "/readyz"
+        | "/api/assignment"
+        | "/api/status"
+        | "/api/metrics"
+        | "/api/connect"
+        | "/api/relay/worker.js"
+        | "/api/costs"
+        | "/api/health"
+        | "/api/free-tiers"
+        | "/api/usage/recent"
+        | "/api/usage/export"
+        | "/api/usage/totals"
+        | "/api/usage/daily"
+        | "/api/cache/stats" => "GET",
+        _ => return None,
+    })
+}
+
+/// The one 405 message every surface uses: the method and
+/// path as sent, plus the method(s) that would have
+/// worked when the path is a known route.
+fn method_not_allowed_message(method: &Method, path: &str) -> String {
+    match allowed_methods(path) {
+        Some(allowed) => format!("method not allowed: {method} {path} (use {allowed})"),
+        None => format!("method not allowed: {method} {path}"),
+    }
+}
+
 /// 405 for a known `/v1/*` (or dashboard) path hit with the wrong
 /// method, in the surface's envelope. Axum adds the `Allow`
 /// header itself for method-router fallbacks. `/v1/messages`
 /// speaks Anthropic; everything else under `/v1` speaks OpenAI.
 async fn method_not_allowed(uri: Uri, method: Method) -> Response {
     let path = uri.path();
-    let message = format!("method not allowed: {method} {path}");
+    let message = method_not_allowed_message(&method, path);
     if is_anthropic_path(path) {
         anthropic_error(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -22109,7 +22192,7 @@ async fn method_not_allowed(uri: Uri, method: Method) -> Response {
 async fn admin_method_not_allowed(OriginalUri(uri): OriginalUri, method: Method) -> Response {
     admin_error(
         StatusCode::METHOD_NOT_ALLOWED,
-        &format!("method not allowed: {method} {}", uri.path()),
+        &method_not_allowed_message(&method, uri.path()),
         "invalid_request_error",
         "method_not_allowed",
     )
@@ -22185,7 +22268,7 @@ async fn unknown_path(
             if vibe_router_ui::get(path.trim_start_matches('/')).is_some() {
                 let mut resp = admin_error(
                     StatusCode::METHOD_NOT_ALLOWED,
-                    &format!("method not allowed: {method} {path}"),
+                    &format!("method not allowed: {method} {path} (use GET or HEAD)"),
                     "invalid_request_error",
                     "method_not_allowed",
                 );
@@ -24435,6 +24518,68 @@ mod wave76_batch_b_tests {
         assert_eq!(body["error"]["code"], "method_not_allowed", "{body}");
         let resp = request(state, "POST", "/nope.js", &[], Value::Null).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn method_not_allowed_body_names_the_allowed_method() {
+        // Wave 119 batch C (wave-118 deferred): the 405
+        // body named no allowed method — only the `Allow`
+        // header did, and the body is what a stranger/agent
+        // reads. Every surface's 405 now ends with the
+        // remedy, and it must agree with the header.
+        let state = open_state().await;
+        for (method, path, remedy) in [
+            ("GET", "/v1/chat/completions", "(use POST)"),
+            ("GET", "/v1/messages", "(use POST)"),
+            ("DELETE", "/v1/models", "(use GET)"),
+            ("POST", "/v1/models/p%2Fm", "(use GET)"),
+            ("POST", "/", "(use GET)"),
+            ("POST", "/health/ready", "(use GET)"),
+            ("PUT", "/api/providers", "(use GET or POST)"),
+            ("GET", "/api/providers/some-id", "(use DELETE)"),
+            ("GET", "/api/rates/p/m", "(use DELETE)"),
+            ("GET", "/api/cache/purge", "(use POST)"),
+            ("POST", "/app.js", "(use GET or HEAD)"),
+        ] {
+            let resp = request(
+                state.clone(),
+                method,
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
+            let allow = resp
+                .headers()
+                .get(header::ALLOW)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.ends_with(remedy),
+                "{method} {path}: {message} (allow: {allow})"
+            );
+            // The body's remedy and the header must not
+            // drift apart: every method the body names is
+            // one the header allows.
+            for named in remedy
+                .trim_start_matches("(use ")
+                .trim_end_matches(')')
+                .split(" or ")
+            {
+                assert!(
+                    allow.split(',').any(|m| m.trim() == named),
+                    "{method} {path}: body names {named}, allow: {allow}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
