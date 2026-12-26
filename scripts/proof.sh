@@ -642,22 +642,38 @@ print(json.dumps(bodies[sys.argv[1]]))
 
 echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 
-# 1. Health probes (unauthenticated by design).
+# 1. Health probes (unauthenticated by design). The
+# body must state ok too (wave 122 batch C): a 200
+# whose body says {"status":"error"} is some other
+# server (or a broken one) on the port, and PASSing
+# it proved nothing about this router.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
-[ "$STATUS" = 200 ] && pass "health/live 200" || fail "health/live status=$STATUS"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok'")"
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ]; then
+  pass "health/live 200"
+else
+  fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
+fi
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok'")"
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
-[ "$STATUS" = 200 ] && pass "health/ready 200" || fail "health/ready status=$STATUS body=$(sanitize_display "$BODY")"
+if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ]; then
+  pass "health/ready 200"
+else
+  fail "health/ready status=$STATUS body=$(sanitize_display "$BODY")"
+fi
 
 # 2. Assignment: every role named and ready, readiness basis stated.
 BODY="$(req GET /v1/assignment)"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" != 200 ]; then
   fail "assignment status=$STATUS"
 else
-  SUMMARY="$(printf '%s' "$BODY" | json_get "','.join(f\"{r}={v.get('model')}[{v.get('status')}/{v.get('readiness',{}).get('basis')}]\" for r,v in sorted(d.get('roles',{}).items()))")"
-  READY="$(printf '%s' "$BODY" | json_get "all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values()) and bool(d.get('roles'))")"
+  SUMMARY="$(printf '%s' "$BODY" | json_get "','.join(f\"{r}={v.get('model') if isinstance(v,dict) else '?'}[{v.get('status') if isinstance(v,dict) else '?'}/{(v.get('readiness') or {}).get('basis') if isinstance(v,dict) and isinstance(v.get('readiness'),dict) else '?'}]\" for r,v in sorted(d.get('roles',{}).items())) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
+  # An error envelope beside ready roles is not a
+  # pass (wave 122 batch C, the completion twin).
+  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('roles'),dict) and bool(d.get('roles')) and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -671,10 +687,14 @@ else
   # p50 of 0 ms (sub-millisecond local model) is a stated
   # figure, and `if m.get(...)` silently uncounted it —
   # unknown is null, never zero.
-  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[]))} models, tier {sum(1 for m in d.get('data',[]) if m.get('tier') is not None)}, latency {sum(1 for m in d.get('data',[]) if m.get('latency_p50_ms') is not None)}\"")"
+  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') is not None) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('latency_p50_ms') is not None) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
   echo "     $COUNTS"
-  N="$(printf '%s' "$BODY" | json_get "sum(1 for m in d.get('data',[]) if isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip())")"
-  [ "${N:-0}" -gt 0 ] 2>/dev/null && pass "catalog non-empty" || fail "catalog empty"
+  # Every entry must carry a real id and no error
+  # envelope may ride beside the list (wave 122
+  # batch C): junk entries counted toward a PASS
+  # the catalog never earned.
+  CATALOG_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('data'),list) and bool(d.get('data')) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip() for m in d.get('data',[]))")"
+  [ "$CATALOG_OK" = True ] && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
 # 4. One real completion. max_tokens is generous on purpose: a
@@ -684,7 +704,11 @@ REQ_ID=""
 BODY="$(req POST /v1/chat/completions "$(json_body chat)")"; STATUS="$(cat "$STATUS_FILE")"
 REQ_ID="$(grep -i '^x-vibe-request-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
 if [ "$STATUS" = 200 ]; then
-  CONTENT="$(printf '%s' "$BODY" | json_get "(d.get('choices') or [{}])[0].get('message',{}).get('content') or ''")"
+  # An error envelope, a finish_reason of "error",
+  # or a non-string content beside a 200 is not a
+  # completion (wave 122 batch C): the stub that
+  # answered all three scored a full PASS.
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and isinstance(c[0]['message'].get('content'),str) and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason')!='error' else '')(d.get('choices') if isinstance(d,dict) else None)")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
@@ -697,7 +721,10 @@ fi
 # 5. Responses surface (Codex path).
 BODY="$(req POST /v1/responses "$(json_body responses)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
-  TEXT="$(printf '%s' "$BODY" | json_get "d.get('output_text') or ''.join(c.get('text','') for o in d.get('output',[]) for c in o.get('content',[]) if isinstance(c,dict))")"
+  # A failed status, an error envelope, or a
+  # non-string output_text is not a response
+  # (wave 122 batch C, the completion twin).
+  TEXT="$(printf '%s' "$BODY" | json_get "(d.get('output_text') if isinstance(d.get('output_text'),str) else ''.join(c['text'] for o in d.get('output',[]) if isinstance(o,dict) for c in o.get('content',[]) if isinstance(c,dict) and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed','incomplete') else ''")"
   has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -707,7 +734,10 @@ fi
 # 6. Anthropic surface (Claude Code path).
 BODY="$(req POST /v1/messages "$(json_body messages)")"; STATUS="$(cat "$STATUS_FILE")"
 if [ "$STATUS" = 200 ]; then
-  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b.get('text','') for b in d.get('content',[]) if isinstance(b,dict))")"
+  # type:error (or any non-message type) beside
+  # text blocks is not a message (wave 122 batch
+  # C, the completion twin).
+  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and isinstance(d.get('content'),list) else ''")"
   has_text "$TEXT" && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -767,8 +797,14 @@ for line in text.splitlines():
         reason = choice.get("finish_reason")
         if reason == "error":
             error = True
-        elif reason:
+        elif isinstance(reason, str) and reason.strip():
             finish = True
+        elif reason is not None:
+            # A numeric/blank finish_reason is not a
+            # clean finish (wave 122 batch C): it
+            # PASSed a stream that never terminated
+            # in any stated way.
+            error = True
 content = bool(content_text.strip())
 if error:
     print("error-frame")

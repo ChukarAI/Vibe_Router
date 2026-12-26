@@ -301,8 +301,12 @@ $MirrorHost = if ($HostPort -match '^\[(.+)\]') { $Matches[1] } else { ($HostPor
 # install.sh parity): [::ffff:7f00:1] and kin went
 # through the proxy. The 127./0. forms are numeric
 # only: a hostname spelled 127.example.com is a
-# remote mirror, not loopback.
-$IsLoopbackMirror = ($MirrorHost -in @('::1', '0:0:0:0:0:0:0:1', '::', '0:0:0:0:0:0:0:0', 'localhost', 'localhost.', '0.0.0.0', '::ffff:0.0.0.0', '::ffff:0:0', '0:0:0:0:0:ffff:0.0.0.0', '0:0:0:0:0:ffff:0:0')) -or ($MirrorHost -match '^(127|0)\.[0-9.]+$') -or ($MirrorHost -match '^(::ffff:|0:0:0:0:0:ffff:)(127\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4})$')
+# remote mirror, not loopback. Wave 122 batch C:
+# the zero-padded mapped-unspecified spellings
+# ([::ffff:0000:0000], any zero-group widths) and
+# the mapped 0.x this-host forms ([::ffff:0.0.0.1])
+# bypass too, as proof.sh's parse already does.
+$IsLoopbackMirror = ($MirrorHost -in @('::1', '0:0:0:0:0:0:0:1', '::', '0:0:0:0:0:0:0:0', 'localhost', 'localhost.', '0.0.0.0')) -or ($MirrorHost -match '^(127|0)\.[0-9.]+$') -or ($MirrorHost -match '^(::ffff:|0:0:0:0:0:ffff:)(127\.[0-9.]+|0\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0{1,4}:0{1,4})$')
 $DownloadArgs = @{}
 if ($IsLoopbackMirror -and (Get-Command Invoke-WebRequest).Parameters.ContainsKey('NoProxy')) {
     $DownloadArgs['NoProxy'] = $true

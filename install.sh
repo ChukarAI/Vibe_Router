@@ -685,12 +685,38 @@ esac
 # bypass explicitly for every loopback spelling.
 set --
 base_host_lower="$(printf '%s' "$base_host" | tr '[:upper:]' '[:lower:]')"
+# The zero-padded mapped-unspecified spellings
+# (`[::ffff:0000:0000]`, any zero-group widths) and
+# the mapped 0.x this-host forms (`[::ffff:0.0.0.1]`)
+# are the same addresses the exact patterns below
+# bypass, and proof.sh bypasses them by parsing
+# (wave 122 batch C); a glob cannot spell the
+# zero-group widths, so judge the mapped tail.
+mapped_unspecified=0
+case "$base_host_lower" in
+  '[::ffff:'*']'|'[0:0:0:0:0:ffff:'*']')
+    mapped_tail="${base_host_lower##*ffff:}"
+    mapped_tail="${mapped_tail%]}"
+    case "$mapped_tail" in
+      *[!0:]*|*:*:*|:*|*:) ;;
+      *:*)
+        mapped_left="${mapped_tail%%:*}"
+        mapped_right="${mapped_tail##*:}"
+        if [ "${#mapped_left}" -le 4 ] && [ "${#mapped_right}" -le 4 ]; then
+          mapped_unspecified=1
+        fi
+        ;;
+    esac
+    ;;
+esac
+if [ "$mapped_unspecified" = 1 ]; then
+  set -- --noproxy '*'
+fi
 case "$base_host_lower" in
   '[::1]'|'[0:0:0:0:0:0:0:1]'|'[::]'|'[0:0:0:0:0:0:0:0]'|\
   '[::ffff:127.'*']'|'[0:0:0:0:0:ffff:127.'*']'|\
   '[::ffff:7f'??':'*']'|'[0:0:0:0:0:ffff:7f'??':'*']'|\
-  '[::ffff:0.0.0.0]'|'[::ffff:0:0]'|\
-  '[0:0:0:0:0:ffff:0.0.0.0]'|'[0:0:0:0:0:ffff:0:0]'|\
+  '[::ffff:0.'*']'|'[0:0:0:0:0:ffff:0.'*']'|\
   localhost|localhost.)
     set -- --noproxy '*'
     ;;

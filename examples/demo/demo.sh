@@ -365,7 +365,22 @@ header() { grep -i "^x-vibe-router-$1:" "$2" | tr -d '\r' | awk '{print $2}'; }
 content_of() {
     python3 -c '
 import json, sys
-print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+content = json.load(sys.stdin)["choices"][0]["message"]["content"]
+assert isinstance(content, str), content
+print(content)'
+}
+# The beats below printed the content without
+# asserting it (wave 122 batch C): empty content
+# with correct provider/cache headers completed
+# the demo claiming failover and cache honesty.
+# Every completion beat now judges the text the
+# mock that served it actually states.
+assert_content() { # $1 = body, $2 = expected substring
+    _content="$(printf '%s' "$1" | content_of)" || fail "completion content is not a string"
+    case "$_content" in
+        *"$2"*) ;;
+        *) fail "expected completion content containing '$2', got '$_content'" ;;
+    esac
 }
 
 HDRS="$(mktemp)"
@@ -374,11 +389,13 @@ beat "5. Completion via combo \"demo\": primary 503s, backup answers (failover)"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
+assert_content "$BODY" "mock-backup"
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
 
 beat "6. Same combo request again: still MISS, by design"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
+assert_content "$BODY" "mock-backup"
 echo "  A fallback-served answer is never cached under the combo name,"
 echo "  so the primary is never replayed past once it recovers (it is"
 echo "  retried after its failure cooldown, not masked by a stale hit)."
@@ -387,10 +404,12 @@ echo "  retried after its failure cooldown, not masked by a stale hit)."
 beat "7. Direct provider model twice: MISS, then cache HIT"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  first:  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
+assert_content "$BODY" "mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
+assert_content "$BODY" "mock-backup"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
 
 beat "8. Streaming via combo \"demo\": full text, first word included"
@@ -442,6 +461,7 @@ for i in 1 2 3 4; do
     echo "  request $i: provider: $(header provider "$HDRS")   combo-strategy: $(header combo-strategy "$HDRS")   cache: $(header cache "$HDRS")"
     [ "$(header combo-strategy "$HDRS")" = "round_robin" ] || fail "round-robin combo must state x-vibe-router-combo-strategy: round_robin"
     [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
+    assert_content "$BODY" "$(header provider "$HDRS")"
     SEEN="$SEEN $(header provider "$HDRS")"
 done
 [ "$SEEN" = " $EXPECTED" ] || fail "expected rotation $EXPECTED, saw:$SEEN"

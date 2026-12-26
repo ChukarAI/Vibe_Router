@@ -146,6 +146,21 @@ pub(crate) fn normalize_host_value(host: &str) -> String {
 /// blocked working binds. Shared by config validation and
 /// the CLI `--host` override, which used to bypass it
 /// entirely.
+/// True when an id-like name (provider id, model id,
+/// combo name) carries a control or bidi/zero-width
+/// format character (wave 122 batch C): such a name
+/// echoes raw into logs and the dashboard, and a
+/// provider id with one silently loses its
+/// `x-vibe-router-provider` header (not a valid
+/// header value). Whitespace rules stay per-field;
+/// this is only the invisible-character class.
+fn id_has_control(name: &str) -> bool {
+    name.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    })
+}
+
 pub fn valid_bind_host(host: &str) -> bool {
     if host.is_empty() || host != host.trim() || host.len() > 254 {
         return false;
@@ -558,7 +573,7 @@ impl RouterConfig {
         // Error messages echo the path; keep a
         // control-carrying file name inert (wave 121
         // batch C). The open below uses the raw path.
-        let shown_path = crate::error::sanitize_error_path(path);
+        let shown_path = crate::error::sanitize_error_text(path);
         // Open through the shared regular-file opener
         // (wave 87 batch C): metadata-check-then-open left
         // a TOCTOU window where a config path swapped for
@@ -914,9 +929,9 @@ impl RouterConfig {
             // The id is the namespace in `provider/model` strings: a `/`
             // inside it breaks the split, and surrounding whitespace makes
             // two ids that look identical resolve differently.
-            if p.id != p.id.trim() || p.id.contains('/') {
+            if p.id != p.id.trim() || p.id.contains('/') || id_has_control(&p.id) {
                 return Err(ConfigError::invalid(format!(
-                    "provider id `{}` must not contain `/` or surrounding whitespace",
+                    "provider id `{}` must not contain `/`, surrounding whitespace, or control characters",
                     p.id
                 )));
             }
@@ -1053,9 +1068,12 @@ impl RouterConfig {
                 // Surrounding/internal whitespace in a model id
                 // makes `provider/model` strings that look right
                 // resolve nowhere; reject like provider ids.
-                if m.id != m.id.trim() || m.id.chars().any(char::is_whitespace) {
+                if m.id != m.id.trim()
+                    || m.id.chars().any(char::is_whitespace)
+                    || id_has_control(&m.id)
+                {
                     return Err(ConfigError::invalid(format!(
-                        "provider `{}` model id `{}` must not contain whitespace",
+                        "provider `{}` model id `{}` must not contain whitespace or control characters",
                         p.id, m.id
                     )));
                 }
@@ -1826,9 +1844,12 @@ impl RouterConfig {
             }
             // A `/` makes the name parse as provider/model; any
             // whitespace makes it unaddressable in practice.
-            if c.name.contains('/') || c.name.chars().any(char::is_whitespace) {
+            if c.name.contains('/')
+                || c.name.chars().any(char::is_whitespace)
+                || id_has_control(&c.name)
+            {
                 return Err(ConfigError::invalid(format!(
-                    "combo name `{}` must not contain `/` or whitespace",
+                    "combo name `{}` must not contain `/`, whitespace, or control characters",
                     c.name
                 )));
             }

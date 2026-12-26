@@ -195,9 +195,14 @@ impl AppConfig {
         let host = host.map(schema::normalize_host_value);
         if let Some(host) = &host {
             if !schema::valid_bind_host(host) {
+                // The echoed flag value is operator text
+                // (wave 122 batch C): a newline/ESC in
+                // `--host` injected fake lines into the
+                // startup log, the config-value twin.
                 return Err(format!(
-                    "--host `{host}` is not a valid IP address or hostname \
-                     (no surrounding whitespace; IPv6 may be bare or [bracketed])"
+                    "--host `{}` is not a valid IP address or hostname \
+                     (no surrounding whitespace; IPv6 may be bare or [bracketed])",
+                    error::sanitize_error_text(host)
                 ));
             }
         }

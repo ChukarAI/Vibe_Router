@@ -20,42 +20,67 @@ pub enum ConfigError {
 impl ConfigError {
     pub fn read(path: &str, source: impl std::fmt::Display) -> Self {
         ConfigError::Read {
-            path: sanitize_error_path(path),
-            reason: source.to_string(),
+            path: sanitize_error_text(path),
+            reason: sanitize_error_reason(&source.to_string()),
         }
     }
 
     pub fn parse(path: &str, source: impl std::fmt::Display) -> Self {
         ConfigError::Parse {
-            path: sanitize_error_path(path),
-            reason: redact_parse_reason(&source.to_string()),
+            path: sanitize_error_text(path),
+            reason: sanitize_error_reason(&redact_parse_reason(&source.to_string())),
         }
     }
 
     pub fn invalid(msg: impl Into<String>) -> Self {
-        ConfigError::Invalid(msg.into())
+        // Validation messages echo operator values
+        // (host, origin, combo, URL; wave 122 batch
+        // C): a control-carrying value injected fake
+        // lines / terminal escapes into the startup
+        // log, the wave-121 path class one layer in.
+        // Sanitise at construction so every present
+        // and future echo is inert.
+        ConfigError::Invalid(sanitize_error_text(&msg.into()))
     }
 
     pub fn unknown_model(combo: &str, model: &str) -> Self {
         ConfigError::UnknownModel {
-            combo: combo.to_string(),
-            model: model.to_string(),
+            combo: sanitize_error_text(combo),
+            model: sanitize_error_text(model),
         }
     }
 }
 
 pub type ConfigResult<T> = Result<T, ConfigError>;
 
-/// A config path is operator-supplied text echoed in
-/// startup errors (wave 121 batch C): a newline/ESC in
-/// the file name injected fake lines / terminal
+/// Operator-supplied text echoed in startup errors
+/// (wave 121 batch C for paths, wave 122 batch C for
+/// values): a newline/ESC in the file name or a
+/// config value injected fake lines / terminal
 /// escapes into the log. Control and bidi/zero-width
 /// format characters display as `?`, matching the
 /// CLI's terminal sanitizer.
-pub(crate) fn sanitize_error_path(path: &str) -> String {
-    path.chars()
+pub(crate) fn sanitize_error_text(text: &str) -> String {
+    text.chars()
         .map(|c| {
             if c.is_control()
+                || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The multiline twin for parse/read reasons, whose
+/// own newlines and tabs are the diagnostic frame:
+/// everything else control/bidi displays as `?`.
+fn sanitize_error_reason(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if (c.is_control() && c != '\n' && c != '\t')
                 || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
             {
                 '?'
@@ -70,7 +95,7 @@ impl From<toml::de::Error> for ConfigError {
     fn from(e: toml::de::Error) -> Self {
         ConfigError::Parse {
             path: "<unknown>".into(),
-            reason: redact_parse_reason(&e.to_string()),
+            reason: sanitize_error_reason(&redact_parse_reason(&e.to_string())),
         }
     }
 }

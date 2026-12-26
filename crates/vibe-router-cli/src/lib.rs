@@ -9646,6 +9646,205 @@ printf '%s\n200' "$out"
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave122_error_envelope_proof_config_echo_demo_content() {
+        // Wave 122 batch C: (1) proof.sh judged only
+        // HTTP 200 + non-blank text, so a stub answering
+        // an error envelope beside content, a failed
+        // Responses status, an Anthropic type:error
+        // body, a numeric content, a numeric stream
+        // finish_reason, and a health body stating an
+        // error scored a full PASS. (2) Config/CLI
+        // value echoes (`--host`, server.host, CORS
+        // origins, combo names/members, provider
+        // base_url) carried control characters raw
+        // into the startup log, and a provider id /
+        // combo name / model id could itself carry
+        // them (the provider header then silently
+        // vanished). (3) Both installers' mapped
+        // loopback bypass missed the zero-padded and
+        // 0.x mapped spellings proof.sh already
+        // bypasses. (4) demo.sh printed completion
+        // content without asserting it, so empty
+        // content with correct headers completed.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        // (2) Control-carrying values are inert in
+        // config errors, and id-like fields refuse them.
+        for body in [
+            "[server]\nhost = \"a\\nPASS fake\"\n",
+            "[server]\ncors_allowed_origins = [\"https://x\\nPASS fake\"]\n",
+            "[[combos]]\nname = \"c\\nPASS fake\"\nmodels = [\"x/y\"]\n",
+            "[[combos]]\nname = \"c\"\nmodels = [\"nope\\nPASS fake\"]\n",
+        ] {
+            let err = AppConfig::parse_str(body).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(!text.contains("\nPASS fake"), "{body:?}: {text:?}");
+        }
+        let mut cfg = AppConfig::parse_str("[server]\nhost = \"127.0.0.1\"\n").unwrap();
+        let err = cfg
+            .apply_host_port_overrides(Some("a\nPASS fake"), None)
+            .unwrap_err();
+        assert!(!err.contains("\nPASS fake"), "--host echo: {err:?}");
+        for body in [
+            "[[providers]]\nid = \"x\\nPASS fake\"\nbase_url = \"https://example.com/v1\"\nmodels = [{ id = \"m\" }]\n",
+            "[[providers]]\nid = \"x\"\nbase_url = \"https://example.com/v1\"\nmodels = [{ id = \"m\\u001b[31m\" }]\n",
+            "[[providers]]\nid = \"x\"\nbase_url = \"https://example.com/v1\"\nmodels = [{ id = \"m\" }]\n[[combos]]\nname = \"c\\u001b[31m\"\nmodels = [\"x/m\"]\n",
+        ] {
+            assert!(
+                AppConfig::parse_str(body).is_err(),
+                "control-carrying id must refuse: {body:?}"
+            );
+        }
+
+        let dir = temp_dir("first-touch-wave122");
+        // (1) Stub curl: every surface answers 200
+        // with an error verdict or a wrong type.
+        let stubbin = dir.join("stubbin");
+        std::fs::create_dir_all(&stubbin).unwrap();
+        let curl_stub = stubbin.join("curl");
+        std::fs::write(
+            &curl_stub,
+            r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+case "$url" in
+  */health/live|*/health/ready) out='{"status":"error"}' ;;
+  */v1/assignment) out='{"roles":{"boss":{"model":"m","status":"ready","readiness":{"basis":"observed"}}}}' ;;
+  */v1/models) out='{"data":[{"id":"m","tier":"strong","latency_p50_ms":1}]}' ;;
+  */api/usage/recent*) out='{"rows":[{"request_id":"req-1"}]}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf 'data: {"choices":[{"delta":{"content":"OK"},"finish_reason":123}]}\n\n' > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out='{"error":{"code":"quota_exceeded"},"choices":[{"message":{"content":123},"finish_reason":"error"}]}' ;;
+    esac
+    ;;
+  */v1/responses) out='{"error":{"code":"quota_exceeded"},"status":"failed","output_text":123}' ;;
+  */v1/messages) out='{"type":"error","error":{"type":"overloaded"},"content":[{"type":"text","text":"OK"}]}' ;;
+  *) out='{}' ;;
+esac
+printf '%s\n200' "$out"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!(
+            "{}:{}",
+            stubbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let out = std::process::Command::new("bash")
+            .arg(root.join("scripts/proof.sh"))
+            .arg("m")
+            .env("PATH", &path_env)
+            .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+            .env_remove("no_proxy")
+            .env_remove("NO_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success(),
+            "error-envelope proof must fail: {text}"
+        );
+        for step in [
+            "FAIL health/live",
+            "FAIL health/ready",
+            "FAIL completion",
+            "FAIL responses",
+            "FAIL messages",
+            "FAIL stream",
+        ] {
+            assert!(text.contains(step), "want {step}: {text}");
+        }
+        assert!(
+            text.contains("PASS assignment"),
+            "honest steps still pass: {text}"
+        );
+        assert!(
+            text.contains("PASS catalog"),
+            "honest steps still pass: {text}"
+        );
+
+        // (3) install.sh mapped loopback spellings
+        // download with --noproxy; ps1 parity static.
+        let instbin = dir.join("instbin");
+        std::fs::create_dir_all(&instbin).unwrap();
+        let inst_curl = instbin.join("curl");
+        std::fs::write(
+            &inst_curl,
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/curl_args.txt\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&inst_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let inst_path = format!(
+            "{}:{}",
+            instbin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for base in [
+            "http://[::ffff:0000:0000]:9/dist",
+            "http://[::ffff:0.0.0.1]:9/dist",
+            "http://[0:0:0:0:0:ffff:0.0.0.1]:9/dist",
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("PATH", &inst_path)
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .output()
+                .unwrap();
+            assert!(!out.status.success(), "stub download fails: {base}");
+            let args = std::fs::read_to_string(instbin.join("curl_args.txt")).unwrap_or_default();
+            assert!(
+                args.lines().any(|line| line == "--noproxy"),
+                "{base} bypasses proxy: {args}"
+            );
+        }
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("0{1,4}:0{1,4}"),
+            "ps1 zero-padded mapped loopback bypass (static parity)"
+        );
+        // (4) demo.sh asserts the content it prints.
+        let demo = read("examples/demo/demo.sh");
+        assert!(
+            demo.contains("assert_content"),
+            "demo asserts completion content, not only headers"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn banner_title_centers_over_the_final_box_width() {
         // Wave 119 batch C: serve pre-padded the title
@@ -11817,7 +12016,9 @@ printf '%s\n200' "$out"
                  \x20       self.end_headers()\n\
                  \x20       self.wfile.write(body)\n\
                  \x20   def do_GET(self):\n\
-                 \x20       if self.path == '/health/ready':\n\
+                 \x20       if self.path == '/health/live':\n\
+                 \x20           self.reply(200, b'{\"status\": \"ok\"}')\n\
+                 \x20       elif self.path == '/health/ready':\n\
                  \x20           self.reply(503, b'{\"status\":\"down\"}\\nPASS fake-health\\x1b[31m')\n\
                  \x20       elif self.path == '/v1/assignment':\n\
                  \x20           self.reply(200, json.dumps({'roles': {'boss': {'model': 'm', 'status': 'ready', 'readiness': {'basis': 'x'}}}}).encode())\n\
