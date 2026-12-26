@@ -9974,6 +9974,188 @@ mod tests {
     }
 
     #[test]
+    fn first_touch_wave115_ipv6_grammar_and_prerelease_leading_zero() {
+        // Wave 115 batch C (wave-114 residuals): the
+        // bracket-IPv6 authority check was charset/
+        // balance-level, so `[1:2:3]`, a nine-group
+        // literal, a five-hex-digit group, a doubled
+        // `::`, a lone leading/trailing colon, and a
+        // garbage IPv4 tail all reached curl verbatim
+        // and the failure blamed unpublished assets
+        // (installer) or status=000 on every step
+        // (proof.sh). The Docker entrypoint already
+        // judges strict IPv6; install.sh/proof.sh now
+        // share that grammar, install.ps1 judges via
+        // IPAddress.TryParse. And a leading-zero
+        // numeric prerelease identifier
+        // (`1.0.0-alpha.01`, invalid semver no release
+        // tag spells) reached the download the same
+        // way; build metadata leading zeros stay valid.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let dir = temp_dir("first-touch-wave115");
+            let bin = dir.join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            // Stub curl: valid spellings must reach the
+            // download stage (and fail there instantly,
+            // no network), refused spellings must not.
+            let stub = bin.join("curl");
+            std::fs::write(&stub, "#!/bin/sh\nexit 22\n").unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let run_install = |version: &str, base_url: &str| -> (bool, String) {
+                let out = std::process::Command::new("sh")
+                    .arg(root.join("install.sh"))
+                    .env("PATH", &path_env)
+                    .env("VIBE_ROUTER_VERSION", version)
+                    .env("VIBE_ROUTER_BASE_URL", base_url)
+                    .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                    .env("HOME", &dir)
+                    .current_dir(&dir)
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                (
+                    out.status.success(),
+                    format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    ),
+                )
+            };
+            for base in [
+                "http://[1:2:3]:9/dist",
+                "http://[1:2:3:4:5:6:7:8:9]:9/dist",
+                "http://[12345::]:9/dist",
+                "http://[1::2::3]:9/dist",
+                "http://[:1:2:3:4:5:6:7:8]:9/dist",
+                "http://[1:2:3:4:5:6:7:8:]:9/dist",
+                "http://[::ffff:999.1.1.1]:9/dist",
+                "http://[::ffff:127.000.0.1]:9/dist",
+                "http://[fe80::1%25eth0]:9/dist",
+            ] {
+                let (ok, text) = run_install("1.0.0", base);
+                assert!(!ok, "{base} refused: {text}");
+                assert!(
+                    text.contains("malformed authority") && !text.contains("Downloading"),
+                    "{base} named pre-download refusal: {text}"
+                );
+            }
+            for base in [
+                "http://[::]:9/dist",
+                "http://[1::]:9/dist",
+                "http://[::ffff:127.0.0.1]:9/dist",
+                "http://[1:2:3:4:5:6:7:8]:9/dist",
+                "http://[1:2:3:4:5:6:7::]:9/dist",
+            ] {
+                let (ok, text) = run_install("1.0.0", base);
+                assert!(!ok, "{base} stub download fails: {text}");
+                assert!(
+                    text.contains("Downloading"),
+                    "{base} reaches download: {text}"
+                );
+            }
+            for version in ["1.0.0-alpha.01", "1.0.0-01", "1.0.0-alpha.00"] {
+                let (ok, text) = run_install(version, "http://127.0.0.1:9/dist");
+                assert!(!ok, "{version} refused: {text}");
+                assert!(
+                    text.contains("is not a release version") && !text.contains("Downloading"),
+                    "{version} named pre-download refusal: {text}"
+                );
+            }
+            for version in ["1.0.0-alpha.0", "1.0.0-0.3.7", "1.0.0+001"] {
+                let (ok, text) = run_install(version, "http://127.0.0.1:9/dist");
+                assert!(!ok, "{version} stub download fails: {text}");
+                assert!(
+                    text.contains("Downloading"),
+                    "{version} reaches download: {text}"
+                );
+            }
+            // proof.sh twin: malformed IPv6 refuses at
+            // setup; a valid IPv4-tailed literal reaches
+            // the proof header (steps fail, nothing
+            // listening, bounded timeout).
+            for url in [
+                "http://[1:2:3]:9",
+                "http://[12345::]:9",
+                "http://[1::2::3]:9",
+                "http://[::ffff:999.1.1.1]:9",
+            ] {
+                let out = std::process::Command::new("bash")
+                    .arg(root.join("scripts/proof.sh"))
+                    .env("VIBE_ROUTER_URL", url)
+                    .env("PROOF_TIMEOUT", "1")
+                    .env_remove("http_proxy")
+                    .env_remove("https_proxy")
+                    .env_remove("HTTP_PROXY")
+                    .env_remove("HTTPS_PROXY")
+                    .env_remove("all_proxy")
+                    .env_remove("ALL_PROXY")
+                    .output()
+                    .unwrap();
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(!out.status.success(), "{url} refused: {text}");
+                assert!(
+                    text.contains("FAIL setup: VIBE_ROUTER_URL")
+                        && !text.contains("== Vibe Router proof"),
+                    "{url} named setup refusal: {text}"
+                );
+            }
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .env("VIBE_ROUTER_URL", "http://[::ffff:127.0.0.1]:9")
+                .env("PROOF_TIMEOUT", "1")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                text.contains("== Vibe Router proof"),
+                "valid IPv6 reaches proof run: {text}"
+            );
+            // install.ps1 parity (static: no PowerShell
+            // here): strict IPv6 via TryParse restricted
+            // to the v6 family, and the prerelease regex
+            // refuses leading-zero numeric identifiers.
+            let install_ps1 = std::fs::read_to_string(root.join("install.ps1")).unwrap();
+            assert!(
+                install_ps1.contains("InterNetworkV6"),
+                "install.ps1 strict IPv6: {install_ps1}"
+            );
+            assert!(
+                install_ps1.contains("(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"),
+                "install.ps1 prerelease leading-zero refusal: {install_ps1}"
+            );
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
     fn first_touch_wave109_json_help_is_honest_per_command() {
         // Wave 109 batch C: commands with no JSON form
         // (config validate, mcp, env *, alias set, ...)

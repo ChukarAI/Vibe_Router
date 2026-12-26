@@ -20,6 +20,94 @@ command -v curl >/dev/null 2>&1 \
 
 fail() { echo "install: $*" >&2; exit 1; }
 
+# Strict IPv4/IPv6 grammar, mirroring docker-entrypoint.sh
+# (wave 115 batch C): the mirror authority check below was
+# charset/balance-level for bracketed IPv6, so `[1:2:3]`, a
+# nine-group literal, a five-hex-digit group, a doubled
+# `::`, and a garbage IPv4 tail reached curl verbatim and
+# the failure blamed unpublished release assets. A zone id
+# (`%25eth0`) is refused too, matching the binary's own
+# endpoint validation.
+valid_ipv4() {
+  _ipv4_rest=$1
+  _ipv4_labels=0
+  while :; do
+    _ipv4_more=0
+    case "$_ipv4_rest" in
+      *.*)
+        _ipv4_label=${_ipv4_rest%%.*}
+        _ipv4_rest=${_ipv4_rest#*.}
+        _ipv4_more=1
+        ;;
+      *)
+        _ipv4_label=$_ipv4_rest
+        _ipv4_rest=""
+        ;;
+    esac
+    _ipv4_labels=$((_ipv4_labels + 1))
+    case "$_ipv4_label" in
+      ''|0?*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#_ipv4_label}" -le 3 ] && [ "$_ipv4_label" -le 255 ] || return 1
+    [ "$_ipv4_more" = 1 ] || break
+  done
+  [ "$_ipv4_labels" -eq 4 ]
+}
+valid_ipv6() {
+  case "$1" in
+    ''|*[!0-9A-Fa-f:.]*|*:::*) return 1 ;;
+  esac
+  _ipv6_double=0
+  case "$1" in
+    *::*)
+      _ipv6_double=1
+      _ipv6_after=${1#*::}
+      case "$_ipv6_after" in
+        *::*) return 1 ;;
+      esac
+      ;;
+  esac
+  case "$1" in
+    :[!:]*) return 1 ;;
+    *[!:]:) return 1 ;;
+  esac
+  _ipv6_rest=$1
+  _ipv6_groups=0
+  while :; do
+    _ipv6_more=0
+    case "$_ipv6_rest" in
+      *:*)
+        _ipv6_label=${_ipv6_rest%%:*}
+        _ipv6_rest=${_ipv6_rest#*:}
+        _ipv6_more=1
+        ;;
+      *)
+        _ipv6_label=$_ipv6_rest
+        _ipv6_rest=""
+        ;;
+    esac
+    if [ -n "$_ipv6_label" ]; then
+      case "$_ipv6_label" in
+        *.*)
+          [ "$_ipv6_more" = 0 ] || return 1
+          valid_ipv4 "$_ipv6_label" || return 1
+          _ipv6_groups=$((_ipv6_groups + 2))
+          ;;
+        *)
+          [ "${#_ipv6_label}" -le 4 ] || return 1
+          _ipv6_groups=$((_ipv6_groups + 1))
+          ;;
+      esac
+    fi
+    [ "$_ipv6_more" = 1 ] || break
+  done
+  if [ "$_ipv6_double" = 1 ]; then
+    [ "$_ipv6_groups" -le 7 ]
+  else
+    [ "$_ipv6_groups" -eq 8 ]
+  fi
+}
+
 # Cleanup + signal contract (wave 92 batch C): the old
 # cleanup-only EXIT/INT/TERM trap cleaned up on
 # INT/TERM but then let the script carry on (or exit 0),
@@ -264,6 +352,41 @@ case "$version" in
       -.*|+.*|-+*)
         fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
     esac
+    # A leading-zero numeric prerelease identifier
+    # (`1.0.0-alpha.01`) is invalid semver no release
+    # tag spells; it reached the download and the 404
+    # blamed unpublished assets (wave 115 batch C).
+    # Build metadata identifiers may carry leading
+    # zeros (`1.0.0+001` stays valid).
+    case "${version#"$core_version"}" in
+      -*)
+        prerelease="${version#"$core_version"}"
+        prerelease="${prerelease#-}"
+        prerelease="${prerelease%%+*}"
+        while :; do
+          case "$prerelease" in
+            *.*)
+              identifier="${prerelease%%.*}"
+              prerelease="${prerelease#*.}"
+              ;;
+            *)
+              identifier="$prerelease"
+              prerelease=""
+              ;;
+          esac
+          case "$identifier" in
+            ''|0[0-9]*)
+              case "$identifier" in
+                *[!0-9]*) ;;
+                *)
+                  fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
+              esac
+              ;;
+          esac
+          [ -n "$prerelease" ] || break
+        done
+        ;;
+    esac
     ;;
   *)
     fail "VIBE_ROUTER_VERSION '$version_shown' is not a release version (expected e.g. 1.0.0)" ;;
@@ -367,13 +490,8 @@ case "$base_url_lower" in
       \[*\])
         host_inner="${base_host#\[}"
         host_inner="${host_inner%\]}"
-        case "$host_inner" in
-          ''|*[!0-9A-Fa-f:.]*|*:::*)
-            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
-          *:*) ;;
-          *)
-            fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
-        esac
+        valid_ipv6 "$host_inner" \
+          || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
         ;;
       ''|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
         fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;

@@ -204,22 +204,82 @@ fi
 # the defect (wave 114 batch C, install.sh authority
 # parity). Judge the host shape here; the pasted
 # value is never printed. A trailing-dot host and
-# underscore LAN names stay valid.
+# underscore LAN names stay valid. Bracketed IPv6 is
+# judged by the strict grammar the Docker entrypoint
+# uses (wave 115 batch C): `[1:2:3]`, a nine-group
+# literal, a doubled `::`, and a garbage IPv4 tail
+# are setup errors, not status=000 on every step.
+valid_ipv4() {
+  local rest=$1 labels=0 more label
+  while :; do
+    more=0
+    case "$rest" in
+      *.*) label=${rest%%.*}; rest=${rest#*.}; more=1 ;;
+      *) label=$rest; rest="" ;;
+    esac
+    labels=$((labels + 1))
+    case "$label" in
+      ''|0?*|*[!0-9]*) return 1 ;;
+    esac
+    [ "${#label}" -le 3 ] && [ "$label" -le 255 ] || return 1
+    [ "$more" = 1 ] || break
+  done
+  [ "$labels" -eq 4 ]
+}
+valid_ipv6() {
+  local double=0 after rest groups=0 more label
+  case "$1" in
+    ''|*[!0-9A-Fa-f:.]*|*:::*) return 1 ;;
+  esac
+  case "$1" in
+    *::*)
+      double=1
+      after=${1#*::}
+      case "$after" in
+        *::*) return 1 ;;
+      esac
+      ;;
+  esac
+  case "$1" in
+    :[!:]*) return 1 ;;
+    *[!:]:) return 1 ;;
+  esac
+  rest=$1
+  while :; do
+    more=0
+    case "$rest" in
+      *:*) label=${rest%%:*}; rest=${rest#*:}; more=1 ;;
+      *) label=$rest; rest="" ;;
+    esac
+    if [ -n "$label" ]; then
+      case "$label" in
+        *.*)
+          [ "$more" = 0 ] || return 1
+          valid_ipv4 "$label" || return 1
+          groups=$((groups + 2))
+          ;;
+        *)
+          [ "${#label}" -le 4 ] || return 1
+          groups=$((groups + 1))
+          ;;
+      esac
+    fi
+    [ "$more" = 1 ] || break
+  done
+  if [ "$double" = 1 ]; then
+    [ "$groups" -le 7 ]
+  else
+    [ "$groups" -eq 8 ]
+  fi
+}
 case "$host_part" in
   \[*\])
     host_inner="${host_part#\[}"
     host_inner="${host_inner%\]}"
-    case "$host_inner" in
-      ''|*[!0-9A-Fa-f:.]*|*:::*)
-        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
-        exit 1
-        ;;
-      *:*) ;;
-      *)
-        echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
-        exit 1
-        ;;
-    esac
+    if ! valid_ipv6 "$host_inner"; then
+      echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
+      exit 1
+    fi
     ;;
   *\[*|*\]*|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
     echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2

@@ -107,7 +107,12 @@ if (-not $Version) {
 $VersionShown = $Version.Trim()
 $Version = $VersionShown -replace '^v', ''
 if ($VersionShown -match '[\x00-\x1F\x7F]') { $VersionShown = "(control-carrying value)" }
-if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
+# Wave 115 batch C: a leading-zero numeric prerelease
+# identifier (`1.0.0-alpha.01`, invalid semver) reached
+# the download; the prerelease identifier alternative
+# now refuses it (build metadata leading zeros stay
+# valid), install.sh parity.
+if ($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$') {
     throw "install: VIBE_ROUTER_VERSION '$VersionShown' is not a release version (expected e.g. 1.0.0)"
 }
 
@@ -147,9 +152,31 @@ $HostPort = $Authority -replace '^.*@', ''
 $AuthorityOk = $false
 $BasePort = $null
 if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
-    if ($Matches[1] -match ':' -and $Matches[1] -notmatch ':::') {
+    # Strict IPv6 grammar (wave 115 batch C,
+    # install.sh parity): the charset check alone let
+    # `[1:2:3]`, a nine-group literal, and a garbage
+    # IPv4 tail reach the download. TryParse judges
+    # the grammar; the family check keeps a bracketed
+    # IPv4 out, and the capture charset already keeps
+    # a zone id (`%25eth0`) out.
+    $Ipv6Inner = $Matches[1]
+    $Ipv6Port = $Matches[2]
+    $ParsedIp = $null
+    # An IPv4 tail's octets carry no leading zeros
+    # either (install.sh valid_ipv4 parity), whatever
+    # TryParse tolerates.
+    $Ipv4TailOk = $true
+    if ($Ipv6Inner -match '\.') {
+        $Tail = ($Ipv6Inner -split ':')[-1]
+        foreach ($Octet in ($Tail -split '\.')) {
+            if ($Octet -match '^0[0-9]') { $Ipv4TailOk = $false }
+        }
+    }
+    if ($Ipv4TailOk -and
+        [System.Net.IPAddress]::TryParse($Ipv6Inner, [ref]$ParsedIp) -and
+        $ParsedIp.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
         $AuthorityOk = $true
-        $BasePort = $Matches[2]
+        $BasePort = $Ipv6Port
     }
 } elseif ($HostPort -match '^([A-Za-z0-9._-]+)(?::([0-9]*))?$') {
     $BaseHost = $Matches[1]
