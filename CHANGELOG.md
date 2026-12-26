@@ -6,6 +6,55 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 117 numbers/deploy**: binary
+  17,221,176 bytes (17.22 MB / 16.42 MiB, sha256
+  `6c2b2314...779`), 2881 tests listed (batch C
+  full run plus CLI rerun 2880 pass, sole failure
+  the sandbox UDP-loopback environmental), local
+  models 64 entries (24 stated tier: strong 8,
+  standard 12, weak 4; 52 latency p50, 53 offer),
+  Rust 275,065 lines (crates .rs), demo 12 beats
+  exit 0. Local deploy runs the wave-117 binary
+  (sha256 verified, wave-116 kept bak-pre-wave117):
+  assignment 200, models 200, all roles ready
+  `observed_success`, bounded `daily-free` exact
+  OK in 2.58s. External VM sync in the wave-117
+  delta.
+- **Wave 117 batch A quota/key**: standard typed
+  verdict codes (tpm/rpm per-minute pacing,
+  invalid_x_api_key/invalid_grant auth,
+  model_not_allowed/insufficient_privileges
+  permission, billing-hard-limit/no-active-
+  subscription account with clear-account sibling
+  scope, OpenRouter key-limit quota at model scope
+  so sibling keys keep their own limit,
+  engine_not_found dead model) and typed transient
+  upstream codes (server/api/internal/upstream
+  error as 502, deadline/timeout as 504) booking
+  the candidate fault on generic envelopes instead
+  of a terminal client error, across pre-stream,
+  in-stream, transport key marks, terminal rank,
+  and count_tokens; Apigee faultstring and further
+  container/field parity across every error reader;
+  stated waits in range, half/quarter,
+  spelled-count, and retrying-after forms; secret
+  scrub for query-form compound credentials,
+  further key prefixes, webhook paths, and
+  Telegram bot tokens.
+- **Wave 117 batch B load/assignment**: catalog
+  snapshot late save/delete can no longer clobber a
+  fresher snapshot (a save/delete stalled inside its
+  SQLite execute past the caller bound landed after
+  the catalog loop moved on: the older save overwrote
+  the newer row and the late delete erased it, so a
+  restart replayed delisted providers or started
+  empty; supersede guard like the wave-113 evidence
+  seed, equal stamp still lands), and filtered/
+  paginated `/v1/models` polls serialize the landed
+  entries by reference instead of deep-cloning the
+  whole listing on a tokio worker per poll
+  (`?limit=1` cloned every entry to answer one;
+  wire bytes unchanged).
 - **Wave 117 batch C first-touch**: installer
   destination that already exists as a directory
   refused by name before download (the rename/copy
@@ -27,20 +76,6 @@ such change is called out below.
   Dashboard rechecked at a true 390x844 viewport,
   English and Persian, all tabs: zero page-level
   horizontal overflow.
-- **Wave 117 batch B load/assignment**: catalog
-  snapshot late save/delete can no longer clobber a
-  fresher snapshot (a save/delete stalled inside its
-  SQLite execute past the caller bound landed after
-  the catalog loop moved on: the older save overwrote
-  the newer row and the late delete erased it, so a
-  restart replayed delisted providers or started
-  empty; supersede guard like the wave-113 evidence
-  seed, equal stamp still lands), and filtered/
-  paginated `/v1/models` polls serialize the landed
-  entries by reference instead of deep-cloning the
-  whole listing on a tokio worker per poll
-  (`?limit=1` cloned every entry to answer one;
-  wire bytes unchanged).
 - **Wave 116 numbers/deploy**: binary
   17,190,232 bytes (17.19 MB / 16.39 MiB, sha256
   `de6db3ff...36d`), 2875 tests listed (batch C
