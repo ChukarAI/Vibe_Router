@@ -3022,18 +3022,49 @@ fn apply_model_suffix_ingress(
     ),
     RouterError,
 > {
+    // Replay-pending unknown names (wave 118 batch B):
+    // every verdict below judges a name the catalog
+    // snapshot replay may still register — the base
+    // combo/model, a literal chained-suffix name, a
+    // literal suffixed fallback entry — so while the
+    // replay is pending the honest answer is the
+    // retryable 503 resolution answers for the same
+    // name unsuffixed (waves 115/116), never the
+    // terminal 404/400 a client caches as "gone" or
+    // "malformed". Once the replay lands, the terminal
+    // verdicts below return unchanged.
+    let unknown_name = |requested: &str, detail: String, terminal: RouterError| {
+        if state.catalog_replay_pending() {
+            RouterError::AllUnavailable {
+                requested: requested.to_string(),
+                detail: format!(
+                    "{detail}; remote catalog replay is still pending, \
+                     so the model may register momentarily — retry shortly"
+                ),
+                retry_after_secs: Some(1),
+                upstream: Box::default(),
+            }
+        } else {
+            terminal
+        }
+    };
     if let Some(list) = &model_list {
         for (rank, entry) in list.entries().iter().enumerate().skip(1) {
             if vibe_router_core::ModelSortSuffix::parse(entry).is_some()
                 && !state.registry.has_exact_model_name(entry)
             {
-                return Err(RouterError::BadRequest(format!(
+                let detail = format!(
                     "fallback entry `{entry}` (list position {rank}) carries a \
                      `:nitro`/`:floor` suffix: a sort suffix may only ride \
                      `model`/`models[0]` (it then sorts inside each entry's \
                      chain, like `provider.sort`); drop the suffix from the \
                      fallback entry"
-                )));
+                );
+                return Err(unknown_name(
+                    entry,
+                    detail.clone(),
+                    RouterError::BadRequest(detail),
+                ));
             }
         }
     }
@@ -3047,21 +3078,31 @@ fn apply_model_suffix_ingress(
     if vibe_router_core::ModelSortSuffix::parse(base).is_some()
         && !state.registry.has_exact_model_name(base)
     {
-        return Err(RouterError::BadRequest(format!(
+        let detail = format!(
             "`model` `{requested_model}` chains sort suffixes: `:nitro` and \
              `:floor` do not compose; send one suffix on the base model"
-        )));
+        );
+        return Err(unknown_name(
+            requested_model,
+            detail.clone(),
+            RouterError::BadRequest(detail),
+        ));
     }
     if !state.registry.has_exact_model_name(base) {
-        return Err(RouterError::ModelNotFound {
-            requested: requested_model.to_string(),
-            detail: format!(
-                "base model `{base}` (before the `:{}` sort suffix) is not a \
-                 configured combo, alias, or `provider/model`; the suffix \
-                 sorts the base model's own chain and cannot create one",
-                suffix.as_str()
-            ),
-        });
+        let detail = format!(
+            "base model `{base}` (before the `:{}` sort suffix) is not a \
+             configured combo, alias, or `provider/model`; the suffix \
+             sorts the base model's own chain and cannot create one",
+            suffix.as_str()
+        );
+        return Err(unknown_name(
+            requested_model,
+            detail.clone(),
+            RouterError::ModelNotFound {
+                requested: requested_model.to_string(),
+                detail,
+            },
+        ));
     }
     let provider_pref = vibe_router_core::ProviderPreference::with_model_sort_suffix(
         provider_pref,
@@ -18398,7 +18439,7 @@ pub async fn api_provider_delete(
                 config_file_display(&state)
             ));
         }
-        return not_found_error(format!("no provider `{id}`"));
+        return unknown_entity_error(&state, format!("no provider `{id}`"));
     }
     // Delete durably first: a storage failure must surface, not be
     // swallowed behind a 204 while the row resurrects on restart.
@@ -18585,6 +18626,15 @@ pub async fn api_combo_create(
     // alias, or self reference used to pass via resolve() and
     // then fail at request time masked as 503.
     if let Err(e) = registry.validate_combo_members(&name, &input.models) {
+        // An unknown member may be a catalog model the
+        // replay has not registered yet (wave 118 batch
+        // B): retryable while pending, never a terminal
+        // 400. Every other validation verdict (duplicate,
+        // self, auto, alias/combo member, malformed) is
+        // permanent regardless of the replay.
+        if state.catalog_replay_pending() && e.starts_with("unknown model `") {
+            return replay_pending_admin_error(e);
+        }
         return bad_request(&e);
     }
     // Preserve-on-omit: an absent description/strategy/
@@ -18734,7 +18784,7 @@ pub async fn api_combo_delete(
                 config_file_display(&state)
             ));
         }
-        return not_found_error(format!("no combo `{name}`"));
+        return unknown_entity_error(&state, format!("no combo `{name}`"));
     }
     // Durable delete first, like providers: on storage failure the
     // combo stays live and the error surfaces.
@@ -18787,8 +18837,43 @@ fn file_managed_error(message: String) -> Response {
     )
 }
 
+/// An admin verdict judging a name the catalog snapshot
+/// replay may still register (wave 118 batch B): while
+/// the replay is pending the honest answer is retryable
+/// 503 + Retry-After, the waves-115/116 resolution /
+/// retrieve shape — a terminal 400/404 told the operator
+/// a catalog member/target/entity does not exist
+/// moments before it landed (as a managed 409 on the
+/// delete surfaces). Once the replay lands, callers
+/// answer their terminal verdicts unchanged.
+fn replay_pending_admin_error(message: String) -> Response {
+    let mut resp = admin_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &format!(
+            "{message}; remote catalog replay is still pending, \
+             so it may register momentarily — retry shortly"
+        ),
+        "server_error",
+        "service_unavailable",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// DELETE of something that does not exist: 404, not a 204 that
-/// claims a deletion happened.
+/// claims a deletion happened — unless the catalog
+/// replay is still pending, when the name may yet land
+/// as a catalog-managed entity (wave 118 batch B, see
+/// [`replay_pending_admin_error`]).
+fn unknown_entity_error(state: &AppState, message: String) -> Response {
+    if state.catalog_replay_pending() {
+        replay_pending_admin_error(message)
+    } else {
+        not_found_error(message)
+    }
+}
+
 fn not_found_error(message: String) -> Response {
     admin_error(
         StatusCode::NOT_FOUND,
@@ -21335,7 +21420,16 @@ pub async fn api_alias_create(
         return bad_request(&e);
     }
     // The target must resolve to a real model, combo, or alias chain.
-    if state.registry.resolve(&target).is_err() {
+    if let Err(err) = state.registry.resolve(&target) {
+        // Resolution already answers retryable 503 for a
+        // target the catalog replay may still register
+        // (wave 115 batch B); discarding that verdict
+        // into a terminal 400 was the wave-118 residual.
+        if state.catalog_replay_pending() && err.status() == 503 {
+            return replay_pending_admin_error(format!(
+                "alias target `{target}` does not resolve to a known model or combo yet"
+            ));
+        }
         return bad_request(&format!(
             "alias target `{target}` does not resolve to a known model or combo"
         ));
@@ -21376,7 +21470,7 @@ pub async fn api_alias_delete(
                      it would regenerate on the next catalog sync"
                 ))
             } else {
-                not_found_error(format!("no alias `{alias}`"))
+                unknown_entity_error(&state, format!("no alias `{alias}`"))
             }
         }
         Err(e) => persistence_error(&e.to_string()),
@@ -25213,6 +25307,126 @@ mod health_probe_tests {
             StatusCode::NOT_FOUND,
             "after the replay the unknown id is the honest 404"
         );
+    }
+
+    /// Wave 118 batch B: the replay-pending honesty of
+    /// waves 115/116 never reached the remaining
+    /// unknown-name verdicts. A `:nitro`/`:floor` request
+    /// whose base the replay has not registered yet got
+    /// the suffix ingress's terminal 404 (chained and
+    /// fallback-entry suffixes a terminal 400) on every
+    /// inference surface sharing that ingress — chat,
+    /// messages, count_tokens, responses, side endpoints
+    /// — while the same name without the suffix answered
+    /// retryable 503. Admin writes judged the same
+    /// not-yet-registered names terminal too: combo
+    /// create with a catalog member and alias create
+    /// targeting `daily-free` were 400s (the alias path
+    /// discarded resolution's own retryable verdict),
+    /// and deleting a not-yet-registered catalog
+    /// provider/combo/alias was a 404 "no such" for an
+    /// entity that lands moments later as managed 409.
+    /// While the replay is pending every one of these is
+    /// the retryable 503 + Retry-After; once it lands,
+    /// the honest terminal verdicts return unchanged.
+    #[tokio::test]
+    async fn unknown_names_retryable_while_replay_pending_wave118() {
+        let state = keyed_state("127.0.0.1").await;
+        state.set_catalog_replay_pending(true);
+        // Suffix ingress: unknown base, chained suffix,
+        // and a suffixed fallback entry.
+        for (requested, list) in [
+            ("daily-free:nitro", None),
+            ("daily-free:nitro:floor", None),
+            (
+                "p/m",
+                vibe_router_core::ModelList::parse_body_field(
+                    &json!({"models": ["p/m", "daily-free:nitro"]}),
+                )
+                .unwrap(),
+            ),
+        ] {
+            let mut body = json!({"model": requested});
+            let err = apply_model_suffix_ingress(&state, &mut body, requested, None, list)
+                .expect_err("unknown suffixed name while pending");
+            assert_eq!(
+                err.status(),
+                503,
+                "{requested}: retryable while replay pending, not terminal: {err}"
+            );
+            assert_eq!(err.retry_after_secs(), Some(1), "{requested}: {err}");
+        }
+        // Admin creates naming not-yet-registered catalog
+        // entities.
+        let input: ComboInput =
+            serde_json::from_value(json!({"name": "mine", "models": ["cat/m"]})).unwrap();
+        let resp = api_combo_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "combo create with a replay-pending member is retryable"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let input: AliasInput =
+            serde_json::from_value(json!({"alias": "mine", "target": "daily-free"})).unwrap();
+        let resp = api_alias_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "alias create targeting a replay-pending combo is retryable"
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        // Admin deletes of not-yet-registered catalog
+        // entities: managed 409 once landed, never a
+        // terminal "no such" 404 while pending.
+        for resp in [
+            api_provider_delete(State(state.clone()), EnvelopePath("cat".into())).await,
+            api_combo_delete(State(state.clone()), EnvelopePath("daily-free".into())).await,
+            api_alias_delete(State(state.clone()), EnvelopePath("free".into())).await,
+        ] {
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "delete of a replay-pending catalog entity is retryable"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1")
+            );
+        }
+        // Replay landed: the terminal verdicts return.
+        state.set_catalog_replay_pending(false);
+        let mut body = json!({"model": "daily-free:nitro"});
+        let err = apply_model_suffix_ingress(&state, &mut body, "daily-free:nitro", None, None)
+            .expect_err("unknown base after replay");
+        assert_eq!(err.status(), 404, "honest 404 after replay: {err}");
+        let input: ComboInput =
+            serde_json::from_value(json!({"name": "mine", "models": ["cat/m"]})).unwrap();
+        let resp = api_combo_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let input: AliasInput =
+            serde_json::from_value(json!({"alias": "mine", "target": "daily-free"})).unwrap();
+        let resp = api_alias_create(State(state.clone()), AdminJson(input)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        for resp in [
+            api_provider_delete(State(state.clone()), EnvelopePath("cat".into())).await,
+            api_combo_delete(State(state.clone()), EnvelopePath("daily-free".into())).await,
+            api_alias_delete(State(state), EnvelopePath("free".into())).await,
+        ] {
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     /// The image healthcheck probes readiness, not the
