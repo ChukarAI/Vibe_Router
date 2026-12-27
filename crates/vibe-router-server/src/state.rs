@@ -2722,12 +2722,49 @@ impl<T> PayloadFlight<T> {
                                 // bound, exactly as a landed
                                 // payload always could.
                                 let fresh_ok = generation() == generation_now;
-                                inner.last = Some((
-                                    Instant::now(),
-                                    generation_now,
-                                    fresh_ok,
-                                    payload.clone(),
-                                ));
+                                // A landed error never evicts
+                                // the last good payload (wave
+                                // 124 batch B): storing it
+                                // unconditionally turned a
+                                // warm surface cold after one
+                                // transient build/storage
+                                // error — the stale selection
+                                // filters non-stale-usable
+                                // payloads (wave 100), so
+                                // every later poll paid the
+                                // whole compute or the cold
+                                // bound instead of answering
+                                // stale at the wait bound,
+                                // and a run of fast-landing
+                                // errors kept it cold
+                                // indefinitely. The panic and
+                                // cap-abandonment paths below
+                                // already leave `last`
+                                // untouched, and the storage
+                                // flight re-stamps its stale
+                                // snapshot on error; this is
+                                // the same discipline. The
+                                // landed error still answers
+                                // this flight's waiters via
+                                // the channel below, and a
+                                // cold surface (no good
+                                // payload standing) still
+                                // retains the error exactly
+                                // as before, TTL error
+                                // caching included.
+                                let keep_last_good = !payload.stale_usable()
+                                    && inner
+                                        .last
+                                        .as_ref()
+                                        .is_some_and(|(_, _, _, last)| last.stale_usable());
+                                if !keep_last_good {
+                                    inner.last = Some((
+                                        Instant::now(),
+                                        generation_now,
+                                        fresh_ok,
+                                        payload.clone(),
+                                    ));
+                                }
                                 drop(inner);
                                 let _ = sender.send(Some(payload));
                                 shared.abandoned_done.notify_waiters();
@@ -11861,6 +11898,61 @@ mod tests {
         .await
         .expect("rebuild completes");
         assert!(second.is_ok(), "recovered build answers, not stale error");
+    }
+
+    #[tokio::test]
+    async fn admin_flight_landed_error_keeps_last_good_stale_wave124() {
+        // Wave 124 batch B: a landed error payload
+        // overwrote the last good payload in `last`, so
+        // one transient build/storage error turned a
+        // warm surface cold: every later poll paid the
+        // whole compute (or the 4s cold bound) instead
+        // of answering the stale good payload at the
+        // wait bound, and a run of fast-landing errors
+        // kept it cold indefinitely. The panic and
+        // cap-abandonment paths already leave `last`
+        // untouched; a landed error must too. The
+        // error still answers its own flight's waiters
+        // inside the wait bound.
+        let flight = Arc::new(AdminFlight::with_ttl_wait_bound(
+            Duration::ZERO,
+            Duration::from_millis(100),
+        ));
+        let first = flight
+            .get_or_compute(|| async {
+                Ok(Arc::new(SerializedPayload::new(
+                    serde_json::json!({"n": 1}),
+                )))
+            })
+            .await
+            .expect("first build lands");
+        assert_eq!(first.body.as_ref(), br#"{"n":1}"#);
+        let second = flight
+            .get_or_compute(|| async { Err(AdminPayloadError::Persistence("down".to_string())) })
+            .await;
+        assert!(second.is_err(), "landed error answers its own poll");
+        // The next compute is slow: the poll must answer
+        // the stale good payload at the wait bound, not
+        // wait out the rebuild.
+        let started = Instant::now();
+        let third = tokio::time::timeout(
+            Duration::from_secs(2),
+            flight.get_or_compute(|| async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(Arc::new(SerializedPayload::new(
+                    serde_json::json!({"n": 3}),
+                )))
+            }),
+        )
+        .await
+        .expect("slow rebuild poll answers")
+        .expect("stale good payload answers, not an error");
+        assert_eq!(third.body.as_ref(), br#"{"n":1}"#);
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "stale answers at the wait bound, took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
