@@ -6,6 +6,146 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 127 numbers/deploy**: binary
+  17,681,016 bytes (17.68 MB / 16.86 MiB, sha256
+  `758bed52...af7`), 2954 tests listed (2951
+  pass in the full run; failures were the
+  sandbox UDP-loopback environmental, a
+  guardrails timing bound exceeded under shared
+  load with that code untouched since wave 88,
+  and a member-elapsed-cap timing flake that
+  passed isolated), local models 63 entries (23
+  stated tier: strong 7, standard 12, weak 4;
+  51 latency p50, 52 offer), Rust 292,335 lines
+  (crates .rs). Local deploy runs the wave-127
+  binary (sha256 verified): assignment 200,
+  models 200, all roles ready
+  `observed_success`; one bounded `daily-free`
+  completion answered exact OK in 3.72s.
+  External VM sync in the wave-127 delta.
+- **Wave 127 batch A quota/key**: used-up
+  quota/credits, no-quota-remaining,
+  per-day-exceeded, and cap sentences and the
+  named-limit (daily/monthly/usage/request/
+  free), spend/credit-limit, low-balance,
+  overload/capacity, and auth typed codes
+  stated no verdict or only the in-stream
+  generic 502 beside their exhausted/
+  per-minute/spending-limit/overloaded/
+  authentication twins, so a 400 envelope
+  stopped terminal with no key rotation or
+  cooling; bounded code needles, in-stream
+  vocabulary arms, and clear-account/
+  provider-scope entries now book both
+  surfaces alike while named-limit parameter
+  complaints stay prose. Credits-have-expired,
+  not-enough-credits/balance, low-balance,
+  account-is-banned, no-capacity, queue-is-
+  full, currently-busy, key/token-is-invalid,
+  has-been-revoked, signature-expired,
+  unauthorised, lacks/no-permission, and
+  network-error sentences and the
+  `service_error` code book their canonical
+  twins' verdicts. Plural error containers
+  (exceptions/failures/problems/issues/faults)
+  and numeric `status_text` are read like
+  `errors`/`statusText`. Details-entry waits
+  read the full field families
+  (`available_in`, `retry_after_minutes`,
+  `throttle_ms`, `estimated_time`), and
+  throttle/available-after/wait-for/reset-in/
+  cooldown-for/next-available fields,
+  unlocks/reopens/resumes/refreshes-after
+  verbs, spaced compound word counts, and the
+  trailing-plus unit pace as stated. The
+  secret scrub covers spaced credential labels
+  beyond api key (private/secret/access/
+  subscription/master/signing/auth key,
+  verification/recovery code, pass phrase,
+  app/shared secret, and kin) in colon and is
+  forms. Bare `limit_reached`, too-many-
+  tokens, the service_unavailable 502/503
+  split, bare capacity-exceeded wording, bare
+  revoked/suspended/disabled/expired codes, and
+  402 multi-key stay deferred/untouched.
+- **Wave 127 batch B load/assignment**: the
+  provider-preference gate was the remaining
+  catalog replay-pending terminal verdict: an
+  only/order slug naming a provider the
+  snapshot replay had not registered yet, or
+  an ignore covering every standing member,
+  answered terminal 400 while the unknown
+  model, side-endpoint capability, and unknown
+  price/free verdicts answer retryable 503 +
+  Retry-After while pending; the preference
+  verdict now answers the same retryable 503
+  while pending and the terminal 400 returns
+  once the replay lands. The models
+  listing/retrieve error arm flattened every
+  build failure to terminal 500
+  `persistence_failed`, including a rates read
+  wedged behind the storage lock or saturated
+  blocking pool and a dedicated-thread spawn
+  failure under load; both now answer
+  retryable 503 + Retry-After, a panicking
+  build segment answers 500 `internal_error`,
+  and a real storage failure keeps the
+  `persistence_failed` envelope. Instance
+  lock, catalog readiness gate, cold cap, and
+  402 multi-key stay deferred/untouched.
+- **Wave 127 batch C first-touch**: proof.sh
+  counted junk catalog figures as stated (tier
+  false/{}/empty and latency fast/-5/true,
+  duplicate ids inflating the model count),
+  let a fifth invented ready role ride beside
+  the exact four, judged only choices[0] so a
+  second error choice scored 9/9, skipped a
+  BOM-glued SSE error frame and a non-list
+  choices frame, and SKIPped the usage step
+  with exit 0 when a 200 completion carried no
+  `x-vibe-request-id`; counts now require a
+  real tier name and a non-negative numeric
+  latency, duplicate ids and stated-but-
+  invalid figures fail the catalog, assignment
+  is exactly boss/code/debug/chat, every
+  stated choice must finish clean, one leading
+  BOM is stripped before SSE judging in
+  proof.sh and demo.sh (malformed demo
+  choices/delta/content shapes earn named
+  assertions instead of tracebacks), and a
+  missing request-id on a served completion
+  fails while the admin-unreachable SKIP stays
+  honest. install.sh chmodded through a
+  symlinked staged binary, rewriting the link
+  target's permissions (600 came out 755), and
+  its archive download had no size cap; the
+  staged binary is copied bounded to a fresh
+  file before chmod/test-run/install, the
+  archive download is capped at 256 MiB, and
+  install.ps1 gains matching archive/checksums
+  size refusals plus a staged-leaf and
+  unpacked-size check. The env endpoint
+  validator stripped a trailing /v1 suffix
+  from a host literally named v1, printing
+  http:/v1 in every snippet, and the Cursor
+  warning missed router.lan/.internal and
+  single-label intranet names over HTTPS; only
+  a /v1 path segment strips now and
+  LAN/reserved names warn. Composed endpoint
+  slips (/model, /completions,
+  /chat/completion, /v1/v1/models.json,
+  /v1beta/models, /v1/openai/chat/completions)
+  earned bare 404s while either slip alone
+  earned the hint; `endpoint_hint` now undoes
+  up to three composed slips in the
+  single-slip precedence order, routing stays
+  exact, and genuinely unknown paths earn no
+  suggestion. The Docker healthcheck mapped
+  only the exact :: wildcard to loopback, so
+  an expanded unspecified bind timed out
+  against a healthy gateway; every all-zero
+  group spelling now probes loopback and a
+  malformed all-zero spelling does not.
 - **Wave 126 numbers/deploy**: binary
   17,657,304 bytes (17.66 MB / 16.84 MiB, sha256
   `5ae497d4...bc0`), 2944 tests listed (2941
