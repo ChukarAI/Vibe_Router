@@ -3,6 +3,7 @@
 *.sqlite
 *.db-wal
 *.db-shm
+*.db.lock
 .env
 .env.*
 *.log

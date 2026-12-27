@@ -32,6 +32,8 @@ portable_data/
 **/*.db-wal
 *.db-shm
 **/*.db-shm
+*.db.lock
+**/*.db.lock
 *.log
 **/*.log
 *.zip

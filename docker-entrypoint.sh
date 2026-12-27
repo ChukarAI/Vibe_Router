@@ -27,6 +27,19 @@
 # never create. The file is created restrictively
 # (umask 077 + chmod 600): it invites literal keys.
 #
+# No-config serve (wave 124 batch C): a CMD override
+# naming no config at all (`docker run vibe-router
+# serve`, bare flags, or no arguments) planted nothing,
+# so the binary fell back to its minimal empty config
+# on loopback — the published port stayed dead while
+# the healthcheck (probing loopback) stayed green, and
+# a mounted /data config was silently ignored from any
+# other working directory. A valid serve form with no
+# --config and no ./vibe-router.toml in the working
+# directory (a config there is the operator's and wins
+# untouched) now plants the same default and appends
+# --config for it, exactly as the CMD form names it.
+#
 # The default config opts in explicitly with
 # allow_open_non_loopback = true because the container
 # binds 0.0.0.0 internally: anyone who can reach the
@@ -436,6 +449,18 @@ if [ -n "$expect" ]; then
     is_serve=0
 fi
 
+# No-config serve (wave 124 batch C, header above):
+# plant the Docker default and name it explicitly,
+# unless the working directory already carries the
+# operator's own ./vibe-router.toml (file, directory,
+# or broken symlink — the binary judges it loudly).
+append_config=0
+if [ "$is_serve" = 1 ] && [ "$seen_config" = 0 ] \
+    && [ ! -e ./vibe-router.toml ] && [ ! -L ./vibe-router.toml ]; then
+    want_default=1
+    append_config=1
+fi
+
 if [ "$is_serve" = 1 ] && [ "$want_default" = 1 ] && [ ! -e "$config" ] && [ ! -L "$config" ]; then
     echo "vibe-router: no config at $config; creating the Docker default" >&2
     echo "vibe-router: WARNING: serving open (no inference keys) on the" >&2
@@ -492,4 +517,7 @@ EOF_CONFIG
     fi
 fi
 
+if [ "$append_config" = 1 ]; then
+    exec vibe-router "$@" --config "$config"
+fi
 exec vibe-router "$@"

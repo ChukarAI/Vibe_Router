@@ -673,7 +673,11 @@ else
   SUMMARY="$(printf '%s' "$BODY" | json_get "','.join(f\"{r}={v.get('model') if isinstance(v,dict) else '?'}[{v.get('status') if isinstance(v,dict) else '?'}/{(v.get('readiness') or {}).get('basis') if isinstance(v,dict) and isinstance(v.get('readiness'),dict) else '?'}]\" for r,v in sorted(d.get('roles',{}).items())) if isinstance(d,dict) and isinstance(d.get('roles'),dict) else ''")"
   # An error envelope beside ready roles is not a
   # pass (wave 122 batch C, the completion twin).
-  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('roles'),dict) and bool(d.get('roles')) and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
+  # The router always states exactly the four roles
+  # boss/code/debug/chat (wave 124 batch C): a stub
+  # answering one ready role scored "all roles ready"
+  # and a full 9/9, proving nothing about assignment.
+  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('roles'),dict) and {'boss','code','debug','chat'} <= set(d.get('roles',{})) and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi

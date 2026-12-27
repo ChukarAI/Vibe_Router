@@ -9725,7 +9725,7 @@ if [ -n "$hdrs" ]; then
 fi
 case "$url" in
   */health/live|*/health/ready) out='{"status":"error"}' ;;
-  */v1/assignment) out='{"roles":{"boss":{"model":"m","status":"ready","readiness":{"basis":"observed"}}}}' ;;
+  */v1/assignment) out='{"roles":{"boss":{"model":"m","status":"ready","readiness":{"basis":"observed"}},"code":{"model":"m","status":"ready","readiness":{"basis":"observed"}},"debug":{"model":"m","status":"ready","readiness":{"basis":"observed"}},"chat":{"model":"m","status":"ready","readiness":{"basis":"observed"}}}}' ;;
   */v1/models) out='{"data":[{"id":"m","tier":"strong","latency_p50_ms":1}]}' ;;
   */api/usage/recent*) out='{"rows":[{"request_id":"req-1"}]}' ;;
   */v1/chat/completions)
@@ -9914,7 +9914,7 @@ if [ -n "$hdrs" ]; then
 fi
 case "$url" in
   */health/live|*/health/ready) out='{health}' ;;
-  */v1/assignment) out='{{"roles":{{"boss":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}}}}}}' ;;
+  */v1/assignment) out='{{"roles":{{"boss":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}},"code":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}},"debug":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}},"chat":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}}}}}}' ;;
   */v1/models) out='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}' ;;
   */api/usage/recent*) out='{usage}' ;;
   */v1/chat/completions)
@@ -15436,6 +15436,227 @@ id = "m"
 
     #[cfg(unix)]
     #[test]
+    fn docker_entrypoint_bare_serve_plants_default_wave124() {
+        // Wave 124 batch C: a CMD override naming no
+        // config (`docker run vibe-router serve`, bare
+        // flags, no arguments) planted nothing, so the
+        // binary served its minimal empty config on
+        // loopback — published port dead, healthcheck
+        // green, a mounted /data config ignored from
+        // any other working directory. A valid serve
+        // form with no --config and no ./vibe-router.toml
+        // in the working directory now plants the Docker
+        // default and appends --config for it; an
+        // operator config in the working directory wins
+        // untouched, and an explicit other --config is
+        // left to the binary's loud missing-file error.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let script = std::fs::read_to_string(root.join("docker-entrypoint.sh")).unwrap();
+        let dir = temp_dir("entrypoint-bare-serve-wave124");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("vibe-router");
+        std::fs::write(&stub, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$STUB_ARGV\"\n").unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // Returns (planted mode, stub argv lines).
+        let run = |name: &str, argv: &[&str], cwd_config: bool| -> (Option<u32>, Vec<String>) {
+            let case = dir.join(name);
+            let data = case.join("data");
+            let work = case.join("work");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+            if cwd_config {
+                std::fs::write(work.join("vibe-router.toml"), "# operator config\n").unwrap();
+            }
+            let config = data.join("vibe-router.toml");
+            let local = script.replace("/data/vibe-router.toml", &config.display().to_string());
+            let entry = case.join("entrypoint.sh");
+            std::fs::write(&entry, local).unwrap();
+            let argv_file = case.join("argv.txt");
+            let status = std::process::Command::new("sh")
+                .arg(&entry)
+                .args(argv)
+                .current_dir(&work)
+                .env("PATH", &path)
+                .env("STUB_ARGV", &argv_file)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{name}: entrypoint failed");
+            let mode = config
+                .exists()
+                .then(|| std::fs::metadata(&config).unwrap().permissions().mode() & 0o777);
+            let seen = std::fs::read_to_string(&argv_file)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            (mode, seen)
+        };
+
+        for (name, argv) in [
+            ("bare-serve", vec!["serve", "--port", "20128"]),
+            ("no-args", vec![]),
+            ("implicit-flags", vec!["--port", "20128"]),
+            ("bare-host", vec!["serve", "--host", "0.0.0.0"]),
+        ] {
+            let (mode, seen) = run(name, &argv, false);
+            assert_eq!(mode, Some(0o600), "{name} plants the default");
+            assert_eq!(
+                seen.last().map(String::as_str),
+                Some(
+                    dir.join(name)
+                        .join("data/vibe-router.toml")
+                        .display()
+                        .to_string()
+                        .as_str()
+                ),
+                "{name} appends --config for the planted default: {seen:?}"
+            );
+            assert!(
+                seen.iter().any(|a| a == "--config"),
+                "{name} names --config: {seen:?}"
+            );
+        }
+        // Operator config in the working directory wins:
+        // nothing planted, argv untouched.
+        let (mode, seen) = run("cwd-config", &["serve", "--port", "20128"], true);
+        assert_eq!(mode, None, "cwd config: nothing planted");
+        assert_eq!(
+            seen,
+            ["serve", "--port", "20128"],
+            "cwd config: argv untouched"
+        );
+        // Explicit other config: no plant, no append.
+        let (mode, seen) = run(
+            "explicit-other",
+            &["serve", "--config", "other.toml"],
+            false,
+        );
+        assert_eq!(mode, None, "explicit other: nothing planted");
+        assert_eq!(
+            seen,
+            ["serve", "--config", "other.toml"],
+            "explicit other: argv untouched"
+        );
+        // Non-serve still plants nothing.
+        let (mode, seen) = run("validate", &["config", "validate"], false);
+        assert_eq!(mode, None, "validate: nothing planted");
+        assert_eq!(seen, ["config", "validate"], "validate: argv untouched");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proof_assignment_requires_four_roles_wave124() {
+        // Wave 124 batch C: proof.sh judged assignment by
+        // "some roles, all ready", so a stub answering a
+        // single ready boss role scored "all roles ready"
+        // and a full 9/9. The router always states exactly
+        // boss/code/debug/chat; the single-role stub must
+        // fail that step, the four-role twin still passes.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("proof-four-roles-wave124");
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+        let stub_for = |name: &str, roles: String| -> std::path::PathBuf {
+            let bin = dir.join(name);
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = format!(
+                r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+case "$url" in
+  */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
+  */v1/assignment) out='{{"roles":{roles}}}' ;;
+  */v1/models) out='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}' ;;
+  */api/usage/recent*) out='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null}}]}}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf 'data: {{"choices":[{{"delta":{{"content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out='{{"choices":[{{"message":{{"content":"OK"}},"finish_reason":"stop"}}]}}' ;;
+    esac
+    ;;
+  */v1/responses) out='{{"status":"completed","incomplete_details":null,"output_text":"OK"}}' ;;
+  */v1/messages) out='{{"type":"message","stop_reason":"end_turn","content":[{{"type":"text","text":"OK"}}]}}' ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+            );
+            let curl_stub = bin.join("curl");
+            std::fs::write(&curl_stub, script).unwrap();
+            std::fs::set_permissions(&curl_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let run_proof = |bin: &std::path::Path| -> (bool, String) {
+            let path_env = format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env("PATH", &path_env)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let one = format!(r#"{{"boss":{role}}}"#);
+        let (ok, text) = run_proof(&stub_for("onebin", one));
+        assert!(
+            !ok && text.contains("FAIL assignment roles not all ready"),
+            "single-role assignment must fail: {text}"
+        );
+        let four = format!(r#"{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}"#);
+        let (ok, text) = run_proof(&stub_for("fourbin", four));
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "four-role honest proof still passes 9/9: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn docker_entrypoint_noclobber_creation_wave87() {
         // Wave 87 batch C: check-then-`cat >` truncated a
         // config that appeared in the race window (second
@@ -15672,6 +15893,7 @@ id = "m"
             "portable_data/",
             "*.sqlite",
             "*.db",
+            "*.db.lock",
             "*.log",
         ] {
             assert!(
