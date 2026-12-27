@@ -625,6 +625,48 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "low balance",
         "balance low",
         "exceeded the current quota",
+        // Wave 128 batch A: the overdue/unpaid/
+        // outstanding payment, spend/budget-cap,
+        // billing/payment-issue, wallet/top-up, and
+        // plan-limit-reached account states scope to
+        // the provider as out-of-credits does, as
+        // core clear-account judges.
+        "payment overdue",
+        "payment_overdue",
+        "overdue payment",
+        "overdue_payment",
+        "invoice overdue",
+        "invoice_overdue",
+        "unpaid invoice",
+        "unpaid_invoice",
+        "unpaid balance",
+        "unpaid_balance",
+        "outstanding balance",
+        "outstanding_balance",
+        "outstanding invoice",
+        "outstanding_invoice",
+        "balance overdue",
+        "balance_overdue",
+        "spend cap reached",
+        "code: spending_cap)",
+        "code: spend_cap)",
+        "budget cap reached",
+        "budget cap exceeded",
+        "code: budget_cap)",
+        "billing issue",
+        "code: billing_issue)",
+        "payment issue",
+        "code: payment_issue)",
+        "wallet exhausted",
+        "insufficient wallet balance",
+        "insufficient_wallet_balance",
+        "insufficient account balance",
+        "top up your account",
+        "please top up",
+        "recharge your account",
+        "add funds",
+        "plan limit reached",
+        "plan_limit_reached",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
         "insufficientquota",
@@ -3439,6 +3481,73 @@ mod tests {
         }
         assert!(matches!(
             c.classify(400, "daily_limit parameter out of range", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+
+    #[test]
+    fn overdue_and_named_code_verdicts_wave128() {
+        // Wave 128 batch A: overdue/unpaid payment,
+        // has-been-exceeded quota, plan-limit-
+        // reached, frequency pacing, servers-busy/
+        // maintenance overload, spaced server-error,
+        // and bad/unknown credential verdicts
+        // stopped terminal on a 400 envelope in the
+        // classifier too, where the in-stream twin
+        // books the candidate fault; they book the
+        // same fallback verdicts as their canonical
+        // twins now, provider-scoped where the
+        // account state is clear.
+        let c = classifier(default_error_rules());
+        for body in [
+            "payment overdue",
+            "unpaid invoice",
+            "spend cap reached",
+            "billing issue",
+            "wallet exhausted",
+            "plan limit reached",
+            "request failed (code: billing_issue)",
+            "request failed (code: spending_cap)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota has been exceeded",
+            "no quota left",
+            "request failed (code: monthly_quota)",
+            "request failed (code: plan_limit)",
+            "frequency limit exceeded",
+            "request failed (code: burst_limit)",
+            "servers are busy",
+            "engine overloaded",
+            "down for maintenance",
+            "request failed (code: maintenance)",
+            "bad credentials",
+            "unknown api key",
+            "key deactivated",
+            "ip address not allowed",
+            "response filtered",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "burst_limit parameter out of range", 0),
             Outcome::ClientError { .. }
         ));
     }

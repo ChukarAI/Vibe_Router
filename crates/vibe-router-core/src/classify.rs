@@ -276,6 +276,35 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "refreshes after ",
         "renews after ",
         "window opens after ",
+        // Wave 128 batch A: the refill/replenish
+        // verbs beside renews, and the seconds
+        // stated-wait fields spelled in message
+        // text beside retry_in_seconds (the same
+        // field in the body floors the cooldown;
+        // stated only in the message it paced
+        // nothing).
+        "refills in ",
+        "refills after ",
+        "replenishes in ",
+        "replenishes after ",
+        "retry_in=",
+        "retry_in:",
+        "retry_in ",
+        "delay_seconds=",
+        "delay_seconds:",
+        "backoff_seconds=",
+        "backoff_seconds:",
+        "reset_seconds=",
+        "reset_seconds:",
+        "resets_in=",
+        "resets_in:",
+        "next_retry_in=",
+        "next_retry_in:",
+        "retry_delay_seconds=",
+        "retry_delay_seconds:",
+        "throttle_delay=",
+        "throttle_delay:",
+        "throttle_delay ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -1223,6 +1252,22 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "contentpolicyviolation",
         "contentpolicyviolationerror",
         "contentpolicyviolationexception",
+        // Wave 128 batch A: the response/output/
+        // completion/generation-filtered forms
+        // beside content filtered (stated only as
+        // the message they read generic in-stream
+        // and terminal pre-stream, cooling the
+        // model for a request-scoped refusal).
+        "response filtered",
+        "response was filtered",
+        "response_filtered",
+        "output filtered",
+        "output_filtered",
+        "completion filtered",
+        "completion_filtered",
+        "generation filtered",
+        "generation_filtered",
+        "answer filtered",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -1494,6 +1539,8 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "message_content",
             "messageContent",
             "explanation",
+            "reason_text",
+            "reasonText",
             "error_explanation",
             "errorExplanation",
             "Type",
@@ -1759,6 +1806,8 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                         "message_content",
                         "messageContent",
                         "explanation",
+                        "reason_text",
+                        "reasonText",
                         "error_explanation",
                         "errorExplanation",
                     ] {
@@ -1875,6 +1924,8 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                     "message_content",
                     "messageContent",
                     "explanation",
+                    "reason_text",
+                    "reasonText",
                     "error_explanation",
                     "errorExplanation",
                 ] {
@@ -1980,6 +2031,15 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "problems",
             "issues",
             "faults",
+            // Wave 128 batch A: diagnostics/violations/
+            // reasons/messages containers and the
+            // payload/body wrappers beside errors/causes.
+            "diagnostics",
+            "violations",
+            "reasons",
+            "messages",
+            "payload",
+            "body",
             "inner",
             "nested",
             "child_error",
@@ -2121,6 +2181,15 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                             | "problems"
                             | "issues"
                             | "faults"
+                            // Wave 128 batch A: diagnostics/violations/
+                            // reasons/messages containers and the
+                            // payload/body wrappers beside errors/causes.
+                            | "diagnostics"
+                            | "violations"
+                            | "reasons"
+                            | "messages"
+                            | "payload"
+                            | "body"
                             | "inner"
                             | "nested"
                             | "child_error"
@@ -2942,6 +3011,15 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "problems",
             "issues",
             "faults",
+            // Wave 128 batch A: diagnostics/violations/
+            // reasons/messages containers and the
+            // payload/body wrappers beside errors/causes.
+            "diagnostics",
+            "violations",
+            "reasons",
+            "messages",
+            "payload",
+            "body",
             "inner",
             "nested",
             "child_error",
@@ -3246,6 +3324,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "unavailableForSeconds",
             "next_available_in",
             "nextAvailableIn",
+            // Wave 128 batch A: the throttle-delay
+            // seconds field beside throttle_seconds.
+            "throttle_delay",
+            "throttleDelay",
+            "throttle_delay_seconds",
+            "throttleDelaySeconds",
         ] {
             if let Some(value) = container.get(field) {
                 // A details entry's bare retryDelay
@@ -3752,6 +3836,8 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     "message_content",
                     "messageContent",
                     "explanation",
+                    "reason_text",
+                    "reasonText",
                     "error_explanation",
                     "errorExplanation",
                 ] {
@@ -3889,6 +3975,8 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "message_content",
             "messageContent",
             "explanation",
+            "reason_text",
+            "reasonText",
             "error_explanation",
             "errorExplanation",
         ] {
@@ -4634,6 +4722,8 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "message_content",
             "messageContent",
             "explanation",
+            "reason_text",
+            "reasonText",
             "error_explanation",
             "errorExplanation",
         ] {
@@ -4741,6 +4831,15 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "problems",
             "issues",
             "faults",
+            // Wave 128 batch A: diagnostics/violations/
+            // reasons/messages containers and the
+            // payload/body wrappers beside errors/causes.
+            "diagnostics",
+            "violations",
+            "reasons",
+            "messages",
+            "payload",
+            "body",
             "inner",
             "nested",
             "child_error",
@@ -4880,6 +4979,15 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                             | "problems"
                             | "issues"
                             | "faults"
+                            // Wave 128 batch A: diagnostics/violations/
+                            // reasons/messages containers and the
+                            // payload/body wrappers beside errors/causes.
+                            | "diagnostics"
+                            | "violations"
+                            | "reasons"
+                            | "messages"
+                            | "payload"
+                            | "body"
                             | "inner"
                             | "nested"
                             | "child_error"
@@ -5209,12 +5317,33 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                         || vocabulary.contains("usage_limit")
                         || vocabulary.contains("request_limit")
                         || vocabulary.contains("free_limit")
+                        // Wave 128 batch A: the plan/
+                        // hourly/weekly named-limit and
+                        // bare frequency/burst/concurrent/
+                        // parallel/minute limit codes state
+                        // the same pacing verdict; their
+                        // detail twins are the bounded
+                        // code needles in the wording lists.
+                        || vocabulary.contains("plan_limit")
+                        || vocabulary.contains("hourly_limit")
+                        || vocabulary.contains("weekly_limit")
+                        || vocabulary.contains("frequency_limit")
+                        || vocabulary.contains("burst_limit")
+                        || vocabulary.contains("concurrent_limit")
+                        || vocabulary.contains("parallel_limit")
+                        || vocabulary.contains("parallel_requests_limit")
+                        || vocabulary.contains("minute_limit")
+                        || vocabulary.contains("per_minute_limit")
                     {
                         return (429, retry_after);
                     }
                     if vocabulary.contains("overloaded")
                         || vocabulary.contains("overload")
                         || vocabulary.contains("capacity")
+                        // Wave 128 batch A: the bare
+                        // maintenance typed code beside
+                        // under/scheduled maintenance.
+                        || vocabulary.contains("maintenance")
                         || is_overloaded_wording(&vocabulary)
                     {
                         return (529, retry_after);
@@ -5249,6 +5378,13 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                         || vocabulary.contains("spend_limit")
                         || vocabulary.contains("credit_limit")
                         || vocabulary.contains("low_balance")
+                        // Wave 128 batch A: the spend/
+                        // budget-cap and promo-expired
+                        // typed codes beside spend_limit.
+                        || vocabulary.contains("spending_cap")
+                        || vocabulary.contains("spend_cap")
+                        || vocabulary.contains("budget_cap")
+                        || vocabulary.contains("promo_expired")
                         || ACCOUNT_BLOCKED_NEEDLES
                             .iter()
                             .any(|needle| vocabulary.contains(needle))
@@ -5359,11 +5495,26 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("usage_limit")
         || vocabulary.contains("request_limit")
         || vocabulary.contains("free_limit")
+        // Wave 128 batch A: see the numeric-envelope
+        // arm above.
+        || vocabulary.contains("plan_limit")
+        || vocabulary.contains("hourly_limit")
+        || vocabulary.contains("weekly_limit")
+        || vocabulary.contains("frequency_limit")
+        || vocabulary.contains("burst_limit")
+        || vocabulary.contains("concurrent_limit")
+        || vocabulary.contains("parallel_limit")
+        || vocabulary.contains("parallel_requests_limit")
+        || vocabulary.contains("minute_limit")
+        || vocabulary.contains("per_minute_limit")
     {
         429
     } else if vocabulary.contains("overloaded")
         || vocabulary.contains("overload")
         || vocabulary.contains("capacity")
+        // Wave 128 batch A: see the numeric-envelope
+        // arm above.
+        || vocabulary.contains("maintenance")
         || is_overloaded_wording(&vocabulary)
     {
         529
@@ -5395,6 +5546,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         || vocabulary.contains("spend_limit")
         || vocabulary.contains("credit_limit")
         || vocabulary.contains("low_balance")
+        // Wave 128 batch A: see the numeric-envelope
+        // arm above.
+        || vocabulary.contains("spending_cap")
+        || vocabulary.contains("spend_cap")
+        || vocabulary.contains("budget_cap")
+        || vocabulary.contains("promo_expired")
         || ACCOUNT_BLOCKED_NEEDLES
             .iter()
             .any(|needle| vocabulary.contains(needle))
@@ -6108,6 +6265,51 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "webhook secret",
         "signing secret",
         "encryption secret",
+        // Wave 128 batch A: the remaining spaced
+        // credential labels leaked whole beside
+        // their api_key/private_key twins (the
+        // colon form of some scrubbed by the bare
+        // second word, the is form and every
+        // key/code/phrase label did not).
+        "otp code",
+        "one-time code",
+        "pgp key",
+        "activation key",
+        "product key",
+        "seed phrase",
+        "mnemonic phrase",
+        "wallet seed",
+        "tenant key",
+        "project key",
+        "org key",
+        "organization key",
+        "organisation key",
+        "gateway key",
+        "provider key",
+        "vendor key",
+        "partner key",
+        "developer key",
+        "app key",
+        "application key",
+        "client key",
+        "shared key",
+        "saml assertion",
+        "database password",
+        "db password",
+        "admin password",
+        "user password",
+        "login password",
+        "account password",
+        "wifi password",
+        "totp secret",
+        "master secret",
+        "secret token",
+        "session cookie",
+        "auth cookie",
+        "jwt token",
+        "oauth token",
+        "one-time password",
+        "one time password",
         "x-goog-api-key",
         "proxy-authorization",
         "authorization",
@@ -6420,15 +6622,24 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             {
                 value_start += 1;
             }
+            // Wave 128 batch A: a single-word label
+            // states its credential in the is form
+            // too (`the password is <value>`,
+            // `credential is <value>` leaked whole
+            // beside the spaced-label twin); the long
+            // floor below keeps prose (`password is
+            // incorrect`, `token is invalid`) intact.
+            let mut is_form_long_floor = false;
             if bytes
                 .get(value_start)
                 .is_some_and(|b| matches!(b, b':' | b'='))
             {
                 value_start += 1;
-            } else if name.contains(' ') && lower[value_start..].starts_with("is ") {
+            } else if lower[value_start..].starts_with("is ") {
                 // Wave 126 batch A: `api key is <value>`
                 // states the credential as the colon
                 // form does.
+                is_form_long_floor = !name.contains(' ');
                 value_start += 3;
             } else {
                 continue;
@@ -6468,7 +6679,9 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                     // 482916`) is the credential; the
                     // 8-char prose floor leaked it where
                     // the `=` query form already scrubbed.
-                    let min_len = if name.contains("code")
+                    let min_len = if is_form_long_floor {
+                        16
+                    } else if name.contains("code")
                         || matches!(name, "otp" | "totp" | "pwd" | "passwd" | "password")
                     {
                         4
@@ -6502,13 +6715,17 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                         let v_start = pair_end + 1;
                         let v_end = token_end(v_start);
                         let value = &text[v_start..v_end];
-                        if value.len() >= 8 && !placeholder_word(value) {
+                        if value.len() >= if is_form_long_floor { 16 } else { 8 }
+                            && !placeholder_word(value)
+                        {
                             spans.push((v_start, v_end));
                         }
                         cursor = v_end;
                     } else {
                         let value = &text[cursor..pair_end];
-                        if value.len() >= 8 && !placeholder_word(value) {
+                        if value.len() >= if is_form_long_floor { 16 } else { 8 }
+                            && !placeholder_word(value)
+                        {
                             spans.push((cursor, pair_end));
                         }
                         cursor = pair_end;
@@ -6570,7 +6787,9 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             let value = &text[value_start..end];
             // Wave 123 batch A: see the quoted-value
             // floor above (short code/password values).
-            let min_len = if name.contains("code")
+            let min_len = if is_form_long_floor {
+                16
+            } else if name.contains("code")
                 || matches!(name, "otp" | "totp" | "pwd" | "passwd" | "password")
             {
                 4
@@ -8390,6 +8609,59 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "code: spend_limit)",
     "code: credit_limit)",
     "code: low_balance)",
+    // Wave 128 batch A: the overdue/unpaid/
+    // outstanding payment sentences and codes, the
+    // spend/budget-cap forms beside spending cap
+    // reached, the are/is-expired credit sentences
+    // beside credits have expired, the billing/
+    // payment-issue forms (in-stream books the
+    // typed codes 402 by vocabulary substring; the
+    // detail twin stopped terminal), and the
+    // wallet/top-up account states beside wallet
+    // depleted / top up required. Underscore forms
+    // book the typed code in-stream and in the
+    // detail alike.
+    "payment overdue",
+    "payment_overdue",
+    "payment is overdue",
+    "overdue payment",
+    "overdue_payment",
+    "invoice overdue",
+    "invoice_overdue",
+    "invoice is overdue",
+    "unpaid invoice",
+    "unpaid_invoice",
+    "unpaid balance",
+    "unpaid_balance",
+    "outstanding balance",
+    "outstanding_balance",
+    "outstanding invoice",
+    "outstanding_invoice",
+    "balance overdue",
+    "balance_overdue",
+    "spend cap reached",
+    "code: spending_cap)",
+    "code: spend_cap)",
+    "budget cap reached",
+    "budget cap exceeded",
+    "code: budget_cap)",
+    "credits are expired",
+    "credit is expired",
+    "balance has expired",
+    "billing issue",
+    "code: billing_issue)",
+    "payment issue",
+    "code: payment_issue)",
+    "code: promo_expired)",
+    "promo expired",
+    "wallet exhausted",
+    "insufficient wallet balance",
+    "insufficient_wallet_balance",
+    "insufficient account balance",
+    "top up your account",
+    "please top up",
+    "recharge your account",
+    "add funds",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -8851,6 +9123,37 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "code: usage_limit)",
     "code: request_limit)",
     "code: free_limit)",
+    // Wave 128 batch A: the has-been/is/was-exceeded
+    // quota sentences (in-stream's bare `quota`
+    // message arm booked them 429; pre-stream stopped
+    // terminal on a 400 envelope), the no-quota-left
+    // sentence beside no-quota-remaining, the
+    // plan-limit-reached form beside plan limit
+    // exceeded, and the monthly/token/quota/free/
+    // plan/hourly/weekly named-quota typed codes
+    // beside daily_quota (in-stream books them 429
+    // by vocabulary substring; the detail twin
+    // stopped terminal). Codes bounded by the
+    // detail format's closing paren.
+    "quota has been exceeded",
+    "quota_has_been_exceeded",
+    "quota is exceeded",
+    "quota_is_exceeded",
+    "quota was exceeded",
+    "quota limit is exceeded",
+    "no quota left",
+    "no_quota_left",
+    "no allowance left",
+    "allowance is depleted",
+    "plan limit reached",
+    "plan limit is exceeded",
+    "code: monthly_quota)",
+    "code: token_quota)",
+    "code: quota_limit)",
+    "code: free_quota)",
+    "code: plan_limit)",
+    "code: hourly_limit)",
+    "code: weekly_limit)",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -9477,6 +9780,33 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "request-rate-too-high",
         "request.rate.too.high",
         "requestratetoohigh",
+        // Wave 128 batch A: the request-rate/
+        // frequency/too-frequent pacing sentences
+        // and the bare frequency/burst/concurrent/
+        // parallel/minute named-limit typed codes
+        // beside their limit-exceeded twins (stated
+        // only as the code they stopped terminal;
+        // in-stream the vocabulary arm names them).
+        // Codes bounded by the detail format's
+        // closing paren, as the named-limit quota
+        // codes are.
+        "request rate exceeded",
+        "rate exceeded",
+        "rate_exceeded",
+        "requests too frequent",
+        "requests are too frequent",
+        "frequency limit exceeded",
+        "frequency exceeded",
+        "frequency_exceeded",
+        "parallel request limit",
+        "parallel requests limit",
+        "code: frequency_limit)",
+        "code: burst_limit)",
+        "code: concurrent_limit)",
+        "code: parallel_limit)",
+        "code: parallel_requests_limit)",
+        "code: minute_limit)",
+        "code: per_minute_limit)",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -10020,6 +10350,32 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "currently busy",
         "code: overload)",
         "code: capacity)",
+        // Wave 128 batch A: the servers-busy /
+        // engine-and-servers-overloaded sentences
+        // (only the is/are-overloaded and
+        // server-busy forms booked), the at/over/
+        // full-capacity forms beside the typed
+        // at_capacity code, and the maintenance
+        // forms beside under/scheduled maintenance
+        // (down-for-maintenance booked the generic
+        // transient 502; the bare maintenance code
+        // is bounded by the detail paren, in-stream
+        // the vocabulary arm names it).
+        "servers are busy",
+        "servers busy",
+        "servers_busy",
+        "engine overloaded",
+        "engine_is_overloaded",
+        "servers overloaded",
+        "over capacity",
+        "at capacity",
+        "at full capacity",
+        "full capacity",
+        "no free capacity",
+        "down for maintenance",
+        "maintenance in progress",
+        "in_maintenance",
+        "code: maintenance)",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -10995,6 +11351,21 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "service-error",
         "service.error",
         "serviceerror",
+        // Wave 128 batch A: the stream-error and
+        // internal-failure typed codes beside
+        // server_failure, the socket-hang-up and
+        // service-interrupted forms beside
+        // connection reset / stream interrupted,
+        // and retry-later beside try again later.
+        // (Spaced generic error prose stays
+        // generic: the count path pins a bare
+        // internal-error 500 unrecorded.)
+        "stream_error",
+        "internal_failure",
+        "socket hang up",
+        "service interrupted",
+        "retry later",
+        "retry_later",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -11708,6 +12079,57 @@ pub fn is_auth_wording(text: &str) -> bool {
         "signature has expired",
         "unauthorised",
         "code: auth)",
+        // Wave 128 batch A: the bad/unknown/
+        // unrecognized/incorrect credential
+        // sentences and codes beside invalid
+        // credentials / wrong api key (stated only
+        // as the message or code they stopped
+        // terminal and no key rotated), the
+        // missing-token and deactivated-key forms
+        // beside missing api key / key disabled,
+        // and the log-in sentences beside login
+        // required.
+        "bad credentials",
+        "bad_credentials",
+        "wrong credentials",
+        "credentials are invalid",
+        "api key incorrect",
+        "api_key_incorrect",
+        "key incorrect",
+        "token incorrect",
+        "unknown api key",
+        "unknown_api_key",
+        "unrecognized api key",
+        "unrecognised api key",
+        "key not recognized",
+        "key not recognised",
+        "key_not_recognized",
+        "key unrecognized",
+        "api key unrecognized",
+        "unknown token",
+        "unknown_token",
+        "unrecognized token",
+        "unrecognised token",
+        "api key missing",
+        "missing token",
+        "missing_token",
+        "token missing",
+        "no token provided",
+        "bad token",
+        "bad_token",
+        "invalid token",
+        "revoked token",
+        "revoked_token",
+        "invalid password",
+        "wrong password",
+        "invalid login",
+        "key deactivated",
+        "key_deactivated",
+        "key is deactivated",
+        "token deactivated",
+        "please log in",
+        "please login",
+        "log in required",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -12258,6 +12680,15 @@ pub fn is_permission_wording(text: &str) -> bool {
         "does not have permission",
         "doesn't have permission",
         "not have permission",
+        // Wave 128 batch A: the ip-address and
+        // model-access permission sentences beside
+        // ip not allowed / model access denied.
+        "ip address not allowed",
+        "ip address denied",
+        "no access to this model",
+        "access to this model denied",
+        "model access not allowed",
+        "operation forbidden",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -13077,6 +13508,15 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "problems",
             "issues",
             "faults",
+            // Wave 128 batch A: diagnostics/violations/
+            // reasons/messages containers and the
+            // payload/body wrappers beside errors/causes.
+            "diagnostics",
+            "violations",
+            "reasons",
+            "messages",
+            "payload",
+            "body",
             "inner",
             "nested",
             "child_error",
@@ -14252,6 +14692,48 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "code: spend_limit)",
         "code: credit_limit)",
         "code: low_balance)",
+        // Wave 128 batch A: the overdue/unpaid/
+        // outstanding payment, spend/budget-cap,
+        // billing/payment-issue, wallet/top-up, and
+        // plan-limit-reached account states are the
+        // account state out-of-credits already
+        // states; siblings skip and the key floors
+        // alike.
+        "payment overdue",
+        "payment_overdue",
+        "overdue payment",
+        "overdue_payment",
+        "invoice overdue",
+        "invoice_overdue",
+        "unpaid invoice",
+        "unpaid_invoice",
+        "unpaid balance",
+        "unpaid_balance",
+        "outstanding balance",
+        "outstanding_balance",
+        "outstanding invoice",
+        "outstanding_invoice",
+        "balance overdue",
+        "balance_overdue",
+        "spend cap reached",
+        "code: spending_cap)",
+        "code: spend_cap)",
+        "budget cap reached",
+        "budget cap exceeded",
+        "code: budget_cap)",
+        "billing issue",
+        "code: billing_issue)",
+        "payment issue",
+        "code: payment_issue)",
+        "wallet exhausted",
+        "insufficient wallet balance",
+        "insufficient_wallet_balance",
+        "insufficient account balance",
+        "top up your account",
+        "please top up",
+        "recharge your account",
+        "add funds",
+        "plan limit reached",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -15117,6 +15599,8 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 "message_content",
                 "messageContent",
                 "explanation",
+                "reason_text",
+                "reasonText",
                 "error_explanation",
                 "errorExplanation",
             ] {
@@ -15226,6 +15710,15 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "problems",
             "issues",
             "faults",
+            // Wave 128 batch A: diagnostics/violations/
+            // reasons/messages containers and the
+            // payload/body wrappers beside errors/causes.
+            "diagnostics",
+            "violations",
+            "reasons",
+            "messages",
+            "payload",
+            "body",
             "inner",
             "nested",
             "child_error",
@@ -15416,6 +15909,8 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "message_content",
             "messageContent",
             "explanation",
+            "reason_text",
+            "reasonText",
             "error_explanation",
             "errorExplanation",
         ]
@@ -15554,6 +16049,8 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "message_content",
             "messageContent",
             "explanation",
+            "reason_text",
+            "reasonText",
             "error_explanation",
             "errorExplanation",
         ] {
@@ -15660,6 +16157,15 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "problems",
             "issues",
             "faults",
+            // Wave 128 batch A: diagnostics/violations/
+            // reasons/messages containers and the
+            // payload/body wrappers beside errors/causes.
+            "diagnostics",
+            "violations",
+            "reasons",
+            "messages",
+            "payload",
+            "body",
             "inner",
             "nested",
             "child_error",
@@ -15791,6 +16297,15 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                             | "problems"
                             | "issues"
                             | "faults"
+                            // Wave 128 batch A: diagnostics/violations/
+                            // reasons/messages containers and the
+                            // payload/body wrappers beside errors/causes.
+                            | "diagnostics"
+                            | "violations"
+                            | "reasons"
+                            | "messages"
+                            | "payload"
+                            | "body"
                             | "inner"
                             | "nested"
                             | "child_error"
@@ -22065,6 +22580,359 @@ mod in_stream_error_status_tests {
                     "{input} -> {scrubbed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn overdue_and_named_code_verdicts_wave128() {
+        // Wave 128 batch A: overdue/unpaid/
+        // outstanding payment, has-been-exceeded
+        // quota, no-quota-left, plan-limit-reached,
+        // frequency/too-frequent pacing, servers-
+        // busy / engine-overloaded / at-capacity /
+        // maintenance, spaced internal/server/
+        // upstream-error, bad/unknown/unrecognized
+        // credential, ip-address/model-access
+        // permission, and response-filtered
+        // sentences and the monthly/token/quota/
+        // free/plan/hourly/weekly named-quota,
+        // frequency/burst/concurrent/parallel/
+        // minute named-limit, spend/budget-cap,
+        // billing/payment-issue, and maintenance
+        // typed codes stated no verdict (or only
+        // the in-stream generic 502) beside their
+        // exhausted/insufficient/limit-exceeded/
+        // overloaded/server_error/invalid-credentials
+        // twins, so a 400 envelope stopped terminal,
+        // no key rotated or cooled, and siblings
+        // re-burned the account. Each shape proven
+        // failing pre-fix by differential probe.
+        for (message, want) in [
+            ("quota has been exceeded", 429u16),
+            ("quota is exceeded", 429),
+            ("no quota left", 429),
+            ("no allowance left", 429),
+            ("allowance is depleted", 429),
+            ("plan limit reached", 429),
+            ("plan limit is exceeded", 429),
+            ("payment overdue", 402),
+            ("overdue payment", 402),
+            ("invoice overdue", 402),
+            ("unpaid invoice", 402),
+            ("unpaid balance", 402),
+            ("outstanding balance", 402),
+            ("outstanding invoice", 402),
+            ("balance overdue", 402),
+            ("spend cap reached", 402),
+            ("budget cap reached", 402),
+            ("credits are expired", 402),
+            ("credit is expired", 402),
+            ("billing issue", 402),
+            ("payment issue", 402),
+            ("wallet exhausted", 402),
+            ("insufficient wallet balance", 402),
+            ("top up your account", 402),
+            ("please top up", 402),
+            ("request rate exceeded", 429),
+            ("rate exceeded", 429),
+            ("requests too frequent", 429),
+            ("frequency limit exceeded", 429),
+            ("frequency exceeded", 429),
+            ("parallel request limit", 429),
+            ("servers are busy", 529),
+            ("servers busy", 529),
+            ("engine overloaded", 529),
+            ("servers overloaded", 529),
+            ("over capacity", 529),
+            ("at capacity", 529),
+            ("at full capacity", 529),
+            ("no free capacity", 529),
+            ("down for maintenance", 529),
+            ("maintenance in progress", 529),
+            ("socket hang up", 502),
+            ("service interrupted", 502),
+            ("retry later", 502),
+            ("bad credentials", 401),
+            ("wrong credentials", 401),
+            ("credentials are invalid", 401),
+            ("api key incorrect", 401),
+            ("unknown api key", 401),
+            ("unrecognized api key", 401),
+            ("key not recognized", 401),
+            ("unknown token", 401),
+            ("api key missing", 401),
+            ("missing token", 401),
+            ("no token provided", 401),
+            ("bad token", 401),
+            ("invalid token", 401),
+            ("revoked token", 401),
+            ("invalid password", 401),
+            ("wrong password", 401),
+            ("invalid login", 401),
+            ("key deactivated", 401),
+            ("key is deactivated", 401),
+            ("please log in", 401),
+            ("log in required", 401),
+            ("ip address not allowed", 403),
+            ("ip address denied", 403),
+            ("no access to this model", 403),
+            ("model access not allowed", 403),
+            ("operation forbidden", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("monthly_quota", 429u16),
+            ("token_quota", 429),
+            ("quota_limit", 429),
+            ("free_quota", 429),
+            ("plan_limit", 429),
+            ("hourly_limit", 429),
+            ("weekly_limit", 429),
+            ("frequency_limit", 429),
+            ("burst_limit", 429),
+            ("concurrent_limit", 429),
+            ("parallel_limit", 429),
+            ("parallel_requests_limit", 429),
+            ("minute_limit", 429),
+            ("per_minute_limit", 429),
+            ("quota_is_exceeded", 429),
+            ("no_quota_left", 429),
+            ("payment_overdue", 402),
+            ("overdue_payment", 402),
+            ("unpaid_invoice", 402),
+            ("outstanding_balance", 402),
+            ("spending_cap", 402),
+            ("spend_cap", 402),
+            ("budget_cap", 402),
+            ("billing_issue", 402),
+            ("payment_issue", 402),
+            ("promo_expired", 402),
+            ("insufficient_wallet_balance", 402),
+            ("maintenance", 529),
+            ("in_maintenance", 529),
+            ("servers_busy", 529),
+            ("engine_is_overloaded", 529),
+            ("internal_failure", 502),
+            ("stream_error", 502),
+            ("bad_credentials", 401),
+            ("unknown_api_key", 401),
+            ("key_not_recognized", 401),
+            ("unknown_token", 401),
+            ("missing_token", 401),
+            ("bad_token", 401),
+            ("revoked_token", 401),
+            ("api_key_incorrect", 401),
+            ("key_deactivated", 401),
+        ] {
+            let body = json!({"error": {"code": code, "message": "request failed"}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // The account sentences skip siblings and
+        // floor the key as their canonical twins do.
+        assert!(super::is_clear_account_wording("payment overdue"));
+        assert!(super::is_clear_account_wording("unpaid invoice"));
+        assert!(super::is_clear_account_wording("spend cap reached"));
+        assert!(super::is_clear_account_wording("plan limit reached"));
+        assert!(super::is_quota_wording("quota has been exceeded"));
+        // The filtered-response verdict is the
+        // content-only failover verdict in-stream.
+        for message in [
+            "response filtered",
+            "response was filtered",
+            "output filtered",
+            "completion filtered",
+            "generation filtered",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(in_stream_error_status(&body["error"]).0, 403, "{message}");
+            assert!(super::is_content_filter_only_wording(message), "{message}");
+        }
+        // Named-limit parameter complaints and
+        // generic parameter prose stay the client's
+        // request.
+        for detail in [
+            "burst_limit parameter out of range",
+            "frequency_limit parameter out of range",
+            "quota field must be a positive integer",
+            "rate limit field must be a positive integer",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                400,
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_containers_reason_text_and_wait_wave128() {
+        // Wave 128 batch A: diagnostics/violations/
+        // reasons/messages containers and the
+        // payload/body wrappers were missed by every
+        // container list beside errors/causes, so
+        // their verdict read generic in-stream and
+        // the detail raw-dumped JSON, and a
+        // reason_text message field stated no
+        // verdict beside explanation. The refill/
+        // replenish wait verbs, the seconds
+        // stated-wait fields spelled in message
+        // text, and the throttle_delay body field
+        // paced nothing beside their twins.
+        for body in [
+            json!({"diagnostics": [{"code": "insufficient_quota", "message": "slow"}]}),
+            json!({"violations": [{"message": "quota exceeded"}]}),
+            json!({"reasons": [{"message": "invalid api key"}]}),
+            json!({"messages": [{"message": "quota exceeded"}]}),
+            json!({"error": {"diagnostics": [{"message": "quota exceeded"}]}}),
+            json!({"payload": {"error": {"code": "insufficient_quota", "message": "slow"}}}),
+            json!({"body": {"error": {"code": "insufficient_quota", "message": "slow"}}}),
+            json!({"error": {"reason_text": "quota exceeded"}}),
+            json!({"error": {"reasonText": "quota exceeded"}}),
+        ] {
+            let want = if body.to_string().contains("invalid") {
+                401
+            } else {
+                429
+            };
+            assert_eq!(in_stream_error_status(&body).0, want, "in-stream {body}");
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {body} detail {detail}"
+            );
+            assert!(!detail.starts_with('{'), "{body} detail {detail}");
+        }
+        for (text, want) in [
+            ("refills in 90 seconds", 90u64),
+            ("replenishes in 90 seconds", 90),
+            ("refills after 90 seconds", 90),
+            ("retry_in=90", 90),
+            ("delay_seconds=90", 90),
+            ("backoff_seconds: 90", 90),
+            ("reset_seconds=90", 90),
+            ("resets_in=90", 90),
+            ("next_retry_in=90", 90),
+            ("retry_delay_seconds=90", 90),
+            ("throttle_delay=90", 90),
+        ] {
+            assert_eq!(
+                parse_stated_wait(text),
+                Some(Duration::from_secs(want)),
+                "{text}"
+            );
+        }
+        for body in [
+            json!({"error": {"message": "slow", "throttle_delay": 90}}),
+            json!({"error": {"details": [{"throttle_delay": 90}]}}),
+            json!({"error": {"message": "slow", "throttleDelay": 90}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(90)),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_spaced_labels_and_is_form_wave128() {
+        // Wave 128 batch A: the remaining spaced
+        // credential labels leaked their value whole
+        // beside their private_key/access_token
+        // twins, and a single-word label in the is
+        // form (`the password is <value>`) leaked
+        // beside the spaced-label twin. Prose is
+        // forms stay intact. Fixtures are assembled
+        // at runtime.
+        let tail = "q8mNvK2xR7tYwZ4pL9sD3fG6hJ1kM5nB";
+        for label in [
+            "otp code",
+            "one-time code",
+            "pgp key",
+            "activation key",
+            "product key",
+            "seed phrase",
+            "mnemonic phrase",
+            "wallet seed",
+            "tenant key",
+            "project key",
+            "org key",
+            "gateway key",
+            "provider key",
+            "developer key",
+            "app key",
+            "client key",
+            "shared key",
+            "saml assertion",
+            "database password",
+            "admin password",
+            "account password",
+            "totp secret",
+            "master secret",
+            "secret token",
+            "session cookie",
+            "jwt token",
+            "oauth token",
+            "one-time password",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(
+                    !scrubbed.contains("q8mNvK2xR7tYwZ4p"),
+                    "{input} -> {scrubbed}"
+                );
+            }
+        }
+        for label in [
+            "password",
+            "credential",
+            "credentials",
+            "cookie",
+            "jwt",
+            "token",
+            "secret",
+        ] {
+            let input = format!("error the {label} is {tail} end");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(
+                !scrubbed.contains("q8mNvK2xR7tYwZ4p"),
+                "{input} -> {scrubbed}"
+            );
+        }
+        for prose in [
+            "password is incorrect",
+            "token is invalid",
+            "credential is invalid",
+            "secret is required",
+            "cookie is missing",
+        ] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }
 }
