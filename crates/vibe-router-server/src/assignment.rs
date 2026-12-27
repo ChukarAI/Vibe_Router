@@ -1080,7 +1080,16 @@ fn readiness_json(
         "last_success_age_secs": last_success_age.map(|d| d.as_secs()),
         "last_error_status": last_error.map(|(status, _)| status),
         "last_error_age_secs": last_error.map(|(_, age)| age.as_secs()),
-        "retry_after_secs": retry_after.map(|d| d.as_millis().div_ceil(1000) as u64),
+        // Ceil on sub-second nanos, not millis (wave 130
+        // batch B): as_millis().div_ceil(1000) floored a
+        // sub-millisecond reopening (and the defensive
+        // zero) to 0, reading as "retry now" while the
+        // status still said cooling.
+        "retry_after_secs": retry_after.map(|d| {
+            d.as_secs()
+                .saturating_add(u64::from(d.subsec_nanos() > 0))
+                .max(1)
+        }),
     })
 }
 
@@ -3612,6 +3621,30 @@ mod tests {
         // (code role ready, so no fallback recommendation).
         assert_eq!(v["roles"]["debug"]["status"], "ready");
         assert_eq!(v["offline_fallback_recommended"], false);
+    }
+
+    #[test]
+    fn readiness_retry_after_never_zero_wave130() {
+        // A reopening inside the final millisecond (or the
+        // defensive zero from a missing cooldown_remaining)
+        // must ceil to 1, never read as "retry now" (0)
+        // while the status still says cooling: the old
+        // as_millis().div_ceil(1000) floored sub-ms to 0.
+        for retry_after in [
+            std::time::Duration::ZERO,
+            std::time::Duration::from_micros(500),
+            std::time::Duration::from_millis(1),
+        ] {
+            let r = readiness_json("cooling", None, None, Some(retry_after));
+            assert_eq!(r["retry_after_secs"], 1, "{retry_after:?}: {r}");
+        }
+        let r = readiness_json(
+            "cooling",
+            None,
+            None,
+            Some(std::time::Duration::from_millis(1500)),
+        );
+        assert_eq!(r["retry_after_secs"], 2, "{r}");
     }
 
     #[tokio::test]
