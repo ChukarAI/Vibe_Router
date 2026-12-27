@@ -1525,10 +1525,24 @@ impl std::fmt::Display for StorageReadError {
 /// wedged storage lock or saturated blocking pool",
 /// which matched neither arm - a saturated pool
 /// answered terminal wherever this classifier (or
-/// the admin persistence envelope) judged it.
+/// the admin persistence envelope) judged it. Wave
+/// 126 batch B: the wedged-writer enqueue drop,
+/// reported exactly once by the first flush after
+/// it as the pending dropped-row error, states the
+/// wedge as "timed out after … behind a wedged
+/// writer" - the flush-timeout shape already judged
+/// retryable - and matched no arm, so the same
+/// wedged writer answered terminal 500 once it
+/// recovered enough to report the drop (and the
+/// flight backoff it armed kept answering 500),
+/// while the retry the 503 invites is the next
+/// poll, whose flush succeeds. A dead writer
+/// ("usage writer stopped") and a real insert
+/// failure stay terminal.
 pub(crate) fn storage_read_error_from_message(message: String) -> StorageReadError {
     if message.contains("timed out waiting for the storage lock")
         || message.contains("behind a wedged storage lock")
+        || message.contains("behind a wedged writer")
         || message.contains("flush timed out")
     {
         StorageReadError::StillComputing(message)

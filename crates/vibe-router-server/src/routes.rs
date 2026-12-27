@@ -29407,6 +29407,65 @@ mod wave24_admin_tests {
         assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
     }
 
+    /// Wave 126 batch B: the wedged-writer enqueue drop
+    /// is reported exactly once by the first flush after
+    /// it (the pending dropped-row error every totals/
+    /// costs/daily/usage/status read flushes through),
+    /// in words the still-computing classifier matched
+    /// in no arm - so the same wedged writer answered
+    /// retryable 503 when the flush itself timed out
+    /// (wave 125) but terminal 500 `persistence_failed`
+    /// when it recovered enough to report the drop, and
+    /// the flight backoff it armed kept answering 500.
+    /// The retry the 503 invites is the next poll,
+    /// whose flush succeeds. A dead writer and a real
+    /// insert failure keep the 500 envelope.
+    #[tokio::test]
+    async fn wedged_writer_drop_retryable_wave126() {
+        for detail in [
+            "storage backend unavailable: usage writer dropped 1 accepted \
+             row(s) in total; most recent: usage record enqueue timed out \
+             after 5s behind a wedged writer; dropping row",
+            "storage backend unavailable: usage record enqueue timed out \
+             after 5s behind a wedged writer",
+        ] {
+            let resp = persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{detail}");
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                "1",
+                "{detail}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+            // The poll surfaces judge the same message
+            // through the typed verdict.
+            let typed = crate::state::storage_read_error_from_message(detail.to_string());
+            assert!(
+                matches!(typed, crate::state::StorageReadError::StillComputing(_)),
+                "{detail}"
+            );
+            let resp = storage_read_error(&typed);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{detail}");
+        }
+        for detail in [
+            "storage backend unavailable: usage writer stopped; \
+             queued usage rows may not be committed",
+            "storage backend unavailable: usage writer dropped 1 accepted \
+             row(s) in total; most recent: usage insert failed after 3 \
+             attempts: rusqlite error: no such table: usage",
+        ] {
+            let resp = persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{detail}");
+            assert!(
+                resp.headers().get(header::RETRY_AFTER).is_none(),
+                "{detail}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
+        }
+    }
+
     /// Wave 24 #6: combo update without `description`
     /// preserves the stored one; explicit `null` clears;
     /// a value replaces.
