@@ -311,6 +311,10 @@ def strict_object(pairs):
     return obj
 resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert not resp.get("error"), resp
+# Wave 131 batch C: object "banana" beside the
+# demo ids read as our own process answering
+# (the proof.sh catalog twin).
+assert resp.get("object") in (None, "list"), resp
 data = resp["data"]
 assert any(m["id"] == "demo-model" and m.get("owned_by") == sys.argv[1]
            for m in data), data
@@ -329,6 +333,7 @@ def strict_object(pairs):
     return obj
 resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert not resp.get("error"), resp
+assert resp.get("object") in (None, "list"), resp
 ids = [m["id"] for m in resp["data"]]
 assert "demo" in ids, ids
 assert "demo-round-robin" in ids, ids
@@ -384,6 +389,28 @@ assert "demo" in ids, "demo combo missing from /v1/models"
 # Wave 130 batch C: duplicate ids inflated the
 # printed catalog the beat claims to show.
 assert len(set(ids)) == len(ids), ids
+# Wave 131 batch C: object "banana" and junk entry
+# figures (numeric owned_by/name, string
+# capabilities, negative unit prices) beside the
+# demo ids completed the demo (proof.sh twin).
+assert resp.get("object") in (None, "list"), resp
+for m in resp["data"]:
+    assert isinstance(m, dict), resp
+    assert m.get("object") in (None, "model"), resp
+    for key in ("owned_by", "name", "quality_source"):
+        assert m.get(key) is None or isinstance(m.get(key), str), resp
+    for key in ("capabilities", "effort_levels", "models"):
+        value = m.get(key)
+        assert value is None or (isinstance(value, list)
+            and all(isinstance(x, str) for x in value)), resp
+    unit = m.get("unit_price_micros")
+    assert unit is None or (isinstance(unit, dict) and all(
+        unit.get(k) is None
+        or (type(unit.get(k)) is int and unit.get(k) >= 0)
+        for k in ("image", "speech_char",
+                  "transcription_second", "search_unit"))), resp
+    assert m.get("data_policy") is None \
+        or isinstance(m.get("data_policy"), dict), resp
 '
 
 completion() { # $1 = model, $2 = header dump file
@@ -423,14 +450,32 @@ assert isinstance(resp, dict) and not resp.get("error"), resp
 # usage figures beside the exact expected content
 # completed the demo (the proof.sh twin).
 assert resp.get("object") in (None, "chat.completion"), resp
+# Wave 131 batch C: numeric id/model, created -1,
+# a usage total that is not prompt+completion,
+# and negative usage cost beside the exact
+# expected content completed the demo.
+for key in ("id", "model", "system_fingerprint"):
+    assert resp.get(key) is None or isinstance(resp.get(key), str), resp
+assert resp.get("created") is None or (
+    type(resp.get("created")) is int and resp.get("created") >= 0), resp
 usage = resp.get("usage")
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
     or (type(usage.get(k)) is int and usage.get(k) >= 0)
     for k in ("prompt_tokens", "completion_tokens",
-              "total_tokens"))), resp
+              "total_tokens", "cost_micros"))), resp
+if isinstance(usage, dict):
+    sides = [usage.get(k) for k in
+             ("prompt_tokens", "completion_tokens", "total_tokens")]
+    assert not (all(type(v) is int for v in sides)
+                and sides[2] != sides[0] + sides[1]), resp
+    cost = usage.get("cost")
+    assert cost is None or (type(cost) in (int, float)
+                            and 0 <= cost < float("inf")), resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
+assert choice.get("index") is None or (
+    type(choice.get("index")) is int and choice.get("index") >= 0), resp
 finish = choice.get("finish_reason")
 # Wave 128 batch C: an invented finish label
 # ("banana") beside the exact content completed
@@ -442,6 +487,8 @@ message = choice["message"]
 # exact expected content completed the demo.
 assert message.get("role") == "assistant", resp
 assert not message.get("refusal"), resp
+assert message.get("tool_calls") is None \
+    or isinstance(message.get("tool_calls"), list), resp
 # Wave 129 batch C: only choices[0] was judged, so
 # a second choice stating error/content_filter or
 # a user-role echo beside the exact expected
@@ -520,7 +567,7 @@ def strict_object(pairs):
             raise ValueError("duplicate key")
         obj[key] = value
     return obj
-parts, done = [], False
+parts, done, finished = [], False, False
 # SSE events, not lines (wave 126 batch C, proof.sh
 # parity): consecutive `data:` lines join into one
 # event, so an error object split across two data
@@ -562,6 +609,15 @@ for event_type, payload in events:
     # the exact expected text and [DONE] completed
     # the demo; a stream failure is not a stream.
     assert event_type.strip().lower() != "error", payload
+    # Wave 131 batch C: content under an invented
+    # SSE event name, a frame stating object
+    # "banana" / a type / numeric id/model /
+    # created -1, negative usage on the usage
+    # frame, and a second finish beside the exact
+    # expected text completed the demo (the
+    # proof.sh stream twin; wave 130 judged the
+    # object label only there).
+    assert not payload or event_type.strip().lower() in ("", "message"), payload
     if payload == "[DONE]":
         assert not done, "stream sent [DONE] twice"
         done = True
@@ -579,12 +635,32 @@ for event_type, payload in events:
     # instead of the assertion every other bad frame
     # earns.
     assert isinstance(frame, dict), frame
-    assert not frame.get("error") and frame.get("type") != "error", frame
+    assert not frame.get("error") and frame.get("type") is None, frame
+    assert frame.get("object") in (None, "chat.completion.chunk"), frame
+    for key in ("id", "model"):
+        assert frame.get(key) is None or isinstance(frame.get(key), str), frame
+    assert frame.get("created") is None or (
+        type(frame.get("created")) is int and frame.get("created") >= 0), frame
+    usage = frame.get("usage")
+    if usage is not None:
+        assert isinstance(usage, dict), frame
+        for key in ("prompt_tokens", "completion_tokens",
+                    "total_tokens", "cost_micros"):
+            value = usage.get(key)
+            assert value is None or (
+                type(value) is int and value >= 0), frame
+        sides = [usage.get(k) for k in
+                 ("prompt_tokens", "completion_tokens", "total_tokens")]
+        assert not (all(type(v) is int for v in sides)
+                    and sides[2] != sides[0] + sides[1]), frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
     for choice in choices:
         assert isinstance(choice, dict), frame
         assert not choice.get("error"), frame
+        assert choice.get("index") is None or (
+            type(choice.get("index")) is int
+            and choice.get("index") >= 0), frame
         finish = choice.get("finish_reason")
         assert finish is None or (
             isinstance(finish, str) and finish.strip().lower() in (
@@ -593,9 +669,19 @@ for event_type, payload in events:
         assert isinstance(delta, dict), frame
         assert delta.get("role") in (None, "assistant"), frame
         assert not delta.get("error") and not delta.get("refusal"), frame
+        assert delta.get("tool_calls") is None \
+            or isinstance(delta.get("tool_calls"), list), frame
+        # A stated content of 0 read as "" through
+        # `or ""` and completed the demo.
+        assert delta.get("content") is None \
+            or isinstance(delta.get("content"), str), frame
         content = delta.get("content") or ""
         assert isinstance(content, str), frame
+        assert not finished or not content, frame
         parts.append(content)
+        if finish is not None:
+            assert not finished, frame
+            finished = True
 text = "".join(parts)
 print("  streamed: " + text)
 assert done, "stream never sent [DONE]"
@@ -624,6 +710,11 @@ print("  type:", resp.get("type"), " model:", resp.get("model"))
 print("  content:  " + text)
 assert not resp.get("error"), resp
 assert resp.get("type") == "message", resp
+# Wave 131 batch C: numeric id/model/stop_sequence
+# and a numeric text block beside the expected
+# text completed the demo (proof.sh twin).
+for key in ("id", "model", "stop_sequence"):
+    assert resp.get(key) is None or isinstance(resp.get(key), str), resp
 # Wave 125 batch C: only assistant text blocks
 # prove the Anthropic surface.
 assert resp.get("role") == "assistant", resp
@@ -637,14 +728,20 @@ assert stop is None or (
     isinstance(stop, str) and stop.strip().lower() in (
         "end_turn", "stop_sequence", "tool_use")), resp
 assert all(isinstance(b, dict) and b.get("type") not in ("error", "refusal")
-           and not b.get("error") for b in resp.get("content", [])), resp
+           and not b.get("error")
+           and (b.get("type") != "text"
+                or isinstance(b.get("text"), str))
+           for b in resp.get("content", [])), resp
 # Wave 130 batch C: negative usage figures beside
 # the expected text completed the demo.
 usage = resp.get("usage")
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
     or (type(usage.get(k)) is int and usage.get(k) >= 0)
-    for k in ("input_tokens", "output_tokens"))), resp
+    for k in ("input_tokens", "output_tokens",
+              "cache_read_input_tokens",
+              "cache_creation_input_tokens",
+              "cost_micros"))), resp
 assert "mock-backup" in text, text
 '
 
@@ -684,6 +781,17 @@ resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 # embedding, with usage.cost_micros false, passed
 # the priced-zero assert (Python False == 0).
 assert not resp.get("error"), resp
+# Wave 131 batch C: object "banana", a numeric
+# model, negative usage figures beside the priced
+# zero, and a negative entry index completed the
+# demo (the second-entry twin).
+assert resp.get("object") in (None, "list"), resp
+assert resp.get("model") is None or isinstance(resp.get("model"), str), resp
+usage = resp.get("usage")
+assert usage is None or (isinstance(usage, dict) and all(
+    usage.get(k) is None
+    or (type(usage.get(k)) is int and usage.get(k) >= 0)
+    for k in ("prompt_tokens", "total_tokens"))), resp
 assert resp["data"][0]["embedding"] == [0.1, 0.2, 0.3], resp
 # Wave 130 batch C: only data[0] was judged, so a
 # second entry stating error / a non-numeric
@@ -693,6 +801,9 @@ assert resp["data"][0]["embedding"] == [0.1, 0.2, 0.3], resp
 assert isinstance(resp["data"], list) and resp["data"], resp
 for entry in resp["data"]:
     assert isinstance(entry, dict) and not entry.get("error"), resp
+    assert entry.get("object") in (None, "embedding"), resp
+    assert entry.get("index") is None or (
+        type(entry.get("index")) is int and entry.get("index") >= 0), resp
     embedding = entry.get("embedding")
     assert isinstance(embedding, list) and embedding and all(
         type(x) in (int, float) and x == x
@@ -711,7 +822,13 @@ beat "12. Dashboard"
 # Wave 123 batch C: <title>Error</title> beside the
 # words "Vibe Router is broken" passed the old
 # substring grep; the dashboard's own title is exact.
-curl -fsS -m 30 "$BASE/" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
+# Wave 131 batch C: any page stating the title
+# (and nothing of the dashboard) passed; the
+# dashboard's own shell markers must ride too.
+DASHBOARD="$(curl -fsS -m 30 "$BASE/")" || fail "dashboard did not serve"
+printf '%s' "$DASHBOARD" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
+printf '%s' "$DASHBOARD" | grep -F 'href="app.css"' >/dev/null || fail "dashboard shell did not serve"
+printf '%s' "$DASHBOARD" | grep -F 'data-page="status"' >/dev/null || fail "dashboard shell did not serve"
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."

@@ -730,16 +730,18 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # with status not_ready. Wave 130 batch C: ok /
 # ready / alive false beside status ok passed both
 # probes too; the router states none of them, and a
-# body contradicting itself proves nothing.
+# body contradicting itself proves nothing. Wave 131
+# batch C: healthy false / degraded / draining true
+# beside status ok was the same stub.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True)")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and d.get('degraded') is not True and d.get('draining') is not True")"
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ]; then
   pass "health/live 200"
 else
   fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
 fi
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True)")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason') and (d.get('ok') is None or d.get('ok') is True) and (d.get('ready') is None or d.get('ready') is True) and (d.get('alive') is None or d.get('alive') is True) and (d.get('healthy') is None or d.get('healthy') is True) and d.get('degraded') is not True and d.get('draining') is not True")"
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
@@ -784,8 +786,13 @@ else
   # context_window "banana", a non-boolean
   # context_window_defaulted (true on debug/chat,
   # which never default), and offer "banana" beside
-  # four ready roles scored 9/9.
-  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and d.get('offline_fallback_recommended') is not True and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and v.get('context_window') > 0)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and (v.get('name') is None or isinstance(v.get('name'),str)) and (v.get('class') is None or isinstance(v.get('class'),str)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (type(v['offer'].get('grant_tokens_total')) is int and v['offer'].get('grant_tokens_total') >= 0)))) for r,v in d.get('roles',{}).items())")"
+  # four ready roles scored 9/9. Wave 131 batch C:
+  # offline_fallback "banana" (not True, so it
+  # passed), catalog_replay_pending "banana",
+  # refreshed_at numeric, negative readiness ages,
+  # a numeric ticket size / offer note, and an
+  # invisible-only role model scored 9/9 beside them.
+  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and type(d.get('offline_fallback_recommended')) in (bool,type(None)) and d.get('offline_fallback_recommended') is not True and type(d.get('catalog_replay_pending')) in (bool,type(None)) and (d.get('refreshed_at') is None or isinstance(d.get('refreshed_at'),str)) and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and (v['readiness'].get('last_success_age_secs') is None or (type(v['readiness'].get('last_success_age_secs')) is int and v['readiness'].get('last_success_age_secs') >= 0)) and (v['readiness'].get('last_error_age_secs') is None or (type(v['readiness'].get('last_error_age_secs')) is int and v['readiness'].get('last_error_age_secs') >= 0)) and (v['readiness'].get('last_error_status') is None or (type(v['readiness'].get('last_error_status')) is int and 100 <= v['readiness'].get('last_error_status') <= 599)) and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1)) and (v.get('context_window') is None or (type(v.get('context_window')) is int and v.get('context_window') > 0)) and type(v.get('context_window_defaulted')) in (bool,type(None)) and (r in ('boss','code') or v.get('context_window_defaulted') is not True) and (v.get('name') is None or isinstance(v.get('name'),str)) and (v.get('class') is None or isinstance(v.get('class'),str)) and (v.get('recommended_ticket_size') is None or isinstance(v.get('recommended_ticket_size'),str)) and (v.get('offer') is None or (isinstance(v.get('offer'),dict) and v['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and (v['offer'].get('grant_tokens_total') is None or (type(v['offer'].get('grant_tokens_total')) is int and v['offer'].get('grant_tokens_total') >= 0)) and (v['offer'].get('note') is None or isinstance(v['offer'].get('note'),str)))) for r,v in d.get('roles',{}).items())")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -821,8 +828,14 @@ else
   # samples), context_length -1, free "banana" and
   # negative prices scored 9/9 — stated figures no
   # catalog states, the assignment twin wave 129
-  # judged for tier/quality.
-  CATALOG_OK="$(printf '%s' "$BODY" | json_get "(lambda rate,count,pos,flag: isinstance(d,dict) and not d.get('error') and isinstance(d.get('data'),list) and bool(d.get('data')) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip() and m.get('object') in (None,'model') and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf'))) and rate(m.get('quality_score')) and rate(m.get('success_rate')) and count(m.get('samples')) and count(m.get('success_samples')) and not (type(m.get('samples')) is int and type(m.get('success_samples')) is int and m.get('success_samples') > m.get('samples')) and pos(m.get('context_length')) and pos(m.get('max_output')) and flag(m.get('free')) and flag(m.get('supports_tools')) and flag(m.get('supports_vision')) and count(m.get('created')) and count(m.get('ttft_samples')) and count(m.get('throughput_samples')) and count(m.get('rpm_used')) and pos(m.get('rpm_limit')) and count(m.get('rpm_reset_after_ms')) and (m.get('ttft_p50_ms') is None or (type(m.get('ttft_p50_ms')) in (int,float) and 0 <= m.get('ttft_p50_ms') < float('inf'))) and (m.get('throughput_p50_tps_milli') is None or (type(m.get('throughput_p50_tps_milli')) in (int,float) and 0 <= m.get('throughput_p50_tps_milli') < float('inf'))) and (m.get('price_micros') is None or (isinstance(m.get('price_micros'),dict) and count(m['price_micros'].get('prompt')) and m['price_micros'].get('prompt') is not None and count(m['price_micros'].get('completion')) and m['price_micros'].get('completion') is not None)) and (m.get('offer') is None or (isinstance(m.get('offer'),dict) and m['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and count(m['offer'].get('grant_tokens_total')))) for m in d.get('data',[])))(lambda x: x is None or (type(x) in (int,float) and 0 <= x <= 1), lambda x: x is None or (type(x) is int and x >= 0), lambda x: x is None or (type(x) is int and x > 0), lambda x: type(x) in (bool,type(None)))")"
+  # judged for tier/quality. Wave 131 batch C: the
+  # top-level object "banana" / has_more "banana",
+  # numeric owned_by/name/quality_source, string
+  # capabilities/effort_levels, numeric combo
+  # members, negative unit prices, a string
+  # data_policy, negative observed-limit figures,
+  # and an invisible-only id scored 9/9 beside them.
+  CATALOG_OK="$(printf '%s' "$BODY" | json_get "(lambda rate,count,pos,flag: isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'list') and type(d.get('has_more')) in (bool,type(None)) and (d.get('first_id') is None or isinstance(d.get('first_id'),str)) and (d.get('last_id') is None or isinstance(d.get('last_id'),str)) and isinstance(d.get('data'),list) and bool(d.get('data')) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0') and m.get('object') in (None,'model') and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf'))) and rate(m.get('quality_score')) and rate(m.get('success_rate')) and count(m.get('samples')) and count(m.get('success_samples')) and not (type(m.get('samples')) is int and type(m.get('success_samples')) is int and m.get('success_samples') > m.get('samples')) and pos(m.get('context_length')) and pos(m.get('max_output')) and flag(m.get('free')) and flag(m.get('supports_tools')) and flag(m.get('supports_vision')) and count(m.get('created')) and count(m.get('ttft_samples')) and count(m.get('throughput_samples')) and count(m.get('rpm_used')) and pos(m.get('rpm_limit')) and count(m.get('rpm_reset_after_ms')) and (m.get('ttft_p50_ms') is None or (type(m.get('ttft_p50_ms')) in (int,float) and 0 <= m.get('ttft_p50_ms') < float('inf'))) and (m.get('throughput_p50_tps_milli') is None or (type(m.get('throughput_p50_tps_milli')) in (int,float) and 0 <= m.get('throughput_p50_tps_milli') < float('inf'))) and (m.get('price_micros') is None or (isinstance(m.get('price_micros'),dict) and count(m['price_micros'].get('prompt')) and m['price_micros'].get('prompt') is not None and count(m['price_micros'].get('completion')) and m['price_micros'].get('completion') is not None)) and (m.get('offer') is None or (isinstance(m.get('offer'),dict) and m['offer'].get('type') in ('one_time_credit','free_tier','card_or_deposit','unknown') and count(m['offer'].get('grant_tokens_total')) and (m['offer'].get('note') is None or isinstance(m['offer'].get('note'),str)))) and (m.get('owned_by') is None or isinstance(m.get('owned_by'),str)) and (m.get('name') is None or isinstance(m.get('name'),str)) and (m.get('quality_source') is None or isinstance(m.get('quality_source'),str)) and (m.get('capabilities') is None or (isinstance(m.get('capabilities'),list) and all(isinstance(x,str) for x in m.get('capabilities')))) and (m.get('effort_levels') is None or (isinstance(m.get('effort_levels'),list) and all(isinstance(x,str) for x in m.get('effort_levels')))) and (m.get('models') is None or (isinstance(m.get('models'),list) and all(isinstance(x,str) for x in m.get('models')))) and (m.get('unit_price_micros') is None or (isinstance(m.get('unit_price_micros'),dict) and all(count(m['unit_price_micros'].get(k)) for k in ('image','speech_char','transcription_second','search_unit')))) and (m.get('data_policy') is None or (isinstance(m.get('data_policy'),dict) and count(m['data_policy'].get('retention_days')) and (m['data_policy'].get('regions') is None or (isinstance(m['data_policy'].get('regions'),list) and all(isinstance(x,str) for x in m['data_policy'].get('regions')))))) and (m.get('observed_limit') is None or (isinstance(m.get('observed_limit'),dict) and all(count(m['observed_limit'].get(k)) for k in ('limit_requests','remaining_requests','limit_tokens','remaining_tokens','reset_after_ms','reset_in_ms','age_ms')))) for m in d.get('data',[])))(lambda x: x is None or (type(x) in (int,float) and 0 <= x <= 1), lambda x: x is None or (type(x) is int and x >= 0), lambda x: x is None or (type(x) is int and x > 0), lambda x: type(x) in (bool,type(None)))")"
   [ "$CATALOG_OK" = True ] && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
@@ -859,12 +872,25 @@ if [ "$STATUS" = 200 ]; then
   # content is a number beside a clean first all
   # scored 9/9; the object label and stated usage
   # are judged, and every choice's content must be
-  # text or null (tool-call shape).
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'chat.completion') and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('prompt_tokens','completion_tokens','total_tokens')))) and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and all(isinstance(x,dict) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and (x['message'].get('content') is None or isinstance(x['message'].get('content'),str)) and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None)")"
+  # text or null (tool-call shape). Wave 131 batch
+  # C: numeric id/model, created -1, a usage total
+  # that is not prompt+completion (the router
+  # recomputes it), negative usage cost, a negative
+  # choice index, and tool_calls "banana" scored
+  # 9/9; a served completion with no
+  # x-vibe-router-provider header passed too (the
+  # wave-127 request-id twin).
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'chat.completion') and (d.get('id') is None or isinstance(d.get('id'),str)) and (d.get('model') is None or isinstance(d.get('model'),str)) and (d.get('system_fingerprint') is None or isinstance(d.get('system_fingerprint'),str)) and (d.get('created') is None or (type(d.get('created')) is int and d.get('created') >= 0)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('prompt_tokens','completion_tokens','total_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and not (type(d['usage'].get('prompt_tokens')) is int and type(d['usage'].get('completion_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('prompt_tokens') + d['usage'].get('completion_tokens')))) and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and all(isinstance(x,dict) and (x.get('index') is None or (type(x.get('index')) is int and x.get('index') >= 0)) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and (x['message'].get('content') is None or isinstance(x['message'].get('content'),str)) and (x['message'].get('tool_calls') is None or isinstance(x['message'].get('tool_calls'),list)) and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None)")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
-  has_text "$CONTENT" && pass "completion 200 with content" || fail "completion 200 but empty content"
+  if has_text "$CONTENT" && [ -n "$SERVED" ]; then
+    pass "completion 200 with content"
+  elif has_text "$CONTENT"; then
+    fail "completion 200 carried no x-vibe-router-provider header"
+  else
+    fail "completion 200 but empty content"
+  fi
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
   fail "completion status=$STATUS code=$(sanitize_display "${CODE:-?}") (upstream quota/auth is not a router pass)"
@@ -891,7 +917,13 @@ if [ "$STATUS" = 200 ]; then
   # a completed top level and output_text passed;
   # the final item status mirrors the top level, so
   # no item may state a non-completed status.
-  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'response') and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','total_tokens')))) and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
+  # Wave 131 batch C: numeric id/model, created_at
+  # -1, a usage total that is not input+output, an
+  # invented output item / content block type, a
+  # numeric text block beside a clean one, and an
+  # output_text contradicting the output items all
+  # scored 9/9.
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'response') and (d.get('id') is None or isinstance(d.get('id'),str)) and (d.get('model') is None or isinstance(d.get('model'),str)) and (d.get('created_at') is None or (type(d.get('created_at')) is int and d.get('created_at') >= 0)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','total_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and not (type(d['usage'].get('input_tokens')) is int and type(d['usage'].get('output_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('input_tokens') + d['usage'].get('output_tokens')))) and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or o.get('type') not in ('message','reasoning','function_call','function_call_output','custom_tool_call','custom_tool_call_output','web_search_call','file_search_call','computer_call','code_interpreter_call','image_generation_call','local_shell_call','shell_call','apply_patch_call','mcp_call','mcp_list_tools','mcp_approval_request','compaction','tool_search_call','tool_search_output','shell_call_output','local_shell_call_output','apply_patch_call_output') or (o.get('type')=='message' and (not isinstance(o.get('content'),list) or any(not isinstance(c,dict) or c.get('type') not in ('output_text','text','refusal') or (c.get('type') in ('output_text','text') and not isinstance(c.get('text'),str)) for c in o.get('content',[])))) or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) and not (isinstance(d.get('output_text'),str) and d.get('output_text').strip() and out and d.get('output_text') != ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
   has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -915,7 +947,10 @@ if [ "$STATUS" = 200 ]; then
   # stop_reason ("banana") and an error block
   # beside a text block both PASSed; only clean
   # stop labels count and no error block may ride.
-  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens')))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and isinstance(b.get('type'),str) and b.get('type') not in ('error','refusal') and not b.get('error') for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) else ''")"
+  # Wave 131 batch C: numeric id/model/stop_sequence
+  # and a numeric text block beside a clean one
+  # scored 9/9.
+  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('id') is None or isinstance(d.get('id'),str)) and (d.get('model') is None or isinstance(d.get('model'),str)) and (d.get('stop_sequence') is None or isinstance(d.get('stop_sequence'),str)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cost_micros')) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and isinstance(b.get('type'),str) and b.get('type') not in ('error','refusal') and not b.get('error') and (b.get('type') != 'text' or isinstance(b.get('text'),str)) for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) else ''")"
   has_text "$TEXT" && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -973,6 +1008,13 @@ def dispatch():
     # data: lines were judged, so it PASSed).
     if event_type.strip().lower() == "error":
         error = True
+    # Wave 131 batch C: content under an invented
+    # SSE event name (event: banana) is never
+    # delivered to a message listener, yet it
+    # counted as stream content and scored 9/9.
+    # This surface sends unnamed events only.
+    if payload and event_type.strip().lower() not in ("", "message"):
+        error = True
     if payload == "[DONE]":
         if done:
             error = True
@@ -1008,6 +1050,37 @@ def dispatch():
     # this surface's frames are chat.completion.chunk.
     if frame.get("object") not in (None, "chat.completion.chunk"):
         error = True
+    # Wave 131 batch C: numeric frame id/model,
+    # created -1, a stated frame type, and negative
+    # usage figures on the empty-choices usage frame
+    # after the finish all scored 9/9.
+    if frame.get("type") is not None:
+        error = True
+    for key in ("id", "model"):
+        if frame.get(key) is not None and not isinstance(frame.get(key), str):
+            error = True
+    created = frame.get("created")
+    if created is not None and not (type(created) is int and created >= 0):
+        error = True
+    usage = frame.get("usage")
+    if usage is not None:
+        if not isinstance(usage, dict):
+            error = True
+        else:
+            for key in ("prompt_tokens", "completion_tokens",
+                        "total_tokens", "cost_micros"):
+                value = usage.get(key)
+                if value is not None and not (type(value) is int and value >= 0):
+                    error = True
+            cost = usage.get("cost")
+            if cost is not None and not (
+                type(cost) in (int, float) and 0 <= cost < float("inf")
+            ):
+                error = True
+            sides = [usage.get(k) for k in
+                     ("prompt_tokens", "completion_tokens", "total_tokens")]
+            if all(type(v) is int for v in sides) and sides[2] != sides[0] + sides[1]:
+                error = True
     choices = frame.get("choices")
     if choices is not None and not isinstance(choices, list):
         # A stated choices that is not a list (wave
@@ -1026,6 +1099,9 @@ def dispatch():
         # (wave 92 batch C: finish_reason "error" counted
         # as a clean finish, so an errored stream PASSed).
         if choice.get("error"):
+            error = True
+        index = choice.get("index")
+        if index is not None and not (type(index) is int and index >= 0):
             error = True
         delta = choice.get("delta")
         # Wave 130 batch C: content arriving after a
@@ -1050,6 +1126,17 @@ def dispatch():
             # stream (wave 125 batch C, the completion
             # twin). Later deltas state no role.
             if delta.get("role") is not None and delta.get("role") != "assistant":
+                error = True
+            # Wave 131 batch C: a numeric delta content
+            # beside a clean frame was silently ignored
+            # and scored 9/9; stated content is text.
+            if delta.get("content") is not None and not isinstance(
+                delta.get("content"), str
+            ):
+                error = True
+            if delta.get("tool_calls") is not None and not isinstance(
+                delta.get("tool_calls"), list
+            ):
                 error = True
             if isinstance(delta.get("content"), str):
                 content_text += delta["content"]
@@ -1180,25 +1267,59 @@ rows = data if isinstance(data, list) else data.get("rows") or data.get("data") 
 # figures beside status 200 and still PASS; that
 # is not the completion row this step proves.
 def clean_row(r):
+    # Wave 131 batch C: status 200.0 (== 200 in
+    # Python), a negative row id, numeric
+    # served_model/provider/combo/trace_id, string
+    # tags, negative unit quantities, a string
+    # route, streamed true (this completion did not
+    # stream), and cache reads above the prompt
+    # total they are a subset of all scored 9/9,
+    # beside a second row for the same request_id
+    # stating status 500 / an error code.
     if not (isinstance(r, dict) and r.get("request_id") == want
-            and r.get("status") == 200 and not r.get("error_code")):
+            and type(r.get("status")) is int and r.get("status") == 200
+            and not r.get("error_code")):
+        return False
+    if r.get("streamed") is True:
+        return False
+    for key in ("served_model", "provider", "combo", "trace_id", "role"):
+        if r.get(key) is not None and not isinstance(r.get(key), str):
+            return False
+    tags = r.get("tags")
+    if tags is not None and not (
+        isinstance(tags, list) and all(isinstance(t, str) for t in tags)
+    ):
+        return False
+    if r.get("route") is not None and not isinstance(r.get("route"), dict):
         return False
     if r.get("requested_model") not in (None, os.environ["PROOF_MODEL_VALUE"]):
         return False
     if r.get("operation") not in (None, "chat"):
         return False
-    for key in ("prompt_tokens", "completion_tokens",
+    for key in ("id", "prompt_tokens", "completion_tokens",
                 "cache_read_input_tokens",
                 "cache_creation_input_tokens", "latency_ms",
-                "ttft_ms", "failovers", "ts_ms"):
+                "ttft_ms", "failovers", "ts_ms",
+                "images_returned", "speech_input_chars",
+                "transcription_millis", "search_units_micro"):
         value = r.get(key)
         if value is not None and not (type(value) is int and value >= 0):
             return False
     for key in ("streamed", "cached", "usage_estimated"):
         if type(r.get(key)) not in (bool, type(None)):
             return False
+    prompt = r.get("prompt_tokens")
+    if type(prompt) is int:
+        for key in ("cache_read_input_tokens",
+                    "cache_creation_input_tokens"):
+            value = r.get(key)
+            if type(value) is int and value > prompt:
+                return False
     return True
-sys.exit(0 if not (isinstance(data, dict) and data.get("error")) and any(clean_row(r) for r in rows) else 1)
+matching = [r for r in rows
+            if isinstance(r, dict) and r.get("request_id") == want]
+sys.exit(0 if not (isinstance(data, dict) and data.get("error"))
+         and len(matching) == 1 and clean_row(matching[0]) else 1)
 '; then
     pass "usage row recorded for $(sanitize_display "$REQ_ID")"
   elif [ "$USTATUS" = 401 ] || [ "$USTATUS" = 403 ] || [ "$USTATUS" = 000 ]; then

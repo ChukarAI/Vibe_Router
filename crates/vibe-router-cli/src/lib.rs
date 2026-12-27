@@ -16833,6 +16833,228 @@ printf '%s\n200' "$out"
 
     #[cfg(unix)]
     #[test]
+    fn first_touch_wave131_proof_labels_figures_headers() {
+        // Wave 131 batch C: the wave-130 figure judging
+        // still left the labels and figures around the
+        // judged ones unjudged, and every shape below
+        // scored a full 9/9 against a hostile stub:
+        // catalog top-level object "banana" / has_more
+        // "banana" with numeric owned_by/name/
+        // quality_source, string capabilities, negative
+        // unit prices and a string data_policy;
+        // assignment offline_fallback "banana" (not
+        // True, so it passed) with negative readiness
+        // ages; health healthy false / degraded /
+        // draining true beside status ok; completion /
+        // responses / messages numeric id/model,
+        // created -1, a usage total that is not the
+        // sum of its sides, negative usage cost, a
+        // negative choice index and tool_calls
+        // "banana"; an invented responses output item
+        // and an output_text contradicting the output
+        // items; stream content under an invented SSE
+        // event name with numeric frame id/model and
+        // negative usage on the usage frame; a usage
+        // row stating status 200.0, streamed true for
+        // a non-streamed completion, cache reads above
+        // the prompt total, beside a second row for
+        // the same request_id stating 500; invisible-
+        // only assignment model / catalog id; and a
+        // served completion with no
+        // x-vibe-router-provider header (the wave-127
+        // request-id twin). demo.sh carried the same
+        // gaps on its models/completion/stream/
+        // messages/embeddings beats and judged the
+        // dashboard by title alone.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave131");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}"#;
+        let script = format!(
+            r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  case "$PROOF_STUB_MODE" in
+    no_provider_hdr)
+      printf 'x-vibe-request-id: req-1\r\n' > "$hdrs" ;;
+    *)
+      printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs" ;;
+  esac
+fi
+assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
+models='{{"object":"list","data":[{{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}}]}}'
+completion='{{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{{"index":0,"message":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}}}'
+responses='{{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{{"type":"message","role":"assistant","status":"completed","content":[{{"type":"output_text","text":"OK"}}]}}],"output_text":"OK","usage":{{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}}'
+messages='{{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{{"type":"text","text":"OK"}}],"usage":{{"input_tokens":5,"output_tokens":1}}}}'
+health='{{"status":"ok"}}'
+usage='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat"}}]}}'
+stream='data: {{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{{"index":0,"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}
+
+data: [DONE]
+
+'
+case "$PROOF_STUB_MODE" in
+  catalog_top)
+    models='{{"object":"banana","has_more":"banana","first_id":123,"data":[{{"id":"m","object":"model","owned_by":123,"name":123,"capabilities":"banana","unit_price_micros":{{"image":-5,"speech_char":"x"}},"quality_source":123,"effort_levels":"banana","models":[123],"data_policy":"banana","observed_limit":{{"reset_in_ms":-5}}}}]}}'
+    ;;
+  assign_extra)
+    role='{{"model":"m","status":"ready","recommended_ticket_size":123,"offer":{{"type":"free_tier","grant_tokens_total":null,"note":123}},"readiness":{{"basis":"observed_success","last_success_age_secs":-5,"last_error_status":"banana","last_error_age_secs":-1}}}}'
+    assign="{{\\"roles\\":{{\\"boss\\":$role,\\"code\\":$role,\\"debug\\":$role,\\"chat\\":$role}},\\"refreshed_at\\":123,\\"catalog_replay_pending\\":\\"banana\\",\\"offline_fallback_recommended\\":\\"banana\\"}}"
+    ;;
+  health_extra2)
+    health='{{"status":"ok","healthy":false,"degraded":true,"draining":true}}'
+    ;;
+  completion_figs)
+    completion='{{"id":123,"object":"chat.completion","created":-1,"model":123,"system_fingerprint":123,"choices":[{{"index":-1,"message":{{"role":"assistant","content":"OK","tool_calls":"banana"}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":5,"completion_tokens":1,"total_tokens":999,"cost_micros":-5,"cost":-1}}}}'
+    ;;
+  responses_figs)
+    responses='{{"id":123,"object":"response","created_at":-1,"model":123,"status":"completed","output":[{{"type":"banana"}},{{"type":"message","role":"assistant","status":"completed","content":[{{"type":"banana","text":123}},{{"type":"output_text","text":"OK"}}]}}],"output_text":"OK","usage":{{"input_tokens":5,"output_tokens":1,"total_tokens":999}}}}'
+    ;;
+  responses_mismatch)
+    responses='{{"status":"completed","output":[{{"type":"message","role":"assistant","status":"completed","content":[{{"type":"output_text","text":"DIFFERENT"}}]}}],"output_text":"OK"}}'
+    ;;
+  messages_figs)
+    messages='{{"id":123,"type":"message","role":"assistant","model":123,"stop_reason":"end_turn","stop_sequence":123,"content":[{{"type":"text","text":123}},{{"type":"text","text":"OK"}}],"usage":{{"input_tokens":5,"output_tokens":1}}}}'
+    ;;
+  stream_figs)
+    stream='event: banana
+data: {{"id":123,"object":"chat.completion.chunk","created":-1,"model":123,"type":"banana","choices":[{{"index":-1,"delta":{{"role":"assistant","content":123}},"finish_reason":null}}]}}
+
+data: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}
+
+data: {{"choices":[],"usage":{{"prompt_tokens":-5,"completion_tokens":-1,"total_tokens":-6}}}}
+
+data: [DONE]
+
+'
+    ;;
+  usage_figs2)
+    usage='{{"rows":[{{"request_id":"req-1","status":200.0,"error_code":null,"requested_model":"m","operation":"chat","id":-1,"served_model":123,"provider":123,"combo":123,"trace_id":123,"tags":"banana","images_returned":-1,"route":"banana","streamed":true,"prompt_tokens":5,"cache_read_input_tokens":99,"latency_ms":10,"ttft_ms":9999}},{{"request_id":"req-1","status":500,"error_code":"boom"}}]}}'
+    ;;
+  invisible_ids)
+    role='{{"model":"\u206a","status":"ready","readiness":{{"basis":"observed_success"}}}}'
+    assign="{{\\"roles\\":{{\\"boss\\":$role,\\"code\\":$role,\\"debug\\":$role,\\"chat\\":$role}}}}"
+    models='{{"data":[{{"id":"\u206a","tier":"strong","latency_p50_ms":1}}]}}'
+    ;;
+esac
+case "$url" in
+  */health/live|*/health/ready) out="$health" ;;
+  */v1/assignment) out="$assign" ;;
+  */v1/models) out="$models" ;;
+  */api/usage/recent*) out="$usage" ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf '%s' "$stream" > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out="$completion" ;;
+    esac
+    ;;
+  */v1/responses) out="$responses" ;;
+  */v1/messages) out="$messages" ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+        );
+        let stub = bin.join("curl");
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| -> (bool, String) {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            ("catalog_top", "FAIL catalog empty or malformed"),
+            ("assign_extra", "FAIL assignment roles not all ready"),
+            ("health_extra2", "FAIL health/live"),
+            ("completion_figs", "FAIL completion 200 but empty content"),
+            ("responses_figs", "FAIL responses 200 but empty text"),
+            ("responses_mismatch", "FAIL responses 200 but empty text"),
+            ("messages_figs", "FAIL messages 200 but empty text"),
+            ("stream_figs", "FAIL stream verdict=error-frame"),
+            ("usage_figs2", "FAIL usage row lookup status=200"),
+            ("invisible_ids", "FAIL assignment roles not all ready"),
+            (
+                "no_provider_hdr",
+                "FAIL completion 200 carried no x-vibe-router-provider header",
+            ),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        let (_, text) = run_proof("invisible_ids");
+        assert!(
+            text.contains("FAIL catalog empty or malformed"),
+            "invisible_ids want catalog fail too: {text}"
+        );
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in [
+            "chat.completion.chunk",
+            "assert not finished",
+            "dashboard shell did not serve",
+            "\"embedding\"",
+            "unit_price_micros",
+        ] {
+            assert!(demo.contains(needle), "demo judges {needle:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn docker_entrypoint_noclobber_creation_wave87() {
         // Wave 87 batch C: check-then-`cat >` truncated a
         // config that appeared in the race window (second
