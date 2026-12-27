@@ -259,6 +259,15 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "delayed by ",
         "postpone for ",
         "defer for ",
+        // Wave 126 batch A: the delay / wait-time /
+        // estimated-wait / window-opens phrasings
+        // state the same wait.
+        "delay: ",
+        "delay ",
+        "wait time ",
+        "estimated wait: ",
+        "estimated wait ",
+        "window opens in ",
     ];
     const SOFTENERS: &[&str] = &[
         "another ",
@@ -354,7 +363,7 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         if !value.is_finite() || value <= 0.0 {
             return None;
         }
-        let unit_rest = rest[i..].trim_start_matches([' ', '\t']);
+        let unit_rest = rest[i..].trim_start_matches([' ', '\t', '-']);
         let mut units: Vec<&(&str, f64)> = UNITS.iter().collect();
         units.sort_by_key(|(unit, _)| std::cmp::Reverse(unit.len()));
         for (unit, secs) in units {
@@ -378,6 +387,49 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut best: Option<Duration> = None;
+    // Wave 126 batch A: a millisecond stated-wait
+    // field spelled in message text
+    // (`retry_after_ms=90000`, `wait_ms: 90000`)
+    // paced nothing, where the same field in the
+    // body floors the cooldown; the bare number is
+    // milliseconds, never the implied-seconds form
+    // the retry verbs below read.
+    for field in [
+        "retry_after_ms",
+        "retryafterms",
+        "retry-after-ms",
+        "retry_in_ms",
+        "wait_ms",
+        "cooldown_ms",
+        "delay_ms",
+        "backoff_ms",
+        "reset_in_ms",
+        "available_in_ms",
+        "throttle_ms",
+        "throttled_ms",
+    ] {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(field) {
+            let start = from + pos;
+            from = start + 1;
+            if start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                continue;
+            }
+            let rest = lower[start + field.len()..].trim_start_matches([' ', '\t', ':', '=']);
+            let digits: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+                .collect();
+            if let Ok(ms) = digits.replace(',', "").parse::<f64>() {
+                if ms.is_finite() && ms > 0.0 {
+                    let wait = Duration::from_secs_f64((ms / 1_000.0).min(7.0 * 86_400.0));
+                    if best.is_none_or(|b| wait > b) {
+                        best = Some(wait);
+                    }
+                }
+            }
+        }
+    }
     for verb in VERBS {
         let mut from = 0;
         while let Some(pos) = lower[from..].find(verb) {
@@ -1825,6 +1877,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "metadata",
             "extensions",
             "error_info",
+            "info",
             "errorInfo",
             // Wave 118 batch A: camelCase and
             // root-cause container spellings.
@@ -1971,6 +2024,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                             | "metadata"
                             | "extensions"
                             | "error_info"
+                            | "info"
                             | "errorInfo"
                             | "innerError"
                             | "errorDetails"
@@ -2772,6 +2826,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "errors",
             "extensions",
             "error_info",
+            "info",
             "errorInfo",
             // Wave 118 batch A: camelCase and
             // root-cause container spellings.
@@ -3220,6 +3275,15 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry-after-ms",
             "x-retry-after-ms",
             "reset_after_ms",
+            // Wave 126 batch A: available-in /
+            // throttle millisecond fields beside
+            // reset_in_ms paced nothing.
+            "available_in_ms",
+            "availableInMs",
+            "throttle_ms",
+            "throttleMs",
+            "throttled_ms",
+            "throttledMs",
             // Wave 108 batch A: camelCase twins of the
             // millisecond fields above, and the millis
             // spellings.
@@ -4482,6 +4546,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "metadata",
             "extensions",
             "error_info",
+            "info",
             "errorInfo",
             // Wave 118 batch A: camelCase and
             // root-cause container spellings.
@@ -4626,6 +4691,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                             | "metadata"
                             | "extensions"
                             | "error_info"
+                            | "info"
                             | "errorInfo"
                             | "innerError"
                             | "errorDetails"
@@ -5025,6 +5091,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                     }
                     if vocabulary.contains("billing")
                         || vocabulary.contains("payment")
+                        || vocabulary.contains("spending_limit")
                         || ACCOUNT_BLOCKED_NEEDLES
                             .iter()
                             .any(|needle| vocabulary.contains(needle))
@@ -5157,6 +5224,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
         403
     } else if vocabulary.contains("billing")
         || vocabulary.contains("payment")
+        || vocabulary.contains("spending_limit")
         || ACCOUNT_BLOCKED_NEEDLES
             .iter()
             .any(|needle| vocabulary.contains(needle))
@@ -5391,6 +5459,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("AKID", 20),
         ("AKLT", 20),
         ("ALTAK-", 16),
+        // Wave 126 batch A: Alibaba's LTAI
+        // access-key id beside the AKID/AKLT/ALTAK
+        // shapes above.
+        ("LTAI", 16),
         // Wave 125 batch A: Render, WooCommerce,
         // Vercel AI Gateway, Langfuse, legacy
         // Hugging Face, Square, Bitbucket, and
@@ -5800,6 +5872,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "api-key",
         "api_key",
         "apikey",
+        // Wave 126 batch A: the spaced `api key`
+        // label leaked its value whole beside the
+        // api_key/apikey twins.
+        "api key",
         "x-goog-api-key",
         "proxy-authorization",
         "authorization",
@@ -6112,13 +6188,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             {
                 value_start += 1;
             }
-            if !bytes
+            if bytes
                 .get(value_start)
                 .is_some_and(|b| matches!(b, b':' | b'='))
             {
+                value_start += 1;
+            } else if name.contains(' ') && lower[value_start..].starts_with("is ") {
+                // Wave 126 batch A: `api key is <value>`
+                // states the credential as the colon
+                // form does.
+                value_start += 3;
+            } else {
                 continue;
             }
-            value_start += 1;
             while bytes
                 .get(value_start)
                 .is_some_and(|b| matches!(b, b' ' | b'\t'))
@@ -8032,6 +8114,28 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "card was declined",
     "trial period has ended",
     "trial has ended",
+    // Wave 126 batch A: the bare typed billing /
+    // payment / payment_error / spending_limit
+    // codes (in-stream books the first three 402 by
+    // vocabulary substring; the detail twin stopped
+    // terminal), and the is-form balance /
+    // suspended sentences of the insufficient
+    // balance / organization suspended verdicts
+    // above. Bounded by the detail format's
+    // closing paren: bare `billing` / `payment`
+    // stay prose in a message.
+    "code: billing)",
+    "code: payment)",
+    "code: payment_error)",
+    "code: spending_limit)",
+    "balance is insufficient",
+    "balance too low",
+    "balance is too low",
+    "balance is zero",
+    "organization is suspended",
+    "organisation is suspended",
+    "org is suspended",
+    "workspace is suspended",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -8434,6 +8538,37 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "quota-reset",
     "quota.reset",
     "quotareset",
+    // Wave 126 batch A: the bare typed quota /
+    // quota_error / allowance codes (in-stream books
+    // them 429 by vocabulary substring; the detail
+    // twin stopped terminal on a 400 envelope), the
+    // reversed exhausted/reached/exceeded sentences
+    // of the quota/daily/monthly/usage verdicts
+    // above, and the tier-limit allowance codes
+    // beside plan limit exceeded. Bounded by the
+    // detail format's closing paren: bare `quota`
+    // stays prose in a message.
+    "code: quota)",
+    "code: quota_error)",
+    "code: allowance)",
+    "exhausted your quota",
+    "exhausted the quota",
+    "reached your daily limit",
+    "reached the daily limit",
+    "reached your monthly limit",
+    "reached the monthly limit",
+    "exceeded your usage limit",
+    "exceeded the usage limit",
+    "tier limit exceeded",
+    "tier_limit_exceeded",
+    "tier-limit-exceeded",
+    "tier.limit.exceeded",
+    "tierlimitexceeded",
+    "tier limit reached",
+    "tier_limit_reached",
+    "tier-limit-reached",
+    "tier.limit.reached",
+    "tierlimitreached",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -9031,6 +9166,35 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "provisioned throughput exceeded",
         "provisioned_throughput_exceeded",
         "throttle",
+        // Wave 126 batch A: the per-minute exceeded
+        // codes without the intervening `limit`
+        // (requests_per_minute_exceeded stated no
+        // pacing verdict in any layer, beside its
+        // requests-per-minute-limit twin), the
+        // too-many-concurrent code beside
+        // too_many_concurrent_requests, and Azure's
+        // request-rate-too-high sentence beside
+        // request rate too large.
+        "requests per minute exceeded",
+        "requests_per_minute_exceeded",
+        "requests-per-minute-exceeded",
+        "requests.per.minute.exceeded",
+        "requestsperminuteexceeded",
+        "tokens per minute exceeded",
+        "tokens_per_minute_exceeded",
+        "tokens-per-minute-exceeded",
+        "tokens.per.minute.exceeded",
+        "tokensperminuteexceeded",
+        "too many concurrent",
+        "too_many_concurrent",
+        "too-many-concurrent",
+        "too.many.concurrent",
+        "toomanyconcurrent",
+        "request rate too high",
+        "request_rate_too_high",
+        "request-rate-too-high",
+        "request.rate.too.high",
+        "requestratetoohigh",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -9544,6 +9708,22 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "capacity-limit",
         "capacity.limit",
         "capacitylimit",
+        // Wave 126 batch A: the bare typed overloaded
+        // code (in-stream books it 529 by vocabulary
+        // substring; the detail twin stopped
+        // terminal) and the is-busy sentences of the
+        // model/server busy verdicts above (only
+        // server is busy was listed). Bounded by the
+        // detail format's closing paren: bare
+        // `overloaded` stays prose in a message.
+        "code: overloaded)",
+        "model is busy",
+        "engine is busy",
+        "service is busy",
+        "system is busy",
+        "upstream is busy",
+        "provider is busy",
+        "gateway is busy",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -9781,6 +9961,14 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "upstream.timed.out",
         "upstreamtimedout",
         "ttfttimeout",
+        // Wave 126 batch A: the bare typed deadline /
+        // timeout codes (in-stream books them 504 by
+        // vocabulary substring; the detail twin
+        // stopped terminal). Bounded by the detail
+        // format's closing paren: bare `timeout`
+        // stays prose in a message.
+        "code: deadline)",
+        "code: timeout)",
     ];
     const TRANSIENT: &[&str] = &[
         "model not ready",
@@ -10493,6 +10681,14 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "conflict-exception",
         "conflict.exception",
         "conflictexception",
+        // Wave 126 batch A: the exact HTTP reason
+        // phrases of the internal_server_error /
+        // bad_gateway typed codes above stated no
+        // transient verdict as a message, so a 400
+        // envelope stopped terminal where in-stream
+        // books the generic 502.
+        "internal server error",
+        "bad gateway",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -11180,6 +11376,16 @@ pub fn is_auth_wording(text: &str) -> bool {
         "provide a valid api key",
         "valid api key is required",
         "valid api key required",
+        // Wave 126 batch A: the has/have-expired
+        // sentences of the token/credentials expired
+        // verdicts (the intervening has/have defeated
+        // the typed-code needles), stated only as the
+        // message they stopped terminal and no key
+        // rotated.
+        "token has expired",
+        "credentials have expired",
+        "credential has expired",
+        "session has expired",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -11714,6 +11920,14 @@ pub fn is_permission_wording(text: &str) -> bool {
         "auth.denied",
         "authdenied",
         "kycrequired",
+        // Wave 126 batch A: the bare typed permission
+        // / forbidden codes (in-stream books them 403
+        // by vocabulary substring; the detail twin
+        // stopped terminal). Bounded by the detail
+        // format's closing paren: bare `forbidden`
+        // stays prose in a message.
+        "code: permission)",
+        "code: forbidden)",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -12466,6 +12680,7 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "metadata",
             "extensions",
             "error_info",
+            "info",
             "errorInfo",
             // Wave 118 batch A: camelCase and
             // root-cause container spellings.
@@ -13676,6 +13891,13 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "trial-ended",
         "trial.ended",
         "trialended",
+        // Wave 126 batch A: the exhausted-your-quota
+        // sentence is the account state exceeded your
+        // current quota already states; the sibling
+        // skip judged it missing and re-burned the
+        // account.
+        "exhausted your quota",
+        "exhausted the quota",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -14583,6 +14805,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "metadata",
             "extensions",
             "error_info",
+            "info",
             "errorInfo",
             // Wave 118 batch A: camelCase and
             // root-cause container spellings.
@@ -15009,6 +15232,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "metadata",
             "extensions",
             "error_info",
+            "info",
             "errorInfo",
             // Wave 118 batch A: camelCase and
             // root-cause container spellings.
@@ -15145,6 +15369,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                             | "metadata"
                             | "extensions"
                             | "error_info"
+                            | "info"
                             | "errorInfo"
                             | "innerError"
                             | "errorDetails"
@@ -21025,6 +21250,213 @@ mod in_stream_error_status_tests {
             "rnd_", "ck_", "cs_", "vck_", "pk-lf-", "api_org_", "EAAA", "ATBB", "glagent-",
         ] {
             let input = format!("key {prefix}{tail} end");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(
+                !scrubbed.contains("q8mNvK2xR7tYwZ4p"),
+                "{input} -> {scrubbed}"
+            );
+        }
+    }
+
+    #[test]
+    fn bare_typed_code_verdicts_wave126() {
+        // Wave 126 batch A: bare typed codes the
+        // in-stream vocabulary books by substring
+        // (quota, allowance, overloaded, permission,
+        // forbidden, billing, payment, deadline,
+        // timeout) stated no verdict in the pre-stream
+        // detail twin, so on a 400 envelope they
+        // stopped the chain terminal, no key rotated
+        // or cooled, and the terminal rank hid them
+        // behind a later generic failure. Bounded by
+        // the detail format's closing paren, as the
+        // wave-124/125 gRPC names are: the bare words
+        // stay prose in a message.
+        for (code, want) in [
+            ("quota", 429u16),
+            ("quota_error", 429),
+            ("allowance", 429),
+            ("overloaded", 529),
+            ("permission", 403),
+            ("forbidden", 403),
+            ("billing", 402),
+            ("payment", 402),
+            ("payment_error", 402),
+            ("deadline", 504),
+            ("timeout", 504),
+            ("spending_limit", 402),
+            ("requests_per_minute_exceeded", 429),
+            ("tokens_per_minute_exceeded", 429),
+            ("too_many_concurrent", 429),
+            ("tier_limit_exceeded", 429),
+        ] {
+            let body = json!({"error": {"code": code, "message": "request failed"}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // The bare words alone in prose state no
+        // verdict: a parameter complaint naming the
+        // field is the client's request.
+        for detail in [
+            "quota field must be a positive integer",
+            "forbidden characters in the prompt",
+            "payment field is required",
+            "timeout parameter out of range",
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                400,
+                "prose {detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn verbal_verdict_sentences_wave126() {
+        // Wave 126 batch A: the reversed / is-form
+        // sentences of verdicts whose canonical forms
+        // already book (quota exhausted, daily limit
+        // reached, usage limit exceeded, insufficient
+        // balance, token expired, organization
+        // suspended, model busy, internal_server_error)
+        // stated no verdict in either layer, so a 400
+        // envelope stopped terminal and in-stream
+        // booked a generic 502 that cooled the model
+        // on the transient scale and marked no key.
+        for (message, want) in [
+            ("You have exhausted your quota", 429u16),
+            ("exhausted the quota for this account", 429),
+            ("You have reached your daily limit", 429),
+            ("reached the monthly limit", 429),
+            ("You exceeded your usage limit", 429),
+            ("requests per minute exceeded", 429),
+            ("tokens per minute exceeded", 429),
+            ("request rate too high", 429),
+            ("Your balance is insufficient", 402),
+            ("balance too low", 402),
+            ("balance is zero", 402),
+            ("organization is suspended", 402),
+            ("org is suspended", 402),
+            ("token has expired", 401),
+            ("credentials have expired", 401),
+            ("model is busy", 529),
+            ("engine is busy", 529),
+            ("Internal server error", 502),
+            ("Bad gateway", 502),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        // The account sentences skip siblings and
+        // floor the key as their canonical twins do.
+        assert!(super::is_clear_account_wording(
+            "You have exhausted your quota"
+        ));
+        assert!(super::is_account_billing_wording(
+            "Your balance is insufficient"
+        ));
+        assert!(super::is_quota_wording("You have exhausted your quota"));
+    }
+
+    #[test]
+    fn info_container_and_wait_dialects_wave126() {
+        // Wave 126 batch A: a verdict stated only
+        // inside an `info` container read as a generic
+        // 502 in-stream (the detail raw dump booked it
+        // pre-stream by accident), beside the covered
+        // `error_info` twin. The available_in_ms /
+        // throttle_ms stated-wait fields and the
+        // millisecond field spellings stated in message
+        // text paced nothing, where their retry_after
+        // twins floor the cooldown; the delay / wait
+        // time / window-opens verbs and the hyphenated
+        // unit stated the same wait unpaced.
+        for body in [
+            json!({"error": {"info": {"message": "quota exceeded"}}}),
+            json!({"error": {"info": {"code": "insufficient_quota", "message": "slow"}}}),
+            json!({"info": {"message": "invalid api key"}}),
+        ] {
+            let want = if body.to_string().contains("invalid") {
+                401
+            } else {
+                429
+            };
+            assert_eq!(in_stream_error_status(&body).0, want, "in-stream {body}");
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {body} detail {detail}"
+            );
+            assert!(!detail.starts_with('{'), "{body} detail {detail}");
+        }
+        for body in [
+            json!({"error": {"message": "slow", "available_in_ms": 90_000}}),
+            json!({"error": {"message": "slow", "availableInMs": 90_000}}),
+            json!({"error": {"message": "slow", "throttle_ms": 90_000}}),
+            json!({"error": {"message": "slow", "throttled_ms": 90_000}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(90)),
+                "{body}"
+            );
+        }
+        for text in [
+            "retry_after_ms=90000",
+            "retry_after_ms: 90000",
+            "retryAfterMs=90000",
+            "wait_ms=90000",
+            "cooldown_ms: 90000",
+            "delay: 90 seconds",
+            "delay 90 seconds",
+            "wait time 90 seconds",
+            "estimated wait: 90 seconds",
+            "window opens in 90 seconds",
+            "retry in 90-second",
+        ] {
+            assert_eq!(
+                parse_stated_wait(text),
+                Some(Duration::from_secs(90)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_spaced_api_key_and_ltai_wave126() {
+        // Wave 126 batch A: the spaced `api key`
+        // label leaked its value whole beside the
+        // covered api_key/apikey twins, as did
+        // Alibaba's LTAI access-key id beside the
+        // AKID/AKLT/ALTAK shapes. Fixtures are
+        // assembled at runtime.
+        let tail = "q8mNvK2xR7tYwZ4pL9sD3fG6hJ1kM5nB";
+        for input in [
+            format!("error api key: {tail} end"),
+            format!("error api key={tail} end"),
+            format!("error api key is {tail} end"),
+            format!("key LTAI{tail} end"),
+        ] {
             let scrubbed = scrub_upstream_error_message(&input);
             assert!(
                 !scrubbed.contains("q8mNvK2xR7tYwZ4p"),

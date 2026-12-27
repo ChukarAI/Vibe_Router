@@ -95,6 +95,7 @@ impl UpstreamErrorFields {
                 "metadata",
                 "extensions",
                 "error_info",
+                "info",
                 "errorInfo",
                 // Wave 118 batch A: camelCase and
                 // root-cause container spellings.

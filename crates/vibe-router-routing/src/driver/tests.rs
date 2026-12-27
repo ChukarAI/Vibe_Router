@@ -13172,13 +13172,20 @@ fn terminal_rank_stated_wording_not_masked_wave116() {
         503
     );
     // Generic failures keep last-wins among
-    // themselves, wording-free.
+    // themselves, wording-free. A stated transient
+    // verdict (wave 126 batch A: the bad-gateway
+    // reason phrase) ranks above a generic failure,
+    // as the wave-117 transient wording does.
+    assert_eq!(
+        winner(vec![failure(502, "boom"), failure(503, "unavailable")]),
+        503
+    );
     assert_eq!(
         winner(vec![
             failure(502, "bad gateway"),
             failure(503, "unavailable")
         ]),
-        503
+        502
     );
 }
 

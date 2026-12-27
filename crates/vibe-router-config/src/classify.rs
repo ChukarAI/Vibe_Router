@@ -608,6 +608,9 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         // Wave 107 batch A: the current-quota account
         // state, as in core's clear-account list.
         "exceeded your current quota",
+        // Wave 126 batch A: see core clear-account.
+        "exhausted your quota",
+        "exhausted the quota",
         "exceeded the current quota",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
@@ -3339,5 +3342,47 @@ mod tests {
                 "{body}"
             );
         }
+    }
+
+    #[test]
+    fn bare_typed_and_verbal_verdicts_wave126() {
+        // Wave 126 batch A: bare typed codes and the
+        // reversed/is-form verdict sentences stopped
+        // terminal on a 400 envelope in the classifier
+        // too, where the in-stream twin books the
+        // candidate fault; they book the same fallback
+        // verdicts as their canonical twins now.
+        let c = classifier(default_error_rules());
+        for body in [
+            "request failed (code: quota)",
+            "request failed (code: allowance)",
+            "You have exhausted your quota",
+            "You have reached your daily limit",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "request failed (code: overloaded)",
+            "model is busy",
+            "Internal server error",
+            "Your balance is insufficient",
+            "request failed (code: billing)",
+            "requests_per_minute_exceeded",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(outcome, Outcome::Fallback(_)),
+                "{body} -> {outcome:?}"
+            );
+        }
+        // Generic client wording still stops the chain.
+        assert!(matches!(
+            c.classify(400, "quota field must be a positive integer", 0),
+            Outcome::ClientError { .. }
+        ));
     }
 }
