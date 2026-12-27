@@ -200,6 +200,7 @@ if ($BaseUrl -notmatch '^(?i)https?://[^/]') {
 $Authority = (($BaseUrl -replace '^(?i)https?://', '') -split '/')[0]
 $HostPort = $Authority -replace '^.*@', ''
 $AuthorityOk = $false
+$NumericHostTotal = $null
 $BasePort = $null
 if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
     # Strict IPv6 grammar (wave 115 batch C,
@@ -248,14 +249,26 @@ if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
         # trailing root dot is judged after stripping it.
         $NumericHostOk = $true
         $NumericCandidate = $BaseHost -replace '\.$', ''
-        if ($NumericCandidate -match '^[0-9.]+$') {
+        # Hex labels are the same spelling class
+        # (wave 125 batch C, install.sh parity):
+        # `0x7f000001` reaches loopback through
+        # inet_aton parsing but read as a hostname
+        # here, neither range-judged nor bypassed.
+        # The 32-bit total is kept for the loopback
+        # judgement below.
+        if ($NumericCandidate -match '^((0[xX][0-9A-Fa-f]+|[0-9]+)\.)*(0[xX][0-9A-Fa-f]+|[0-9]+)$') {
             $NumericLabels = $NumericCandidate -split '\.'
             if ($NumericLabels.Count -gt 4) { $NumericHostOk = $false }
             $LastMax = @(4294967295, 16777215, 65535, 255)[$NumericLabels.Count - 1]
+            $NumericTotal = [uint64]0
             for ($i = 0; $NumericHostOk -and $i -lt $NumericLabels.Count; $i++) {
                 $Label = $NumericLabels[$i]
                 $Value = [uint64]0
-                if ($Label.Length -gt 1 -and $Label.StartsWith('0')) {
+                if ($Label -match '^0[xX]') {
+                    if ($Label.Length -gt 14) { $NumericHostOk = $false; break }
+                    try { $Value = [Convert]::ToUInt64($Label.Substring(2), 16) }
+                    catch { $NumericHostOk = $false; break }
+                } elseif ($Label.Length -gt 1 -and $Label.StartsWith('0')) {
                     if ($Label -match '[89]') { $NumericHostOk = $false; break }
                     try { $Value = [Convert]::ToUInt64($Label, 8) }
                     catch { $NumericHostOk = $false; break }
@@ -263,8 +276,14 @@ if ($HostPort -match '^\[([0-9A-Fa-f:.]+)\](?::([0-9]*))?$') {
                     $NumericHostOk = $false; break
                 }
                 $Limit = if ($i -lt $NumericLabels.Count - 1) { 255 } else { $LastMax }
-                if ($Value -gt $Limit) { $NumericHostOk = $false }
+                if ($Value -gt $Limit) { $NumericHostOk = $false; break }
+                if ($i -lt $NumericLabels.Count - 1) {
+                    $NumericTotal += $Value -shl (8 * (3 - $i))
+                } else {
+                    $NumericTotal += $Value
+                }
             }
+            if ($NumericHostOk) { $NumericHostTotal = $NumericTotal }
         }
         if ($NumericHostOk) {
             $AuthorityOk = $true
@@ -297,16 +316,42 @@ $DisplayBaseUrl = $BaseUrl -replace '^(https?://)[^/]+@', '$1***@'
 # PowerShell hosts, so it is splatted in only where
 # the parameter exists.
 $MirrorHost = if ($HostPort -match '^\[(.+)\]') { $Matches[1] } else { ($HostPort -split ':')[0] }
-# Mapped spellings too (wave 121 batch C,
-# install.sh parity): [::ffff:7f00:1] and kin went
-# through the proxy. The 127./0. forms are numeric
-# only: a hostname spelled 127.example.com is a
-# remote mirror, not loopback. Wave 122 batch C:
-# the zero-padded mapped-unspecified spellings
-# ([::ffff:0000:0000], any zero-group widths) and
-# the mapped 0.x this-host forms ([::ffff:0.0.0.1])
-# bypass too, as proof.sh's parse already does.
-$IsLoopbackMirror = ($MirrorHost -in @('::1', '0:0:0:0:0:0:0:1', '::', '0:0:0:0:0:0:0:0', 'localhost', 'localhost.', '0.0.0.0')) -or ($MirrorHost -match '^(127|0)\.[0-9.]+$') -or ($MirrorHost -match '^(::ffff:|0:0:0:0:0:ffff:)(127\.[0-9.]+|0\.[0-9.]+|7f[0-9a-f]{2}:[0-9a-f]{1,4}|0{1,4}:0{1,4})$')
+# Judged by parsed value, not spelling patterns
+# (wave 125 batch C, install.sh parity): the regex
+# list missed numeric spellings that resolve to
+# loopback (`2130706433`, `0177.0.0.1`,
+# `0x7f000001`, bare `0`) and zero-padded IPv6
+# forms, while a hostname spelled
+# 127.example.com is a remote mirror and keeps
+# the proxy. Mapped/unspecified IPv6 forms bypass
+# too, as proof.sh's parse already does.
+$IsLoopbackMirror = $false
+if ($MirrorHost -in @('localhost', 'localhost.')) {
+    $IsLoopbackMirror = $true
+} elseif ($null -ne $NumericHostTotal) {
+    $FirstOctet = $NumericHostTotal -shr 24
+    $IsLoopbackMirror = ($FirstOctet -eq 127 -or $FirstOctet -eq 0)
+} else {
+    $MirrorIp = $null
+    if ([System.Net.IPAddress]::TryParse($MirrorHost, [ref]$MirrorIp)) {
+        $Bytes = $MirrorIp.GetAddressBytes()
+        if ($Bytes.Length -eq 4) {
+            $IsLoopbackMirror = ($Bytes[0] -eq 127 -or $Bytes[0] -eq 0)
+        } elseif ($Bytes.Length -eq 16) {
+            $HeadZero = $true
+            for ($i = 0; $i -lt 15; $i++) {
+                if ($Bytes[$i] -ne 0) { $HeadZero = $false }
+            }
+            $Mapped = $true
+            for ($i = 0; $i -lt 10; $i++) {
+                if ($Bytes[$i] -ne 0) { $Mapped = $false }
+            }
+            if ($Bytes[10] -ne 255 -or $Bytes[11] -ne 255) { $Mapped = $false }
+            $IsLoopbackMirror = ($HeadZero -and $Bytes[15] -le 1) -or
+                ($Mapped -and ($Bytes[12] -eq 127 -or $Bytes[12] -eq 0))
+        }
+    }
+}
 $DownloadArgs = @{}
 if ($IsLoopbackMirror -and (Get-Command Invoke-WebRequest).Parameters.ContainsKey('NoProxy')) {
     $DownloadArgs['NoProxy'] = $true

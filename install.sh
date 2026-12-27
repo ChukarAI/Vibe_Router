@@ -168,6 +168,38 @@ valid_ipv6() {
 # most 255 and the last carries the remaining bytes
 # (`127.1`, `255.16777215`, `1234` stay valid). One
 # trailing root dot is judged after stripping it.
+# Wave 125 batch C: hex labels are the same spelling
+# class (`0x7f000001` and `0x7f.0.0.1` reach loopback
+# through curl's inet_aton parsing, but read as
+# hostnames here, so they were neither range-judged
+# nor proxy-bypassed). A host whose every label is
+# decimal/octal/hex numeric is judged as an address;
+# `_nh_total` carries the 32-bit value for the
+# loopback judgement below.
+is_numeric_host_spelling() {
+  _ns_host=$1
+  case "$_ns_host" in
+    *.) _ns_host=${_ns_host%.} ;;
+  esac
+  [ -n "$_ns_host" ] || return 1
+  _ns_rest=$_ns_host
+  while :; do
+    case "$_ns_rest" in
+      *.*) _ns_label=${_ns_rest%%.*}; _ns_rest=${_ns_rest#*.} ;;
+      *) _ns_label=$_ns_rest; _ns_rest="" ;;
+    esac
+    case "$_ns_label" in
+      0[xX]*)
+        case "${_ns_label#0?}" in
+          ''|*[!0-9A-Fa-f]*) return 1 ;;
+        esac
+        ;;
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -n "$_ns_rest" ] || break
+  done
+  return 0
+}
 valid_numeric_host() {
   _nh_host=$1
   case "$_nh_host" in
@@ -190,17 +222,25 @@ valid_numeric_host() {
   esac
   _nh_rest=$_nh_host
   _nh_index=0
+  _nh_total=0
   while :; do
     _nh_index=$((_nh_index + 1))
     case "$_nh_rest" in
       *.*) _nh_label=${_nh_rest%%.*}; _nh_rest=${_nh_rest#*.} ;;
       *) _nh_label=$_nh_rest; _nh_rest="" ;;
     esac
-    case "$_nh_label" in
-      ''|*[!0-9]*) return 1 ;;
-    esac
     _nh_base=10
+    _nh_digits=$_nh_label
     case "$_nh_label" in
+      0[xX]*)
+        _nh_base=16
+        _nh_digits=${_nh_label#0?}
+        case "$_nh_digits" in
+          ''|*[!0-9A-Fa-f]*) return 1 ;;
+        esac
+        [ "${#_nh_digits}" -le 12 ] || return 1
+        ;;
+      ''|*[!0-9]*) return 1 ;;
       0?*)
         _nh_base=8
         case "$_nh_label" in
@@ -213,20 +253,177 @@ valid_numeric_host() {
         ;;
     esac
     _nh_value=0
-    _nh_digits=$_nh_label
     while [ -n "$_nh_digits" ]; do
       _nh_digit=${_nh_digits%"${_nh_digits#?}"}
       _nh_digits=${_nh_digits#?}
-      _nh_value=$((_nh_value * _nh_base + _nh_digit))
+      case "$_nh_digit" in
+        [0-9]) _nh_digit_value=$_nh_digit ;;
+        [aA]) _nh_digit_value=10 ;;
+        [bB]) _nh_digit_value=11 ;;
+        [cC]) _nh_digit_value=12 ;;
+        [dD]) _nh_digit_value=13 ;;
+        [eE]) _nh_digit_value=14 ;;
+        [fF]) _nh_digit_value=15 ;;
+        *) return 1 ;;
+      esac
+      _nh_value=$((_nh_value * _nh_base + _nh_digit_value))
     done
     if [ "$_nh_index" -lt "$_nh_labels" ]; then
       [ "$_nh_value" -le 255 ] || return 1
+      _nh_total=$((_nh_total + (_nh_value << (8 * (4 - _nh_index)))))
     else
       [ "$_nh_value" -le "$_nh_last_max" ] || return 1
+      _nh_total=$((_nh_total + _nh_value))
     fi
     [ -n "$_nh_rest" ] || break
   done
   return 0
+}
+# Loopback/unspecified judgement by parsed value, not
+# spelling patterns (wave 125 batch C): the pattern
+# list missed the numeric spellings curl resolves to
+# loopback without canonicalising for proxy purposes
+# (`2130706433`, `0177.0.0.1`, `0x7f000001`, bare `0`)
+# and zero-padded IPv6 forms (`[0000::0001]`, the
+# padded mapped `[0000:...:ffff:7f00:0001]`), so those
+# mirrors went through the environment proxy and the
+# download failure blamed unpublished assets.
+ipv6_loopback_or_unspecified() {
+  _v6_inner=$1
+  # Split at the :: compression, if any.
+  _v6_left=$_v6_inner
+  _v6_right=""
+  _v6_double=0
+  case "$_v6_inner" in
+    *::*)
+      _v6_double=1
+      _v6_left=${_v6_inner%%::*}
+      _v6_right=${_v6_inner#*::}
+      ;;
+  esac
+  _v6_groups=""
+  _v6_count=0
+  _v6_left_count=0
+  _v6_side_index=0
+  for _v6_side in "$_v6_left" "$_v6_right"; do
+    _v6_side_index=$((_v6_side_index + 1))
+    [ -n "$_v6_side" ] || continue
+    _v6_rest=$_v6_side
+    while :; do
+      case "$_v6_rest" in
+        *:*) _v6_label=${_v6_rest%%:*}; _v6_rest=${_v6_rest#*:} ;;
+        *) _v6_label=$_v6_rest; _v6_rest="" ;;
+      esac
+      case "$_v6_label" in
+        *.*)
+          # Strict IPv4 tail, already grammar-judged
+          # by valid_ipv6; it counts as two groups.
+          valid_numeric_host "$_v6_label" || return 1
+          _v6_groups="$_v6_groups $((_nh_total >> 16)) $((_nh_total & 65535))"
+          _v6_count=$((_v6_count + 2))
+          ;;
+        *)
+          _v6_value=0
+          _v6_digits=$_v6_label
+          while [ -n "$_v6_digits" ]; do
+            _v6_digit=${_v6_digits%"${_v6_digits#?}"}
+            _v6_digits=${_v6_digits#?}
+            case "$_v6_digit" in
+              [0-9]) _v6_digit_value=$_v6_digit ;;
+              [aA]) _v6_digit_value=10 ;;
+              [bB]) _v6_digit_value=11 ;;
+              [cC]) _v6_digit_value=12 ;;
+              [dD]) _v6_digit_value=13 ;;
+              [eE]) _v6_digit_value=14 ;;
+              [fF]) _v6_digit_value=15 ;;
+              *) return 1 ;;
+            esac
+            _v6_value=$((_v6_value * 16 + _v6_digit_value))
+          done
+          _v6_groups="$_v6_groups $_v6_value"
+          _v6_count=$((_v6_count + 1))
+          ;;
+      esac
+      [ -n "$_v6_rest" ] || break
+    done
+    if [ "$_v6_side_index" -eq 1 ] && [ "$_v6_double" = 1 ]; then
+      _v6_left_count=$_v6_count
+    fi
+  done
+  if [ "$_v6_double" = 1 ]; then
+    # Rebuild with the zero run the :: stands for.
+    _v6_zeros=$((8 - _v6_count))
+    [ "$_v6_zeros" -ge 1 ] || return 1
+    _v6_expanded=""
+    _v6_index=0
+    for _v6_group in $_v6_groups; do
+      if [ "$_v6_index" -eq "${_v6_left_count:-0}" ]; then
+        _v6_z=0
+        while [ "$_v6_z" -lt "$_v6_zeros" ]; do
+          _v6_expanded="$_v6_expanded 0"
+          _v6_z=$((_v6_z + 1))
+        done
+      fi
+      _v6_expanded="$_v6_expanded $_v6_group"
+      _v6_index=$((_v6_index + 1))
+    done
+    if [ "$_v6_index" -eq "${_v6_left_count:-0}" ]; then
+      _v6_z=0
+      while [ "$_v6_z" -lt "$_v6_zeros" ]; do
+        _v6_expanded="$_v6_expanded 0"
+        _v6_z=$((_v6_z + 1))
+      done
+    fi
+    _v6_groups=$_v6_expanded
+  fi
+  # Judge the eight group values positionally.
+  _v6_index=0
+  _v6_first_five_zero=1
+  _v6_sixth=0
+  _v6_seventh=0
+  _v6_eighth=0
+  for _v6_group in $_v6_groups; do
+    _v6_index=$((_v6_index + 1))
+    case "$_v6_index" in
+      1|2|3|4|5) [ "$_v6_group" -eq 0 ] || _v6_first_five_zero=0 ;;
+      6) _v6_sixth=$_v6_group ;;
+      7) _v6_seventh=$_v6_group ;;
+      8) _v6_eighth=$_v6_group ;;
+    esac
+  done
+  [ "$_v6_index" -eq 8 ] || return 1
+  [ "$_v6_first_five_zero" = 1 ] || return 1
+  # :: (unspecified) and ::1 (loopback).
+  if [ "$_v6_sixth" -eq 0 ] && [ "$_v6_seventh" -eq 0 ] \
+      && { [ "$_v6_eighth" -eq 0 ] || [ "$_v6_eighth" -eq 1 ]; }; then
+    return 0
+  fi
+  # IPv4-mapped ::ffff:a.b.c.d with a in 127/8 or 0/8.
+  if [ "$_v6_sixth" -eq 65535 ]; then
+    _v6_mapped_first=$((_v6_seventh >> 8))
+    if [ "$_v6_mapped_first" -eq 127 ] || [ "$_v6_mapped_first" -eq 0 ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+is_loopback_host() {
+  case "$1" in
+    localhost|localhost.) return 0 ;;
+    \[*\])
+      _lh_inner=${1#\[}
+      _lh_inner=${_lh_inner%\]}
+      ipv6_loopback_or_unspecified "$_lh_inner"
+      ;;
+    *)
+      if is_numeric_host_spelling "$1" && valid_numeric_host "$1"; then
+        _lh_first=$((_nh_total >> 24))
+        [ "$_lh_first" -eq 127 ] || [ "$_lh_first" -eq 0 ]
+      else
+        return 1
+      fi
+      ;;
+  esac
 }
 
 # Cleanup + signal contract (wave 92 batch C): the old
@@ -631,13 +828,14 @@ case "$base_url_lower" in
         ;;
       ''|*[!A-Za-z0-9._-]*|.*|*..*|-*|*-|*.-*|*-.*)
         fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})" ;;
-      *[!0-9.]*)
-        ;;
       *)
         # All-numeric dotted host: judge the URL IPv4
-        # spelling itself (wave 116 batch C).
-        valid_numeric_host "$base_host" \
-          || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
+        # spelling itself (wave 116 batch C; hex
+        # labels wave 125 batch C).
+        if is_numeric_host_spelling "$base_host"; then
+          valid_numeric_host "$base_host" \
+            || fail "VIBE_ROUTER_BASE_URL has a malformed authority (bad host or port); give the bare release-asset base URL (expected e.g. https://github.com/${REPO}/releases/download/v${version})"
+        fi
         ;;
     esac
     if [ -n "$base_port" ]; then
@@ -682,59 +880,18 @@ esac
 # an IPv6-loopback mirror with http_proxy set failed
 # the download and blamed unpublished assets (the
 # proof.sh/healthcheck loopback class). Name the
-# bypass explicitly for every loopback spelling.
+# bypass explicitly for every loopback spelling,
+# judged by parsed value (wave 125 batch C): the
+# pattern list missed numeric spellings curl resolves
+# to loopback (`2130706433`, `0177.0.0.1`,
+# `0x7f000001`, bare `0`) and zero-padded IPv6 forms,
+# while a hostname spelled 127.example.com is a
+# remote mirror and keeps the proxy.
 set --
 base_host_lower="$(printf '%s' "$base_host" | tr '[:upper:]' '[:lower:]')"
-# The zero-padded mapped-unspecified spellings
-# (`[::ffff:0000:0000]`, any zero-group widths) and
-# the mapped 0.x this-host forms (`[::ffff:0.0.0.1]`)
-# are the same addresses the exact patterns below
-# bypass, and proof.sh bypasses them by parsing
-# (wave 122 batch C); a glob cannot spell the
-# zero-group widths, so judge the mapped tail.
-mapped_unspecified=0
-case "$base_host_lower" in
-  '[::ffff:'*']'|'[0:0:0:0:0:ffff:'*']')
-    mapped_tail="${base_host_lower##*ffff:}"
-    mapped_tail="${mapped_tail%]}"
-    case "$mapped_tail" in
-      *[!0:]*|*:*:*|:*|*:) ;;
-      *:*)
-        mapped_left="${mapped_tail%%:*}"
-        mapped_right="${mapped_tail##*:}"
-        if [ "${#mapped_left}" -le 4 ] && [ "${#mapped_right}" -le 4 ]; then
-          mapped_unspecified=1
-        fi
-        ;;
-    esac
-    ;;
-esac
-if [ "$mapped_unspecified" = 1 ]; then
+if is_loopback_host "$base_host_lower"; then
   set -- --noproxy '*'
 fi
-case "$base_host_lower" in
-  '[::1]'|'[0:0:0:0:0:0:0:1]'|'[::]'|'[0:0:0:0:0:0:0:0]'|\
-  '[::ffff:127.'*']'|'[0:0:0:0:0:ffff:127.'*']'|\
-  '[::ffff:7f'??':'*']'|'[0:0:0:0:0:ffff:7f'??':'*']'|\
-  '[::ffff:0.'*']'|'[0:0:0:0:0:ffff:0.'*']'|\
-  localhost|localhost.)
-    set -- --noproxy '*'
-    ;;
-  127.*|0.*)
-    # Numeric only (wave 121 batch C): a hostname
-    # spelled 127.example.com is a remote mirror,
-    # not loopback, and bypassing the proxy for it
-    # breaks the download the proxy exists for. The
-    # mapped spellings above are the same class:
-    # [::ffff:7f00:1] / [::ffff:127.0.0.2] went
-    # through the proxy and blamed unpublished
-    # assets.
-    case "$base_host_lower" in
-      *[!0-9.]*) ;;
-      *) set -- --noproxy '*' ;;
-    esac
-    ;;
-esac
 archive="vibe-router-${version}-${target}.tar.gz"
 
 tmp="$(mktemp -d)"

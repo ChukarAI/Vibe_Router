@@ -486,7 +486,33 @@ esac
 # server-derived and could carry control characters
 # into the container log.
 body="$(curl -fsS --noproxy '*' "http://${host}:${port}/health/ready")" || exit $?
-compact="$(printf '%s' "$body" | tr -d ' \t\r\n')"
+# Whitespace is stripped only OUTSIDE JSON strings
+# (wave 125 batch C): deleting every space turned
+# {"status":"o k"} — a different body from another
+# server — into the exact ready body and reported
+# healthy. A newline inside a string is not valid
+# JSON either; it compacts to a sentinel that can
+# never match.
+compact="$(printf '%s' "$body" | awk '
+    BEGIN { in_string = 0; escaped = 0 }
+    NR > 1 && in_string { printf "\001" }
+    {
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0, i, 1)
+            if (in_string) {
+                printf "%s", c
+                if (escaped) escaped = 0
+                else if (c == "\\") escaped = 1
+                else if (c == "\"") in_string = 0
+            } else if (c == "\"") {
+                in_string = 1
+                printf "%s", c
+            } else if (c != " " && c != "\t" && c != "\r") {
+                printf "%s", c
+            }
+        }
+    }
+')"
 if [ "$compact" != '{"status":"ok"}' ]; then
     echo "healthcheck: /health/ready answered without the ready body" >&2
     exit 1

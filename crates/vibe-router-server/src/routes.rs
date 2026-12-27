@@ -21994,11 +21994,26 @@ const KNOWN_ENDPOINTS: &[&str] = &[
 /// the misspelling, and a genuinely unknown path earns
 /// no invented suggestion.
 fn endpoint_hint(path: &str) -> Option<String> {
+    // Percent-decode each segment first (wave 125
+    // batch C): the GET asset handler receives the
+    // path already decoded by axum, so
+    // `GET /%76%31/models` earned the hint, but the
+    // non-GET unknown-path handler passes the raw
+    // URI path, so `POST /%76%31/chat/completions`
+    // and `POST /v1/chat%2fcompletions` earned a
+    // bare 404 naming no remedy. Decoding only
+    // chooses the hint; routing stays exact and the
+    // message still echoes the path as sent.
+    let decoded = path
+        .split('/')
+        .map(|segment| String::from_utf8_lossy(&percent_decode_segment(segment)).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
     // Collapse repeated slashes first: every check below
     // then sees the spelling the client plainly meant.
-    let mut collapsed = String::with_capacity(path.len());
+    let mut collapsed = String::with_capacity(decoded.len());
     let mut prev_slash = false;
-    for ch in path.chars() {
+    for ch in decoded.chars() {
         if ch == '/' {
             if prev_slash {
                 continue;
@@ -24907,6 +24922,44 @@ mod wave76_batch_b_tests {
             let body = body_json(resp).await;
             let message = body["error"]["message"].as_str().unwrap_or_default();
             assert!(!message.contains("did you mean"), "{path}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_path_404_percent_encoded_hint_wave125() {
+        // Wave 125 batch C: the GET asset handler
+        // receives the path decoded, so an encoded
+        // known endpoint earned the did-you-mean hint,
+        // but the non-GET unknown-path handler passes
+        // the raw URI path and the same spelling earned
+        // a bare 404. The hint now decodes per segment;
+        // routing stays exact (still 404, never served).
+        let state = open_state().await;
+        for (method, path, hint) in [
+            ("POST", "/%76%31/chat/completions", "/v1/chat/completions"),
+            ("POST", "/v1/%63hat/completions", "/v1/chat/completions"),
+            ("POST", "/v1/chat%2fcompletions", "/v1/chat/completions"),
+            ("DELETE", "/%61pi/status", "/api/status"),
+        ] {
+            let resp = request(
+                state.clone(),
+                method,
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(&format!("did you mean {hint}?")),
+                "{method} {path}: {message}"
+            );
+            assert!(
+                message.contains(path),
+                "{method} {path}: path echoed as sent: {message}"
+            );
         }
     }
 

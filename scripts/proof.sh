@@ -283,8 +283,32 @@ valid_ipv6() {
 # and the last carries the remaining bytes (`127.1`,
 # `255.16777215`, `1234` stay valid). One trailing root
 # dot is judged after stripping it.
+is_numeric_host_spelling() {
+  local host=$1 rest label
+  case "$host" in
+    *.) host=${host%.} ;;
+  esac
+  [ -n "$host" ] || return 1
+  rest=$host
+  while :; do
+    case "$rest" in
+      *.*) label=${rest%%.*}; rest=${rest#*.} ;;
+      *) label=$rest; rest="" ;;
+    esac
+    case "$label" in
+      0[xX]*)
+        case "${label#0?}" in
+          ''|*[!0-9A-Fa-f]*) return 1 ;;
+        esac
+        ;;
+      ''|*[!0-9]*) return 1 ;;
+    esac
+    [ -n "$rest" ] || break
+  done
+  return 0
+}
 valid_numeric_host() {
-  local host=$1 labels=1 rest label base value digits digit index=0 last_max
+  local host=$1 labels=1 rest label base value digits digit digit_value index=0 last_max
   case "$host" in
     *.) host=${host%.} ;;
   esac
@@ -309,11 +333,18 @@ valid_numeric_host() {
       *.*) label=${rest%%.*}; rest=${rest#*.} ;;
       *) label=$rest; rest="" ;;
     esac
-    case "$label" in
-      ''|*[!0-9]*) return 1 ;;
-    esac
     base=10
+    digits=$label
     case "$label" in
+      0[xX]*)
+        base=16
+        digits=${label#0?}
+        case "$digits" in
+          ''|*[!0-9A-Fa-f]*) return 1 ;;
+        esac
+        [ "${#digits}" -le 12 ] || return 1
+        ;;
+      ''|*[!0-9]*) return 1 ;;
       0?*)
         base=8
         case "$label" in
@@ -326,11 +357,20 @@ valid_numeric_host() {
         ;;
     esac
     value=0
-    digits=$label
     while [ -n "$digits" ]; do
       digit=${digits%"${digits#?}"}
       digits=${digits#?}
-      value=$((value * base + digit))
+      case "$digit" in
+        [0-9]) digit_value=$digit ;;
+        [aA]) digit_value=10 ;;
+        [bB]) digit_value=11 ;;
+        [cC]) digit_value=12 ;;
+        [dD]) digit_value=13 ;;
+        [eE]) digit_value=14 ;;
+        [fF]) digit_value=15 ;;
+        *) return 1 ;;
+      esac
+      value=$((value * base + digit_value))
     done
     if [ "$index" -lt "$labels" ]; then
       [ "$value" -le 255 ] || return 1
@@ -354,10 +394,11 @@ case "$host_part" in
     echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
     exit 1
     ;;
-  *[!0-9.]*)
-    ;;
   *)
-    if ! valid_numeric_host "$host_part"; then
+    # Hex labels too (wave 125 batch C, install.sh
+    # parity): 0x100000000 read as a hostname and
+    # every step failed status=000.
+    if is_numeric_host_spelling "$host_part" && ! valid_numeric_host "$host_part"; then
       echo "FAIL setup: VIBE_ROUTER_URL is not a valid base URL; expected e.g. http://127.0.0.1:20128" >&2
       exit 1
     fi
@@ -716,7 +757,12 @@ if [ "$STATUS" = 200 ]; then
   # length/refusal/failed) beside plausible content,
   # a per-choice error, or a message refusal also
   # PASSed; only a clean terminal label counts.
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') else '')(d.get('choices') if isinstance(d,dict) else None)")"
+  # Wave 125 batch C: the message role was never
+  # judged, so a stub echoing the prompt back as a
+  # user-role message (plausible content, clean
+  # finish) scored a full PASS on every surface.
+  # Only an assistant message is a completion.
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') else '')(d.get('choices') if isinstance(d,dict) else None)")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
@@ -736,8 +782,14 @@ if [ "$STATUS" = 200 ]; then
   # incomplete_details content_filter beside
   # output_text PASSed too; only completed (or an
   # unstated status) with no incomplete_details
-  # is a finished response.
-  TEXT="$(printf '%s' "$BODY" | json_get "(d.get('output_text') if isinstance(d.get('output_text'),str) else ''.join(c['text'] for o in d.get('output',[]) if isinstance(o,dict) for c in o.get('content',[]) if isinstance(c,dict) and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') else ''")"
+  # is a finished response. Wave 125 batch C: text
+  # was gathered from any output item whatever its
+  # role or block type, so a user-role message (or a
+  # reasoning summary) beside a completed status
+  # PASSed; only assistant output_text counts, and
+  # a wrong-role message or refusal block anywhere
+  # in the output fails the step.
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and ((o.get('type')=='message' and o.get('role')!='assistant') or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
   has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -753,8 +805,12 @@ if [ "$STATUS" = 200 ]; then
   # stop_reason refusal (or max_tokens/pause_turn/
   # model_context_window_exceeded) beside text
   # PASSed too; that is a refused/truncated turn,
-  # not a finished message.
-  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and isinstance(d.get('content'),list) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() not in ('refusal','max_tokens','pause_turn','model_context_window_exceeded','error','content_filter','length'))) else ''")"
+  # not a finished message. Wave 125 batch C: the
+  # role and block type were never judged, so a
+  # user-role message carrying a thinking block's
+  # text PASSed; only an assistant message's text
+  # blocks count.
+  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() not in ('refusal','max_tokens','pause_turn','model_context_window_exceeded','error','content_filter','length'))) else ''")"
   has_text "$TEXT" && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -815,6 +871,12 @@ for line in text.splitlines():
             error = True
         delta = choice.get("delta") or {}
         if isinstance(delta, dict):
+            # A stated delta role that is not assistant
+            # is an echoed prompt, not a completion
+            # stream (wave 125 batch C, the completion
+            # twin). Later deltas state no role.
+            if delta.get("role") is not None and delta.get("role") != "assistant":
+                error = True
             if isinstance(delta.get("content"), str):
                 content_text += delta["content"]
             if delta.get("error") or delta.get("refusal"):

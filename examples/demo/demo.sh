@@ -386,6 +386,9 @@ assert isinstance(finish, str) and finish.strip().lower() not in (
     "error", "content_filter", "length", "refusal",
     "failed", "incomplete", "max_tokens"), resp
 message = choice["message"]
+# Wave 125 batch C: a user-role echo beside the
+# exact expected content completed the demo.
+assert message.get("role") == "assistant", resp
 assert not message.get("refusal"), resp
 content = message["content"]
 assert isinstance(content, str), content
@@ -466,6 +469,7 @@ for line in sys.stdin:
                 "error", "content_filter", "length", "refusal",
                 "failed", "incomplete", "max_tokens")), frame
         delta = choice.get("delta", {})
+        assert delta.get("role") in (None, "assistant"), frame
         assert not delta.get("error") and not delta.get("refusal"), frame
         parts.append(delta.get("content") or "")
 text = "".join(parts)
@@ -483,11 +487,15 @@ curl -fsS -m 30 "$BASE/v1/messages" \
 import json, sys
 resp = json.load(sys.stdin)
 text = "".join(b.get("text", "") for b in resp.get("content", [])
-               if isinstance(b, dict) and isinstance(b.get("text"), str))
+               if isinstance(b, dict) and b.get("type") == "text"
+               and isinstance(b.get("text"), str))
 print("  type:", resp.get("type"), " model:", resp.get("model"))
 print("  content:  " + text)
 assert not resp.get("error"), resp
 assert resp.get("type") == "message", resp
+# Wave 125 batch C: only assistant text blocks
+# prove the Anthropic surface.
+assert resp.get("role") == "assistant", resp
 # Wave 123 batch C: stop_reason refusal beside
 # the expected text completed the demo.
 stop = resp.get("stop_reason")

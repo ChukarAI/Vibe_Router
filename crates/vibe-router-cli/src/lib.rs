@@ -9636,8 +9636,8 @@ printf '%s\n200' "$out"
         // repeated-prefix checksum strip.
         let install_ps1 = read("install.ps1");
         assert!(
-            install_ps1.contains("::ffff:"),
-            "ps1 mapped loopback mirror bypass"
+            install_ps1.contains("$NumericHostTotal"),
+            "ps1 parsed loopback mirror bypass (wave 125 form)"
         );
         assert!(
             install_ps1.contains("while ($entry -and ($entry.StartsWith('./')"),
@@ -9833,8 +9833,8 @@ printf '%s\n200' "$out"
         }
         let install_ps1 = read("install.ps1");
         assert!(
-            install_ps1.contains("0{1,4}:0{1,4}"),
-            "ps1 zero-padded mapped loopback bypass (static parity)"
+            install_ps1.contains("$Bytes[12] -eq 127"),
+            "ps1 parsed mapped loopback bypass (static parity, wave 125 form)"
         );
         // (4) demo.sh asserts the content it prints.
         let demo = read("examples/demo/demo.sh");
@@ -9920,15 +9920,15 @@ case "$url" in
   */v1/chat/completions)
     case "$body" in
       *stream*)
-        printf '{event}data: {{"choices":[{{"delta":{{"content":"OK"}},"finish_reason":"{finish}"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+        printf '{event}data: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"{finish}"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
         printf '200'
         exit 0
         ;;
-      *) out='{{"choices":[{{"message":{{"content":"OK"}},"finish_reason":"{finish}"}}]}}' ;;
+      *) out='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"{finish}"}}]}}' ;;
     esac
     ;;
   */v1/responses) out='{responses}' ;;
-  */v1/messages) out='{{"type":"message","stop_reason":"{stop}","content":[{{"type":"text","text":"OK"}}]}}' ;;
+  */v1/messages) out='{{"type":"message","role":"assistant","stop_reason":"{stop}","content":[{{"type":"text","text":"OK"}}]}}' ;;
   *) out='{{}}' ;;
 esac
 printf '%s\n200' "$out"
@@ -15591,15 +15591,15 @@ case "$url" in
   */v1/chat/completions)
     case "$body" in
       *stream*)
-        printf 'data: {{"choices":[{{"delta":{{"content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+        printf 'data: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
         printf '200'
         exit 0
         ;;
-      *) out='{{"choices":[{{"message":{{"content":"OK"}},"finish_reason":"stop"}}]}}' ;;
+      *) out='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}' ;;
     esac
     ;;
   */v1/responses) out='{{"status":"completed","incomplete_details":null,"output_text":"OK"}}' ;;
-  */v1/messages) out='{{"type":"message","stop_reason":"end_turn","content":[{{"type":"text","text":"OK"}}]}}' ;;
+  */v1/messages) out='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"OK"}}]}}' ;;
   *) out='{{}}' ;;
 esac
 printf '%s\n200' "$out"
@@ -15651,6 +15651,274 @@ printf '%s\n200' "$out"
         assert!(
             ok && text.contains("9 pass, 0 fail"),
             "four-role honest proof still passes 9/9: {text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave125_wrong_roles_ready_body_loopback_spellings() {
+        // Wave 125 batch C: (1) proof.sh judged content
+        // without the message role, so a stub echoing
+        // the prompt as a user-role completion, a
+        // user-role Responses output, a user-role
+        // Anthropic message carrying a thinking block,
+        // and a user-role stream delta scored 9/9.
+        // Only assistant text counts now (demo.sh
+        // twins). (2) docker-healthcheck.sh deleted
+        // every space in the ready body, so
+        // {"status":"o k"} compacted into the exact
+        // ready body and reported healthy; whitespace
+        // now strips only outside JSON strings.
+        // (3) install.sh/install.ps1 loopback-mirror
+        // proxy bypass was a spelling pattern list: the
+        // numeric spellings curl resolves to loopback
+        // (2130706433, 0177.0.0.1, 0x7f000001, bare 0)
+        // and zero-padded IPv6 forms went through the
+        // environment proxy and the failure blamed
+        // unpublished assets, while a hex overflow host
+        // (0x100000000) read as a hostname and was
+        // never range-judged. Judged by parsed value
+        // now; a 127.* hostname keeps the proxy.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let dir = temp_dir("first-touch-wave125");
+        let write_stub = |bin: &std::path::Path, name: &str, body: &str| {
+            std::fs::create_dir_all(bin).unwrap();
+            let stub = bin.join(name);
+            std::fs::write(&stub, body).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path_with = |bin: &std::path::Path| {
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            )
+        };
+
+        // (1) Proof wrong-role stub must fail every
+        // content step; the honest twin passes 9/9.
+        let proof_stub = |name: &str, role: &str, responses: &str, block: &str| {
+            let bin = dir.join(name);
+            let role_obj = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+            let script = format!(
+                r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+case "$url" in
+  */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
+  */v1/assignment) out='{{"roles":{{"boss":{role_obj},"code":{role_obj},"debug":{role_obj},"chat":{role_obj}}}}}' ;;
+  */v1/models) out='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}' ;;
+  */api/usage/recent*) out='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null}}]}}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf 'data: {{"choices":[{{"delta":{{"role":"{role}","content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out='{{"choices":[{{"message":{{"role":"{role}","content":"OK"}},"finish_reason":"stop"}}]}}' ;;
+    esac
+    ;;
+  */v1/responses) out='{responses}' ;;
+  */v1/messages) out='{{"type":"message","role":"{role}","stop_reason":"end_turn","content":[{{"type":"{block}","text":"OK"}}]}}' ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+            );
+            write_stub(&bin, "curl", &script);
+            bin
+        };
+        let run_proof = |bin: &std::path::Path| -> (bool, String) {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env("PATH", path_with(bin))
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let wrong_responses = r#"{"status":"completed","output":[{"type":"message","role":"user","content":[{"type":"output_text","text":"OK"}]}]}"#;
+        let (ok, text) = run_proof(&proof_stub("wrongbin", "user", wrong_responses, "thinking"));
+        assert!(!ok, "wrong-role proof must fail: {text}");
+        for step in [
+            "FAIL completion",
+            "FAIL responses",
+            "FAIL messages",
+            "FAIL stream",
+        ] {
+            assert!(text.contains(step), "want {step}: {text}");
+        }
+        let honest_responses =
+            r#"{"status":"completed","incomplete_details":null,"output_text":"OK"}"#;
+        let (ok, text) = run_proof(&proof_stub(
+            "honestbin",
+            "assistant",
+            honest_responses,
+            "text",
+        ));
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        // demo.sh role twins (static: the demo beats
+        // run against the real binary in the gate).
+        let demo = read("examples/demo/demo.sh");
+        assert!(
+            demo.contains("message.get(\"role\") == \"assistant\"")
+                && demo.contains("resp.get(\"role\") == \"assistant\""),
+            "demo judges assistant roles"
+        );
+
+        // (2) Healthcheck exact ready body.
+        let healthbin = dir.join("healthbin");
+        write_stub(
+            &healthbin,
+            "curl",
+            "#!/bin/sh\nprintf '%s' \"$HEALTH_BODY\"\n",
+        );
+        let cmdline = dir.join("cmdline");
+        std::fs::write(
+            &cmdline,
+            b"vibe-router\x00serve\x00--host\x00127.0.0.1\x00--port\x0020198\x00",
+        )
+        .unwrap();
+        let run_health = |body: &str| -> (bool, String) {
+            let out = std::process::Command::new("sh")
+                .arg(root.join("docker-healthcheck.sh"))
+                .env("PATH", path_with(&healthbin))
+                .env("HEALTH_BODY", body)
+                .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                .env(
+                    "VIBE_ROUTER_HEALTHCHECK_CONFIG",
+                    dir.join("nonexistent.toml"),
+                )
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_health(r#"{"status":"o k"}"#);
+        assert!(!ok, "o k body is not ready: {text}");
+        let (ok, text) = run_health(r#"{ "status" : "ok" }"#);
+        assert!(ok, "spaced ready body still passes: {text}");
+        let (ok, text) = run_health(r#"{"status":"ok","error":"x"}"#);
+        assert!(!ok, "error beside ok is not ready: {text}");
+
+        // (3) Installer loopback spellings bypass the
+        // proxy by parsed value; remote hostnames and
+        // a hex overflow are judged before download.
+        let instbin = dir.join("instbin");
+        write_stub(
+            &instbin,
+            "curl",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/curl_args.txt\"\nexit 1\n",
+        );
+        let run_install = |base: &str| -> (bool, String, String) {
+            let args_file = instbin.join("curl_args.txt");
+            std::fs::remove_file(&args_file).ok();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("install.sh"))
+                .env("PATH", path_with(&instbin))
+                .env("VIBE_ROUTER_VERSION", "1.0.0")
+                .env("VIBE_ROUTER_BASE_URL", base)
+                .env("VIBE_ROUTER_INSTALL_DIR", dir.join("inst"))
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+                std::fs::read_to_string(&args_file).unwrap_or_default(),
+            )
+        };
+        for base in [
+            "http://2130706433:9/dist",
+            "http://0177.0.0.1:9/dist",
+            "http://0x7f000001:9/dist",
+            "http://0x7f.0.0.1:9/dist",
+            "http://0:9/dist",
+            "http://[0000::0001]:9/dist",
+            "http://[0000:0000:0000:0000:0000:ffff:7f00:0001]:9/dist",
+            "http://localhost:9/dist",
+        ] {
+            let (ok, text, args) = run_install(base);
+            assert!(!ok, "stub download fails: {base}: {text}");
+            assert!(
+                args.lines().any(|line| line == "--noproxy"),
+                "{base} bypasses proxy: {args}"
+            );
+        }
+        for base in [
+            "http://127.example.com:9/dist",
+            "http://0x7f.example.com:9/dist",
+            "http://192.168.1.1:9/dist",
+            "http://[::ffff:192.168.1.1]:9/dist",
+        ] {
+            let (ok, text, args) = run_install(base);
+            assert!(!ok, "stub download fails: {base}: {text}");
+            assert!(
+                !args.lines().any(|line| line == "--noproxy"),
+                "{base} keeps the proxy: {args}"
+            );
+        }
+        let (ok, text, args) = run_install("http://0x100000000:9/dist");
+        assert!(
+            !ok && text.contains("malformed authority") && args.is_empty(),
+            "hex overflow refused before download: {text} args={args}"
+        );
+        // install.ps1 + proof.sh parity (static: no
+        // PowerShell in this VM).
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("$NumericHostTotal") && install_ps1.contains("$Bytes[12] -eq 127"),
+            "ps1 parsed loopback judgement"
+        );
+        let proof = read("scripts/proof.sh");
+        assert!(
+            proof.contains("is_numeric_host_spelling"),
+            "proof hex numeric host judgement"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
