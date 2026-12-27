@@ -1349,29 +1349,13 @@ pub async fn get_assignment(
         )
         .await
     {
-        Some(payload) => payload,
+        Some(Ok(payload)) => payload,
+        Some(Err(e)) => return assignment_build_error_response(admin_surface, &e),
         None => {
-            let message = "assignment payload is still computing after a cold start; \
-                           retry shortly";
-            let mut resp = if admin_surface {
-                admin_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    message,
-                    "server_error",
-                    "service_unavailable",
-                )
-            } else {
-                openai_error_code(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    message,
-                    "service_unavailable",
-                )
-            };
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static("1"),
+            return assignment_build_error_response(
+                admin_surface,
+                &crate::state::AdminPayloadError::ColdComputing,
             );
-            return resp;
         }
     };
     // Pre-serialized body (wave 97 batch B): a poll herd
@@ -1384,6 +1368,69 @@ pub async fn get_assignment(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
     );
+    resp
+}
+
+/// Answer one assignment build verdict in the
+/// surface envelope (wave 129 batch B): a
+/// dedicated-thread spawn failure under load and
+/// the cold-computing bound are retryable 503 +
+/// Retry-After, exactly as the models listing
+/// (wave 127) and admin surfaces (wave 128) answer
+/// the same transient; a panicking build segment
+/// keeps the terminal 500 `internal_error`. The
+/// compute used to `expect` the thread result, so
+/// a spawn failure panicked the flight and a cold
+/// poll answered the panic 500 with no retry hint,
+/// while a warm poll answered stale either way.
+/// Detail stays in the log; neither envelope
+/// carries it.
+fn assignment_build_error_response(
+    admin_surface: bool,
+    error: &crate::state::AdminPayloadError,
+) -> Response {
+    use crate::state::AdminPayloadError;
+    let (status, message, code, retry) = match error {
+        AdminPayloadError::Transient(message) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            message.as_str(),
+            "service_unavailable",
+            true,
+        ),
+        AdminPayloadError::ColdComputing => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "assignment payload is still computing after a cold start; retry shortly",
+            "service_unavailable",
+            true,
+        ),
+        AdminPayloadError::Build(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            message.as_str(),
+            "internal_error",
+            false,
+        ),
+        // Unreachable by construction (the assignment
+        // compute has no storage-error arm); answered
+        // generically rather than leaking the detail
+        // onto the inference surface.
+        AdminPayloadError::Persistence(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "assignment build failed",
+            "internal_error",
+            false,
+        ),
+    };
+    let mut resp = if admin_surface {
+        admin_error(status, message, "server_error", code)
+    } else {
+        openai_error_code(status, message, code)
+    };
+    if retry {
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+    }
     resp
 }
 
@@ -1481,7 +1528,9 @@ where
     }
 }
 
-async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<crate::state::AssignmentPayload> {
+async fn compute_assignment_payload(
+    state: Arc<AppState>,
+) -> Result<Arc<crate::state::AssignmentPayload>, crate::state::AdminPayloadError> {
     let started = std::time::Instant::now();
     // Credential providers from the standing registry /
     // roles, judged on a dedicated thread beside the
@@ -1624,7 +1673,10 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<crate::state::A
             (payload, model_count)
         })
         .await
-        .expect("assignment compute task");
+        .map_err(|e| {
+            tracing::warn!("assignment build failed: {e}");
+            crate::state::AdminPayloadError::build_failed("assignment", &e)
+        })?;
     let compute_ms = compute_started.elapsed().as_millis() as u64;
     let total_ms = started.elapsed().as_millis() as u64;
     // Phase timing (wave 93 batch B): one bounded line
@@ -1658,7 +1710,7 @@ async fn compute_assignment_payload(state: Arc<AppState>) -> Arc<crate::state::A
             "assignment payload computed"
         );
     }
-    Arc::new(payload)
+    Ok(Arc::new(payload))
 }
 
 /// Whether every role is operator-configured: ranked
@@ -2690,6 +2742,69 @@ mod tests {
         assert!(formatted.ends_with('Z'));
         assert_eq!(formatted.len(), 20); // YYYY-MM-DDTHH:MM:SSZ
         assert_eq!(&formatted[10..11], "T");
+    }
+
+    /// Wave 129 batch B: the assignment compute
+    /// `expect`ed its dedicated-thread result, so a
+    /// thread-spawn failure under load panicked the
+    /// payload flight and a cold poll answered
+    /// terminal 500 `internal_error` with no
+    /// Retry-After, while the models listing (wave
+    /// 127) and every admin surface (wave 128)
+    /// answer the same transient retryable 503.
+    /// Assignment was the remaining dedicated-thread
+    /// surface conflating spawn failure with a
+    /// panicking segment; both surfaces (admin and
+    /// OpenAI envelopes) now split them, and the
+    /// spawn detail stays in the log.
+    #[tokio::test]
+    async fn assignment_build_spawn_failure_retryable_wave129() {
+        for admin_surface in [true, false] {
+            let resp = assignment_build_error_response(
+                admin_surface,
+                &crate::state::AdminPayloadError::build_failed(
+                    "assignment",
+                    "assignment-compute thread spawn failed: Resource temporarily \
+                     unavailable (os error 11)",
+                ),
+            );
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "spawn failure is retryable (admin={admin_surface})"
+            );
+            assert_eq!(
+                resp.headers().get(axum::http::header::RETRY_AFTER).unwrap(),
+                "1"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("service_unavailable"), "{body}");
+            assert!(!body.contains("os error"), "detail leaked: {body}");
+            let resp = assignment_build_error_response(
+                admin_surface,
+                &crate::state::AdminPayloadError::build_failed(
+                    "assignment",
+                    "assignment-compute thread panicked",
+                ),
+            );
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "panic stays terminal (admin={admin_surface})"
+            );
+            assert!(resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .is_none());
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert!(body.contains("internal_error"), "{body}");
+        }
     }
 
     fn info(id: &str) -> ModelInfo {

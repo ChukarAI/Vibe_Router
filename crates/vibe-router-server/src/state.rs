@@ -2264,8 +2264,16 @@ impl std::ops::Deref for ModelsListing {
     }
 }
 
-/// The assignment payload flight.
-type AssignmentFlight = PayloadFlight<Arc<AssignmentPayload>>;
+/// The assignment payload flight. The error arm is
+/// the dedicated-thread build verdict (wave 129
+/// batch B): a spawn failure under load is the
+/// retryable transient the models listing (wave 127)
+/// and admin surfaces (wave 128) already answer,
+/// while a panicking segment keeps the terminal
+/// build verdict - the compute used to `expect` the
+/// thread result, conflating both into a flight
+/// panic and a cold 500 `internal_error`.
+type AssignmentFlight = PayloadFlight<Result<Arc<AssignmentPayload>, AdminPayloadError>>;
 /// The unfiltered models-listing flight (wave 96
 /// batch B): the listing build (augment screening,
 /// combo/alias aggregation, JSON assembly) used to
@@ -5847,9 +5855,11 @@ impl AppState {
     pub(crate) async fn assignment_payload<Fut>(
         &self,
         compute: impl FnOnce() -> Fut + Send + 'static,
-    ) -> Arc<AssignmentPayload>
+    ) -> Result<Arc<AssignmentPayload>, AdminPayloadError>
     where
-        Fut: std::future::Future<Output = Arc<AssignmentPayload>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<Arc<AssignmentPayload>, AdminPayloadError>>
+            + Send
+            + 'static,
     {
         self.assignment_flight
             .get_or_compute_with_generation(self.payload_generation_reader(), compute)
@@ -5868,9 +5878,11 @@ impl AppState {
         &self,
         compute: impl FnOnce() -> Fut + Send + 'static,
         bound: Duration,
-    ) -> Option<Arc<AssignmentPayload>>
+    ) -> Option<Result<Arc<AssignmentPayload>, AdminPayloadError>>
     where
-        Fut: std::future::Future<Output = Arc<AssignmentPayload>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<Arc<AssignmentPayload>, AdminPayloadError>>
+            + Send
+            + 'static,
     {
         tokio::time::timeout(bound, self.assignment_payload(compute))
             .await
@@ -10564,7 +10576,10 @@ mod tests {
         let started = Instant::now();
         let cold = state
             .assignment_payload_bounded(
-                || async { std::future::pending::<Arc<AssignmentPayload>>().await },
+                || async {
+                    std::future::pending::<Result<Arc<AssignmentPayload>, AdminPayloadError>>()
+                        .await
+                },
                 Duration::from_millis(100),
             )
             .await;
@@ -10580,19 +10595,26 @@ mod tests {
         let state = state_with_stub(&stub).await;
         let landed = state
             .assignment_payload(|| async {
-                Arc::new(AssignmentPayload::new(serde_json::json!({ "n": 1 })))
+                Ok(Arc::new(AssignmentPayload::new(
+                    serde_json::json!({ "n": 1 }),
+                )))
             })
-            .await;
+            .await
+            .expect("assignment payload lands");
         assert_eq!(landed.value["n"], 1);
         state.bump_assignment_generation();
         let started = Instant::now();
         let warm = state
             .assignment_payload_bounded(
-                || async { std::future::pending::<Arc<AssignmentPayload>>().await },
+                || async {
+                    std::future::pending::<Result<Arc<AssignmentPayload>, AdminPayloadError>>()
+                        .await
+                },
                 Duration::from_secs(2),
             )
             .await
-            .expect("warm poll answers stale, never the cold verdict");
+            .expect("warm poll answers stale, never the cold verdict")
+            .expect("warm stale payload is the landed success");
         assert_eq!(warm.value["n"], 1);
         assert!(
             started.elapsed() < Duration::from_secs(2),
@@ -10714,11 +10736,16 @@ mod tests {
                 let computes = computes.clone();
                 async move {
                     let n = computes.fetch_add(1, Ordering::Relaxed) + 1;
-                    Arc::new(AssignmentPayload::new(serde_json::json!({ "n": n })))
+                    Ok(Arc::new(AssignmentPayload::new(
+                        serde_json::json!({ "n": n }),
+                    )))
                 }
             }
         };
-        let first = state.assignment_payload(compute(computes.clone())).await;
+        let first = state
+            .assignment_payload(compute(computes.clone()))
+            .await
+            .expect("assignment payload lands");
         assert_eq!(first.value["n"], 1);
         // Pre-serialized body is the same payload (wave 97
         // batch B): polls answer these bytes verbatim.
@@ -10729,7 +10756,10 @@ mod tests {
         // Identity-preserving pass: TTL still serves.
         let before = state.registry.identity_fingerprint();
         state.purge_cache_on_identity_change(&before);
-        let second = state.assignment_payload(compute(computes.clone())).await;
+        let second = state
+            .assignment_payload(compute(computes.clone()))
+            .await
+            .expect("assignment payload lands");
         assert_eq!(second.value["n"], 1, "no identity change, TTL serves");
         // Catalog landing registers a provider: identity
         // moves, the landed payload must not answer.
@@ -10771,7 +10801,10 @@ mod tests {
                 &provider_from_runtime(&rp),
             ));
         state.purge_cache_on_identity_change(&before);
-        let third = state.assignment_payload(compute(computes.clone())).await;
+        let third = state
+            .assignment_payload(compute(computes.clone()))
+            .await
+            .expect("assignment payload lands");
         assert_eq!(
             third.value["n"], 2,
             "catalog identity change invalidates the assignment TTL cache"
