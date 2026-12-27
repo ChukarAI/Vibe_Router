@@ -485,7 +485,13 @@ esac
 # The body itself is never echoed on mismatch: it is
 # server-derived and could carry control characters
 # into the container log.
-body="$(curl -fsS --noproxy '*' "http://${host}:${port}/health/ready")" || exit $?
+# Bounded (wave 126 batch C): the probe curl carried no
+# timeout or size cap, so outside Docker's own 5s
+# HEALTHCHECK kill a stalled or endlessly-streaming
+# wrong server on the port hung the probe (and filled
+# memory with its body). The ready body is 15 bytes;
+# 4s/64KiB is generous and inside the Docker timeout.
+body="$(curl -fsS -m 4 --max-filesize 65536 --noproxy '*' "http://${host}:${port}/health/ready")" || exit $?
 # Whitespace is stripped only OUTSIDE JSON strings
 # (wave 125 batch C): deleting every space turned
 # {"status":"o k"} — a different body from another

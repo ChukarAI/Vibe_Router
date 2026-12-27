@@ -615,7 +615,13 @@ fi
 version="${VIBE_ROUTER_VERSION:-}"
 if [ -z "$version" ]; then
   # Resolve "latest" from the redirect GitHub serves for /releases/latest.
-  latest_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+  # Bounded (wave 126 batch C): no curl here carried a
+  # timeout, so a stalled mirror/GitHub connection hung
+  # the installer forever with no named failure. The
+  # archive download below bounds by stall speed rather
+  # than total time, so a slow-but-moving link still
+  # installs; the small lookups bound by total time.
+  latest_url="$(curl -fsSLI --connect-timeout 15 --max-time 60 -o /dev/null -w '%{url_effective}' \
     "https://github.com/${REPO}/releases/latest")" \
     || fail "could not resolve the latest release (no release published yet?)"
   version="${latest_url##*/v}"
@@ -901,10 +907,10 @@ echo "Downloading Vibe Router ${version} (${target})..."
 # installer assets (the old v0.1.0 release publishes none), not a
 # network problem: name that and the remedy instead of leaving a
 # bare curl 404 as the whole explanation (wave 99 batch C).
-curl -fsSL "$@" "${base_url}/${archive}" -o "${tmp}/${archive}" \
-  || fail "download failed: ${display_base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
-curl -fsSL "$@" "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
-  || fail "download failed: ${display_base_url}/checksums.txt — release v${version} may not publish installer assets yet (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
+curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 "$@" "${base_url}/${archive}" -o "${tmp}/${archive}" \
+  || fail "download failed: ${display_base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet, or the download stalled (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
+curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 1048576 "$@" "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
+  || fail "download failed: ${display_base_url}/checksums.txt — release v${version} may not publish installer assets yet, or the download stalled (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 
 # Strip a trailing CR from the filename field: a
 # mirror-hosted checksums.txt with CRLF endings (the

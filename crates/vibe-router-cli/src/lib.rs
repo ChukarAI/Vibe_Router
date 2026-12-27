@@ -684,12 +684,25 @@ fn closest_name<'a>(input: &str, candidates: &'a [String]) -> Option<&'a str> {
             continue;
         }
         let cand_lowered = candidate.to_ascii_lowercase();
-        let mut distance = edit_distance(&lowered, &cand_lowered);
         let prefix = lowered.len() >= 3
             && (cand_lowered.starts_with(&lowered) || lowered.starts_with(&cand_lowered));
-        if prefix {
-            distance = distance.min(1);
-        }
+        // A typo far longer than the candidate cannot be
+        // within edit distance 2 of it (wave 126 batch
+        // C): building the quadratic table anyway made a
+        // 120k-character subcommand allocate a row per
+        // character per candidate before answering. The
+        // endpoint hint caps its input the same way; a
+        // long prefix spelling (`serveeeee…`) still tips
+        // through the prefix arm without the table.
+        let distance = if lowered == cand_lowered {
+            0
+        } else if prefix {
+            1
+        } else if lowered.len() > cand_lowered.len() + 2 {
+            continue;
+        } else {
+            edit_distance(&lowered, &cand_lowered)
+        };
         let plausible = distance <= 1 || (distance == 2 && lowered.len() >= 4);
         if !plausible {
             continue;
@@ -9028,6 +9041,28 @@ mod tests {
             let text = render(argv);
             assert!(!text.contains("tip:"), "{argv:?}: {text}");
         }
+    }
+
+    #[test]
+    fn cli_long_typo_skips_the_quadratic_table_wave126() {
+        // Wave 126 batch C: closest_name built the full
+        // edit-distance table for every candidate, so a
+        // 120k-character subcommand allocated a row per
+        // character per candidate before answering. A
+        // spelling far longer than a candidate cannot be
+        // within distance 2 of it; only the prefix arm
+        // (`serveeeee…`) may still tip, without the table.
+        let candidates: Vec<String> = ["serve", "models", "config"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let long_garbage = "a".repeat(120_000);
+        assert_eq!(closest_name(&long_garbage, &candidates), None);
+        let long_prefix = format!("serve{}", "e".repeat(120_000));
+        assert_eq!(closest_name(&long_prefix, &candidates), Some("serve"));
+        // Ordinary typos and case slips keep their tips.
+        assert_eq!(closest_name("serv", &candidates), Some("serve"));
+        assert_eq!(closest_name("Serve", &candidates), Some("serve"));
     }
 
     #[test]

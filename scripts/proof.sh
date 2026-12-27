@@ -640,7 +640,12 @@ trap 'rm -f "$HDRS" "$STATUS_FILE" "$STREAM_FILE"' EXIT
 STATUS=""
 req() {
   local method="$1" path="$2" body="${3:-}"
-  local args=(-sS -m "$TIMEOUT" -X "$method" -D "$HDRS" -w $'\n%{http_code}'
+  # Bounded body too (wave 126 batch C): only the stream
+  # step capped its download, so a wrong/hostile server
+  # on the port could stream an unbounded models or
+  # completion body into memory until the timeout. The
+  # cap is far above any honest catalog/completion here.
+  local args=(-sS -m "$TIMEOUT" --max-filesize 16777216 -X "$method" -D "$HDRS" -w $'\n%{http_code}'
     -K - -H 'Content-Type: application/json')
   [ -n "$body" ] && args+=(-d "$body")
   local out
@@ -836,28 +841,47 @@ except Exception:
     print("unreadable"); sys.exit(0)
 content_text = ""
 finish = done = error = False
-for line in text.splitlines():
-    line = line.strip()
+# SSE events, not lines (wave 126 batch C): consecutive
+# `data:` lines join with a newline into ONE event, so an
+# error object split across two data lines
+# (`data: {"error":` / `data: {...}}`) is a single error
+# frame every real SSE client reports. Judging lines one
+# by one skipped both halves as unparseable and the stub
+# scored a full 9/9. A non-JSON data payload is likewise
+# a stated frame this surface never sends, not a frame
+# to skip, and any data event after [DONE] means the
+# stream did not terminate where it claimed to.
+event_type = ""
+data_lines = []
+
+def dispatch():
+    global done, error, finish, content_text
+    if not data_lines and not event_type:
+        return
+    payload = "\n".join(data_lines).strip()
     # An SSE `event: error` frame is a stream
     # failure even when its data carries content
     # and [DONE] follows (wave 123 batch C: only
     # data: lines were judged, so it PASSed).
-    if line.startswith("event:"):
-        if line[6:].strip().lower() == "error":
-            error = True
-        continue
-    if not line.startswith("data:"):
-        continue
-    payload = line[5:].strip()
+    if event_type.strip().lower() == "error":
+        error = True
     if payload == "[DONE]":
+        if done:
+            error = True
         done = True
-        continue
+        return
+    if not payload:
+        return
+    if done:
+        error = True
     try:
         frame = json.loads(payload)
     except Exception:
-        continue
+        error = True
+        return
     if not isinstance(frame, dict):
-        continue
+        error = True
+        return
     if frame.get("error") or frame.get("type") == "error":
         error = True
     for choice in frame.get("choices") or []:
@@ -898,6 +922,24 @@ for line in text.splitlines():
             # PASSed a stream that never terminated
             # in any stated way.
             error = True
+
+for raw_line in text.splitlines():
+    line = raw_line.rstrip("\r")
+    if not line:
+        dispatch()
+        event_type = ""
+        data_lines = []
+        continue
+    if line.startswith(":"):
+        continue
+    field, sep, value = line.partition(":")
+    if sep and value.startswith(" "):
+        value = value[1:]
+    if field == "event":
+        event_type = value
+    elif field == "data":
+        data_lines.append(value if sep else "")
+dispatch()
 content = bool(content_text.strip())
 if error:
     print("error-frame")
@@ -925,7 +967,7 @@ fi
 if [ -z "$REQ_ID" ]; then
   skip "usage row (no request-id captured)"
 else
-  UOUT="$(curl_config_for_key "$ADMIN_KEY" | curl -sS -m 10 -K - -w $'\n%{http_code}' \
+  UOUT="$(curl_config_for_key "$ADMIN_KEY" | curl -sS -m 10 --max-filesize 16777216 -K - -w $'\n%{http_code}' \
     "$BASE/api/usage/recent?request_id=$REQ_ID" 2>/dev/null)" || UOUT=$'\n000'
   USTATUS="${UOUT##*$'\n'}"
   UBODY="${UOUT%$'\n'*}"

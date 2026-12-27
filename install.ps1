@@ -123,8 +123,11 @@ if ($ProcessorArch -and $ProcessorArch -ne "AMD64") {
 
 $Version = $env:VIBE_ROUTER_VERSION
 if (-not $Version) {
+    # Bounded (wave 126 batch C, install.sh parity):
+    # Invoke-WebRequest without -TimeoutSec waits
+    # indefinitely on a stalled connection.
     $resp = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" `
-        -MaximumRedirection 0 -ErrorAction SilentlyContinue
+        -MaximumRedirection 0 -TimeoutSec 60 -ErrorAction SilentlyContinue
     $location = $resp.Headers.Location
     if (-not $location -or $location -notmatch '/v([^/]+)$') {
         throw "install: could not resolve the latest release (no release published yet?)"
@@ -368,8 +371,10 @@ try {
     # remedy instead of leaving a bare web error as the whole
     # explanation (wave 99 batch C).
     try {
-        Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/$Archive" -OutFile (Join-Path $Tmp $Archive)
-        Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/checksums.txt" -OutFile (Join-Path $Tmp "checksums.txt")
+        # Archive bound is generous total time (no
+        # stall-speed knob here); checksums are small.
+        Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/$Archive" -TimeoutSec 900 -OutFile (Join-Path $Tmp $Archive)
+        Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/checksums.txt" -TimeoutSec 60 -OutFile (Join-Path $Tmp "checksums.txt")
     } catch {
         throw "install: download failed from $DisplayBaseUrl - release v$Version may not publish installer assets for $Target yet (the first release with them is 1.0.0). Build from source instead (see README Install). ($($_.Exception.Message))"
     }

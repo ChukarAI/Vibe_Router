@@ -444,21 +444,47 @@ curl -fsS -m 30 -N "$BASE/v1/chat/completions" \
     | python3 -c '
 import json, sys
 parts, done = [], False
-for line in sys.stdin:
-    line = line.strip()
+# SSE events, not lines (wave 126 batch C, proof.sh
+# parity): consecutive `data:` lines join into one
+# event, so an error object split across two data
+# lines is one error frame — judged line by line it
+# died as a bare JSON traceback instead of the named
+# stream failure, and an honest multi-line frame
+# crashed the beat the same way.
+event_type, data_lines = "", []
+events = []
+for raw_line in sys.stdin:
+    line = raw_line.rstrip("\r\n")
+    if not line:
+        if data_lines or event_type:
+            events.append((event_type, "\n".join(data_lines)))
+        event_type, data_lines = "", []
+        continue
+    if line.startswith(":"):
+        continue
+    field, sep, value = line.partition(":")
+    if sep and value.startswith(" "):
+        value = value[1:]
+    if field == "event":
+        event_type = value
+    elif field == "data":
+        data_lines.append(value if sep else "")
+if data_lines or event_type:
+    events.append((event_type, "\n".join(data_lines)))
+for event_type, payload in events:
+    payload = payload.strip()
     # Wave 123 batch C: an `event: error` frame (or
     # an error envelope / bad finish_reason) beside
     # the exact expected text and [DONE] completed
     # the demo; a stream failure is not a stream.
-    if line.startswith("event:"):
-        assert line[6:].strip().lower() != "error", line
-        continue
-    if not line.startswith("data:"):
-        continue
-    payload = line[5:].strip()
+    assert event_type.strip().lower() != "error", payload
     if payload == "[DONE]":
+        assert not done, "stream sent [DONE] twice"
         done = True
         continue
+    if not payload:
+        continue
+    assert not done, "stream continued after [DONE]"
     frame = json.loads(payload)
     assert not frame.get("error") and frame.get("type") != "error", frame
     for choice in frame.get("choices", []):

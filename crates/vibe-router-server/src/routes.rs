@@ -22097,6 +22097,32 @@ fn endpoint_hint(path: &str) -> Option<String> {
             return Some(rest_v1);
         }
     }
+    // A doubled `/v1` prefix (wave 126 batch C): the
+    // classic first-touch base-URL slip — the base
+    // already ends in `/v1` and the client appends
+    // `/v1/chat/completions` — earned a bare 404 while
+    // its `/api/api` twin earned the hint above. The
+    // same strip names `/v1/api/status`'s real home.
+    if let Some(rest) = trimmed.strip_prefix("/v1") {
+        if KNOWN_ENDPOINTS.contains(&rest) {
+            return Some(rest.to_string());
+        }
+    }
+    // A `.json` suffix (wave 126 batch C): clients
+    // ported from suffix-style APIs ask for
+    // `/v1/models.json` / `/models.json` and earned a
+    // bare 404 (edit distance 5 from the real path).
+    if let Some(base) = trimmed.strip_suffix(".json") {
+        for candidate in [
+            base.to_string(),
+            format!("/v1{base}"),
+            format!("/api{base}"),
+        ] {
+            if KNOWN_ENDPOINTS.contains(&candidate.as_str()) {
+                return Some(candidate);
+            }
+        }
+    }
     // A `/v2` version slip, or a provider-name prefix
     // pasted into the base URL (`/openai/v1/models`,
     // `/anthropic/v1/messages`), plainly meant the
@@ -24959,6 +24985,43 @@ mod wave76_batch_b_tests {
             assert!(
                 message.contains(path),
                 "{method} {path}: path echoed as sent: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_path_404_doubled_v1_and_json_suffix_hint_wave126() {
+        // Wave 126 batch C: the classic first-touch
+        // base-URL slip (base already ends in `/v1`,
+        // client appends `/v1/chat/completions`) and
+        // the suffix-style `/v1/models.json` earned a
+        // bare 404 while their `/api/api` and typo
+        // twins earned the did-you-mean hint. Routing
+        // stays exact: still 404, never served.
+        let state = open_state().await;
+        for (method, path, hint) in [
+            ("POST", "/v1/v1/chat/completions", "/v1/chat/completions"),
+            ("GET", "/v1/v1/models", "/v1/models"),
+            ("GET", "/v1/api/status", "/api/status"),
+            ("GET", "/v1/models.json", "/v1/models"),
+            ("GET", "/models.json", "/v1/models"),
+            ("GET", "/api/status.json", "/api/status"),
+            ("POST", "/v1/responses.json", "/v1/responses"),
+        ] {
+            let resp = request(
+                state.clone(),
+                method,
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(&format!("did you mean {hint}?")),
+                "{method} {path}: {message}"
             );
         }
     }
