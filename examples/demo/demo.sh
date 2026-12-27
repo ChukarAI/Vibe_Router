@@ -382,9 +382,11 @@ assert isinstance(resp, dict) and not resp.get("error"), resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
 finish = choice.get("finish_reason")
-assert isinstance(finish, str) and finish.strip().lower() not in (
-    "error", "content_filter", "length", "refusal",
-    "failed", "incomplete", "max_tokens"), resp
+# Wave 128 batch C: an invented finish label
+# ("banana") beside the exact content completed
+# the demo; only clean terminal labels count.
+assert isinstance(finish, str) and finish.strip().lower() in (
+    "stop", "tool_calls", "function_call"), resp
 message = choice["message"]
 # Wave 125 batch C: a user-role echo beside the
 # exact expected content completed the demo.
@@ -508,9 +510,8 @@ for event_type, payload in events:
         assert not choice.get("error"), frame
         finish = choice.get("finish_reason")
         assert finish is None or (
-            isinstance(finish, str) and finish.strip().lower() not in (
-                "error", "content_filter", "length", "refusal",
-                "failed", "incomplete", "max_tokens")), frame
+            isinstance(finish, str) and finish.strip().lower() in (
+                "stop", "tool_calls", "function_call")), frame
         delta = choice.get("delta", {})
         assert isinstance(delta, dict), frame
         assert delta.get("role") in (None, "assistant"), frame
@@ -545,11 +546,14 @@ assert resp.get("role") == "assistant", resp
 # Wave 123 batch C: stop_reason refusal beside
 # the expected text completed the demo.
 stop = resp.get("stop_reason")
+# Wave 128 batch C: invented stop label / error
+# block beside the expected text completed the
+# demo; only clean stop labels, no error block.
 assert stop is None or (
-    isinstance(stop, str) and stop.strip().lower() not in (
-        "refusal", "max_tokens", "pause_turn",
-        "model_context_window_exceeded", "error",
-        "content_filter", "length")), resp
+    isinstance(stop, str) and stop.strip().lower() in (
+        "end_turn", "stop_sequence", "tool_use")), resp
+assert all(isinstance(b, dict) and b.get("type") not in ("error", "refusal")
+           and not b.get("error") for b in resp.get("content", [])), resp
 assert "mock-backup" in text, text
 '
 

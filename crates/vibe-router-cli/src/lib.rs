@@ -16270,6 +16270,159 @@ printf '%s\n200' "$out"
 
     #[cfg(unix)]
     #[test]
+    fn first_touch_wave128_proof_terminal_labels_figures() {
+        // Wave 128 batch C: proof.sh judged terminal
+        // labels by denylist, so a stub stating
+        // finish_reason/stop_reason "banana" beside
+        // plausible content (chat, messages, and the
+        // stream) scored a full 9/9; only the clean
+        // terminal labels each surface actually emits
+        // count now. The catalog latency figure
+        // accepted Infinity (Python's json parses it,
+        // and inf >= 0), counting a junk figure as
+        // stated; an Anthropic error block beside a
+        // text block passed the messages step; and an
+        // assignment stating
+        // offline_fallback_recommended true beside
+        // four ready roles passed, a combination the
+        // router never emits (the flag is true only
+        // when core roles are down). demo.sh carries
+        // the same allowlists (static twins).
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave128");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+        let script = format!(
+            r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
+models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
+completion='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}'
+messages='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"OK"}}]}}'
+finish=stop
+case "$PROOF_STUB_MODE" in
+  infinity)
+    models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":Infinity}}]}}'
+    ;;
+  banana)
+    completion='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"banana"}}]}}'
+    messages='{{"type":"message","role":"assistant","stop_reason":"banana","content":[{{"type":"text","text":"OK"}}]}}'
+    finish=banana
+    ;;
+  errblock)
+    messages='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"error","error":{{"type":"api_error"}}}},{{"type":"text","text":"OK"}}]}}'
+    ;;
+  fallback)
+    assign='{{"offline_fallback_recommended":true,"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
+    ;;
+esac
+case "$url" in
+  */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
+  */v1/assignment) out="$assign" ;;
+  */v1/models) out="$models" ;;
+  */api/usage/recent*) out='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null}}]}}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf 'data: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"%s"}}]}}\n\ndata: [DONE]\n\n' "$finish" > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out="$completion" ;;
+    esac
+    ;;
+  */v1/responses) out='{{"status":"completed","incomplete_details":null,"output_text":"OK"}}' ;;
+  */v1/messages) out="$messages" ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+        );
+        let stub = bin.join("curl");
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| -> (bool, String) {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            ("infinity", "FAIL catalog empty or malformed"),
+            ("banana", "FAIL completion 200 but empty content"),
+            ("errblock", "FAIL messages 200 but empty text"),
+            ("fallback", "FAIL assignment roles not all ready"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        let (_, text) = run_proof("banana");
+        for step in ["FAIL messages", "FAIL stream"] {
+            assert!(text.contains(step), "banana want {step}: {text}");
+        }
+        // demo.sh allowlist twins (static: the demo
+        // beats run against the real binary in the
+        // gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("\"stop\", \"tool_calls\", \"function_call\"")
+                && demo.contains("\"end_turn\", \"stop_sequence\", \"tool_use\""),
+            "demo judges clean terminal labels by allowlist"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn docker_entrypoint_noclobber_creation_wave87() {
         // Wave 87 batch C: check-then-`cat >` truncated a
         // config that appeared in the race window (second
@@ -16981,7 +17134,7 @@ printf '%s\n200' "$out"
         let proof = read("scripts/proof.sh");
         assert!(
             proof.contains(
-                "type(m.get('latency_p50_ms')) in (int,float) and m.get('latency_p50_ms') >= 0"
+                "type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf')"
             ),
             "proof counts a present 0 ms latency: {proof}"
         );

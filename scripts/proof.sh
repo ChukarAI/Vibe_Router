@@ -726,7 +726,12 @@ else
   # Wave 127 batch C: the subset check still let a
   # fifth invented ready role ride beside the four;
   # exactly the four roles is the router's contract.
-  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
+  # Wave 128 batch C: offline_fallback_recommended
+  # true beside four ready roles is a combination
+  # the router never emits (the flag is true only
+  # when core roles are down), so a stub stating it
+  # proved nothing about assignment.
+  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and d.get('offline_fallback_recommended') is not True and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -745,16 +750,18 @@ else
   # counted, and duplicate ids inflated the model
   # count), so the printed counts a launch quote
   # would cite were numbers no catalog stated. Only
-  # a real tier name and a non-negative numeric
-  # latency count, and a stated-but-invalid figure
+  # a real tier name and a finite non-negative
+  # latency count (wave 128 batch C: Infinity
+  # parses in Python json and inf >= 0, so a junk
+  # figure counted as stated), and a stated-but-invalid figure
   # or a duplicate id fails the catalog step below.
-  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') in ('weak','standard','strong')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('latency_p50_ms')) in (int,float) and m.get('latency_p50_ms') >= 0) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
+  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') in ('weak','standard','strong')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
   echo "     $COUNTS"
   # Every entry must carry a real id and no error
   # envelope may ride beside the list (wave 122
   # batch C): junk entries counted toward a PASS
   # the catalog never earned.
-  CATALOG_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('data'),list) and bool(d.get('data')) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip() and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) in (int,float) and m.get('latency_p50_ms') >= 0)) for m in d.get('data',[]))")"
+  CATALOG_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('data'),list) and bool(d.get('data')) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip() and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) in (int,float) and 0 <= m.get('latency_p50_ms') < float('inf'))) for m in d.get('data',[]))")"
   [ "$CATALOG_OK" = True ] && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
@@ -779,11 +786,14 @@ if [ "$STATUS" = 200 ]; then
   # user-role message (plausible content, clean
   # finish) scored a full PASS on every surface.
   # Only an assistant message is a completion.
+  # Wave 128 batch C: the denylist let an invented
+  # finish_reason ("banana") beside content PASS;
+  # only the clean labels this surface emits count.
   # Wave 127 batch C: only choices[0] was judged, so
   # a second choice stating error/content_filter
   # beside a clean first scored a full PASS; every
   # stated choice must be a clean assistant finish.
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') and all(isinstance(x,dict) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None)")"
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and all(isinstance(x,dict) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None)")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
@@ -810,7 +820,7 @@ if [ "$STATUS" = 200 ]; then
   # PASSed; only assistant output_text counts, and
   # a wrong-role message or refusal block anywhere
   # in the output fails the step.
-  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and ((o.get('type')=='message' and o.get('role')!='assistant') or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
   has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -830,8 +840,11 @@ if [ "$STATUS" = 200 ]; then
   # role and block type were never judged, so a
   # user-role message carrying a thinking block's
   # text PASSed; only an assistant message's text
-  # blocks count.
-  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() not in ('refusal','max_tokens','pause_turn','model_context_window_exceeded','error','content_filter','length'))) else ''")"
+  # blocks count. Wave 128 batch C: an invented
+  # stop_reason ("banana") and an error block
+  # beside a text block both PASSed; only clean
+  # stop labels count and no error block may ride.
+  TEXT="$(printf '%s' "$BODY" | json_get "''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and isinstance(b.get('type'),str) and b.get('type') not in ('error','refusal') and not b.get('error') for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) else ''")"
   has_text "$TEXT" && pass "messages 200 with text" || fail "messages 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('type') or '?'")"
@@ -947,13 +960,16 @@ def dispatch():
         # content_filter/length/refusal beside
         # content is a filtered/truncated stream,
         # not a clean finish (wave 123 batch C).
+        # Wave 128 batch C: an invented finish label
+        # ("banana") beside content and [DONE] read
+        # as a clean finish; only the clean labels
+        # this surface emits terminate cleanly.
         if isinstance(reason, str) and reason.strip().lower() in (
-            "error", "content_filter", "length", "refusal",
-            "failed", "incomplete", "max_tokens",
+            "stop", "tool_calls", "function_call",
         ):
-            error = True
-        elif isinstance(reason, str) and reason.strip():
             finish = True
+        elif isinstance(reason, str) and reason.strip():
+            error = True
         elif reason is not None:
             # A numeric/blank finish_reason is not a
             # clean finish (wave 122 batch C): it
