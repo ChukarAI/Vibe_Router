@@ -753,6 +753,51 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "account suspended",
         "account disabled",
         "billing account suspended",
+        // Wave 131 batch A: the balance/amount-due,
+        // is-inactive/is-expired, low/running-low,
+        // credits-left-zero, and payment-is-
+        // required account states, and the
+        // balance-is-zero / insufficient-credit-
+        // balance / organization-deactivated /
+        // workspace-suspended states that already
+        // booked 402, scope to the provider as
+        // out-of-credits does, as core
+        // clear-account judges; judged model-
+        // scope, siblings re-burned the account.
+        "balance due",
+        "balance_due",
+        "amount due",
+        "amount_due",
+        "balance is due",
+        "amount is due",
+        "subscription is inactive",
+        "subscription inactive",
+        "subscription_inactive",
+        "plan is expired",
+        "plan has expired",
+        "membership is expired",
+        "trial is expired",
+        "balance is low",
+        "balance_low",
+        "low_balance",
+        "credits are low",
+        "funds are low",
+        "balance running low",
+        "credits running low",
+        "low credits",
+        "low funds",
+        "funds low",
+        "credits left is zero",
+        "remaining credits is zero",
+        "payment is required",
+        "wallet is depleted",
+        "balance has been depleted",
+        "account balance is zero",
+        "balance is zero",
+        "wallet balance is zero",
+        "insufficient credit balance",
+        "organization deactivated",
+        "workspace suspended",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
         "insufficientquota",
@@ -3763,6 +3808,81 @@ mod tests {
             "account not verified",
             "route not found",
             "exceeds maximum length",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+
+    #[test]
+    fn balance_due_low_balance_and_friends_wave131() {
+        // Wave 131 batch A: the balance/amount-due,
+        // is-inactive/is-expired, low/running-low,
+        // credits-left-zero, and payment-is-
+        // required account states stopped terminal
+        // on a 400 envelope in the classifier too,
+        // where the in-stream twin books 402; they
+        // book the provider-scoped account verdict
+        // as their outstanding-balance /
+        // subscription-cancelled twins do. The
+        // billing states that already booked 402
+        // (balance is zero, organization
+        // deactivated, workspace suspended) cooled
+        // one model at model scope, so siblings
+        // re-burned the account. The quota,
+        // overload, transient, auth, permission,
+        // dead-candidate, and overflow sentences
+        // book their candidate verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "balance due",
+            "amount due",
+            "subscription is inactive",
+            "plan is expired",
+            "balance is low",
+            "credits are low",
+            "payment is required",
+            "wallet is depleted",
+            "balance is zero",
+            "organization deactivated",
+            "workspace suspended",
+            "request failed (code: balance_due)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "exceeded your quota",
+            "over quota",
+            "limit reached for today",
+            "currently overloaded",
+            "workers unavailable",
+            "socket closed",
+            "auth required",
+            "expired credentials",
+            "access not allowed",
+            "model unknown",
+            "context is too long",
         ] {
             let outcome = c.classify(400, body, 0);
             assert!(
