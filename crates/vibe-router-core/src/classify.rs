@@ -1129,6 +1129,12 @@ pub fn is_content_filter_wording(text: &str) -> bool {
         "blocked.by.content.filter",
         "blockedbycontentfilter",
         "contentfiltered",
+        // Wave 124 batch A: the squashed
+        // ContentPolicyViolationError typed token
+        // stated no content verdict in any layer.
+        "contentpolicyviolation",
+        "contentpolicyviolationerror",
+        "contentpolicyviolationexception",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| bounded_needle(&lower, needle))
@@ -1237,6 +1243,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             // field spellings.
             "errorText",
             "err_msg",
+            "error_msg",
             "errMessage",
             "errorMsg",
             "faultString",
@@ -1278,6 +1285,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             // field spellings.
             "errorText",
             "err_msg",
+            "error_msg",
             "errMessage",
             "errorMsg",
             "faultString",
@@ -3022,6 +3030,18 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "renewIn",
             "earliest_retry_in",
             "earliestRetryIn",
+            // Wave 124 batch A: wait-time / retry-wait /
+            // wait-for / block / reset seconds fields.
+            "wait_time",
+            "waitTime",
+            "retry_wait",
+            "retryWait",
+            "wait_for_seconds",
+            "waitForSeconds",
+            "block_seconds",
+            "blockSeconds",
+            "reset_seconds",
+            "resetSeconds",
         ] {
             if let Some(value) = container.get(field) {
                 consider(seconds_value(value, now_unix_secs));
@@ -3198,6 +3218,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "limitResetMs",
             "throttle_reset_ms",
             "throttleResetMs",
+            // Wave 124 batch A: the retry-ms spelling.
+            "retry_ms",
+            "retryMs",
         ] {
             if let Some(value) = container.get(field) {
                 consider(millis_value(value, now_unix_secs));
@@ -3312,6 +3335,10 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "monthlyResetAt",
             "hourly_reset_at",
             "hourlyResetAt",
+            // Wave 124 batch A: the not-before instant
+            // beside retry-not-before.
+            "not_before",
+            "notBefore",
         ] {
             if let Some(value) = container.get(field) {
                 consider(instant_value(value, now_unix_secs));
@@ -3377,6 +3404,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     // field spellings.
                     "errorText",
                     "err_msg",
+                    "error_msg",
                     "errMessage",
                     "errorMsg",
                     "faultString",
@@ -3504,6 +3532,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             // field spellings.
             "errorText",
             "err_msg",
+            "error_msg",
             "errMessage",
             "errorMsg",
             "faultString",
@@ -4230,6 +4259,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             // field spellings.
             "errorText",
             "err_msg",
+            "error_msg",
             "errMessage",
             "errorMsg",
             "faultString",
@@ -5238,6 +5268,12 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         // beside sk_live_/rk_live_.
         ("pk_live_", 16),
         ("pk_test_", 16),
+        // Wave 124 batch A: Tencent AKID, Volcengine
+        // AKLT, and Baidu ALTAK key prefixes leaked
+        // bare beside the AWS access-key shapes.
+        ("AKID", 20),
+        ("AKLT", 20),
+        ("ALTAK-", 16),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -5384,6 +5420,27 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             end += 1;
         }
         while end > start && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        if end - start >= 30 && !placeholder_word(&text[start..end]) {
+            spans.push((start, end));
+        }
+    }
+    // Wave 124 batch A: a Baidu bearer token
+    // (`bce-v3/ALTAK-<id>/<signature>`) leaked its
+    // signature tail bare; the prefix scan above
+    // stops at the slash.
+    for (start, _) in text.match_indices("bce-v3/") {
+        if !boundary_before(start) {
+            continue;
+        }
+        let mut end = start;
+        while end < text.len()
+            && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'-' | b'/'))
+        {
+            end += 1;
+        }
+        while end > start && bytes[end - 1] == b'/' {
             end -= 1;
         }
         if end - start >= 30 && !placeholder_word(&text[start..end]) {
@@ -5891,6 +5948,11 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "secret-access-key",
         "secretaccesskey",
         "_secret_access_key",
+        // Wave 124 batch A: the bare secret-access
+        // label beside secret-access-key leaked.
+        "secret_access",
+        "secret-access",
+        "secretaccess",
     ] {
         for (start, _) in lower.match_indices(name) {
             // An underscore-suffix name (`_api_key`)
@@ -6322,6 +6384,10 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("twoFactorCode", false),
         ("shared_access_signature", false),
         ("secret_key_id", false),
+        // Wave 124 batch A: secret-access in query form.
+        ("secret_access", false),
+        ("secret-access", false),
+        ("secretaccess", false),
         ("cookie", true),
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -7823,6 +7889,19 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "charges-exceeded",
     "charges.exceeded",
     "chargesexceeded",
+    // Wave 124 batch A: the message spellings of the
+    // billing-not-active / restricted / card-declined /
+    // trial-ended account states (an intervening
+    // is/has-been/was/period defeated the typed-code
+    // needles), stated only as the message they stopped
+    // terminal and siblings re-burned the account.
+    "billing is not active",
+    "organization has been restricted",
+    "organisation has been restricted",
+    "account has been restricted",
+    "card was declined",
+    "trial period has ended",
+    "trial has ended",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -8213,6 +8292,18 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "tenant-limit-exceeded",
     "tenant.limit.exceeded",
     "tenantlimitexceeded",
+    // Wave 124 batch A: the quota is-exhausted /
+    // resets message spellings (in-stream's bare
+    // `quota` message arm booked them 429; pre-stream
+    // stopped terminal on a 400 envelope).
+    "quota is exhausted",
+    "quota has been exhausted",
+    "quota resets",
+    "quota reset",
+    "quota_reset",
+    "quota-reset",
+    "quota.reset",
+    "quotareset",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -8740,6 +8831,23 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "channel-limit-exceeded",
         "channel.limit.exceeded",
         "channellimitexceeded",
+        // Wave 124 batch A: the exceed-your-rate-limit
+        // sentences (in-stream's bare `rate limit`
+        // message arm booked them 429; pre-stream
+        // stopped terminal) and Bedrock's
+        // ProvisionedThroughputExceededException.
+        "organization's rate limit",
+        "organisation's rate limit",
+        "per-minute rate limit",
+        "per minute rate limit",
+        "per-second rate limit",
+        "per second rate limit",
+        "exceed your rate limit",
+        "exceeds your rate limit",
+        "exceeded your rate limit",
+        "provisionedthroughputexceeded",
+        "provisioned throughput exceeded",
+        "provisioned_throughput_exceeded",
         "throttle",
     ];
     let lower = text.to_ascii_lowercase();
@@ -9234,6 +9342,26 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "api.down",
         "apidown",
         "modelwarming",
+        // Wave 124 batch A: the model-is-warming-up
+        // sentence, no-providers-available, and
+        // capacity_limit stated no overload verdict in
+        // any layer.
+        "is warming up",
+        "warming up",
+        "warming_up",
+        "warming-up",
+        "warming.up",
+        "warmingup",
+        "no providers available",
+        "no_providers_available",
+        "no-providers-available",
+        "no.providers.available",
+        "noprovidersavailable",
+        "capacity limit",
+        "capacity_limit",
+        "capacity-limit",
+        "capacity.limit",
+        "capacitylimit",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -10133,6 +10261,37 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "shard.unavailable",
         "shardunavailable",
         "deploymentnotready",
+        // Wave 124 batch A: upstream-connection-error,
+        // engine-dead, service-degraded, and
+        // try-again-later stated no transient verdict;
+        // the gRPC UNAVAILABLE / ABORTED typed names
+        // stopped terminal pre-stream where in-stream
+        // books 503 / the generic 502.
+        "upstream connection error",
+        "upstream_connection_error",
+        "upstream-connection-error",
+        "upstream.connection.error",
+        "upstreamconnectionerror",
+        "engine is dead",
+        "engine dead",
+        "engine_dead",
+        "engine-dead",
+        "engine.dead",
+        "enginedead",
+        "enginedeaderror",
+        "service degraded",
+        "service is degraded",
+        "service_degraded",
+        "service-degraded",
+        "service.degraded",
+        "servicedegraded",
+        "try again later",
+        "try_again_later",
+        "try-again-later",
+        "try.again.later",
+        "tryagainlater",
+        "code: unavailable",
+        "code: aborted",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -10811,6 +10970,15 @@ pub fn is_auth_wording(text: &str) -> bool {
         "password.reset.required",
         "passwordresetrequired",
         "passwordexpired",
+        // Wave 124 batch A: the api-key-has-expired and
+        // use-a-valid-api-key message spellings stated
+        // no auth verdict in any layer.
+        "api key has expired",
+        "key has expired",
+        "use a valid api key",
+        "provide a valid api key",
+        "valid api key is required",
+        "valid api key required",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -13251,6 +13419,39 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "storage.limit.exceeded",
         "storagelimitexceeded",
         "spendlimitexceeded",
+        // Wave 124 batch A: the restricted-account
+        // typed codes and the billing-not-active /
+        // card-declined / trial-ended message spellings
+        // are account states every sibling shares; the
+        // sibling skip judged them missing and re-burned
+        // the account.
+        "organization restricted",
+        "organization_restricted",
+        "organization-restricted",
+        "organization.restricted",
+        "organizationrestricted",
+        "organisation restricted",
+        "organisation_restricted",
+        "organisation-restricted",
+        "organisation.restricted",
+        "organisationrestricted",
+        "account restricted",
+        "account_restricted",
+        "account-restricted",
+        "account.restricted",
+        "accountrestricted",
+        "billing is not active",
+        "organization has been restricted",
+        "organisation has been restricted",
+        "account has been restricted",
+        "card was declined",
+        "trial period has ended",
+        "trial has ended",
+        "trial ended",
+        "trial_ended",
+        "trial-ended",
+        "trial.ended",
+        "trialended",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -14296,6 +14497,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // field spellings.
             "errorText",
             "err_msg",
+            "error_msg",
             "errMessage",
             "errorMsg",
             "faultString",
@@ -14424,6 +14626,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // field spellings.
             "errorText",
             "err_msg",
+            "error_msg",
             "errMessage",
             "errorMsg",
             "faultString",
@@ -20090,6 +20293,190 @@ mod in_stream_error_status_tests {
             let input = format!("error {label}: 482916 end");
             let scrubbed = scrub_upstream_error_message(&input);
             assert!(!scrubbed.contains("482916"), "{input} -> {scrubbed}");
+        }
+    }
+    #[test]
+    fn message_twins_error_msg_and_scrub_wave124() {
+        // Wave 124 batch A: message spellings of verdicts
+        // whose typed codes already booked them stopped
+        // terminal on a 400 envelope (no key rotated,
+        // cooled, or skipped siblings) while the
+        // in-stream twin booked the verdict: the
+        // exceed-your-rate-limit sentences (in-stream's
+        // bare `rate limit` message arm), quota
+        // is-exhausted / resets, billing-is-not-active,
+        // organization-has-been-restricted (also missing
+        // from the clear-account sibling-skip list),
+        // card-was-declined, trial-period-has-ended, api
+        // key has expired, use-a-valid-api-key, model is
+        // warming up, no providers available,
+        // capacity_limit, upstream connection error,
+        // engine dead, service degraded, try-again-later,
+        // Bedrock ProvisionedThroughputExceededException,
+        // LiteLLM ContentPolicyViolationError, and the
+        // gRPC UNAVAILABLE / ABORTED typed names. The
+        // Baidu `error_msg` message field stated the
+        // verdict where no reader judged it (detail
+        // dumped the raw JSON body, in-stream booked a
+        // generic 502, a stated wait in it paced
+        // nothing) beside its covered `err_msg` /
+        // `errorMsg` twins. Wait-time / retry-wait /
+        // wait-for / block / reset seconds, retry-ms, and
+        // not-before stated waits paced nothing. The
+        // `secret_access` label and the Tencent AKID /
+        // Volcengine AKLT / Baidu ALTAK key prefixes
+        // leaked through the scrubber.
+        for (detail, want) in [
+            (
+                "This request would exceed your organization's rate limit",
+                429u16,
+            ),
+            (
+                "Number of request tokens has exceeded your per-minute rate limit",
+                429,
+            ),
+            (
+                "request failed (code: ProvisionedThroughputExceededException)",
+                429,
+            ),
+            ("your quota is exhausted", 429),
+            ("quota resets at midnight UTC", 429),
+            ("Billing is not active for this account", 402),
+            ("organization has been restricted", 402),
+            ("Your card was declined", 402),
+            ("trial period has ended", 402),
+            ("API key has expired", 401),
+            ("Please use a valid API key", 401),
+            ("model is warming up", 529),
+            ("request failed (code: no_providers_available)", 529),
+            ("No providers available for this model", 529),
+            ("request failed (code: capacity_limit)", 529),
+            ("upstream connection error", 502),
+            ("request failed (code: upstream_connection_error)", 502),
+            ("The engine is dead", 502),
+            ("request failed (code: EngineDeadError)", 502),
+            ("request failed (code: engine_dead)", 502),
+            ("request failed (code: service_degraded)", 502),
+            ("service is degraded", 502),
+            ("request failed (code: try_again_later)", 502),
+            ("request failed (code: UNAVAILABLE)", 502),
+            ("request failed (code: ABORTED)", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                want,
+                "pre-stream {detail}"
+            );
+        }
+        for (error, want) in [
+            (
+                json!({"code": "ProvisionedThroughputExceededException", "message": "slow"}),
+                429u16,
+            ),
+            (
+                json!({"code": "no_providers_available", "message": "none"}),
+                529,
+            ),
+            (
+                json!({"message": "No providers available for this model"}),
+                529,
+            ),
+            (json!({"code": "capacity_limit", "message": "full"}), 529),
+            (json!({"message": "model is warming up"}), 529),
+            (json!({"code": "EngineDeadError", "message": "dead"}), 502),
+            (json!({"message": "upstream connection error"}), 502),
+            (
+                json!({"code": "ContentPolicyViolationError", "message": "blocked"}),
+                403,
+            ),
+            (json!({"error_msg": "quota exceeded"}), 429),
+            (
+                json!({"error_msg": "Open api qps request limit reached"}),
+                429,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&error).0, want, "in-stream {error}");
+        }
+        // Content-policy-violation is the content verdict
+        // on a pacing envelope too, not a pacing fault.
+        assert_eq!(
+            super::pre_stream_effective_status(
+                429,
+                "request failed (code: ContentPolicyViolationError)"
+            ),
+            403
+        );
+        // Account states every sibling shares skip
+        // siblings, message and typed spellings alike.
+        for detail in [
+            "Billing is not active for this account",
+            "organization has been restricted",
+            "request failed (code: organization_restricted)",
+            "request failed (code: account_restricted)",
+            "Your card was declined",
+            "trial period has ended",
+        ] {
+            assert!(
+                super::is_clear_account_wording(detail),
+                "clear-account {detail}"
+            );
+        }
+        // `error_msg` states the detail and the wait its
+        // `err_msg` twin states, never a raw JSON dump.
+        let body = json!({"error_code": 18, "error_msg": "rate limited, retry in 30 seconds"});
+        let detail = super::error_detail(&body, 400);
+        assert_eq!(detail, "rate limited, retry in 30 seconds");
+        assert_eq!(
+            super::body_stated_wait_at(&body, 1_767_225_600),
+            Some(Duration::from_secs(30))
+        );
+        let now = 1_767_225_600u64;
+        for (body, want) in [
+            (json!({"error": {"message": "x", "wait_time": 5}}), 5u64),
+            (json!({"error": {"message": "x", "waitTime": 5}}), 5),
+            (json!({"error": {"message": "x", "retry_wait": 5}}), 5),
+            (json!({"error": {"message": "x", "wait_for_seconds": 5}}), 5),
+            (json!({"error": {"message": "x", "block_seconds": 5}}), 5),
+            (json!({"error": {"message": "x", "reset_seconds": 5}}), 5),
+            (
+                json!({"error": {"message": "x", "not_before": now + 60}}),
+                60,
+            ),
+            (
+                json!({"error": {"message": "x", "notBefore": now + 60}}),
+                60,
+            ),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, now),
+                Some(Duration::from_secs(want)),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            super::body_stated_wait_at(&json!({"error": {"message": "x", "retry_ms": 5000}}), now),
+            Some(Duration::from_secs(5))
+        );
+        // Key-shaped fixtures are assembled at runtime
+        // so no credential-shaped literal sits in source.
+        let tail = "q8mNvK2xR7tYwZ4pL9sD3fG6hJ1kM5nB";
+        for input in [
+            format!("error secret_access={tail} end"),
+            format!("error secret-access: {tail} end"),
+            format!("key AKID{} end", &tail[..28]),
+            format!("key AKLT{tail} end"),
+            format!("key ALTAK-{} end", &tail[..26]),
+            format!("key bce-v3/ALTAK-{}/{} end", &tail[..20], &tail[16..]),
+        ] {
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(
+                !scrubbed.contains("q8mNvK2xR7tYwZ4p"),
+                "{input} -> {scrubbed}"
+            );
+            assert!(
+                !scrubbed.contains("L9sD3fG6hJ1kM5nB"),
+                "{input} -> {scrubbed}"
+            );
         }
     }
 }
