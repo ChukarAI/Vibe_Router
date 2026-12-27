@@ -455,6 +455,13 @@ event_type, data_lines = "", []
 events = []
 for raw_line in sys.stdin:
     line = raw_line.rstrip("\r\n")
+    # One leading BOM is not part of the first field
+    # name (wave 127 batch C, proof.sh parity): glued
+    # to an opening error event it hid the frame from
+    # judging entirely.
+    if not events and not data_lines and not event_type \
+            and line.startswith("\ufeff"):
+        line = line[1:]
     if not line:
         if data_lines or event_type:
             events.append((event_type, "\n".join(data_lines)))
@@ -486,8 +493,18 @@ for event_type, payload in events:
         continue
     assert not done, "stream continued after [DONE]"
     frame = json.loads(payload)
+    # Malformed shapes are a named stream failure, not
+    # a bare traceback (wave 127 batch C): a choices
+    # object, a null delta, or a non-string content
+    # crashed the beat with AttributeError/TypeError
+    # instead of the assertion every other bad frame
+    # earns.
+    assert isinstance(frame, dict), frame
     assert not frame.get("error") and frame.get("type") != "error", frame
-    for choice in frame.get("choices", []):
+    choices = frame.get("choices", [])
+    assert isinstance(choices, list), frame
+    for choice in choices:
+        assert isinstance(choice, dict), frame
         assert not choice.get("error"), frame
         finish = choice.get("finish_reason")
         assert finish is None or (
@@ -495,9 +512,12 @@ for event_type, payload in events:
                 "error", "content_filter", "length", "refusal",
                 "failed", "incomplete", "max_tokens")), frame
         delta = choice.get("delta", {})
+        assert isinstance(delta, dict), frame
         assert delta.get("role") in (None, "assistant"), frame
         assert not delta.get("error") and not delta.get("refusal"), frame
-        parts.append(delta.get("content") or "")
+        content = delta.get("content") or ""
+        assert isinstance(content, str), frame
+        parts.append(content)
 text = "".join(parts)
 print("  streamed: " + text)
 assert done, "stream never sent [DONE]"

@@ -22208,6 +22208,21 @@ fn endpoint_hint(path: &str) -> Option<String> {
     if KNOWN_ENDPOINTS.contains(&trimmed) {
         return Some(trimmed.to_string());
     }
+    // Composed slips (wave 127 batch C): each check
+    // above undoes exactly one slip, so two at once
+    // earned a bare 404 while either alone earned the
+    // hint (`/model` = missing prefix + singular,
+    // `/chat/completion`, `/v1/v1/models.json`,
+    // `/v1beta/models` and `/v1/openai/chat/completions`
+    // = a provider/version prefix inside the other).
+    // Undo up to three slips in the same precedence
+    // order the single-slip checks use; the first
+    // known endpoint (or special root) reached is the
+    // hint, and a path that composes to nothing known
+    // still earns no invented suggestion.
+    if let Some(hint) = composed_endpoint_hint(trimmed) {
+        return Some(hint);
+    }
     // One-slip typo (wave 120 batch C): `/v1/audio/speec`
     // and `/v1/assignmen` earned a bare 404 while the
     // singular/plural twin above and the CLI typo (wave
@@ -22247,6 +22262,94 @@ fn endpoint_hint(path: &str) -> Option<String> {
                 return Some(candidate.to_string());
             }
         }
+    }
+    None
+}
+
+/// The endpoint a path plainly meant after undoing up
+/// to three composed first-touch slips (wave 127 batch
+/// C, see `endpoint_hint`): strip/add the `/v1` and
+/// `/api` prefixes, strip a `.json` suffix, fix a
+/// singular/plural last segment, strip a provider-name
+/// prefix, and map the `/v2` / `/v1beta` version
+/// spellings onto `/v1`. Breadth-first in that
+/// precedence order, so the shallowest undo wins and
+/// `/assignment` still resolves to the client spelling
+/// the single-slip checks already named. Only a known
+/// endpoint or a special root is ever returned.
+fn composed_endpoint_hint(trimmed: &str) -> Option<String> {
+    fn special(path: &str) -> Option<&'static str> {
+        Some(match path {
+            "/v1" => "/v1/models (or POST /v1/chat/completions)",
+            "/api" => "/api/status (dashboard at /)",
+            "/dashboard" => "/ (the dashboard)",
+            "/health" => "/health/live (or /health/ready)",
+            "/livez" | "/live" => "/health/live",
+            "/ready" => "/health/ready",
+            "/v1/health" => "/health/ready (or /health/live)",
+            "/api/usage" => "/api/usage/recent",
+            "/v1/completions" => "/v1/chat/completions",
+            _ => return None,
+        })
+    }
+    fn undo_one(path: &str, out: &mut Vec<String>) {
+        if let Some(rest) = path.strip_prefix("/v1") {
+            if rest.starts_with('/') {
+                out.push(rest.to_string());
+            }
+        }
+        if let Some(rest) = path.strip_prefix("/api") {
+            if rest.starts_with('/') {
+                out.push(rest.to_string());
+            }
+        }
+        out.push(format!("/v1{path}"));
+        out.push(format!("/api{path}"));
+        if let Some(base) = path.strip_suffix(".json") {
+            out.push(base.to_string());
+        }
+        out.push(format!("{path}s"));
+        if let Some(singular) = path.strip_suffix('s') {
+            out.push(singular.to_string());
+        }
+        for prefix in ["/openai", "/anthropic"] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                if rest.starts_with('/') {
+                    out.push(rest.to_string());
+                }
+            }
+        }
+        for prefix in ["/v2", "/v1beta"] {
+            if let Some(rest) = path.strip_prefix(prefix) {
+                if rest.starts_with('/') {
+                    out.push(format!("/v1{rest}"));
+                    out.push(rest.to_string());
+                }
+            }
+        }
+    }
+    let mut seen: Vec<String> = vec![trimmed.to_string()];
+    let mut frontier: Vec<String> = vec![trimmed.to_string()];
+    for _depth in 0..3 {
+        let mut next: Vec<String> = Vec::new();
+        for path in &frontier {
+            let mut candidates = Vec::new();
+            undo_one(path, &mut candidates);
+            for candidate in candidates {
+                if candidate.len() > 128 || seen.contains(&candidate) {
+                    continue;
+                }
+                if KNOWN_ENDPOINTS.contains(&candidate.as_str()) {
+                    return Some(candidate);
+                }
+                if let Some(hint) = special(&candidate) {
+                    return Some(hint.to_string());
+                }
+                seen.push(candidate.clone());
+                next.push(candidate);
+            }
+        }
+        frontier = next;
     }
     None
 }
@@ -25057,6 +25160,63 @@ mod wave76_batch_b_tests {
                 "{method} {path}: {message}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_path_404_composed_slips_hint_wave127() {
+        // Wave 127 batch C: each hint check undid
+        // exactly one slip, so two composed slips
+        // earned a bare 404 while either alone earned
+        // the hint: `/model` (missing prefix +
+        // singular), `/chat/completion`,
+        // `/v1/v1/models.json` (doubled prefix +
+        // suffix), `/v1beta/models` (Gemini version
+        // spelling), and `/v1/openai/chat/completions`
+        // (provider prefix inside `/v1`). Routing
+        // stays exact, and a genuinely unknown path
+        // still earns no invented suggestion.
+        let state = open_state().await;
+        for (method, path, hint) in [
+            ("GET", "/model", "/v1/models"),
+            ("POST", "/completions", "/v1/chat/completions"),
+            ("POST", "/chat/completion", "/v1/chat/completions"),
+            ("GET", "/v1/v1/models.json", "/v1/models"),
+            ("GET", "/v1beta/models", "/v1/models"),
+            (
+                "POST",
+                "/v1/openai/chat/completions",
+                "/v1/chat/completions",
+            ),
+            ("GET", "/v1.json", "/v1/models"),
+        ] {
+            let resp = request(
+                state.clone(),
+                method,
+                path,
+                &[("x-vibe-admin", "1")],
+                Value::Null,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method} {path}");
+            let body = body_json(resp).await;
+            let message = body["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains(&format!("did you mean {hint}")),
+                "{method} {path}: {message}"
+            );
+        }
+        let resp = request(
+            state.clone(),
+            "GET",
+            "/v1/definitely-not-a-route",
+            &[("x-vibe-admin", "1")],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let body = body_json(resp).await;
+        let message = body["error"]["message"].as_str().unwrap_or_default();
+        assert!(!message.contains("did you mean"), "{message}");
     }
 
     #[tokio::test]

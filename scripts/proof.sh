@@ -723,7 +723,10 @@ else
   # boss/code/debug/chat (wave 124 batch C): a stub
   # answering one ready role scored "all roles ready"
   # and a full 9/9, proving nothing about assignment.
-  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('roles'),dict) and {'boss','code','debug','chat'} <= set(d.get('roles',{})) and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
+  # Wave 127 batch C: the subset check still let a
+  # fifth invented ready role ride beside the four;
+  # exactly the four roles is the router's contract.
+  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -736,14 +739,22 @@ else
   # Presence, not truthiness (wave 101 batch C): a measured
   # p50 of 0 ms (sub-millisecond local model) is a stated
   # figure, and `if m.get(...)` silently uncounted it —
-  # unknown is null, never zero.
-  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') is not None) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('latency_p50_ms') is not None) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
+  # unknown is null, never zero. Wave 127 batch C:
+  # presence alone counted junk as stated figures
+  # (tier false/{}/"" and latency "fast"/-5/true all
+  # counted, and duplicate ids inflated the model
+  # count), so the printed counts a launch quote
+  # would cite were numbers no catalog stated. Only
+  # a real tier name and a non-negative numeric
+  # latency count, and a stated-but-invalid figure
+  # or a duplicate id fails the catalog step below.
+  COUNTS="$(printf '%s' "$BODY" | json_get "f\"{len(d.get('data',[])) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0} models, tier {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and m.get('tier') in ('weak','standard','strong')) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}, latency {sum(1 for m in d.get('data',[]) if isinstance(m,dict) and type(m.get('latency_p50_ms')) in (int,float) and m.get('latency_p50_ms') >= 0) if isinstance(d,dict) and isinstance(d.get('data'),list) else 0}\"")"
   echo "     $COUNTS"
   # Every entry must carry a real id and no error
   # envelope may ride beside the list (wave 122
   # batch C): junk entries counted toward a PASS
   # the catalog never earned.
-  CATALOG_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('data'),list) and bool(d.get('data')) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip() for m in d.get('data',[]))")"
+  CATALOG_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and isinstance(d.get('data'),list) and bool(d.get('data')) and len({m.get('id') for m in d.get('data',[]) if isinstance(m,dict)}) == len(d.get('data',[])) and all(isinstance(m,dict) and isinstance(m.get('id'),str) and m.get('id').strip() and m.get('tier') in (None,'weak','standard','strong') and (m.get('latency_p50_ms') is None or (type(m.get('latency_p50_ms')) in (int,float) and m.get('latency_p50_ms') >= 0)) for m in d.get('data',[]))")"
   [ "$CATALOG_OK" = True ] && pass "catalog non-empty" || fail "catalog empty or malformed"
 fi
 
@@ -752,6 +763,7 @@ fi
 # content with finish_reason=length, which proves nothing.
 REQ_ID=""
 BODY="$(req POST /v1/chat/completions "$(json_body chat)")"; STATUS="$(cat "$STATUS_FILE")"
+COMPLETION_STATUS="$STATUS"
 REQ_ID="$(grep -i '^x-vibe-request-id:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
 if [ "$STATUS" = 200 ]; then
   # An error envelope, a finish_reason of "error",
@@ -767,7 +779,11 @@ if [ "$STATUS" = 200 ]; then
   # user-role message (plausible content, clean
   # finish) scored a full PASS on every surface.
   # Only an assistant message is a completion.
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') else '')(d.get('choices') if isinstance(d,dict) else None)")"
+  # Wave 127 batch C: only choices[0] was judged, so
+  # a second choice stating error/content_filter
+  # beside a clean first scored a full PASS; every
+  # stated choice must be a clean assistant finish.
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and isinstance(c,list) and c and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') and all(isinstance(x,dict) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() not in ('error','content_filter','length','refusal','failed','incomplete','max_tokens') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None)")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   CONTENT_DISPLAY="$(printf '%s' "$CONTENT" | head -c 60)"
   echo "     served_by=$(sanitize_display "${SERVED:-?}") request_id=$(sanitize_display "${REQ_ID:-?}") content=$(sanitize_display "$CONTENT_DISPLAY")"
@@ -841,6 +857,14 @@ except Exception:
     print("unreadable"); sys.exit(0)
 content_text = ""
 finish = done = error = False
+# One leading BOM is not part of the first field
+# name (wave 127 batch C, the SSE spec's own rule):
+# a BOM glued to an opening `data: {"error":...}`
+# event made the field unrecognisable, the error
+# frame was skipped as an unknown field, and the
+# hostile stub scored a full 9/9.
+if text.startswith("\ufeff"):
+    text = text[1:]
 # SSE events, not lines (wave 126 batch C): consecutive
 # `data:` lines join with a newline into ONE event, so an
 # error object split across two data lines
@@ -884,8 +908,18 @@ def dispatch():
         return
     if frame.get("error") or frame.get("type") == "error":
         error = True
-    for choice in frame.get("choices") or []:
+    choices = frame.get("choices")
+    if choices is not None and not isinstance(choices, list):
+        # A stated choices that is not a list (wave
+        # 127 batch C) iterated as dict keys / string
+        # characters and every entry skipped as
+        # non-dict, so a malformed frame beside honest
+        # content scored a full PASS.
+        error = True
+        choices = []
+    for choice in choices or []:
         if not isinstance(choice, dict):
+            error = True
             continue
         # A per-choice error, or finish_reason "error", is
         # a stream failure even beside content and [DONE]
@@ -893,7 +927,11 @@ def dispatch():
         # as a clean finish, so an errored stream PASSed).
         if choice.get("error"):
             error = True
-        delta = choice.get("delta") or {}
+        delta = choice.get("delta")
+        if delta is not None and not isinstance(delta, dict):
+            error = True
+            delta = {}
+        delta = delta or {}
         if isinstance(delta, dict):
             # A stated delta role that is not assistant
             # is an echoed prompt, not a completion
@@ -964,7 +1002,17 @@ else
 fi
 
 # 8. Usage row recorded for the completion request-id.
-if [ -z "$REQ_ID" ]; then
+if [ -z "$REQ_ID" ] && [ "$COMPLETION_STATUS" = 200 ]; then
+  # Wave 127 batch C: a 200 completion with no
+  # x-vibe-request-id header SKIPped the usage step
+  # and the proof still exited 0, so a stub omitting
+  # the header the router always mints scored a
+  # pass without any usage row being checked. The
+  # admin-unreachable SKIP below stays honest; a
+  # missing request-id on a served completion is a
+  # failure of the thing being proved.
+  fail "usage row (completion 200 carried no x-vibe-request-id header)"
+elif [ -z "$REQ_ID" ]; then
   skip "usage row (no request-id captured)"
 else
   UOUT="$(curl_config_for_key "$ADMIN_KEY" | curl -sS -m 10 --max-filesize 16777216 -K - -w $'\n%{http_code}' \

@@ -15963,6 +15963,313 @@ printf '%s\n200' "$out"
 
     #[cfg(unix)]
     #[test]
+    fn first_touch_wave127_proof_counts_installer_symlink_healthcheck_wildcard() {
+        // Wave 127 batch C: (1) proof.sh counted junk
+        // catalog figures as stated (tier false/{}/""
+        // and latency "fast"/-5/true counted, duplicate
+        // ids inflated the model count), let a fifth
+        // invented ready role ride beside the four,
+        // judged only choices[0] so a second error
+        // choice PASSed, skipped a BOM-glued SSE error
+        // frame and a non-list choices frame, and
+        // SKIPped the usage step (exit 0) when a 200
+        // completion carried no x-vibe-request-id.
+        // (2) install.sh chmodded through a symlinked
+        // staged binary, rewriting the link target's
+        // permissions (600 -> 755), and its archive
+        // download had no size cap. (3) the Docker
+        // healthcheck mapped only the exact :: wildcard
+        // to loopback, so an expanded unspecified bind
+        // timed out against a healthy gateway.
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |name: &str| {
+            std::fs::read_to_string(root.join(name)).unwrap_or_else(|e| panic!("read {name}: {e}"))
+        };
+        let dir = temp_dir("first-touch-wave127");
+        let write_stub = |bin: &std::path::Path, name: &str, body: &str| {
+            std::fs::create_dir_all(bin).unwrap();
+            let stub = bin.join(name);
+            std::fs::write(&stub, body).unwrap();
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path_with = |bin: &std::path::Path| {
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            )
+        };
+
+        // (1) Proof hostile modes must fail; honest 9/9.
+        let proofbin = dir.join("proofbin");
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+        let script = format!(
+            r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ] && [ "$PROOF_STUB_MODE" != "noreqid" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+roles='{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}'
+models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
+completion='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}'
+case "$PROOF_STUB_MODE" in
+  badcatalog)
+    models='{{"data":[{{"id":"a","tier":false,"latency_p50_ms":"fast"}},{{"id":"a","tier":{{}},"latency_p50_ms":-5}}]}}'
+    ;;
+  extrarole)
+    roles='{{"boss":{role},"code":{role},"debug":{role},"chat":{role},"bogus":{role}}}'
+    ;;
+  secondchoice)
+    completion='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}},{{"message":{{"role":"assistant","content":""}},"finish_reason":"error","error":{{"code":"x"}}}}]}}'
+    ;;
+esac
+case "$url" in
+  */health/live|*/health/ready) out='{{"status":"ok"}}' ;;
+  */v1/assignment) out="{{\"roles\":$roles}}" ;;
+  */v1/models) out="$models" ;;
+  */api/usage/recent*) out='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null}}]}}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        case "$PROOF_STUB_MODE" in
+          bomerror)
+            printf '\357\273\277data: {{"error":{{"message":"boom"}}}}\n\ndata: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+            ;;
+          badchoices)
+            printf 'data: {{"choices":{{"error":1}}}}\n\ndata: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+            ;;
+          *)
+            printf 'data: {{"choices":[{{"delta":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' > "$outfile"
+            ;;
+        esac
+        printf '200'
+        exit 0
+        ;;
+      *) out="$completion" ;;
+    esac
+    ;;
+  */v1/responses) out='{{"status":"completed","incomplete_details":null,"output_text":"OK"}}' ;;
+  */v1/messages) out='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"OK"}}]}}' ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+        );
+        write_stub(&proofbin, "curl", &script);
+        let run_proof = |mode: &str| -> (bool, String) {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env("PATH", path_with(&proofbin))
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            ("badcatalog", "FAIL catalog empty or malformed"),
+            ("extrarole", "FAIL assignment roles not all ready"),
+            ("secondchoice", "FAIL completion 200 but empty content"),
+            ("bomerror", "FAIL stream verdict=error-frame"),
+            ("badchoices", "FAIL stream verdict=error-frame"),
+            ("noreqid", "FAIL usage row (completion 200 carried no"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        // demo.sh BOM + malformed-shape twins (static:
+        // the demo beats run against the real binary in
+        // the gate).
+        let demo = read("examples/demo/demo.sh");
+        assert!(
+            demo.contains("line.startswith(\"\\ufeff\")")
+                && demo.contains("assert isinstance(choices, list), frame")
+                && demo.contains("assert isinstance(delta, dict), frame")
+                && demo.contains("assert isinstance(content, str), frame"),
+            "demo judges BOM and malformed stream shapes"
+        );
+
+        // (2) Installer: a symlinked staged binary must
+        // not chmod its target; the archive download is
+        // size-capped (install.ps1 parity is static: no
+        // PowerShell in this VM).
+        let install_sh = read("install.sh");
+        assert!(
+            install_sh.contains("--max-filesize 268435456"),
+            "install.sh archive size cap"
+        );
+        let install_ps1 = read("install.ps1");
+        assert!(
+            install_ps1.contains("-gt 268435456")
+                && install_ps1.contains("-gt 1048576")
+                && install_ps1.contains("Test-Path $Staged -PathType Leaf"),
+            "install.ps1 size caps and staged-leaf check"
+        );
+        let mirror = dir.join("mirror");
+        let dist = mirror.join("dist");
+        let layout = mirror.join("layout");
+        let arch_part = match std::env::consts::ARCH {
+            "x86_64" => "x86_64",
+            "aarch64" => "aarch64",
+            other => panic!("unsupported test arch {other}"),
+        };
+        let os_part = match std::env::consts::OS {
+            "linux" => "unknown-linux-gnu",
+            "macos" => "apple-darwin",
+            other => panic!("unsupported test os {other}"),
+        };
+        let pkg = format!("vibe-router-1.0.0-{arch_part}-{os_part}");
+        std::fs::create_dir_all(layout.join(&pkg)).unwrap();
+        std::fs::create_dir_all(&dist).unwrap();
+        let victim = mirror.join("victim.sh");
+        std::fs::write(&victim, "#!/bin/sh\necho \"vibe-router 1.0.0\"\n").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&victim, layout.join(&pkg).join("vibe-router")).unwrap();
+        let archive = dist.join(format!("{pkg}.tar.gz"));
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&layout)
+            .arg(&pkg)
+            .status()
+            .unwrap();
+        assert!(status.success(), "fixture archive builds");
+        let hash_out = std::process::Command::new("sha256sum")
+            .arg(&archive)
+            .output()
+            .unwrap();
+        assert!(hash_out.status.success(), "fixture hash");
+        let hash = String::from_utf8_lossy(&hash_out.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            dist.join("checksums.txt"),
+            format!("{hash}  {pkg}.tar.gz\n"),
+        )
+        .unwrap();
+        let install_dir = mirror.join("install");
+        let out = std::process::Command::new("sh")
+            .arg(root.join("install.sh"))
+            .env("VIBE_ROUTER_VERSION", "1.0.0")
+            .env("VIBE_ROUTER_BASE_URL", format!("file://{}", dist.display()))
+            .env("VIBE_ROUTER_INSTALL_DIR", &install_dir)
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "symlink-archive install: {text}");
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "link target permissions untouched: {text}"
+        );
+        assert!(
+            install_dir.join("vibe-router").exists(),
+            "binary installed from the staged copy: {text}"
+        );
+
+        // (3) Healthcheck expanded unspecified wildcard
+        // probes loopback; a malformed all-zero spelling
+        // does not.
+        let healthbin = dir.join("healthbin");
+        write_stub(
+            &healthbin,
+            "curl",
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/args.txt\"\nprintf '{\"status\":\"ok\"}'\n",
+        );
+        let run_health = |host: &str| -> String {
+            let cmdline = dir.join("cmdline");
+            std::fs::write(
+                &cmdline,
+                format!(
+                    "vibe-router\0serve\0--host\0{host}\0--port\0{port}\0",
+                    port = 20198
+                ),
+            )
+            .unwrap();
+            let out = std::process::Command::new("sh")
+                .arg(root.join("docker-healthcheck.sh"))
+                .env("PATH", path_with(&healthbin))
+                .env("VIBE_ROUTER_HEALTHCHECK_CMDLINE_FILE", &cmdline)
+                .env(
+                    "VIBE_ROUTER_HEALTHCHECK_CONFIG",
+                    dir.join("nonexistent.toml"),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "healthcheck {host}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::fs::read_to_string(healthbin.join("args.txt")).unwrap()
+        };
+        for host in [
+            "[0:0:0:0:0:0:0:0]",
+            "0000::",
+            "::0.0.0.0",
+            "0:0:0:0:0:0:0:0",
+        ] {
+            let args = run_health(host);
+            assert!(
+                args.contains("http://[::1]:20198/health/ready"),
+                "{host} probes loopback: {args}"
+            );
+        }
+        let args = run_health("[0:0:0]");
+        assert!(
+            args.contains("http://[0:0:0]:20198/health/ready"),
+            "malformed all-zero spelling is not the wildcard: {args}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn docker_entrypoint_noclobber_creation_wave87() {
         // Wave 87 batch C: check-then-`cat >` truncated a
         // config that appeared in the race window (second
@@ -16673,7 +16980,9 @@ printf '%s\n200' "$out"
         );
         let proof = read("scripts/proof.sh");
         assert!(
-            proof.contains("m.get('latency_p50_ms') is not None"),
+            proof.contains(
+                "type(m.get('latency_p50_ms')) in (int,float) and m.get('latency_p50_ms') >= 0"
+            ),
             "proof counts a present 0 ms latency: {proof}"
         );
         let readme = read("README.md");

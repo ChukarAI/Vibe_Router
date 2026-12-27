@@ -59,7 +59,7 @@ command -v curl >/dev/null 2>&1 \
 # bad archive" — a wrong diagnosis blaming the release
 # for a local gap. Every tool the script runs is
 # checked here, before any download.
-for tool in uname sed tr awk cat head mktemp mkdir chmod mv rm install tar gzip; do
+for tool in uname sed tr awk cat head mktemp mkdir chmod mv rm install tar gzip wc; do
   command -v "$tool" >/dev/null 2>&1 \
     || { echo "install: $tool is required but not found; install $tool, or build from source instead (see README Install)" >&2; exit 1; }
 done
@@ -907,7 +907,13 @@ echo "Downloading Vibe Router ${version} (${target})..."
 # installer assets (the old v0.1.0 release publishes none), not a
 # network problem: name that and the remedy instead of leaving a
 # bare curl 404 as the whole explanation (wave 99 batch C).
-curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 "$@" "${base_url}/${archive}" -o "${tmp}/${archive}" \
+# The archive download is size-capped too (wave 127
+# batch C): the stall-speed bound alone let a mirror
+# streaming steadily above 1 KiB/s fill the disk
+# indefinitely, where the checksums beside it were
+# already capped at 1 MiB (wave 126). 256 MiB is
+# far above the ~18 MB binary's compressed archive.
+curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-filesize 268435456 "$@" "${base_url}/${archive}" -o "${tmp}/${archive}" \
   || fail "download failed: ${display_base_url}/${archive} — release v${version} may not publish installer assets for ${target} yet, or the download stalled (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
 curl -fsSL --connect-timeout 15 --max-time 60 --max-filesize 1048576 "$@" "${base_url}/checksums.txt" -o "${tmp}/checksums.txt" \
   || fail "download failed: ${display_base_url}/checksums.txt — release v${version} may not publish installer assets yet, or the download stalled (the first release with them is 1.0.0). Build from source or use the Docker image instead (see README Install)"
@@ -975,14 +981,35 @@ tar -xzf "${tmp}/${archive}" -C "$tmp" 2>/dev/null \
 # (wave 97 batch C).
 [ -f "${tmp}/vibe-router-${version}-${target}/vibe-router" ] \
   || fail "unexpected archive layout: ${archive} does not contain vibe-router-${version}-${target}/vibe-router. Nothing was installed"
+# Copy the staged binary to a fresh file before any
+# chmod/test-run (wave 127 batch C): an archive whose
+# vibe-router entry is a symlink (or hardlink) to a
+# local file made the chmod below rewrite that
+# file's permissions (a mode-600 file came out 755)
+# and the test-run execute the target in place. The
+# copy is ours alone; its size is bounded first so a
+# decompression-bomb entry is refused by name
+# instead of copied whole.
+staged_src="${tmp}/vibe-router-${version}-${target}/vibe-router"
+head -c 536870913 "$staged_src" > "${tmp}/vibe-router.bin" \
+  || fail "could not stage the unpacked binary from ${archive}. Nothing was installed"
+staged_size="$(wc -c < "${tmp}/vibe-router.bin" | tr -d ' ')"
+case "$staged_size" in
+  ''|*[!0-9]*)
+    fail "could not size the unpacked binary in ${archive}. Nothing was installed" ;;
+esac
+if [ "$staged_size" -gt 536870912 ]; then
+  fail "the unpacked binary in ${archive} is implausibly large (over 512 MiB); refusing to install a bad archive. Nothing was installed"
+fi
+staged_src="${tmp}/vibe-router.bin"
 # Test-run the staged binary BEFORE installing: on a system
 # below the platform floor (glibc < 2.39 on Linux, older
 # than macOS 15 on macOS) it cannot exec, and installing it
 # anyway left a dead binary in place looking installed. A
 # failure here installs nothing and names the remedy; an
 # existing install is left untouched.
-chmod 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" 2>/dev/null || true
-staged_version="$("${tmp}/vibe-router-${version}-${target}/vibe-router" --version 2>/dev/null)" \
+chmod 0755 "$staged_src" 2>/dev/null || true
+staged_version="$("$staged_src" --version 2>/dev/null)" \
   || fail "the downloaded binary does not run on this system (platform floor: glibc >= 2.39 on Linux, macOS 15 or newer on macOS). Nothing was installed; build from source or use the Docker image instead (see README Install)"
 # The archive name and checksum come from the same
 # source, so neither proves the binary inside is the
@@ -1011,7 +1038,7 @@ mkdir -p "$INSTALL_DIR" \
 # if the rename never happens.
 staged="$(mktemp "${INSTALL_DIR}/.vibe-router.tmp.XXXXXX")" \
   || fail "could not create a staging file in ${INSTALL_DIR} (is it writable?)"
-install -m 0755 "${tmp}/vibe-router-${version}-${target}/vibe-router" "$staged" \
+install -m 0755 "$staged_src" "$staged" \
   || fail "could not stage the binary in ${INSTALL_DIR}; nothing was installed"
 mv -f "$staged" "${INSTALL_DIR}/vibe-router" \
   || fail "could not install into ${INSTALL_DIR}; nothing was installed"

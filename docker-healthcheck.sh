@@ -462,11 +462,79 @@ case "$host" in
     0.0.0.0) host="127.0.0.1" ;;
     ::|\[::\]) host="[::1]" ;;
     *:*)
-        # Bare IPv6 literal: bracket it for the URL.
-        case "$host" in
-            \[*\]) ;;
-            *) host="[$host]" ;;
+        # An expanded/padded unspecified bind
+        # ([0:0:0:0:0:0:0:0], 0000::, ::0.0.0.0) is
+        # the same wildcard as :: (wave 127 batch C):
+        # only the exact :: spelling mapped to
+        # loopback, so the probe curled the
+        # unspecified address itself and timed out
+        # against a healthy gateway. Every written
+        # group must be zero (an IPv4 tail counts as
+        # two), eight groups uncompressed or at most
+        # seven written beside one ::.
+        _inner=$host
+        case "$_inner" in
+            \[*\])
+                _inner=${_inner#\[}
+                _inner=${_inner%\]}
+                ;;
         esac
+        _unspec=1
+        case "$_inner" in
+            ''|*[!0:.]*|*:::*|:[!:]*) _unspec=0 ;;
+        esac
+        _double=0
+        case "$_inner" in
+            *::*)
+                _double=1
+                case "${_inner#*::}" in
+                    *::*) _unspec=0 ;;
+                esac
+                ;;
+        esac
+        case "$_inner" in
+            *[!:]:) _unspec=0 ;;
+        esac
+        _groups=0
+        _rest=$_inner
+        while [ "$_unspec" = 1 ]; do
+            _more=0
+            case "$_rest" in
+                *:*)
+                    _label=${_rest%%:*}
+                    _rest=${_rest#*:}
+                    _more=1
+                    ;;
+                *)
+                    _label=$_rest
+                    _rest=""
+                    ;;
+            esac
+            case "$_label" in
+                '') ;;
+                0|00|000|0000) _groups=$((_groups + 1)) ;;
+                0.0.0.0)
+                    [ "$_more" = 0 ] || _unspec=0
+                    _groups=$((_groups + 2))
+                    ;;
+                *) _unspec=0 ;;
+            esac
+            [ "$_more" = 1 ] || break
+        done
+        if [ "$_double" = 1 ]; then
+            [ "$_groups" -le 7 ] || _unspec=0
+        else
+            [ "$_groups" -eq 8 ] || _unspec=0
+        fi
+        if [ "$_unspec" = 1 ]; then
+            host="[::1]"
+        else
+            # Bare IPv6 literal: bracket it for the URL.
+            case "$host" in
+                \[*\]) ;;
+                *) host="[$host]" ;;
+            esac
+        fi
         ;;
 esac
 

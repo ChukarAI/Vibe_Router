@@ -375,7 +375,25 @@ try {
         # stall-speed knob here); checksums are small.
         Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/$Archive" -TimeoutSec 900 -OutFile (Join-Path $Tmp $Archive)
         Invoke-WebRequest @DownloadArgs -Uri "$BaseUrl/checksums.txt" -TimeoutSec 60 -OutFile (Join-Path $Tmp "checksums.txt")
+        # Size caps before either file is processed
+        # (wave 127 batch C, install.sh parity):
+        # Invoke-WebRequest has no max-filesize knob,
+        # and the checksums file was read whole by
+        # Get-Content below while install.sh capped it
+        # at 1 MiB during download (wave 126). Refuse
+        # an implausibly large archive/checksums by
+        # name before hashing or unpacking it.
+        if ((Get-Item (Join-Path $Tmp $Archive)).Length -gt 268435456) {
+            throw "install: downloaded $Archive is implausibly large (over 256 MiB); refusing to install a bad archive. Nothing was installed."
+        }
+        if ((Get-Item (Join-Path $Tmp "checksums.txt")).Length -gt 1048576) {
+            throw "install: downloaded checksums.txt is implausibly large (over 1 MiB); refusing to install. Nothing was installed."
+        }
     } catch {
+        # The size-cap refusals above already name the
+        # defect; do not rewrap them as a download
+        # failure blaming unpublished assets.
+        if ($_.Exception.Message -like 'install: downloaded*implausibly large*') { throw }
         throw "install: download failed from $DisplayBaseUrl - release v$Version may not publish installer assets for $Target yet (the first release with them is 1.0.0). Build from source instead (see README Install). ($($_.Exception.Message))"
     }
 
@@ -442,8 +460,15 @@ try {
     # A missing staged binary is an archive-layout error,
     # not a platform failure: name it before the test-run
     # can blame the architecture (wave 97 batch C).
-    if (-not (Test-Path $Staged)) {
+    # -PathType Leaf (wave 127 batch C, install.sh
+    # -f parity): a directory named vibe-router.exe
+    # passed Test-Path and died raw on the test-run
+    # below instead of earning the layout refusal.
+    if (-not (Test-Path $Staged -PathType Leaf)) {
         throw "install: unexpected archive layout: $Archive does not contain vibe-router-$Version-$Target\vibe-router.exe. Nothing was installed; any existing install is untouched."
+    }
+    if ((Get-Item $Staged).Length -gt 536870912) {
+        throw "install: the unpacked binary in $Archive is implausibly large (over 512 MiB); refusing to install a bad archive. Nothing was installed; any existing install is untouched."
     }
     $stagedVersionOutput = & $Staged --version
     if ($LASTEXITCODE -ne 0) {

@@ -359,7 +359,22 @@ pub fn validate_endpoint_root(endpoint: &str) -> Result<String, ConnectError> {
     }
     let normalized = url.to_string();
     let root = normalized.trim_end_matches('/');
-    let root = root.strip_suffix("/v1").unwrap_or(root);
+    // Only a `/v1` path segment strips (wave 127 batch
+    // C): a host literally named `v1` (`http://v1`,
+    // no port, no path) also ends in the suffix
+    // spelling, and stripping it left the root
+    // `http:` so every snippet printed the nonsense
+    // base `http:/v1` (proof.sh guarded its twin in
+    // wave 95). A path exists only when a slash
+    // follows the authority.
+    let has_path = root
+        .split_once("://")
+        .is_some_and(|(_, rest)| rest.contains('/'));
+    let root = if has_path {
+        root.strip_suffix("/v1").unwrap_or(root)
+    } else {
+        root
+    };
     Ok(root.trim_end_matches('/').to_string())
 }
 
@@ -489,8 +504,27 @@ fn cursor_endpoint_problem(root: &str) -> Option<String> {
     // warned.
     let host_lc = host.to_ascii_lowercase();
     let host_lc = host_lc.trim_end_matches('.');
-    let local_name =
-        host_lc == "localhost" || host_lc.ends_with(".localhost") || host_lc.ends_with(".local");
+    // LAN/intranet spellings (wave 127 batch C):
+    // `router.lan`, `router.internal`, a single-label
+    // intranet name (`https://router`), and the
+    // reserved example/test/onion suffixes passed
+    // unwarned over HTTPS while their `.local` twin
+    // warned; Cursor's servers can resolve or reach
+    // none of them. A public IP literal is judged by
+    // the classifier below, never by its dots.
+    let is_ip = host.parse::<std::net::IpAddr>().is_ok();
+    let local_name = host_lc == "localhost"
+        || host_lc.ends_with(".localhost")
+        || host_lc.ends_with(".local")
+        || host_lc.ends_with(".lan")
+        || host_lc.ends_with(".internal")
+        || host_lc.ends_with(".home.arpa")
+        || host_lc.ends_with(".intranet")
+        || host_lc.ends_with(".example")
+        || host_lc.ends_with(".invalid")
+        || host_lc.ends_with(".test")
+        || host_lc.ends_with(".onion")
+        || (!is_ip && !host_lc.contains('.'));
     // Shared non-public classifier (wave 86 batch C): the
     // hand-rolled table here missed IPv4-mapped forms
     // (`[::ffff:127.0.0.1]`, `[::ffff:192.168.1.5]`) and CGNAT
@@ -1026,6 +1060,58 @@ mod tests {
             a.contains("OPENAI_BASE_URL=\"http://127.0.0.1:20128/v1\""),
             "{a}"
         );
+    }
+
+    #[test]
+    fn endpoint_host_named_v1_and_cursor_lan_names_wave127() {
+        // Wave 127 batch C: a host literally named `v1`
+        // (`http://v1`, no port or path) ends in the
+        // `/v1` suffix spelling, and stripping it left
+        // the root `http:` so snippets printed the
+        // nonsense base `http:/v1`. Only a path segment
+        // strips. Cursor's LAN warning likewise missed
+        // `router.lan` / `router.internal` and
+        // single-label intranet names over HTTPS, which
+        // Cursor's servers can neither resolve nor
+        // reach, while their `.local` twin warned.
+        assert_eq!(validate_endpoint_root("http://v1").unwrap(), "http://v1");
+        assert_eq!(validate_endpoint_root("https://v1").unwrap(), "https://v1");
+        assert_eq!(validate_endpoint_root("http://v1/v1").unwrap(), "http://v1");
+        let (out, _) = render_connect_snippet(
+            ConnectTool::OpenAi,
+            "http://v1",
+            &KeyRef::Open,
+            Some("fast"),
+        )
+        .unwrap();
+        assert!(out.contains("OPENAI_BASE_URL=\"http://v1/v1\""), "{out}");
+        for endpoint in [
+            "https://router.lan",
+            "https://router.internal",
+            "https://router.home.arpa",
+            "https://router",
+            "https://router.example",
+            "https://router.onion",
+        ] {
+            let (_, warnings) =
+                render_connect_snippet(ConnectTool::Cursor, endpoint, &KeyRef::Open, Some("fast"))
+                    .unwrap();
+            assert!(
+                warnings.iter().any(|w| w.contains("Cursor")),
+                "{endpoint} must warn: {warnings:?}"
+            );
+        }
+        // A public HTTPS hostname and a public IP
+        // literal earn no LAN warning.
+        for endpoint in ["https://router.example.com", "https://93.184.216.34"] {
+            let (_, warnings) =
+                render_connect_snippet(ConnectTool::Cursor, endpoint, &KeyRef::Open, Some("fast"))
+                    .unwrap();
+            assert!(
+                !warnings.iter().any(|w| w.contains("Cursor sends")),
+                "{endpoint} must not warn: {warnings:?}"
+            );
+        }
     }
 
     #[test]
