@@ -798,6 +798,54 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "insufficient credit balance",
         "organization deactivated",
         "workspace suspended",
+        // Wave 132 batch A: the charge-failed,
+        // billing-failed, account-has-been-
+        // closed, subscription-has-been-
+        // cancelled, plan-has-ended, and plan-
+        // is-inactive account states, and the
+        // account-has-been-suspended /
+        // workspace-deactivated states that
+        // already booked 402, scope to the
+        // provider as payment failed does, as
+        // core clear-account judges; judged
+        // model-scope, siblings re-burned the
+        // account.
+        "charge failed",
+        "charge_failed",
+        "billing failed",
+        "billing_failed",
+        "account has been closed",
+        "account has been terminated",
+        "account has been locked",
+        "account has been suspended",
+        "account_has_been_suspended",
+        "account has been disabled",
+        "account has been deactivated",
+        "account has been banned",
+        "account has been blocked",
+        "workspace has been suspended",
+        "organization has been suspended",
+        "workspace deactivated",
+        "subscription has been cancelled",
+        "subscription has been canceled",
+        "plan has been cancelled",
+        "plan has been canceled",
+        "membership has been cancelled",
+        "trial has been cancelled",
+        "plan has ended",
+        "subscription is cancelled",
+        "subscription is canceled",
+        "subscription is ended",
+        "plan is cancelled",
+        "plan is ended",
+        "plan is inactive",
+        "membership is inactive",
+        "trial is inactive",
+        "organization closed",
+        "organization terminated",
+        "workspace closed",
+        "workspace terminated",
+        "account is terminated",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
         "insufficientquota",
@@ -3883,6 +3931,78 @@ mod tests {
             "access not allowed",
             "model unknown",
             "context is too long",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+
+    #[test]
+    fn charge_failed_has_been_cancelled_and_friends_wave132() {
+        // Wave 132 batch A: the charge-failed,
+        // billing-failed, account-has-been-
+        // closed, subscription-has-been-
+        // cancelled, plan-has-ended, and plan-is-
+        // inactive account states stopped
+        // terminal on a 400 envelope in the
+        // classifier too, where the in-stream
+        // twin books 402; they book the
+        // provider-scoped account verdict as
+        // their payment-failed / subscription-
+        // cancelled twins do. The billing states
+        // that already booked 402 (account has
+        // been suspended, workspace deactivated)
+        // cooled one model at model scope, so
+        // siblings re-burned the account. The
+        // quota, overload, transient, auth,
+        // permission, dead-candidate, and
+        // overflow sentences book their
+        // candidate verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "charge failed",
+            "billing failed",
+            "account has been closed",
+            "account has been suspended",
+            "workspace deactivated",
+            "subscription has been cancelled",
+            "plan has ended",
+            "plan is inactive",
+            "request failed (code: charge_failed)",
+            "request failed (code: account_has_been_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota is depleted",
+            "limit has been reached",
+            "backend is busy",
+            "error connecting to upstream",
+            "missing bearer token",
+            "permissions denied",
+            "model is unsupported",
+            "context length is too long",
         ] {
             let outcome = c.classify(400, body, 0);
             assert!(

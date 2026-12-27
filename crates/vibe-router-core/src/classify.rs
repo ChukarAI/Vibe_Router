@@ -2701,6 +2701,16 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "exceeds maximum context",
         "maximum context exceeded",
         "length exceeds maximum",
+        // Wave 132 batch A: the prompt-length-
+        // exceeds and prompt/input/context-
+        // length-is-too-long overflow forms
+        // beside input length exceeds / context
+        // is too long.
+        "prompt length exceeds",
+        "prompt length is too long",
+        "input length is too long",
+        "context length is too long",
+        "context length too long",
         "context is too long",
     ];
     let lower = text.to_ascii_lowercase();
@@ -3558,6 +3568,26 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "unlockAfter",
             "unlock_in",
             "unlockIn",
+            // Wave 132 batch A: the reset-after
+            // seconds fields (the Discord
+            // x-ratelimit-reset-after spelling and
+            // its rate-limit twins) and the
+            // unlock-after-seconds / unlocks-in /
+            // unblock-after / unblocks-in seconds
+            // fields beside resets_after /
+            // unlock_in paced nothing.
+            "x-ratelimit-reset-after",
+            "x-rate-limit-reset-after",
+            "ratelimit-reset-after",
+            "rate-limit-reset-after",
+            "unlock_after_seconds",
+            "unlockAfterSeconds",
+            "unlocks_in",
+            "unlocksIn",
+            "unblock_after",
+            "unblockAfter",
+            "unblocks_in",
+            "unblocksIn",
             "pauseFor",
         ] {
             if let Some(value) = container.get(field) {
@@ -7023,6 +7053,24 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "recovery key",
         "recovery_key",
         "backup key",
+        // Wave 132 batch A: the account/routing/
+        // passport-number, bank-account, sort-
+        // code, and tax/national-id labels beside
+        // iban / ssn / card number leaked whole.
+        "account number",
+        "account_number",
+        "routing number",
+        "routing_number",
+        "passport number",
+        "passport_number",
+        "bank account",
+        "bank_account",
+        "sort code",
+        "sort_code",
+        "tax id",
+        "tax_id",
+        "national id",
+        "national_id",
         "backup_key",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -7531,6 +7579,14 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("security_answer", false),
         ("secret_answer", false),
         ("recovery_key", false),
+        // Wave 132 batch A: see the field list.
+        ("account_number", false),
+        ("routing_number", false),
+        ("passport_number", false),
+        ("bank_account", false),
+        ("sort_code", false),
+        ("tax_id", false),
+        ("national_id", false),
         ("backup_key", false),
         ("cookie", true),
     ] {
@@ -9257,6 +9313,60 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "payment is required",
     "wallet is depleted",
     "balance has been depleted",
+    // Wave 132 batch A: the charge-failed/
+    // declined, payment-was/has-failed/
+    // declined, card-has-been-declined, and
+    // billing-failed states beside payment
+    // failed / card declined, the account-
+    // has-been-closed/terminated/locked,
+    // account-is-terminated, organization/
+    // workspace-closed/terminated,
+    // subscription/plan/membership/trial-
+    // has-been-cancelled, plan-has-ended,
+    // subscription/plan-is-cancelled/ended,
+    // and plan/membership/trial-is-inactive
+    // states beside account closed /
+    // subscription cancelled / plan inactive
+    // stated no verdict, so a 400 envelope
+    // stopped terminal, no key rotated or
+    // cooled, and siblings re-burned the
+    // account.
+    "charge failed",
+    "charge_failed",
+    "charge declined",
+    "charge was declined",
+    "payment was declined",
+    "payment has been declined",
+    "payment was failed",
+    "payment has failed",
+    "card has been declined",
+    "billing failed",
+    "billing_failed",
+    "billing has failed",
+    "account has been closed",
+    "account has been terminated",
+    "account has been locked",
+    "account_has_been_suspended",
+    "account is terminated",
+    "organization closed",
+    "organization terminated",
+    "workspace closed",
+    "workspace terminated",
+    "subscription has been cancelled",
+    "subscription has been canceled",
+    "plan has been cancelled",
+    "plan has been canceled",
+    "membership has been cancelled",
+    "trial has been cancelled",
+    "plan has ended",
+    "subscription is cancelled",
+    "subscription is canceled",
+    "subscription is ended",
+    "plan is cancelled",
+    "plan is ended",
+    "plan is inactive",
+    "membership is inactive",
+    "trial is inactive",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -9795,6 +9905,18 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "limit reached today",
     "daily_free",
     "daily-free",
+    // Wave 132 batch A: the quota-is/has-been-
+    // depleted and quota-was-reached forms
+    // (in-stream booked them 429 by its quota
+    // message arm, the detail twin stopped
+    // terminal beside quota depleted) and the
+    // quota_is_exhausted/is_depleted codes
+    // beside quota exhausted.
+    "quota is depleted",
+    "quota has been depleted",
+    "quota was reached",
+    "quota_is_exhausted",
+    "quota_is_depleted",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -10481,6 +10603,18 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "exceeded the limit",
         "over your limit",
         "limit has been exceeded",
+        // Wave 132 batch A: the rate-limit-has-
+        // been-reached/hit and limit-has-been-
+        // reached/was-exceeded/was-reached
+        // pacing forms beside limit has been
+        // exceeded (in-stream booked the rate-
+        // limit forms 429 by its message arm,
+        // the detail twin stopped terminal).
+        "rate limit has been reached",
+        "rate limit has been hit",
+        "limit has been reached",
+        "limit was exceeded",
+        "limit was reached",
         "limit is exceeded",
     ];
     let lower = text.to_ascii_lowercase();
@@ -11105,6 +11239,18 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "workers_unavailable",
         "gpu busy",
         "gpu is busy",
+        // Wave 132 batch A: the backend/worker/
+        // node/cluster/host/api/proxy-is-busy
+        // forms beside engine is busy / backend
+        // busy stated no verdict, so a 400
+        // envelope stopped terminal.
+        "backend is busy",
+        "worker is busy",
+        "node is busy",
+        "cluster is busy",
+        "host is busy",
+        "api is busy",
+        "proxy is busy",
         "gpu_busy",
     ];
     let lower = text.to_ascii_lowercase();
@@ -12161,6 +12307,23 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "invalid upstream response",
         "malformed upstream response",
         "server encountered an error",
+        // Wave 132 batch A: the error-connecting-
+        // to and failed/unable/could-not/cannot-
+        // reach transient sentences (in-stream
+        // 502, pre-stream terminal beside failed
+        // to connect to upstream) and the
+        // connection-to-server-failed form beside
+        // connection to upstream failed.
+        "error connecting to upstream",
+        "error connecting to server",
+        "error connecting to provider",
+        "failed to reach upstream",
+        "failed to reach server",
+        "failed to reach provider",
+        "unable to reach upstream",
+        "could not reach upstream",
+        "cannot reach upstream",
+        "connection to server failed",
         "internal error occurred",
     ];
     let lower = text.to_ascii_lowercase();
@@ -12983,6 +13146,22 @@ pub fn is_auth_wording(text: &str) -> bool {
         "api key is expired",
         "token is expired",
         "key is expired",
+        // Wave 132 batch A: the missing-bearer
+        // form (the detail scrub states it
+        // "missing bearer <redacted>", so the
+        // bounded needle is the unscrubbed head)
+        // and the authorization/auth-header
+        // missing/invalid forms beside bearer
+        // token missing / missing authorization
+        // stated no verdict, so a 400 envelope
+        // stopped terminal and no key rotated.
+        "missing bearer",
+        "authorization header missing",
+        "authorization header is missing",
+        "authorization header invalid",
+        "auth header missing",
+        "auth header invalid",
+        "missing auth header",
         "invalid auth",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13590,6 +13769,17 @@ pub fn is_permission_wording(text: &str) -> bool {
         "access is not allowed",
         "requires permission",
         "permission is required",
+        // Wave 132 batch A: the permissions-
+        // denied and permission/access-was/has-
+        // been-denied forms beside permission
+        // denied / access is denied stated no
+        // verdict, so a 400 envelope stopped
+        // terminal and no key rotated.
+        "permissions denied",
+        "permission was denied",
+        "access was denied",
+        "access has been denied",
+        "permission has been denied",
         "not enabled on your account",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13917,6 +14107,12 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "model is unknown",
         "model name invalid",
         "model name is invalid",
+        // Wave 132 batch A: the model-is-
+        // unsupported and no-model-found dead-
+        // candidate forms beside model
+        // unsupported / model not found.
+        "model is unsupported",
+        "no model found",
         "model is not enabled",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -15836,6 +16032,50 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "insufficient credit balance",
         "organization deactivated",
         "workspace suspended",
+        // Wave 132 batch A: the account states
+        // above, and the account/workspace/
+        // organization-has-been-suspended/
+        // disabled/deactivated/banned/blocked
+        // and workspace-deactivated states that
+        // already booked 402 as billing wording,
+        // stated no clear-account verdict, so
+        // the sibling skip never engaged.
+        "charge failed",
+        "charge_failed",
+        "billing failed",
+        "billing_failed",
+        "account has been closed",
+        "account has been terminated",
+        "account has been locked",
+        "account has been suspended",
+        "account_has_been_suspended",
+        "account has been disabled",
+        "account has been deactivated",
+        "account has been banned",
+        "account has been blocked",
+        "workspace has been suspended",
+        "organization has been suspended",
+        "workspace deactivated",
+        "subscription has been cancelled",
+        "subscription has been canceled",
+        "plan has been cancelled",
+        "plan has been canceled",
+        "membership has been cancelled",
+        "trial has been cancelled",
+        "plan has ended",
+        "subscription is cancelled",
+        "subscription is canceled",
+        "subscription is ended",
+        "plan is cancelled",
+        "plan is ended",
+        "plan is inactive",
+        "membership is inactive",
+        "trial is inactive",
+        "organization closed",
+        "organization terminated",
+        "workspace closed",
+        "workspace terminated",
+        "account is terminated",
     ];
     let lower = text.to_ascii_lowercase();
     !is_model_scoped_wording(&lower) && NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -25112,6 +25352,293 @@ mod in_stream_error_status_tests {
             "error 2fa: [redacted] end"
         );
         for prose in ["2fa is incorrect", "totp is incorrect"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn charge_failed_has_been_cancelled_and_friends_wave132() {
+        // Wave 132 batch A: the charge-failed/
+        // declined, payment-was/has-failed/
+        // declined, card-has-been-declined, and
+        // billing-failed account states beside
+        // payment failed / card declined, the
+        // account-has-been-closed/terminated/
+        // locked, account-is-terminated,
+        // organization/workspace-closed/
+        // terminated, subscription/plan/
+        // membership/trial-has-been-cancelled,
+        // plan-has-ended, subscription/plan-is-
+        // cancelled/ended, and plan/membership/
+        // trial-is-inactive states beside account
+        // closed / subscription cancelled / plan
+        // inactive, the quota-is/has-been-
+        // depleted and quota-was-reached forms
+        // (in-stream booked them 429 by its quota
+        // message arm, the detail twin stopped
+        // terminal beside quota depleted), the
+        // rate-limit-has-been-reached/hit and
+        // limit-has-been-reached/was-exceeded/
+        // was-reached pacing forms beside limit
+        // has been exceeded, the backend/worker/
+        // node/cluster/host/api/proxy-is-busy
+        // forms beside engine is busy / backend
+        // busy, the error-connecting-to and
+        // failed/unable/could-not/cannot-reach
+        // transient sentences (in-stream 502,
+        // pre-stream terminal beside failed to
+        // connect to upstream), the missing-
+        // bearer and authorization/auth-header
+        // missing/invalid auth forms beside
+        // bearer token missing / missing
+        // authorization, and the permissions-
+        // denied and permission/access-was/has-
+        // been-denied permission forms beside
+        // permission denied stated no verdict or
+        // the wrong one beside their twins, so a
+        // 400 envelope stopped terminal, no key
+        // rotated or cooled, and siblings
+        // re-burned the account. The account/
+        // workspace/organization-has-been-
+        // suspended/disabled/deactivated/banned/
+        // blocked and workspace-deactivated
+        // states already booked 402 as billing
+        // wording but stated no clear-account
+        // verdict, so the sibling skip never
+        // engaged. Each shape proven failing
+        // pre-fix by differential probe (400
+        // terminal / generic 502 / clear=false).
+        for (message, want) in [
+            ("charge failed", 402u16),
+            ("charge declined", 402),
+            ("charge was declined", 402),
+            ("payment was declined", 402),
+            ("payment has been declined", 402),
+            ("payment was failed", 402),
+            ("payment has failed", 402),
+            ("card has been declined", 402),
+            ("billing failed", 402),
+            ("billing has failed", 402),
+            ("account has been closed", 402),
+            ("account has been terminated", 402),
+            ("account has been locked", 402),
+            ("account is terminated", 402),
+            ("organization closed", 402),
+            ("organization terminated", 402),
+            ("workspace closed", 402),
+            ("workspace terminated", 402),
+            ("subscription has been cancelled", 402),
+            ("subscription has been canceled", 402),
+            ("plan has been cancelled", 402),
+            ("plan has been canceled", 402),
+            ("membership has been cancelled", 402),
+            ("trial has been cancelled", 402),
+            ("plan has ended", 402),
+            ("subscription is cancelled", 402),
+            ("subscription is canceled", 402),
+            ("subscription is ended", 402),
+            ("plan is cancelled", 402),
+            ("plan is ended", 402),
+            ("plan is inactive", 402),
+            ("membership is inactive", 402),
+            ("trial is inactive", 402),
+            ("quota is depleted", 429),
+            ("quota has been depleted", 429),
+            ("quota was reached", 429),
+            ("rate limit has been reached", 429),
+            ("rate limit has been hit", 429),
+            ("limit has been reached", 429),
+            ("limit was exceeded", 429),
+            ("limit was reached", 429),
+            ("backend is busy", 529),
+            ("worker is busy", 529),
+            ("node is busy", 529),
+            ("cluster is busy", 529),
+            ("host is busy", 529),
+            ("api is busy", 529),
+            ("proxy is busy", 529),
+            ("error connecting to upstream", 502),
+            ("error connecting to server", 502),
+            ("error connecting to provider", 502),
+            ("failed to reach upstream", 502),
+            ("failed to reach server", 502),
+            ("failed to reach provider", 502),
+            ("unable to reach upstream", 502),
+            ("could not reach upstream", 502),
+            ("cannot reach upstream", 502),
+            ("connection to server failed", 502),
+            ("missing bearer token", 401),
+            ("authorization header missing", 401),
+            ("authorization header is missing", 401),
+            ("authorization header invalid", 401),
+            ("auth header missing", 401),
+            ("auth header invalid", 401),
+            ("missing auth header", 401),
+            ("permissions denied", 403),
+            ("permission was denied", 403),
+            ("access was denied", 403),
+            ("access has been denied", 403),
+            ("permission has been denied", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("charge_failed", 402u16),
+            ("billing_failed", 402),
+            ("account_has_been_suspended", 402),
+            ("quota_is_exhausted", 429),
+            ("quota_is_depleted", 429),
+        ] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // Overflow / dead-candidate forms book the
+        // candidate-scoped 400 on both surfaces.
+        for message in [
+            "model is unsupported",
+            "no model found",
+            "prompt length exceeds",
+            "prompt length is too long",
+            "input length is too long",
+            "context length is too long",
+            "context length too long",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        // The account sentences skip siblings as
+        // their canonical twins do, including the
+        // billing states that booked 402 without a
+        // clear-account verdict.
+        for message in [
+            "charge failed",
+            "billing failed",
+            "account has been closed",
+            "account has been suspended",
+            "account has been disabled",
+            "account has been deactivated",
+            "account has been banned",
+            "account has been blocked",
+            "workspace has been suspended",
+            "organization has been suspended",
+            "workspace deactivated",
+            "subscription has been cancelled",
+            "plan has ended",
+            "plan is inactive",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Parameter complaints and bare-word prose
+        // stay the client's / unjudged.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "billing address is invalid"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "charge parameter is invalid"),
+            400
+        );
+    }
+
+    #[test]
+    fn reset_after_wait_wave132() {
+        // Wave 132 batch A: the reset-after
+        // seconds fields (the Discord
+        // x-ratelimit-reset-after spelling and
+        // its rate-limit twins) and the
+        // unlock-after-seconds / unlocks-in /
+        // unblock-after / unblocks-in seconds
+        // fields paced nothing beside
+        // resets_after / unlock_in.
+        for body in [
+            json!({"error": {"message": "slow", "x-ratelimit-reset-after": 90}}),
+            json!({"error": {"message": "slow", "x-rate-limit-reset-after": 90}}),
+            json!({"error": {"message": "slow", "ratelimit-reset-after": 90}}),
+            json!({"error": {"message": "slow", "rate-limit-reset-after": 90}}),
+            json!({"error": {"message": "slow", "unlock_after_seconds": 90}}),
+            json!({"error": {"message": "slow", "unlocks_in": 90}}),
+            json!({"error": {"message": "slow", "unblock_after": 90}}),
+            json!({"error": {"message": "slow", "unblocks_in": 90}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(90)),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_account_number_labels_wave132() {
+        // Wave 132 batch A: the account/routing/
+        // passport-number, bank-account, sort-
+        // code, and tax/national-id labels leaked
+        // whole beside iban / ssn / card number,
+        // in colon, is, equals, and quoted forms
+        // alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "account number",
+            "account_number",
+            "routing number",
+            "routing_number",
+            "passport number",
+            "passport_number",
+            "bank account",
+            "bank_account",
+            "sort code",
+            "sort_code",
+            "tax id",
+            "tax_id",
+            "national id",
+            "national_id",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        for prose in ["account number is invalid", "tax id is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }
