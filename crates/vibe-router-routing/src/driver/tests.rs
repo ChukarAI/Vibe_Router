@@ -7614,6 +7614,57 @@ async fn unknown_price_and_free_retryable_while_replay_pending_wave120() {
     }
 }
 
+/// Wave 127 batch B: the provider-preference gate was
+/// the remaining replay-pending terminal verdict. An
+/// `only`/`order` slug naming a catalog provider the
+/// snapshot replay has not registered yet matched no
+/// candidate and answered terminal 400, and an
+/// `ignore` covering every standing member answered
+/// the same 400 - while the unknown model (wave 115),
+/// the side-endpoint capability (wave 119), and the
+/// unknown price/free verdicts (wave 120) all answer
+/// retryable 503 + Retry-After while pending, because
+/// the replay may register the named provider (or a
+/// further chain member) momentarily. Once the replay
+/// lands, the terminal 400 returns unchanged.
+#[tokio::test]
+async fn provider_pref_retryable_while_replay_pending_wave127() {
+    for (pending, pref, status) in [
+        (true, serde_json::json!({"only": ["catpub"]}), 503),
+        (true, serde_json::json!({"order": ["catpub", "a"]}), 503),
+        (true, serde_json::json!({"ignore": ["a", "b"]}), 503),
+        (false, serde_json::json!({"only": ["catpub"]}), 400),
+        (false, serde_json::json!({"ignore": ["a", "b"]}), 400),
+    ] {
+        let mut chains = HashMap::new();
+        chains.insert(
+            "chain".to_string(),
+            vec!["a/x".to_string(), "b/y".to_string()],
+        );
+        let registry = Arc::new(MapRegistry::new(chains).with_catalog_replay_pending(pending));
+        let upstream = Arc::new(ScriptedUpstream::new(HashMap::new()));
+        let r = Router::new(
+            registry,
+            Arc::new(NoopHealth),
+            Arc::new(TestClassifier),
+            upstream.clone(),
+            quick_policy(),
+        );
+        let mut body = serde_json::json!({"model": "chain", "messages": []});
+        body["_vibe_provider_pref"] = serde_json::Value::String(pref_marker(pref.clone()));
+        let err = r.route(body).await.unwrap_err();
+        assert_eq!(
+            err.status(),
+            status,
+            "pending={pending} pref={pref}: preference verdict: {err}"
+        );
+        if status == 503 {
+            assert_eq!(err.retry_after_secs(), Some(1), "{err}");
+        }
+        assert_eq!(upstream.calls.load(Ordering::SeqCst), 0);
+    }
+}
+
 #[tokio::test]
 async fn data_policy_gate_applies_to_direct_and_side_requests() {
     use vibe_router_core::{Capability, Retention, UpstreamOperation};

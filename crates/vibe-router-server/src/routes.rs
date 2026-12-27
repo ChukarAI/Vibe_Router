@@ -18492,6 +18492,39 @@ pub async fn api_provider_create(
 /// log. The admin surface keeps the detail (`persistence_error`).
 fn openai_persistence_error(msg: &str) -> Response {
     tracing::error!(error = %msg, "persistence failed on the inference surface");
+    // Verdict parity (wave 127 batch B): this arm also
+    // carries the models build's non-storage failures.
+    // A rates read wedged behind the storage lock /
+    // saturated blocking pool is still-computing,
+    // retryable 503 + Retry-After exactly as the admin
+    // rates surface answers the same read (wave 125),
+    // and a dedicated-thread spawn failure under load
+    // is transient thread exhaustion - neither is a
+    // terminal persistence failure. A panicking build
+    // segment is a 500 `internal_error`. The detail
+    // stays in the log in every arm; a real storage
+    // failure keeps the 500 envelope below.
+    if matches!(
+        crate::state::storage_read_error_from_message(msg.to_string()),
+        crate::state::StorageReadError::StillComputing(_)
+    ) || msg.contains("thread spawn failed")
+    {
+        let mut resp = openai_error_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "models listing is still computing; retry shortly",
+            "service_unavailable",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    }
+    if msg.contains("thread panicked") {
+        return openai_error_code(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal error",
+            "internal_error",
+        );
+    }
     openai_error_code(
         StatusCode::INTERNAL_SERVER_ERROR,
         "persistence failed",
@@ -29527,6 +29560,54 @@ mod wave24_admin_tests {
             let body = body_json(resp).await;
             assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
         }
+    }
+
+    /// Wave 127 batch B: the models listing/retrieve
+    /// error arm flattened every build failure to
+    /// terminal 500 `persistence_failed` - including a
+    /// rates read wedged behind the storage lock /
+    /// saturated blocking pool, which the admin rates
+    /// surface answers retryable 503 + Retry-After for
+    /// the same read (wave 125), and a dedicated-thread
+    /// spawn failure under load, which is transient
+    /// thread exhaustion, not a persistence failure at
+    /// all. A panicking build segment is a 500, but
+    /// `internal_error`, not a persistence verdict.
+    /// Detail stays off the inference surface in every
+    /// arm; a real storage failure keeps the 500
+    /// `persistence_failed` envelope.
+    #[tokio::test]
+    async fn models_build_error_verdicts_wave127() {
+        for detail in [
+            "rates load timed out waiting for the storage lock; nothing queued",
+            "rates load timed out after 10s behind a wedged storage lock \
+             or saturated blocking pool",
+            "models-listing thread spawn failed: Resource temporarily \
+             unavailable (os error 11)",
+        ] {
+            let resp = openai_persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{detail}");
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                "1",
+                "{detail}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+            assert!(
+                !body.to_string().contains("storage lock"),
+                "detail leaked: {body}"
+            );
+        }
+        let resp = openai_persistence_error("models-listing thread panicked");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "internal_error", "{body}");
+        let resp = openai_persistence_error("rusqlite error: no such table: rates");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
     }
 
     /// Wave 24 #6: combo update without `description`

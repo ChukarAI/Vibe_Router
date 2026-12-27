@@ -2775,6 +2775,33 @@ where
                 Err(detail) => {
                     affinity_finalize!(None);
                     affinity_refresh_blocked!(None);
+                    // Replay-pending preference verdict
+                    // (wave 127 batch B): an `only`/`order`
+                    // slug naming a catalog provider the
+                    // snapshot replay has not registered
+                    // yet matches no candidate, and an
+                    // `ignore` covering every standing
+                    // member empties the chain - both
+                    // judged names/members the replay may
+                    // still register, exactly as the
+                    // unknown model (wave 115), the
+                    // side-endpoint capability (wave 119),
+                    // and the unknown price/free verdicts
+                    // (wave 120). While pending the honest
+                    // answer is retryable 503; the terminal
+                    // 400 returns once the replay lands.
+                    if self.registry.catalog_replay_pending() {
+                        return Err(RouterError::AllUnavailable {
+                            requested,
+                            detail: format!(
+                                "{detail}; remote catalog replay is still pending, \
+                                 so the named provider may register momentarily — \
+                                 retry shortly"
+                            ),
+                            retry_after_secs: Some(1),
+                            upstream: Box::default(),
+                        });
+                    }
                     return Err(RouterError::BadRequest(detail));
                 }
             }
