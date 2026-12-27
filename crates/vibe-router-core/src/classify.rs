@@ -1596,6 +1596,12 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "explanation",
             "reason_text",
             "hint",
+            "note",
+            "err",
+            "error_string",
+            "msg_text",
+            "status_text",
+            "statusText",
             "text",
             "failure_reason",
             "error_reason",
@@ -1744,6 +1750,17 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "platform_status",
             "platformStatus",
             "vendor_status",
+            // Wave 130 batch A: error-id/key/
+            // state and slug typed fields state
+            // the same verdict as error_code.
+            "error_id",
+            "errorId",
+            "error_key",
+            "errorKey",
+            "error_state",
+            "errorState",
+            "state",
+            "slug",
             "vendorStatus",
         ] {
             if let Some(text) = value.get(field).and_then(serde_json::Value::as_str) {
@@ -1867,6 +1884,12 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                         "explanation",
                         "reason_text",
                         "hint",
+                        "note",
+                        "err",
+                        "error_string",
+                        "msg_text",
+                        "status_text",
+                        "statusText",
                         "text",
                         "failure_reason",
                         "error_reason",
@@ -1989,6 +2012,12 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                     "explanation",
                     "reason_text",
                     "hint",
+                    "note",
+                    "err",
+                    "error_string",
+                    "msg_text",
+                    "status_text",
+                    "statusText",
                     "text",
                     "failure_reason",
                     "error_reason",
@@ -2108,7 +2137,12 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "payload",
             "body",
             "output",
+            "envelope",
             "meta",
+            // Wave 130 batch A: a stated wait
+            // nested under a headers object paced
+            // nothing beside the meta wrapper.
+            "headers",
             "inner",
             "nested",
             "child_error",
@@ -2260,6 +2294,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                             | "payload"
                             | "body"
                             | "output"
+                            | "envelope"
                             | "meta"
                             | "inner"
                             | "nested"
@@ -2596,6 +2631,18 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "prompt exceeds context",
         "exceeds context window",
         "exceeds the context window",
+        // Wave 130 batch A: the exceeds-maximum-
+        // length and exceeded/exceeds-the-
+        // context forms beside exceeds context
+        // window / maximum context length stated
+        // no verdict, so a 400 envelope stopped
+        // terminal instead of the larger-window
+        // failover.
+        "exceeds maximum length",
+        "maximum length exceeded",
+        "exceeded context",
+        "exceeds the context",
+        "input exceeds the maximum",
         "too long for the model",
     ];
     let lower = text.to_ascii_lowercase();
@@ -3104,7 +3151,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "payload",
             "body",
             "output",
+            "envelope",
             "meta",
+            // Wave 130 batch A: a stated wait
+            // nested under a headers object paced
+            // nothing beside the meta wrapper.
+            "headers",
             "inner",
             "nested",
             "child_error",
@@ -3429,6 +3481,14 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "wait_for",
             "waitFor",
             "pause_for",
+            // Wave 130 batch A: the bare throttle/
+            // sleep/pause fields beside delay/wait/
+            // cooldown/backoff and their _seconds
+            // twins paced nothing.
+            "throttle",
+            "sleep",
+            "sleep_for",
+            "pause",
             "pauseFor",
         ] {
             if let Some(value) = container.get(field) {
@@ -3784,6 +3844,16 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "rate_limit_reset",
             "rateLimitReset",
             "x-ratelimit-reset",
+            // Wave 130 batch A: the x-rate-limit-
+            // reset spelling beside x-ratelimit-
+            // reset, the next-available and
+            // unlocks-at instants beside
+            // available_at/unlock_at paced nothing.
+            "x-rate-limit-reset",
+            "next_available",
+            "nextAvailable",
+            "unlocks_at",
+            "unlocksAt",
             "ratelimit-reset",
         ] {
             if let Some(value) = container.get(field) {
@@ -3947,6 +4017,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     "explanation",
                     "reason_text",
                     "hint",
+                    "note",
+                    "err",
+                    "error_string",
+                    "msg_text",
+                    "status_text",
+                    "statusText",
                     "text",
                     "failure_reason",
                     "error_reason",
@@ -4090,6 +4166,12 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "explanation",
             "reason_text",
             "hint",
+            "note",
+            "err",
+            "error_string",
+            "msg_text",
+            "status_text",
+            "statusText",
             "text",
             "failure_reason",
             "error_reason",
@@ -4534,6 +4616,17 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "platform_status",
             "platformStatus",
             "vendor_status",
+            // Wave 130 batch A: error-id/key/
+            // state and slug typed fields state
+            // the same verdict as error_code.
+            "error_id",
+            "errorId",
+            "error_key",
+            "errorKey",
+            "error_state",
+            "errorState",
+            "state",
+            "slug",
             "vendorStatus",
         ] {
             if let Some(raw) = value.get(field).and_then(serde_json::Value::as_str) {
@@ -4720,6 +4813,17 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "platform_status",
             "platformStatus",
             "vendor_status",
+            // Wave 130 batch A: error-id/key/
+            // state and slug typed fields state
+            // the same verdict as error_code.
+            "error_id",
+            "errorId",
+            "error_key",
+            "errorKey",
+            "error_state",
+            "errorState",
+            "state",
+            "slug",
             "vendorStatus",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
@@ -4841,6 +4945,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "explanation",
             "reason_text",
             "hint",
+            "note",
+            "err",
+            "error_string",
+            "msg_text",
+            "status_text",
+            "statusText",
             "text",
             "failure_reason",
             "error_reason",
@@ -4962,7 +5072,12 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "payload",
             "body",
             "output",
+            "envelope",
             "meta",
+            // Wave 130 batch A: a stated wait
+            // nested under a headers object paced
+            // nothing beside the meta wrapper.
+            "headers",
             "inner",
             "nested",
             "child_error",
@@ -5112,6 +5227,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                             | "payload"
                             | "body"
                             | "output"
+                            | "envelope"
                             | "meta"
                             | "inner"
                             | "nested"
@@ -6752,6 +6868,24 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "signed url",
         "signed_url",
         "presigned url",
+        // Wave 130 batch A: the cvv/cvc, card-
+        // number/credit-card, iban/ssn, and
+        // 2fa/totp-code labels leaked whole
+        // beside security code / verification
+        // code / otp.
+        "cvv",
+        "cvc",
+        "card number",
+        "card_number",
+        "credit card",
+        "credit-card",
+        "credit_card",
+        "iban",
+        "ssn",
+        "2fa code",
+        "2fa_code",
+        "totp code",
+        "totp_code",
         "presigned_url",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -6841,6 +6975,12 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
                     // the `=` query form already scrubbed.
                     let min_len = if is_form_long_floor {
                         16
+                    } else if matches!(name, "cvv" | "cvc") {
+                        // Wave 130 batch A: a 3-digit
+                        // card code is the credential;
+                        // the is-form floor above keeps
+                        // cvv-is-incorrect prose intact.
+                        3
                     } else if name.contains("code")
                         || matches!(
                             name,
@@ -6952,6 +7092,8 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
             // floor above (short code/password values).
             let min_len = if is_form_long_floor {
                 16
+            } else if matches!(name, "cvv" | "cvc") {
+                3
             } else if name.contains("code")
                 || matches!(
                     name,
@@ -7229,6 +7371,15 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("login_code", false),
         ("magic_link", false),
         ("signed_url", false),
+        // Wave 130 batch A: see the field list.
+        ("cvv", false),
+        ("cvc", false),
+        ("card_number", false),
+        ("credit_card", false),
+        ("iban", false),
+        ("ssn", false),
+        ("2fa_code", false),
+        ("totp_code", false),
         ("presigned_url", false),
         ("cookie", true),
     ] {
@@ -8865,6 +9016,56 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "account past due",
     "past due balance",
     "past-due balance",
+    // Wave 130 batch A: the reversed overdue/
+    // unpaid/past-due invoice and bill forms
+    // beside invoice overdue / unpaid invoice /
+    // account past due, the no-funds and
+    // reversed insufficient-funds/credits forms
+    // beside insufficient funds, the empty-
+    // wallet form beside wallet empty / empty
+    // balance, the subscription-ended and
+    // membership-expired forms beside trial
+    // ended / subscription expired, and the
+    // is-depleted / is-inactive / is-locked /
+    // is-closed account states beside their
+    // bare twins stated no verdict, so a 400
+    // envelope stopped terminal, no key cooled,
+    // and siblings re-burned the account.
+    "overdue invoice",
+    "overdue_invoice",
+    "past due invoice",
+    "past_due_invoice",
+    "invoice past due",
+    "invoice_past_due",
+    "bill overdue",
+    "overdue bill",
+    "unpaid bill",
+    "bill unpaid",
+    "invoice unpaid",
+    "payment past due",
+    "past due payment",
+    "no funds",
+    "no funds remaining",
+    "no_funds_remaining",
+    "funds insufficient",
+    "funds are insufficient",
+    "credits insufficient",
+    "credits are depleted",
+    "empty wallet",
+    "wallet is empty",
+    "subscription ended",
+    "subscription_ended",
+    "subscription has ended",
+    "membership expired",
+    "membership_expired",
+    "membership has expired",
+    "balance is depleted",
+    "funds are depleted",
+    "account is inactive",
+    "account is locked",
+    "account is closed",
+    "credits remaining is zero",
+    "balance remaining is zero",
     "balance past due",
 ];
 
@@ -9375,6 +9576,16 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "limit used up",
     "daily_free_exhausted",
     "daily-free-exhausted",
+    // Wave 130 batch A: the reversed
+    // insufficient-quota form (in-stream's bare
+    // quota message arm booked it 429;
+    // pre-stream stopped terminal) and the
+    // no-allowance-remaining forms beside no
+    // quota remaining.
+    "quota insufficient",
+    "quota_insufficient",
+    "no allowance remaining",
+    "allowance remaining is zero",
     "daily_free",
     "daily-free",
 ];
@@ -10039,6 +10250,21 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "sending requests too quickly",
         "requests too quickly",
         "requests too fast",
+        // Wave 130 batch A: the hit/hitting/
+        // reached rate-limit forms (in-stream
+        // booked them 429 by its rate-limit
+        // message arm; the detail twin stopped
+        // terminal beside hit the rate limit /
+        // rate limit hit), the plural limits-
+        // exceeded forms, and the max-
+        // concurrency-reached form beside
+        // concurrency limit exceeded.
+        "hit rate limit",
+        "hitting rate limit",
+        "reached rate limit",
+        "rate limits exceeded",
+        "quota limits exceeded",
+        "max concurrency reached",
         "sending too quickly",
     ];
     let lower = text.to_ascii_lowercase();
@@ -10614,6 +10840,33 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         // busy.
         "under heavy load",
         "heavy load",
+        // Wave 130 batch A: the peak-demand /
+        // high-load / heavy-traffic forms beside
+        // high demand / heavy load, the worker/
+        // backend-overloaded forms (in-stream
+        // booked them 529 by its overloaded
+        // message arm; pre-stream stopped
+        // terminal beside engine/servers
+        // overloaded), the workers-busy / no-
+        // server-available / pool-exhausted
+        // forms beside servers busy / no workers
+        // available / queue full, and the model-
+        // is-not-available form beside model not
+        // available (the account-scoped guard
+        // below still books its 403).
+        "peak demand",
+        "demand is high",
+        "high load",
+        "load is high",
+        "heavy traffic",
+        "worker overloaded",
+        "workers overloaded",
+        "backend overloaded",
+        "workers are busy",
+        "no server available",
+        "pool exhausted",
+        "connection pool exhausted",
+        "model is not available",
         "heavy_load",
     ];
     let lower = text.to_ascii_lowercase();
@@ -10624,11 +10877,20 @@ pub fn is_overloaded_wording(text: &str) -> bool {
     // the same account re-burned, where the
     // not-available-in-your-region twin books 403.
     // A second overload needle beside it keeps the
-    // overload verdict.
+    // overload verdict. Wave 130 batch A: the
+    // is-form and the region/country forms state
+    // the same permission verdict beside the new
+    // model-is-not-available overload needle.
     if lower.contains("not available for your account")
         || lower.contains("not available for this account")
+        || lower.contains("not available in your region")
+        || lower.contains("not available in your country")
+        || lower.contains("not available in region")
+        || lower.contains("not available in country")
     {
-        let rest = lower.replace("model not available", "");
+        let rest = lower
+            .replace("model is not available", "")
+            .replace("model not available", "");
         return NEEDLES.iter().any(|needle| rest.contains(needle));
     }
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -11625,6 +11887,19 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         // interrupted.
         "try again shortly",
         "service is down",
+        // Wave 130 batch A: the something-went-
+        // wrong / unexpected-
+        // error sentences beside network error /
+        // unknown error / internal server error
+        // stated no verdict, so a 400 envelope
+        // stopped terminal where the in-stream
+        // twin books the generic 502 failover.
+        "something went wrong",
+        "unexpected error",
+        "unhandled error",
+        "fatal error",
+        "critical error",
+        "connection to upstream failed",
         "service_is_down",
     ];
     let lower = text.to_ascii_lowercase();
@@ -12411,6 +12686,18 @@ pub fn is_auth_wording(text: &str) -> bool {
         "invalid api-key",
         "malformed token",
         "token malformed",
+        // Wave 130 batch A: the reversed invalid-
+        // key form beside key invalid / invalid
+        // api key, and the signature-mismatch /
+        // hmac forms beside signature
+        // verification failed, stated no verdict,
+        // so a 400 envelope stopped terminal and
+        // no key rotated.
+        "invalid key",
+        "signature mismatch",
+        "signature does not match",
+        "hmac verification failed",
+        "hmac mismatch",
         "malformed_token",
     ];
     let lower = text.to_ascii_lowercase();
@@ -12994,6 +13281,19 @@ pub fn is_permission_wording(text: &str) -> bool {
         "not enabled for your account",
         "beta access required",
         "not available for your account",
+        // Wave 130 batch A: the not-on-the-
+        // allowlist form beside allowlist
+        // required, the account/organization-
+        // not-verified forms beside verification
+        // required, and the is-denied forms
+        // beside access denied / permission
+        // denied stated no verdict.
+        "not on the allowlist",
+        "account not verified",
+        "organization not verified",
+        "organisation not verified",
+        "access is denied",
+        "permission is denied",
         "not available for this account",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13305,6 +13605,12 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "model_discontinued",
         "model-discontinued",
         "model.discontinued",
+        // Wave 130 batch A: the route-not-found
+        // dead-candidate form beside endpoint
+        // not found / deployment not found.
+        "route not found",
+        "route_not_found",
+        "route-not-found",
         "modeldiscontinued",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -13722,6 +14028,17 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "platform_status",
             "platformStatus",
             "vendor_status",
+            // Wave 130 batch A: error-id/key/
+            // state and slug typed fields state
+            // the same verdict as error_code.
+            "error_id",
+            "errorId",
+            "error_key",
+            "errorKey",
+            "error_state",
+            "errorState",
+            "state",
+            "slug",
             "vendorStatus",
         ] {
             if let Some(code) = value.get(field).and_then(numeric_code_value) {
@@ -13847,7 +14164,12 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "payload",
             "body",
             "output",
+            "envelope",
             "meta",
+            // Wave 130 batch A: a stated wait
+            // nested under a headers object paced
+            // nothing beside the meta wrapper.
+            "headers",
             "inner",
             "nested",
             "child_error",
@@ -15089,6 +15411,72 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "account past due",
         "past due balance",
         "past-due balance",
+        // Wave 130 batch A: the reversed overdue/
+        // unpaid/past-due, no-funds, empty-wallet,
+        // subscription-ended, and membership-
+        // expired account states above, and the
+        // insufficient/depleted/exhausted balance
+        // and inactive/locked/closed/terminated/
+        // banned/blocked/suspended account states
+        // that already booked 402 as billing
+        // wording, stated no clear-account
+        // verdict, so the sibling skip and the
+        // quota-dead reopen never engaged and
+        // siblings re-burned the account.
+        "overdue invoice",
+        "overdue_invoice",
+        "past due invoice",
+        "past_due_invoice",
+        "invoice past due",
+        "invoice_past_due",
+        "bill overdue",
+        "overdue bill",
+        "unpaid bill",
+        "bill unpaid",
+        "invoice unpaid",
+        "payment past due",
+        "past due payment",
+        "no funds",
+        "no funds remaining",
+        "no_funds_remaining",
+        "funds insufficient",
+        "funds are insufficient",
+        "credits insufficient",
+        "credits are depleted",
+        "empty wallet",
+        "wallet is empty",
+        "subscription ended",
+        "subscription_ended",
+        "subscription has ended",
+        "membership expired",
+        "membership_expired",
+        "membership has expired",
+        "balance is depleted",
+        "funds are depleted",
+        "account is inactive",
+        "account is locked",
+        "account is closed",
+        "credits remaining is zero",
+        "balance remaining is zero",
+        "insufficient balance",
+        "balance too low",
+        "credits depleted",
+        "insufficient funds",
+        "balance depleted",
+        "balance exhausted",
+        "credits exhausted",
+        "credit exhausted",
+        "free credits exhausted",
+        "account inactive",
+        "account locked",
+        "account closed",
+        "account terminated",
+        "account deactivated",
+        "account banned",
+        "account blocked",
+        "account suspended",
+        "account disabled",
+        "billing account suspended",
         "balance past due",
     ];
     let lower = text.to_ascii_lowercase();
@@ -15791,6 +16179,17 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "platform_status",
             "platformStatus",
             "vendor_status",
+            // Wave 130 batch A: error-id/key/
+            // state and slug typed fields state
+            // the same verdict as error_code.
+            "error_id",
+            "errorId",
+            "error_key",
+            "errorKey",
+            "error_state",
+            "errorState",
+            "state",
+            "slug",
             "vendorStatus",
         ] {
             match value.get(field) {
@@ -15957,6 +16356,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 "explanation",
                 "reason_text",
                 "hint",
+                "note",
+                "err",
+                "error_string",
+                "msg_text",
+                "status_text",
+                "statusText",
                 "text",
                 "failure_reason",
                 "error_reason",
@@ -16080,7 +16485,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "payload",
             "body",
             "output",
+            "envelope",
             "meta",
+            // Wave 130 batch A: a stated wait
+            // nested under a headers object paced
+            // nothing beside the meta wrapper.
+            "headers",
             "inner",
             "nested",
             "child_error",
@@ -16273,6 +16683,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "explanation",
             "reason_text",
             "hint",
+            "note",
+            "err",
+            "error_string",
+            "msg_text",
+            "status_text",
+            "statusText",
             "text",
             "failure_reason",
             "error_reason",
@@ -16417,6 +16833,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "explanation",
             "reason_text",
             "hint",
+            "note",
+            "err",
+            "error_string",
+            "msg_text",
+            "status_text",
+            "statusText",
             "text",
             "failure_reason",
             "error_reason",
@@ -16537,7 +16959,12 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "payload",
             "body",
             "output",
+            "envelope",
             "meta",
+            // Wave 130 batch A: a stated wait
+            // nested under a headers object paced
+            // nothing beside the meta wrapper.
+            "headers",
             "inner",
             "nested",
             "child_error",
@@ -16679,6 +17106,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                             | "payload"
                             | "body"
                             | "output"
+                            | "envelope"
                             | "meta"
                             | "inner"
                             | "nested"
@@ -23596,6 +24024,342 @@ mod in_stream_error_status_tests {
             }
         }
         for prose in ["pin is incorrect", "passcode is invalid"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn overdue_invoice_no_funds_and_friends_wave130() {
+        // Wave 130 batch A: the reversed overdue/
+        // unpaid/past-due invoice and bill forms
+        // beside invoice overdue / unpaid invoice /
+        // account past due, the no-funds and
+        // reversed insufficient-funds/credits forms
+        // beside insufficient funds, the empty-
+        // wallet form beside wallet empty / empty
+        // balance, the subscription-ended and
+        // membership-expired forms beside trial
+        // ended / subscription expired, the hit/
+        // hitting/reached rate-limit forms
+        // (in-stream booked them 429 by its
+        // rate-limit message arm; the detail twin
+        // stopped terminal beside hit the rate
+        // limit), the peak-demand / high-load /
+        // heavy-traffic and worker/backend-
+        // overloaded forms (in-stream 529, pre-stream
+        // terminal beside engine overloaded), the
+        // something-went-wrong transient sentences
+        // beside network error /
+        // unknown error, the reversed invalid-key
+        // and signature-mismatch/hmac auth forms,
+        // the not-on-the-allowlist and not-verified
+        // permission forms, and the exceeds-maximum-
+        // length / exceeded-context overflow and
+        // route-not-found dead-candidate forms
+        // stated no verdict or the wrong one beside
+        // their twins, so a 400 envelope stopped
+        // terminal, no key rotated or cooled, and
+        // siblings re-burned the account. The
+        // insufficient/depleted/exhausted balance
+        // and inactive/locked/closed/terminated/
+        // banned/blocked/suspended account states
+        // already booked 402 as billing wording but
+        // stated no clear-account verdict, so the
+        // sibling skip never engaged. Each shape
+        // proven failing pre-fix by differential
+        // probe (400 terminal / generic 502 /
+        // 529-for-403 / clear=false).
+        for (message, want) in [
+            ("overdue invoice", 402u16),
+            ("past due invoice", 402),
+            ("invoice past due", 402),
+            ("bill overdue", 402),
+            ("overdue bill", 402),
+            ("unpaid bill", 402),
+            ("invoice unpaid", 402),
+            ("payment past due", 402),
+            ("past due payment", 402),
+            ("no funds", 402),
+            ("no funds remaining", 402),
+            ("funds insufficient", 402),
+            ("funds are insufficient", 402),
+            ("credits insufficient", 402),
+            ("credits are depleted", 402),
+            ("empty wallet", 402),
+            ("wallet is empty", 402),
+            ("subscription ended", 402),
+            ("subscription has ended", 402),
+            ("membership expired", 402),
+            ("membership has expired", 402),
+            ("balance is depleted", 402),
+            ("funds are depleted", 402),
+            ("account is inactive", 402),
+            ("account is locked", 402),
+            ("account is closed", 402),
+            ("credits remaining is zero", 402),
+            ("balance remaining is zero", 402),
+            ("hit rate limit", 429),
+            ("hitting rate limit", 429),
+            ("reached rate limit", 429),
+            ("rate limits exceeded", 429),
+            ("quota limits exceeded", 429),
+            ("quota insufficient", 429),
+            ("no allowance remaining", 429),
+            ("allowance remaining is zero", 429),
+            ("max concurrency reached", 429),
+            ("peak demand", 529),
+            ("demand is high", 529),
+            ("high load", 529),
+            ("load is high", 529),
+            ("heavy traffic", 529),
+            ("worker overloaded", 529),
+            ("workers overloaded", 529),
+            ("backend overloaded", 529),
+            ("workers are busy", 529),
+            ("no server available", 529),
+            ("pool exhausted", 529),
+            ("connection pool exhausted", 529),
+            ("model is not available", 529),
+            ("something went wrong", 502),
+            ("unexpected error", 502),
+            ("unhandled error", 502),
+            ("fatal error", 502),
+            ("critical error", 502),
+            ("connection to upstream failed", 502),
+            ("invalid key", 401),
+            ("signature mismatch", 401),
+            ("signature does not match", 401),
+            ("hmac verification failed", 401),
+            ("hmac mismatch", 401),
+            ("not on the allowlist", 403),
+            ("account not verified", 403),
+            ("organization not verified", 403),
+            ("access is denied", 403),
+            ("permission is denied", 403),
+            // The account/region-scoped is-form keeps
+            // its 403 beside the new overload needle.
+            ("model is not available for your account", 403),
+            ("model is not available in your region", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("overdue_invoice", 402u16),
+            ("past_due_invoice", 402),
+            ("no_funds_remaining", 402),
+            ("subscription_ended", 402),
+            ("membership_expired", 402),
+            ("quota_insufficient", 429),
+        ] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // Overflow / dead-candidate forms book the
+        // candidate-scoped 400 on both surfaces.
+        for message in [
+            "exceeds maximum length",
+            "maximum length exceeded",
+            "exceeded context",
+            "exceeds the context",
+            "input exceeds the maximum",
+            "route not found",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        // The account sentences skip siblings as
+        // their canonical twins do, including the
+        // billing states that booked 402 without a
+        // clear-account verdict.
+        for message in [
+            "overdue invoice",
+            "no funds",
+            "empty wallet",
+            "subscription ended",
+            "membership expired",
+            "insufficient balance",
+            "balance too low",
+            "credits depleted",
+            "insufficient funds",
+            "balance depleted",
+            "balance exhausted",
+            "credits exhausted",
+            "account inactive",
+            "account locked",
+            "account closed",
+            "account terminated",
+            "account deactivated",
+            "account banned",
+            "account blocked",
+            "account suspended",
+            "account disabled",
+            "billing account suspended",
+            "free credits exhausted",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Parameter complaints and bare-word prose
+        // stay the client's / unjudged.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "forbidden characters in the prompt"),
+            400
+        );
+    }
+
+    #[test]
+    fn note_err_envelope_and_wait_wave130() {
+        // Wave 130 batch A: the note/err/
+        // error_string/msg_text message fields and
+        // the status_text/statusText sentence were
+        // missed by every container/field list
+        // beside hint/text, so their verdict read
+        // generic in-stream and the detail
+        // raw-dumped JSON; the envelope wrapper was
+        // missed beside output/meta; the error-id/
+        // key/state and slug typed fields stated no
+        // verdict beside error_code. The bare
+        // throttle/sleep/pause wait fields, the
+        // x-rate-limit-reset / next-available /
+        // unlocks-at epoch fields, and
+        // a wait nested under a headers object
+        // paced nothing beside their twins.
+        for body in [
+            json!({"error": {"note": "quota exceeded"}}),
+            json!({"error": {"err": "quota exceeded"}}),
+            json!({"error": {"error_string": "quota exceeded"}}),
+            json!({"error": {"msg_text": "quota exceeded"}}),
+            json!({"error": {"statusText": "quota exceeded"}}),
+            json!({"error": {"status_text": "quota exceeded"}}),
+            json!({"envelope": {"error": {"message": "quota exceeded"}}}),
+            json!({"error": {"error_id": "quota_exceeded", "message": "error"}}),
+            json!({"error": {"error_key": "quota_exceeded", "message": "error"}}),
+            json!({"error": {"error_state": "quota_exceeded", "message": "error"}}),
+            json!({"error": {"state": "quota_exceeded", "message": "error"}}),
+            json!({"error": {"slug": "quota_exceeded", "message": "error"}}),
+            json!({"error": {"note": "invalid api key"}}),
+        ] {
+            let want = if body.to_string().contains("invalid") {
+                401
+            } else {
+                429
+            };
+            assert_eq!(in_stream_error_status(&body).0, want, "in-stream {body}");
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {body} detail {detail}"
+            );
+            assert!(!detail.starts_with('{'), "{body} detail {detail}");
+        }
+        for body in [
+            json!({"error": {"message": "slow", "throttle": 90}}),
+            json!({"error": {"message": "slow", "sleep": 90}}),
+            json!({"error": {"message": "slow", "sleep_for": 90}}),
+            json!({"error": {"message": "slow", "pause": 90}}),
+            json!({"error": {"message": "slow", "headers": {"retry-after": 90}}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait(&body),
+                Some(Duration::from_secs(90)),
+                "{body}"
+            );
+        }
+        const NOW: u64 = 1_800_000_000;
+        for body in [
+            json!({"error": {"message": "slow", "x-rate-limit-reset": NOW + 90}}),
+            json!({"error": {"message": "slow", "next_available": NOW + 90}}),
+            json!({"error": {"message": "slow", "unlocks_at": NOW + 90}}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(Duration::from_secs(90)),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_card_labels_wave130() {
+        // Wave 130 batch A: the cvv/cvc, card-
+        // number/credit-card, iban/ssn, and
+        // 2fa/totp-code labels leaked whole beside
+        // security code / verification code / otp,
+        // in colon, is, equals, and quoted forms
+        // alike, with cvv/cvc under the short-code
+        // floor so cvv-is-incorrect prose stays
+        // intact.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "cvv",
+            "cvc",
+            "card number",
+            "card_number",
+            "credit card",
+            "credit-card",
+            "credit_card",
+            "iban",
+            "ssn",
+            "2fa code",
+            "2fa_code",
+            "totp code",
+            "totp_code",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        // A 3-digit card code is the credential.
+        assert_eq!(
+            scrub_upstream_error_message("error cvv: 123 end"),
+            "error cvv: [redacted] end"
+        );
+        assert_eq!(
+            scrub_upstream_error_message("error \"cvv\": \"123\" end"),
+            "error \"cvv\": \"[redacted]\" end"
+        );
+        for prose in ["cvv is incorrect", "cvc is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }

@@ -688,6 +688,71 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "past due balance",
         "past-due balance",
         "balance past due",
+        // Wave 130 batch A: the reversed overdue/
+        // unpaid/past-due, no-funds, empty-wallet,
+        // subscription-ended, and membership-
+        // expired account states, and the
+        // insufficient/depleted/exhausted balance
+        // and inactive/locked/closed/terminated/
+        // banned/blocked/suspended account states
+        // scope to the provider as out-of-credits
+        // does, as core clear-account judges;
+        // judged model-scope, siblings re-burned
+        // the account.
+        "overdue invoice",
+        "overdue_invoice",
+        "past due invoice",
+        "past_due_invoice",
+        "invoice past due",
+        "invoice_past_due",
+        "bill overdue",
+        "overdue bill",
+        "unpaid bill",
+        "bill unpaid",
+        "invoice unpaid",
+        "payment past due",
+        "past due payment",
+        "no funds",
+        "no funds remaining",
+        "no_funds_remaining",
+        "funds insufficient",
+        "funds are insufficient",
+        "credits insufficient",
+        "credits are depleted",
+        "empty wallet",
+        "wallet is empty",
+        "subscription ended",
+        "subscription_ended",
+        "subscription has ended",
+        "membership expired",
+        "membership_expired",
+        "membership has expired",
+        "balance is depleted",
+        "funds are depleted",
+        "account is inactive",
+        "account is locked",
+        "account is closed",
+        "credits remaining is zero",
+        "balance remaining is zero",
+        "insufficient balance",
+        "balance too low",
+        "credits depleted",
+        "insufficient funds",
+        "balance depleted",
+        "balance exhausted",
+        "credits exhausted",
+        "credit exhausted",
+        "free credits exhausted",
+        "account inactive",
+        "account locked",
+        "account closed",
+        "account terminated",
+        "account deactivated",
+        "account banned",
+        "account blocked",
+        "account suspended",
+        "account disabled",
+        "billing account suspended",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
         "insufficientquota",
@@ -3623,6 +3688,81 @@ mod tests {
             "invalid model",
             "model no longer available",
             "input exceeds context",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+
+    #[test]
+    fn overdue_invoice_no_funds_and_friends_wave130() {
+        // Wave 130 batch A: the reversed overdue/
+        // unpaid/past-due invoice, no-funds, empty-
+        // wallet, subscription-ended, and
+        // membership-expired account states stopped
+        // terminal on a 400 envelope in the
+        // classifier too, where the in-stream twin
+        // books 402; they book the provider-scoped
+        // account verdict as their invoice-overdue /
+        // unpaid-invoice twins do. The billing
+        // states that already booked 402
+        // (insufficient balance, account suspended)
+        // cooled one model at model scope, so
+        // siblings re-burned the account. The
+        // pacing, overload, transient, auth,
+        // permission, dead-candidate, and overflow
+        // sentences book their candidate verdicts
+        // likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "overdue invoice",
+            "past due invoice",
+            "invoice past due",
+            "no funds",
+            "empty wallet",
+            "subscription ended",
+            "membership expired",
+            "insufficient balance",
+            "account suspended",
+            "account blocked",
+            "request failed (code: overdue_invoice)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "hit rate limit",
+            "quota insufficient",
+            "max concurrency reached",
+            "peak demand",
+            "worker overloaded",
+            "something went wrong",
+            "invalid key",
+            "signature mismatch",
+            "not on the allowlist",
+            "account not verified",
+            "route not found",
+            "exceeds maximum length",
         ] {
             let outcome = c.classify(400, body, 0);
             assert!(
