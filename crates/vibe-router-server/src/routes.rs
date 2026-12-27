@@ -16629,6 +16629,22 @@ fn admin_payload_response(
             "server_error",
             "internal_error",
         ),
+        // Transient build failure (wave 128 batch B):
+        // the dedicated build thread could not spawn
+        // under load — retryable, exactly as the models
+        // listing answers the same spawn failure (wave
+        // 127), never a terminal internal error.
+        Err(crate::state::AdminPayloadError::Transient(message)) => {
+            let mut resp = admin_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &message,
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            resp
+        }
         // Cold poll past the cold bound (wave 120 batch
         // B): retryable, like the assignment/models cold
         // verdict; the flight lands the build for the
@@ -16687,7 +16703,7 @@ pub async fn api_status(
             .await
             .map_err(|e| {
                 tracing::warn!("api status build failed: {e}");
-                crate::state::AdminPayloadError::Build("status build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("status", &e)
             })
         })
         .await;
@@ -17113,7 +17129,7 @@ pub async fn api_connect(
             .await
             .map_err(|e| {
                 tracing::warn!("api connect build failed: {e}");
-                crate::state::AdminPayloadError::Build("connect build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("connect", &e)
             })?
             .map_err(crate::state::AdminPayloadError::Build)
         })
@@ -17646,7 +17662,7 @@ pub async fn api_providers(
             .await
             .map_err(|e| {
                 tracing::warn!("api providers build failed: {e}");
-                crate::state::AdminPayloadError::Build("providers build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("providers", &e)
             })
         })
         .await;
@@ -18736,7 +18752,7 @@ pub async fn api_combos(
             .await
             .map_err(|e| {
                 tracing::warn!("api combos build failed: {e}");
-                crate::state::AdminPayloadError::Build("combos build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("combos", &e)
             })
         })
         .await;
@@ -20049,7 +20065,7 @@ pub async fn api_rates(
             .await
             .map_err(|e| {
                 tracing::warn!("api rates build failed: {e}");
-                crate::state::AdminPayloadError::Build("rates build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("rates", &e)
             })
         })
         .await;
@@ -20583,7 +20599,7 @@ pub async fn api_health(
             .await
             .map_err(|e| {
                 tracing::warn!("api health build failed: {e}");
-                crate::state::AdminPayloadError::Build("health build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("health", &e)
             })
         })
         .await;
@@ -21178,7 +21194,7 @@ pub async fn api_free_tiers(
             .await
             .map_err(|e| {
                 tracing::warn!("api free-tiers build failed: {e}");
-                crate::state::AdminPayloadError::Build("free-tiers build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("free-tiers", &e)
             })
         })
         .await;
@@ -29768,6 +29784,63 @@ mod wave24_admin_tests {
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = body_json(resp).await;
         assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
+    }
+
+    /// Wave 128 batch B: every admin payload surface
+    /// (status/connect/providers/combos/rates/health/
+    /// free-tiers, and metrics beside them) discarded
+    /// its dedicated-thread error into a generic
+    /// terminal 500 `internal_error` — including a
+    /// thread-spawn failure under load, which the
+    /// models listing answers retryable 503 +
+    /// Retry-After since wave 127 because transient
+    /// thread exhaustion is not a build failure. A
+    /// panicking build segment keeps the 500; the
+    /// spawn detail stays in the log.
+    #[tokio::test]
+    async fn admin_build_spawn_failure_retryable_wave128() {
+        for surface in [
+            "status",
+            "connect",
+            "providers",
+            "combos",
+            "rates",
+            "health",
+            "free-tiers",
+            "metrics",
+        ] {
+            let resp = admin_payload_response(Err(crate::state::AdminPayloadError::build_failed(
+                surface,
+                &format!(
+                    "api-{surface} thread spawn failed: Resource temporarily \
+                         unavailable (os error 11)"
+                ),
+            )));
+            assert_eq!(
+                resp.status(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{surface} spawn failure is retryable"
+            );
+            assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+            assert!(
+                !body.to_string().contains("os error"),
+                "detail leaked: {body}"
+            );
+            let resp = admin_payload_response(Err(crate::state::AdminPayloadError::build_failed(
+                surface,
+                &format!("api-{surface} thread panicked"),
+            )));
+            assert_eq!(
+                resp.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "{surface} panic stays terminal"
+            );
+            assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "internal_error", "{body}");
+        }
     }
 
     /// Wave 24 #6: combo update without `description`

@@ -213,7 +213,7 @@ pub async fn api_metrics(
             .await
             .map_err(|e| {
                 tracing::warn!("api metrics build failed: {e}");
-                crate::state::AdminPayloadError::Build("metrics build failed".to_string())
+                crate::state::AdminPayloadError::build_failed("metrics", &e)
             })
         })
         .await;
@@ -233,6 +233,24 @@ pub async fn api_metrics(
             "server_error",
             "internal_error",
         ),
+        // Transient build failure (wave 128 batch B):
+        // the dedicated render thread could not spawn
+        // under load — retryable 503 + Retry-After,
+        // like the other admin surfaces and the models
+        // listing (wave 127).
+        Err(crate::state::AdminPayloadError::Transient(message)) => {
+            let mut resp = crate::routes::admin_error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                &message,
+                "server_error",
+                "service_unavailable",
+            );
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_static("1"),
+            );
+            resp
+        }
         // Cold scrape past the cold bound (wave 120
         // batch B): retryable 503 + Retry-After, like
         // the other admin surfaces; the flight lands

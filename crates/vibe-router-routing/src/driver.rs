@@ -1372,7 +1372,34 @@ where
                     cand.model.split('/').next().unwrap_or(&cand.model)
                 })
                 .map(|(kept, _skipped)| kept)
-                .map_err(RouterError::BadRequest)?,
+                .map_err(|detail| {
+                    // Replay-pending preference verdict
+                    // (wave 128 batch B, the count twin of
+                    // wave 127): the generating walk
+                    // answers retryable 503 while the
+                    // catalog replay may still register
+                    // the named provider (or a further
+                    // chain member); flattening the same
+                    // refusal to a terminal 400 here told
+                    // the count client the preference was
+                    // wrong moments before it landed. The
+                    // terminal 400 returns once the replay
+                    // lands.
+                    if self.registry.catalog_replay_pending() {
+                        RouterError::AllUnavailable {
+                            requested: requested.clone(),
+                            detail: format!(
+                                "{detail}; remote catalog replay is still pending, \
+                                 so the named provider may register momentarily — \
+                                 retry shortly"
+                            ),
+                            retry_after_secs: Some(1),
+                            upstream: Box::default(),
+                        }
+                    } else {
+                        RouterError::BadRequest(detail)
+                    }
+                })?,
             None => eligible,
         };
         // Head-shaping stages, in the generating walk's

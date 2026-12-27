@@ -2315,17 +2315,41 @@ impl SerializedPayload {
 /// Why an admin payload build failed, in the shapes
 /// the handlers answer: a storage read failure (the
 /// persistence envelope), a build failure (the admin
-/// internal-error envelope), or a cold poll past the
-/// cold bound (wave 120 batch B: the retryable 503 +
-/// Retry-After assignment/models already answer, while
-/// the flight keeps owning the build). The flight
-/// carries the distinction so sharing a build never
-/// changes a surface's error shape.
+/// internal-error envelope), a transient build failure
+/// (wave 128 batch B: the dedicated build thread could
+/// not spawn under load — retryable 503 + Retry-After,
+/// exactly as the models listing answers the same
+/// spawn failure since wave 127, never a terminal
+/// internal error), or a cold poll past the cold bound
+/// (wave 120 batch B: the retryable 503 + Retry-After
+/// assignment/models already answer, while the flight
+/// keeps owning the build). The flight carries the
+/// distinction so sharing a build never changes a
+/// surface's error shape.
 #[derive(Debug, Clone)]
 pub(crate) enum AdminPayloadError {
     Persistence(String),
     Build(String),
+    Transient(String),
     ColdComputing,
+}
+
+impl AdminPayloadError {
+    /// Classify one dedicated-thread build failure for
+    /// `surface`: a spawn failure is transient thread
+    /// exhaustion (retryable), a panicking segment is
+    /// the terminal build failure. The detail stays in
+    /// the caller's log line either way; the wire
+    /// message names only the surface.
+    pub(crate) fn build_failed(surface: &str, detail: &str) -> Self {
+        if detail.contains("thread spawn failed") {
+            Self::Transient(format!(
+                "{surface} build could not start under load; retry shortly"
+            ))
+        } else {
+            Self::Build(format!("{surface} build failed"))
+        }
+    }
 }
 
 /// The admin surfaces whose payload builds
