@@ -297,7 +297,19 @@ mock_ready() { # $1 = port, $2 = expected owned_by
     kill -0 "$MOCK_PID" 2>/dev/null || return 1
     curl -fsS -m 2 "http://127.0.0.1:$1/v1/models" 2>/dev/null | python3 -c '
 import json, sys
-resp = json.load(sys.stdin)
+# Wave 130 batch C: duplicate keys never judge
+# last-wins on the identity/models beats either
+# (the wave-129 completion twin): an error
+# envelope overwritten by "error":null beside the
+# demo ids read as our own process answering.
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert not resp.get("error"), resp
 data = resp["data"]
 assert any(m["id"] == "demo-model" and m.get("owned_by") == sys.argv[1]
@@ -308,7 +320,14 @@ router_ready() {
     kill -0 "$ROUTER_PID" 2>/dev/null || return 1
     curl -fsS -m 2 "$BASE/v1/models" 2>/dev/null | python3 -c '
 import json, sys
-resp = json.load(sys.stdin)
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert not resp.get("error"), resp
 ids = [m["id"] for m in resp["data"]]
 assert "demo" in ids, ids
@@ -350,11 +369,21 @@ router_ready || fail "router did not come up as the demo instance on $BASE (demo
 beat "4. Models: the demo combo is addressable next to both providers"
 curl -fsS -m 30 "$BASE/v1/models" | python3 -c '
 import json, sys
-resp = json.load(sys.stdin)
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert not resp.get("error"), resp
 ids = [m["id"] for m in resp["data"]]
 print("  " + ", ".join(ids))
 assert "demo" in ids, "demo combo missing from /v1/models"
+# Wave 130 batch C: duplicate ids inflated the
+# printed catalog the beat claims to show.
+assert len(set(ids)) == len(ids), ids
 '
 
 completion() { # $1 = model, $2 = header dump file
@@ -390,6 +419,16 @@ def strict_object(pairs):
     return obj
 resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert isinstance(resp, dict) and not resp.get("error"), resp
+# Wave 130 batch C: object "banana" and negative
+# usage figures beside the exact expected content
+# completed the demo (the proof.sh twin).
+assert resp.get("object") in (None, "chat.completion"), resp
+usage = resp.get("usage")
+assert usage is None or (isinstance(usage, dict) and all(
+    usage.get(k) is None
+    or (type(usage.get(k)) is int and usage.get(k) >= 0)
+    for k in ("prompt_tokens", "completion_tokens",
+              "total_tokens"))), resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
 finish = choice.get("finish_reason")
@@ -418,6 +457,8 @@ for other in resp["choices"][1:]:
     other_message = other.get("message")
     assert isinstance(other_message, dict) \
         and other_message.get("role") == "assistant" \
+        and (other_message.get("content") is None
+             or isinstance(other_message.get("content"), str)) \
         and not other_message.get("refusal"), resp
 content = message["content"]
 assert isinstance(content, str), content
@@ -597,6 +638,13 @@ assert stop is None or (
         "end_turn", "stop_sequence", "tool_use")), resp
 assert all(isinstance(b, dict) and b.get("type") not in ("error", "refusal")
            and not b.get("error") for b in resp.get("content", [])), resp
+# Wave 130 batch C: negative usage figures beside
+# the expected text completed the demo.
+usage = resp.get("usage")
+assert usage is None or (isinstance(usage, dict) and all(
+    usage.get(k) is None
+    or (type(usage.get(k)) is int and usage.get(k) >= 0)
+    for k in ("input_tokens", "output_tokens"))), resp
 assert "mock-backup" in text, text
 '
 
@@ -637,6 +685,18 @@ resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 # the priced-zero assert (Python False == 0).
 assert not resp.get("error"), resp
 assert resp["data"][0]["embedding"] == [0.1, 0.2, 0.3], resp
+# Wave 130 batch C: only data[0] was judged, so a
+# second entry stating error / a non-numeric
+# embedding beside the exact first completed the
+# demo (the second-choice twin); every stated
+# entry must be a clean numeric embedding.
+assert isinstance(resp["data"], list) and resp["data"], resp
+for entry in resp["data"]:
+    assert isinstance(entry, dict) and not entry.get("error"), resp
+    embedding = entry.get("embedding")
+    assert isinstance(embedding, list) and embedding and all(
+        type(x) in (int, float) and x == x
+        and abs(x) != float("inf") for x in embedding), resp
 # The mock model states a zero price, so the recorded cost is a
 # priced true 0 injected into usage — not unknown/unpriced.
 # Type-exact: a bool is not a priced zero.
