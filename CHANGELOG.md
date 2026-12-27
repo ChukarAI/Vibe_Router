@@ -6,6 +6,69 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 124 numbers/deploy**: binary
+  17,636,568 bytes (17.64 MB / 16.82 MiB, sha256
+  `8c8c9567...686`), 2927 tests listed (2926
+  pass, sole failure the sandbox UDP-loopback
+  environmental), local models 62 entries (22
+  stated tier: strong 7; 50 latency p50, 51
+  offer), Rust 289,244 lines (crates .rs), demo
+  12 beats exit 0. Local deploy runs the
+  wave-124 binary (sha256 verified): assignment
+  200, models 200, all roles ready
+  `observed_success`, bounded `daily-free` exact
+  OK in 2.48s. External VM sync in the wave-124
+  delta.
+- **Wave 124 batch A quota/key**: message
+  spellings of verdicts whose typed codes
+  already booked them stopped terminal on a 400
+  envelope so no key rotated, cooled, or skipped
+  siblings while the in-stream twin booked the
+  verdict (rate-limit sentences, quota
+  is-exhausted/resets, billing-is-not-active,
+  organization-has-been-restricted,
+  card-was-declined, trial-period-has-ended,
+  api-key-has-expired, use-a-valid-api-key,
+  model-is-warming-up); no-providers-available,
+  capacity_limit, upstream-connection-error,
+  engine-dead, service-degraded,
+  try-again-later, Bedrock
+  ProvisionedThroughputExceededException,
+  LiteLLM ContentPolicyViolationError, and the
+  gRPC UNAVAILABLE/ABORTED typed names stated no
+  verdict in any layer; restricted-account
+  typed codes and billing/card/trial spellings
+  joined the clear-account sibling-skip list;
+  the Baidu `error_msg` message field is now
+  judged beside its `err_msg`/`errorMsg` twins;
+  wait-time/retry-wait/wait-for/block/reset
+  seconds, retry-ms, and not-before stated
+  waits pace; the `secret_access` label plus
+  Tencent AKID, Volcengine AKLT, and Baidu
+  ALTAK/bce-v3 key shapes are scrubbed. Bare
+  `limit_reached`, too-many-tokens, the
+  service_unavailable 502/503 split, and 402
+  multi-key stay deferred/untouched.
+- **Wave 124 batch B load/assignment**: a
+  landed payload error evicted the last good
+  payload, turning a warm admin surface cold
+  after one transient failure; the last good
+  payload is now kept and served stale at the
+  wait bound while a rebuild runs.
+- **Wave 124 batch C first-touch**: a Docker
+  CMD override naming no config (bare serve,
+  bare flags, or no arguments) planted no
+  default, so the binary served its minimal
+  empty config on loopback with the published
+  port dead, the healthcheck green, and a
+  mounted /data config ignored from any other
+  working directory; proof.sh judged assignment
+  by some-roles-all-ready, so a single ready
+  boss role scored all roles ready and a full
+  9/9; and a first serve in a clone left an
+  untracked vibe-router.db.lock that neither
+  .gitignore nor .dockerignore covered. All
+  three closed.
 - **Wave 123 numbers/deploy**: binary
   17,624,664 bytes (17.62 MB / 16.81 MiB, sha256
   `6d79ea53...592`), 2923 tests listed (batch C
