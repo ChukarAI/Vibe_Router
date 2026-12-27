@@ -6,6 +6,105 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 128 numbers/deploy**: binary
+  17,704,984 bytes (17.70 MB / 16.89 MiB, sha256
+  `30814487...f939`), 2961 tests listed (2959
+  pass in the full run; failures were the
+  sandbox UDP-loopback environmental and a
+  stale wave-101 static needle for the old
+  latency spelling, updated and isolated-pass,
+  so 2960 adjusted), local models 63 entries
+  (23 stated tier: strong 7, standard 12,
+  weak 4; 51 latency p50, 52 offer), Rust
+  293,664 lines (crates .rs). Local deploy runs
+  the wave-128 binary (sha256 verified):
+  assignment 200, models 200, all roles ready
+  `observed_success`; one bounded `daily-free`
+  completion answered fast 429 quota (free
+  allowance exhausted upstream, no hang).
+  External VM sync in the wave-128 delta.
+- **Wave 128 batch A quota/key**: overdue/
+  unpaid/outstanding payment, has-been-exceeded
+  quota, no-quota-left, plan-limit-reached,
+  frequency/too-frequent pacing, servers-busy/
+  engine-overloaded/at-capacity/maintenance,
+  socket-hang-up/service-interrupted/retry-
+  later, bad/unknown/unrecognized credential,
+  ip-address/model-access permission, and
+  response-filtered sentences and the monthly/
+  token/quota/free/plan/hourly/weekly named-
+  quota, frequency/burst/concurrent/parallel/
+  minute named-limit, spend/budget-cap,
+  billing/payment-issue, promo-expired, and
+  maintenance typed codes stated no verdict or
+  only the in-stream generic 502 beside their
+  twins, so a 400 envelope stopped terminal
+  with no key rotation and siblings re-burned
+  the account; bounded code needles, in-stream
+  vocabulary arms, and clear-account/provider-
+  scope entries now book both surfaces alike
+  while named-limit parameter complaints and
+  spaced generic error prose stay prose.
+  Diagnostics/violations/reasons/messages
+  containers and the payload/body wrappers and
+  a `reason_text` field are read like their
+  twins. Refill/replenish wait verbs, seconds
+  stated-wait fields in message text, and the
+  `throttle_delay` body field pace as stated.
+  The secret scrub covers the remaining spaced
+  credential labels and every single-word label
+  in the is form under a long-value floor.
+  Bare `limit_reached`, too-many-tokens, the
+  service_unavailable 502/503 split, bare
+  capacity-exceeded wording, bare revoked/
+  suspended/disabled/expired codes, and 402
+  multi-key stay deferred/untouched.
+- **Wave 128 batch B load/assignment**: the
+  count_tokens head selection was the remaining
+  catalog replay-pending provider-preference
+  terminal verdict: an only/order slug naming
+  a provider the snapshot replay had not
+  registered yet, or an ignore covering every
+  standing member, answered terminal 400 on
+  the count surface while the generating walk
+  answers retryable 503 + Retry-After while
+  pending; the count verdict now matches, with
+  zero upstream contact either way. Every
+  admin payload surface (status/connect/
+  providers/combos/rates/health/free-tiers)
+  and the metrics scrape discarded its
+  dedicated-thread build error into a generic
+  terminal 500, including thread-spawn failure
+  under load; a typed transient verdict now
+  answers 503 + Retry-After for spawn failures
+  on all eight surfaces, a panicking segment
+  keeps 500 `internal_error`, and real storage
+  failures keep the persistence envelope.
+  Instance lock, catalog readiness gate, cold
+  cap, and 402 multi-key stay deferred.
+- **Wave 128 batch C first-touch**: proof.sh
+  judged terminal labels by denylist, so a
+  stub stating finish_reason/stop_reason
+  "banana" beside plausible content scored a
+  full 9/9 on chat, messages, and the stream;
+  only the clean labels each surface emits
+  (stop/tool_calls/function_call,
+  end_turn/stop_sequence/tool_use) count now,
+  in proof.sh and the demo.sh twins. The
+  catalog latency figure accepted Infinity,
+  counting a junk figure as stated; latency
+  must be finite. An Anthropic error block
+  beside a text block and a Responses error/
+  refusal output item beside top-level
+  output_text passed; no error block/item may
+  ride beside the text. An assignment stating
+  offline_fallback_recommended true beside
+  four ready roles passed, a combination the
+  router never emits. Honest proof still 9/9,
+  demo all 12 beats exit 0. Old v0.1.0,
+  install.ps1/Docker suitable-machine proof,
+  and intro rehearsal stay deferred.
+
 - **Wave 127 numbers/deploy**: binary
   17,681,016 bytes (17.68 MB / 16.86 MiB, sha256
   `758bed52...af7`), 2954 tests listed (2951
