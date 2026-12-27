@@ -6,6 +6,82 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 125 numbers/deploy**: binary
+  17,646,200 bytes (17.65 MB / 16.83 MiB, sha256
+  `7514aaf8...31e`), 2937 tests listed (2936
+  pass, sole failure the sandbox UDP-loopback
+  environmental), local models 62 entries (22
+  stated tier: strong 7; 50 latency p50, 51
+  offer), Rust 290,295 lines (crates .rs). Local
+  deploy runs the wave-125 binary (sha256
+  verified): assignment 200, models 200, all
+  roles ready `observed_success`; one bounded
+  `daily-free` completion answered 429
+  quota_exceeded in 2.62s (upstream free-token
+  allowance reached, no hang). External VM sync
+  in the wave-125 delta.
+- **Wave 125 batch A quota/key**: camelCase
+  and snake_case message, typed-field,
+  container, and stated-wait spellings one error
+  reader judged and another missed now book the
+  same verdict everywhere, so a quota stated
+  only under `detailMessage` or inside
+  `error_chain` no longer reads as a generic 502
+  and a camelCase retry wait floors the
+  cooldown; the underscore and rpm/tpm
+  spellings of a stated per-model scope win over
+  the clear-account and provider readings as
+  their spaced twins do, so one model pacing
+  window no longer skips siblings, floors the
+  key at quota scale, or cools the whole
+  provider; bare typed `not_found`,
+  `resource_not_found`, and
+  `ResourceNotFoundException` fail over as dead
+  candidates pre-stream while keeping the
+  in-stream 404, and bounded gRPC `CANCELLED`,
+  `INTERNAL`, and `UNKNOWN` plus
+  `ConflictException` book the transient
+  candidate fault without swallowing
+  `unknown_model` or `unknown_model_parameter`;
+  camelCase scrub labels that could never match
+  the lowercased text leaked whole and now
+  redact, with the remaining standard key
+  prefixes covered. Bare `limit_reached`,
+  too-many-tokens, the service_unavailable
+  502/503 split, and 402 multi-key stay
+  deferred/untouched.
+- **Wave 125 batch B load/assignment**: an
+  admin store call timed out behind a wedged
+  storage lock or saturated blocking pool
+  answered terminal 500 `persistence_failed` on
+  every mutation surface, while the poll
+  surfaces answered the same wedge retryable
+  503 + Retry-After; the persistence envelope
+  now answers the still-computing verdict
+  retryable and the classifier recognises the
+  caller-bound timed-out shape, while a real
+  storage failure keeps the 500 envelope.
+  Regression test
+  `admin_store_timeout_retryable_wave125`
+  proven pre-fix (500 where 503 was owed).
+- **Wave 125 batch C first-touch**: proof.sh
+  and demo.sh judged completion content without
+  the message role, so a stub echoing the prompt
+  as a user-role completion (or Responses
+  output, Anthropic message, or stream delta)
+  scored a full pass; only assistant text counts
+  now. The Docker healthcheck deleted every
+  space in the ready body, so a spaced status
+  string compacted into the exact ready body;
+  whitespace now strips only outside JSON
+  strings. The installers' loopback-mirror proxy
+  bypass missed the numeric forms curl resolves
+  to loopback and zero-padded IPv6; numeric
+  hosts are now judged by parsed value. A
+  percent-encoded known endpoint earned the 404
+  did-you-mean hint on GET but a bare 404 on
+  POST; the hint now decodes per segment while
+  routing stays exact.
 - **Wave 124 numbers/deploy**: binary
   17,636,568 bytes (17.64 MB / 16.82 MiB, sha256
   `8c8c9567...686`), 2927 tests listed (2926
