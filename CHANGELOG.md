@@ -6,6 +6,80 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 126 numbers/deploy**: binary
+  17,657,304 bytes (17.66 MB / 16.84 MiB, sha256
+  `5ae497d4...bc0`), 2944 tests listed (2941
+  pass in the full run; failures were the
+  sandbox UDP-loopback environmental, a
+  guardrails timing bound exceeded under shared
+  load with that code untouched since wave 88,
+  and a demo guard needle batch C updated and
+  reran green), local models 62 entries (23
+  stated tier: strong 7, standard 12, weak 4;
+  51 latency p50, 52 offer), Rust 290,954 lines
+  (crates .rs). Local deploy runs the wave-126
+  binary (sha256 verified): assignment 200,
+  models 200, all roles ready
+  `observed_success`; one bounded `daily-free`
+  completion answered exact OK in 3.76s.
+  External VM sync in the wave-126 delta.
+- **Wave 126 batch A quota/key**: bare typed
+  codes (quota, allowance, overloaded,
+  permission, billing, deadline, timeout and
+  kin) booked their verdict in-stream while the
+  pre-stream detail twin stopped terminal with
+  no key rotation, cooling, or sibling skip;
+  bounded code needles now book both surfaces
+  alike while the bare words stay prose.
+  Per-minute/concurrent/request-rate and
+  tier-limit codes, reversed quota sentences,
+  is-form balance/suspended, has-expired auth,
+  is-busy overload, and the internal-server-
+  error/bad-gateway reason phrases now book the
+  same fallback verdicts as their canonical
+  twins. The missed `info` error container,
+  stated waits in `*_ms` body/message fields and
+  after delay/wait-time/window-opens verbs, and
+  the secret scrub's spaced api-key label and
+  Alibaba LTAI prefix are covered. Bare
+  `limit_reached`, too-many-tokens, the
+  service_unavailable 502/503 split, and 402
+  multi-key stay deferred/untouched.
+- **Wave 126 batch B load/assignment**: the
+  wedged-writer enqueue drop, reported once by
+  the first flush after it in words the
+  still-computing classifier matched in no arm,
+  answered terminal 500 once the writer
+  recovered enough to report it, while the same
+  wedge answered retryable 503 when the flush
+  itself timed out; the classifier now
+  recognises the shape, so poll and persistence
+  surfaces alike answer retryable 503 +
+  Retry-After and the next poll is the retry it
+  invites, while a dead writer and a real
+  insert failure keep the 500 envelope.
+  Instance lock, catalog readiness gate, cold
+  cap, and 402 multi-key stay
+  deferred/untouched.
+- **Wave 126 batch C first-touch**: proof.sh
+  judged SSE lines, not events, so an error
+  object split across two `data:` lines scored
+  a hostile stub a full 9/9 PASS, and demo.sh
+  died on the same split frame as a bare
+  traceback; both now accumulate SSE events and
+  judge the joined payload, with non-JSON data,
+  a second `[DONE]`, or data after `[DONE]`
+  named errors. The installers carried no
+  download timeout, so a stalled mirror hung
+  install.sh indefinitely; install.sh bounds by
+  total time/stall speed, install.ps1 gains
+  matching `-TimeoutSec` bounds, and the Docker
+  healthcheck probe is bounded inside Docker's
+  own timeout. A 120k-char CLI typo no longer
+  builds a quadratic edit-distance table, and
+  the doubled `/v1` prefix and `.json` suffix
+  spellings earn the did-you-mean 404 hint
+  their twins already had.
 - **Wave 125 numbers/deploy**: binary
   17,646,200 bytes (17.65 MB / 16.83 MiB, sha256
   `7514aaf8...31e`), 2937 tests listed (2936
