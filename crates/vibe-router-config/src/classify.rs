@@ -611,6 +611,19 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         // Wave 126 batch A: see core clear-account.
         "exhausted your quota",
         "exhausted the quota",
+        // Wave 127 batch A: used-up quota/credits
+        // and not-enough/low-balance account states
+        // scope to the provider as exhausted quota
+        // does.
+        "used up your quota",
+        "used up the quota",
+        "quota used up",
+        "credits used up",
+        "used up your credits",
+        "not enough credits",
+        "not enough balance",
+        "low balance",
+        "balance low",
         "exceeded the current quota",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
@@ -3382,6 +3395,50 @@ mod tests {
         // Generic client wording still stops the chain.
         assert!(matches!(
             c.classify(400, "quota field must be a positive integer", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+
+    #[test]
+    fn used_up_and_named_limit_verdicts_wave127() {
+        // Wave 127 batch A: used-up / named-limit /
+        // low-balance verdicts stopped terminal on
+        // a 400 envelope in the classifier too,
+        // where the in-stream twin books the
+        // candidate fault; they book the same
+        // fallback verdicts as their canonical
+        // twins now, provider-scoped where the
+        // account state is clear.
+        let c = classifier(default_error_rules());
+        for body in [
+            "You have used up your quota",
+            "request failed (code: daily_limit)",
+            "request failed (code: usage_limit)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "no capacity",
+            "key is invalid",
+            "not enough credits",
+            "request failed (code: spend_limit)",
+            "request failed (code: overload)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_) | Outcome::FailoverNoCooldown { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "daily_limit parameter out of range", 0),
             Outcome::ClientError { .. }
         ));
     }

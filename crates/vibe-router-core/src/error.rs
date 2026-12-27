@@ -155,6 +155,13 @@ impl UpstreamErrorFields {
                 "error_result",
                 "errorResult",
                 "causes",
+                // Wave 127 batch A: plural error
+                // containers beside errors/causes.
+                "exceptions",
+                "failures",
+                "problems",
+                "issues",
+                "faults",
                 "inner",
                 "nested",
                 "child_error",
