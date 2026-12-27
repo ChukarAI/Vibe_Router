@@ -10094,7 +10094,10 @@ printf '%s\n200' "$out"
             "resp.get(\"stop_reason\")",
             "type(resp[\"usage\"][\"cost_micros\"]) is int",
             "<title>Vibe Router</title>",
-            "line.startswith(\"event:\")",
+            // Wave 126 batch C: demo.sh judges SSE
+            // events, so the event-error guard is the
+            // accumulated event type, not a line prefix.
+            "event_type.strip().lower() != \"error\"",
         ] {
             assert!(demo.contains(needle), "demo wave123 guard: {needle}");
         }
