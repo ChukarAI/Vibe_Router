@@ -1518,9 +1518,17 @@ impl std::fmt::Display for StorageReadError {
 /// with a terminal Failed verdict, so polls inside
 /// the backoff answered 500 `persistence_failed`
 /// for the wedged store the in-flight polls had
-/// just answered retryable 503 for.
+/// just answered retryable 503 for. Wave 125 batch
+/// B: the caller-bound producers (the async backend
+/// CRUD bound and the admin store-call bound) state
+/// the same wedge as "timed out after … behind a
+/// wedged storage lock or saturated blocking pool",
+/// which matched neither arm - a saturated pool
+/// answered terminal wherever this classifier (or
+/// the admin persistence envelope) judged it.
 pub(crate) fn storage_read_error_from_message(message: String) -> StorageReadError {
     if message.contains("timed out waiting for the storage lock")
+        || message.contains("behind a wedged storage lock")
         || message.contains("flush timed out")
     {
         StorageReadError::StillComputing(message)

@@ -18539,6 +18539,33 @@ fn usage_scan_gate_busy_error(message: &str) -> Response {
 }
 
 fn persistence_error(msg: &str) -> Response {
+    // A store call that timed out behind a wedged
+    // storage lock / saturated blocking pool is
+    // still-computing, not a persistence failure
+    // (wave 125 batch B): the admin CRUD surfaces
+    // (provider/combo/alias/proxy/rate saves, deletes,
+    // and the preservation reads ahead of them)
+    // flattened every store error to this terminal
+    // 500, while the poll surfaces answered the same
+    // wedge retryable 503 + Retry-After (waves
+    // 121-123). The deadline-guarded write either
+    // never queued or had its execution grace, so
+    // retrying the mutation is the honest remedy. A
+    // real storage failure keeps the 500 envelope.
+    if matches!(
+        crate::state::storage_read_error_from_message(msg.to_string()),
+        crate::state::StorageReadError::StillComputing(_)
+    ) {
+        let mut resp = admin_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            msg,
+            "server_error",
+            "service_unavailable",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    }
     admin_error(
         StatusCode::INTERNAL_SERVER_ERROR,
         &format!("persistence failed: {msg}"),
@@ -29287,6 +29314,44 @@ mod wave24_admin_tests {
         // Admin surface may keep the detail.
         let admin = body_json(persistence_error(detail)).await;
         assert!(admin.to_string().contains("rusqlite"), "{admin}");
+    }
+
+    /// Wave 125 batch B: an admin store call that timed
+    /// out behind a wedged storage lock / saturated
+    /// blocking pool (provider/combo/alias/proxy/rate
+    /// CRUD, the preservation reads ahead of them) is
+    /// still-computing, not a terminal persistence
+    /// failure - the wave-121/122/123 poll verdict on
+    /// the mutation surfaces, which flattened every
+    /// store error to 500 `persistence_failed`. Both
+    /// producer shapes (the lock wait inside the task
+    /// and the caller bound ahead of it) answer
+    /// retryable 503 + Retry-After; a real storage
+    /// failure keeps the 500 envelope.
+    #[tokio::test]
+    async fn admin_store_timeout_retryable_wave125() {
+        for detail in [
+            "provider save timed out waiting for the storage lock; nothing queued",
+            "provider save timed out after 15s behind a wedged storage lock \
+             or saturated blocking pool",
+            "usage writer flush timed out after 10s behind a wedged writer; \
+             queued rows may not be committed",
+        ] {
+            let resp = persistence_error(detail);
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{detail}");
+            assert_eq!(
+                resp.headers().get(header::RETRY_AFTER).unwrap(),
+                "1",
+                "{detail}"
+            );
+            let body = body_json(resp).await;
+            assert_eq!(body["error"]["code"], "service_unavailable", "{body}");
+        }
+        let resp = persistence_error("rusqlite error: no such table: providers");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+        let body = body_json(resp).await;
+        assert_eq!(body["error"]["code"], "persistence_failed", "{body}");
     }
 
     /// Wave 24 #6: combo update without `description`
