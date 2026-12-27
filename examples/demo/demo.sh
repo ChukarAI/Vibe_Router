@@ -377,7 +377,18 @@ import json, sys
 # message refusal beside the exact expected
 # content and headers completed the demo. The
 # text only counts on a clean terminal verdict.
-resp = json.load(sys.stdin)
+# Wave 129 batch C: duplicate keys never judge
+# last-wins (an error envelope overwritten by
+# "error":null beside the exact expected content
+# completed the demo, the proof.sh twin).
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 assert isinstance(resp, dict) and not resp.get("error"), resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
@@ -392,6 +403,22 @@ message = choice["message"]
 # exact expected content completed the demo.
 assert message.get("role") == "assistant", resp
 assert not message.get("refusal"), resp
+# Wave 129 batch C: only choices[0] was judged, so
+# a second choice stating error/content_filter or
+# a user-role echo beside the exact expected
+# content completed the demo (the wave-127
+# proof.sh twin); every stated choice must be a
+# clean assistant finish.
+for other in resp["choices"][1:]:
+    assert isinstance(other, dict) and not other.get("error"), resp
+    other_finish = other.get("finish_reason")
+    assert isinstance(other_finish, str) \
+        and other_finish.strip().lower() in (
+            "stop", "tool_calls", "function_call"), resp
+    other_message = other.get("message")
+    assert isinstance(other_message, dict) \
+        and other_message.get("role") == "assistant" \
+        and not other_message.get("refusal"), resp
 content = message["content"]
 assert isinstance(content, str), content
 print(content)'
@@ -445,6 +472,13 @@ curl -fsS -m 30 -N "$BASE/v1/chat/completions" \
     -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Say hello"}]}' \
     | python3 -c '
 import json, sys
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
 parts, done = [], False
 # SSE events, not lines (wave 126 batch C, proof.sh
 # parity): consecutive `data:` lines join into one
@@ -494,7 +528,9 @@ for event_type, payload in events:
     if not payload:
         continue
     assert not done, "stream continued after [DONE]"
-    frame = json.loads(payload)
+    # Duplicate keys never judge last-wins (wave
+    # 129 batch C, the proof.sh twin).
+    frame = json.loads(payload, object_pairs_hook=strict_object)
     # Malformed shapes are a named stream failure, not
     # a bare traceback (wave 127 batch C): a choices
     # object, a null delta, or a non-string content
@@ -532,7 +568,14 @@ curl -fsS -m 30 "$BASE/v1/messages" \
     -d '{"model":"demo","max_tokens":64,"messages":[{"role":"user","content":"Say hello"}]}' \
     | python3 -c '
 import json, sys
-resp = json.load(sys.stdin)
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 text = "".join(b.get("text", "") for b in resp.get("content", [])
                if isinstance(b, dict) and b.get("type") == "text"
                and isinstance(b.get("text"), str))
@@ -581,7 +624,14 @@ curl -fsS -m 30 -D "$HDRS" "$BASE/v1/embeddings" \
     -d '{"model":"demo","input":"hello"}' \
     | python3 -c '
 import json, sys
-resp = json.load(sys.stdin)
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
+resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 # Wave 123 batch C: an error envelope beside the
 # embedding, with usage.cost_micros false, passed
 # the priced-zero assert (Python False == 0).

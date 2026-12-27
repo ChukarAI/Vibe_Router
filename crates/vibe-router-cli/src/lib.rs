@@ -9760,7 +9760,7 @@ if [ -n "$hdrs" ]; then
 fi
 case "$url" in
   */health/live|*/health/ready) out='{"status":"error"}' ;;
-  */v1/assignment) out='{"roles":{"boss":{"model":"m","status":"ready","readiness":{"basis":"observed"}},"code":{"model":"m","status":"ready","readiness":{"basis":"observed"}},"debug":{"model":"m","status":"ready","readiness":{"basis":"observed"}},"chat":{"model":"m","status":"ready","readiness":{"basis":"observed"}}}}' ;;
+  */v1/assignment) out='{"roles":{"boss":{"model":"m","status":"ready","readiness":{"basis":"observed_success"}},"code":{"model":"m","status":"ready","readiness":{"basis":"observed_success"}},"debug":{"model":"m","status":"ready","readiness":{"basis":"observed_success"}},"chat":{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}}}' ;;
   */v1/models) out='{"data":[{"id":"m","tier":"strong","latency_p50_ms":1}]}' ;;
   */api/usage/recent*) out='{"rows":[{"request_id":"req-1"}]}' ;;
   */v1/chat/completions)
@@ -9949,7 +9949,7 @@ if [ -n "$hdrs" ]; then
 fi
 case "$url" in
   */health/live|*/health/ready) out='{health}' ;;
-  */v1/assignment) out='{{"roles":{{"boss":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}},"code":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}},"debug":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}},"chat":{{"model":"m","status":"ready","readiness":{{"basis":"observed"}}}}}}}}' ;;
+  */v1/assignment) out='{{"roles":{{"boss":{{"model":"m","status":"ready","readiness":{{"basis":"observed_success"}}}},"code":{{"model":"m","status":"ready","readiness":{{"basis":"observed_success"}}}},"debug":{{"model":"m","status":"ready","readiness":{{"basis":"observed_success"}}}},"chat":{{"model":"m","status":"ready","readiness":{{"basis":"observed_success"}}}}}}}}' ;;
   */v1/models) out='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}' ;;
   */api/usage/recent*) out='{usage}' ;;
   */v1/chat/completions)
@@ -15602,7 +15602,7 @@ id = "m"
         use std::os::unix::fs::PermissionsExt;
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dir = temp_dir("proof-four-roles-wave124");
-        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}"#;
         let stub_for = |name: &str, roles: String| -> std::path::PathBuf {
             let bin = dir.join(name);
             std::fs::create_dir_all(&bin).unwrap();
@@ -15742,7 +15742,8 @@ printf '%s\n200' "$out"
         // content step; the honest twin passes 9/9.
         let proof_stub = |name: &str, role: &str, responses: &str, block: &str| {
             let bin = dir.join(name);
-            let role_obj = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+            let role_obj =
+                r#"{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}"#;
             let script = format!(
                 r#"#!/bin/sh
 url=""; hdrs=""; body=""; outfile=""; prev=""
@@ -16003,7 +16004,7 @@ printf '%s\n200' "$out"
 
         // (1) Proof hostile modes must fail; honest 9/9.
         let proofbin = dir.join("proofbin");
-        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}"#;
         let script = format!(
             r#"#!/bin/sh
 url=""; hdrs=""; body=""; outfile=""; prev=""
@@ -16293,7 +16294,7 @@ printf '%s\n200' "$out"
         let dir = temp_dir("first-touch-wave128");
         let bin = dir.join("proofbin");
         std::fs::create_dir_all(&bin).unwrap();
-        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed"}}"#;
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}"#;
         let script = format!(
             r#"#!/bin/sh
 url=""; hdrs=""; body=""; outfile=""; prev=""
@@ -16417,6 +16418,208 @@ printf '%s\n200' "$out"
             demo.contains("\"stop\", \"tool_calls\", \"function_call\"")
                 && demo.contains("\"end_turn\", \"stop_sequence\", \"tool_use\""),
             "demo judges clean terminal labels by allowlist"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave129_proof_basis_invisible_dupkeys() {
+        // Wave 129 batch C: proof.sh judged the
+        // assignment readiness basis by non-emptiness,
+        // so a stub stating basis "banana" (or
+        // "cooling" with a retry-after) beside status
+        // ready scored a full 9/9; a ready role only
+        // ever carries observed_success /
+        // observed_success_not_ready_member /
+        // evidence_unavailable / never_observed, and
+        // its tier/quality_score are stated figures
+        // (tier banana / quality 99 beside ready also
+        // passed). Invisible-only content (NBSP on
+        // completion/messages, ZWSP on every surface
+        // including the stream) counted as text, the
+        // unicode twin of the wave-121 blank stub.
+        // Duplicate JSON keys judged last-wins, so
+        // {"status":"error","status":"ok"} and an
+        // error envelope overwritten by "error":null
+        // beside a content_filter overwritten by
+        // "stop" scored 9/9. A Responses output item
+        // stating status incomplete beside a completed
+        // top level and output_text passed, and a
+        // health body stating reason draining beside
+        // status ok passed both probes. demo.sh
+        // content_of judged only choices[0], so a
+        // second choice stating error/content_filter
+        // beside the exact expected content completed
+        // the demo (the wave-127 proof twin).
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave129");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let role = r#"{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}"#;
+        let script = format!(
+            r#"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in
+    -D) hdrs=$a ;;
+    -d) body=$a ;;
+    -o) outfile=$a ;;
+  esac
+  prev=$a
+  url=$a
+done
+if [ -n "$hdrs" ]; then
+  printf 'x-vibe-request-id: req-1\r\nx-vibe-router-provider: stub\r\n' > "$hdrs"
+fi
+assign='{{"roles":{{"boss":{role},"code":{role},"debug":{role},"chat":{role}}}}}'
+models='{{"data":[{{"id":"m","tier":"strong","latency_p50_ms":1}}]}}'
+completion='{{"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"stop"}}]}}'
+responses='{{"status":"completed","incomplete_details":null,"output_text":"OK"}}'
+messages='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"OK"}}]}}'
+health='{{"status":"ok"}}'
+stream_content='OK'
+case "$PROOF_STUB_MODE" in
+  basis)
+    role='{{"model":"m","status":"ready","readiness":{{"basis":"banana"}}}}'
+    assign="{{\"roles\":{{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}}}"
+    ;;
+  basis_cooling)
+    role='{{"model":"m","status":"ready","readiness":{{"basis":"cooling","retry_after_secs":30}}}}'
+    assign="{{\"roles\":{{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}}}"
+    ;;
+  tierjunk)
+    role='{{"model":"m","status":"ready","tier":"banana","quality_score":99,"readiness":{{"basis":"observed_success"}}}}'
+    assign="{{\"roles\":{{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}}}"
+    ;;
+  nbsp)
+    completion='{{"choices":[{{"message":{{"role":"assistant","content":"\u00a0"}},"finish_reason":"stop"}}]}}'
+    responses='{{"status":"completed","output_text":"\u00a0"}}'
+    messages='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"\u00a0"}}]}}'
+    ;;
+  zwsp)
+    completion='{{"choices":[{{"message":{{"role":"assistant","content":"\u200b"}},"finish_reason":"stop"}}]}}'
+    responses='{{"status":"completed","output_text":"\u200b"}}'
+    messages='{{"type":"message","role":"assistant","stop_reason":"end_turn","content":[{{"type":"text","text":"\u200b"}}]}}'
+    stream_content='\u200b'
+    ;;
+  dupkey)
+    health='{{"status":"error","status":"ok"}}'
+    completion='{{"error":{{"code":"x"}},"error":null,"choices":[{{"message":{{"role":"assistant","content":"OK"}},"finish_reason":"content_filter","finish_reason":"stop"}}]}}'
+    ;;
+  resp_item_failed)
+    responses='{{"status":"completed","output_text":"OK","output":[{{"type":"message","role":"assistant","status":"incomplete","content":[{{"type":"output_text","text":"OK"}}]}}]}}'
+    ;;
+  health_reason)
+    health='{{"status":"ok","reason":"draining"}}'
+    ;;
+esac
+case "$url" in
+  */health/live|*/health/ready) out="$health" ;;
+  */v1/assignment) out="$assign" ;;
+  */v1/models) out="$models" ;;
+  */api/usage/recent*) out='{{"rows":[{{"request_id":"req-1","status":200,"error_code":null}}]}}' ;;
+  */v1/chat/completions)
+    case "$body" in
+      *stream*)
+        printf 'data: {{"choices":[{{"delta":{{"role":"assistant","content":"%s"}},"finish_reason":"stop"}}]}}\n\ndata: [DONE]\n\n' "$stream_content" > "$outfile"
+        printf '200'
+        exit 0
+        ;;
+      *) out="$completion" ;;
+    esac
+    ;;
+  */v1/responses) out="$responses" ;;
+  */v1/messages) out="$messages" ;;
+  *) out='{{}}' ;;
+esac
+printf '%s\n200' "$out"
+"#
+        );
+        let stub = bin.join("curl");
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| -> (bool, String) {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            ("basis", "FAIL assignment roles not all ready"),
+            ("basis_cooling", "FAIL assignment roles not all ready"),
+            ("tierjunk", "FAIL assignment roles not all ready"),
+            ("nbsp", "FAIL completion 200 but empty content"),
+            ("zwsp", "FAIL completion 200 but empty content"),
+            ("dupkey", "FAIL health/live"),
+            ("resp_item_failed", "FAIL responses 200 but empty text"),
+            ("health_reason", "FAIL health/live"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        let (_, text) = run_proof("nbsp");
+        assert!(
+            text.contains("FAIL messages 200 but empty text"),
+            "nbsp messages must fail: {text}"
+        );
+        let (_, text) = run_proof("zwsp");
+        for step in ["FAIL responses", "FAIL messages", "FAIL stream"] {
+            assert!(text.contains(step), "zwsp want {step}: {text}");
+        }
+        let (_, text) = run_proof("dupkey");
+        assert!(
+            text.contains("FAIL completion 200 but empty content"),
+            "dupkey completion must fail: {text}"
+        );
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate): every
+        // stated choice is judged, and duplicate keys
+        // never judge last-wins.
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        assert!(
+            demo.contains("for other in resp[\"choices\"][1:]:"),
+            "demo judges every stated choice"
+        );
+        assert!(
+            demo.contains("object_pairs_hook=strict_object"),
+            "demo rejects duplicate JSON keys"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

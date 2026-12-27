@@ -577,12 +577,22 @@ pass() { PASS=$((PASS+1)); echo "PASS $1"; }
 # batch C): a stub answering blanks on every surface
 # scored 9/9, because each step judged non-empty
 # rather than non-whitespace. The prompt asks for
-# exactly OK; a blank reply proves nothing.
+# exactly OK; a blank reply proves nothing. Wave 129
+# batch C: invisible-only content is the same stub
+# in unicode dress (NBSP passed completion/messages,
+# ZWSP passed every surface, control-only bytes read
+# as text to the shell charset), so judge by visible
+# characters, not shell whitespace.
 has_text() {
-  case "$1" in
-    *[![:space:]]*) return 0 ;;
-    *) return 1 ;;
-  esac
+  printf '%s' "$1" | python3 -c '
+import sys
+invisible = set("\u00ad\u180e\u200b\u200c\u200d\u2060\ufeff")
+text = sys.stdin.read()
+sys.exit(0 if any(
+    not ch.isspace() and ch not in invisible
+    and ord(ch) > 31 and ord(ch) != 127
+    for ch in text) else 1)
+'
 }
 fail() { FAIL=$((FAIL+1)); echo "FAIL $1"; }
 skip() { SKIP=$((SKIP+1)); echo "SKIP $1"; }
@@ -657,8 +667,21 @@ req() {
 }
 
 json_get() { # stdin JSON, python expression over d
+  # Duplicate keys never judge last-wins (wave 129
+  # batch C): {"status":"error","status":"ok"} and
+  # an error envelope overwritten by "error":null
+  # beside a content_filter overwritten by "stop"
+  # scored 9/9, because Python kept only the last
+  # value. The router never emits a duplicate key;
+  # a body that states one is malformed, not clean.
   python3 -c "import sys,json
-try: d=json.load(sys.stdin)
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj: raise ValueError('duplicate key')
+        obj[key] = value
+    return obj
+try: d=json.load(sys.stdin, object_pairs_hook=strict_object)
 except Exception: sys.exit(3)
 print($1)" 2>/dev/null
 }
@@ -692,16 +715,20 @@ echo "== Vibe Router proof: $DISPLAY_BASE model=$MODEL =="
 # body must state ok too (wave 122 batch C): a 200
 # whose body says {"status":"error"} is some other
 # server (or a broken one) on the port, and PASSing
-# it proved nothing about this router.
+# it proved nothing about this router. Wave 129
+# batch C: a not-ready reason (draining /
+# storage_unavailable) beside status ok is the same
+# contradiction; the ready body states reason only
+# with status not_ready.
 BODY="$(req GET /health/live)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error')")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason')")"
 if [ "$STATUS" = 200 ] && [ "$HEALTH_OK" = True ]; then
   pass "health/live 200"
 else
   fail "health/live status=$STATUS body=$(sanitize_display "$BODY")"
 fi
 BODY="$(req GET /health/ready)"; STATUS="$(cat "$STATUS_FILE")"
-HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error')")"
+HEALTH_OK="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and d.get('status')=='ok' and not d.get('error') and not d.get('reason')")"
 # The health body is server-derived like the values
 # wave 117 sanitised; printing it raw let a newline
 # inject fake PASS lines (wave 118 batch C).
@@ -730,8 +757,18 @@ else
   # true beside four ready roles is a combination
   # the router never emits (the flag is true only
   # when core roles are down), so a stub stating it
-  # proved nothing about assignment.
-  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and d.get('offline_fallback_recommended') is not True and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and isinstance(v['readiness'].get('basis'),str) and v['readiness'].get('basis').strip() for v in d.get('roles',{}).values())")"
+  # proved nothing about assignment. Wave 129 batch
+  # C: the readiness basis was judged by
+  # non-emptiness, so basis banana (or cooling with
+  # a retry-after) beside status ready scored 9/9;
+  # a ready role only ever carries
+  # observed_success /
+  # observed_success_not_ready_member /
+  # evidence_unavailable / never_observed and no
+  # retry-after, and its tier/quality_score are
+  # stated figures (tier banana / quality 99 beside
+  # ready passed too), judged like the catalog's.
+  READY="$(printf '%s' "$BODY" | json_get "isinstance(d,dict) and not d.get('error') and d.get('offline_fallback_recommended') is not True and isinstance(d.get('roles'),dict) and set(d.get('roles',{})) == {'boss','code','debug','chat'} and all(isinstance(v,dict) and isinstance(v.get('model'),str) and v.get('model').strip() and v.get('status')=='ready' and isinstance(v.get('readiness'),dict) and v['readiness'].get('basis') in ('observed_success','observed_success_not_ready_member','evidence_unavailable','never_observed') and v['readiness'].get('retry_after_secs') is None and v.get('tier') in (None,'weak','standard','strong') and (v.get('quality_score') is None or (type(v.get('quality_score')) in (int,float) and 0 <= v.get('quality_score') <= 1)) for v in d.get('roles',{}).values())")"
   echo "     $(sanitize_display "$SUMMARY")"
   [ "$READY" = True ] && pass "assignment all roles ready" || fail "assignment roles not all ready"
 fi
@@ -819,8 +856,12 @@ if [ "$STATUS" = 200 ]; then
   # reasoning summary) beside a completed status
   # PASSed; only assistant output_text counts, and
   # a wrong-role message or refusal block anywhere
-  # in the output fails the step.
-  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
+  # in the output fails the step. Wave 129 batch C:
+  # an output item stating status incomplete beside
+  # a completed top level and output_text passed;
+  # the final item status mirrors the top level, so
+  # no item may state a non-completed status.
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda out: (d.get('output_text') if isinstance(d.get('output_text'),str) and d.get('output_text').strip() else ''.join(c['text'] for o in out if isinstance(o,dict) and o.get('type')=='message' and o.get('role')=='assistant' for c in o.get('content',[]) if isinstance(c,dict) and c.get('type') in ('output_text','text') and isinstance(c.get('text'),str))) if isinstance(d,dict) and not d.get('error') and d.get('status') in (None,'completed') and not d.get('incomplete_details') and not any(isinstance(o,dict) and (o.get('error') or o.get('status') not in (None,'completed') or o.get('type') in ('error','refusal') or (o.get('type')=='message' and o.get('role')!='assistant') or any(isinstance(c,dict) and c.get('type')=='refusal' for c in o.get('content',[]) if isinstance(o.get('content'),list))) for o in out) else '')(d.get('output') if isinstance(d,dict) and isinstance(d.get('output'),list) else [])")"
   has_text "$TEXT" && pass "responses 200 with text" || fail "responses 200 but empty text"
 else
   CODE="$(printf '%s' "$BODY" | json_get "d.get('error',{}).get('code') or d.get('error',{}).get('type') or '?'")"
@@ -912,7 +953,18 @@ def dispatch():
     if done:
         error = True
     try:
-        frame = json.loads(payload)
+        # Duplicate keys never judge last-wins (wave
+        # 129 batch C, the json_get twin): an error
+        # frame overwritten by "error":null beside
+        # content and [DONE] is not a clean stream.
+        def strict_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate key")
+                obj[key] = value
+            return obj
+        frame = json.loads(payload, object_pairs_hook=strict_object)
     except Exception:
         error = True
         return
@@ -994,7 +1046,14 @@ for raw_line in text.splitlines():
     elif field == "data":
         data_lines.append(value if sep else "")
 dispatch()
-content = bool(content_text.strip())
+# Invisible-only stream content is not content
+# (wave 129 batch C, the has_text twin): a ZWSP
+# delta beside a clean finish and [DONE] PASSed.
+invisible = set("\u00ad\u180e\u200b\u200c\u200d\u2060\ufeff")
+content = any(
+    not ch.isspace() and ch not in invisible
+    and ord(ch) > 31 and ord(ch) != 127
+    for ch in content_text)
 if error:
     print("error-frame")
 elif content and (finish or done):
@@ -1045,8 +1104,17 @@ else
   if [ "$USTATUS" = 200 ] && printf '%s' "$UBODY" | REQ_ID_VALUE="$REQ_ID" python3 -c '
 import json, os, sys
 want = os.environ["REQ_ID_VALUE"]
+def strict_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate key")
+        obj[key] = value
+    return obj
 try:
-    data = json.load(sys.stdin)
+    # Duplicate keys never judge last-wins (wave 129
+    # batch C, the json_get twin).
+    data = json.load(sys.stdin, object_pairs_hook=strict_object)
 except Exception:
     sys.exit(1)
 rows = data if isinstance(data, list) else data.get("rows") or data.get("data") or [data]
