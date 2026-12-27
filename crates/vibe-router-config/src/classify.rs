@@ -667,6 +667,27 @@ fn is_provider_scope_wording(lower: &str) -> bool {
         "add funds",
         "plan limit reached",
         "plan_limit_reached",
+        // Wave 129 batch A: the credit-limit-reached,
+        // empty-balance, trial-period-expired,
+        // credits-run-out, invoice-is-unpaid,
+        // states scope to the provider as credit
+        // limit exceeded / unpaid invoice do, as
+        // core clear-account judges.
+        "credit limit reached",
+        "credit_limit_reached",
+        "credit-limit-reached",
+        "balance is empty",
+        "empty balance",
+        "trial period expired",
+        "trial_period_expired",
+        "trial-period-expired",
+        "credits have run out",
+        "credit has run out",
+        "invoice is unpaid",
+        "account past due",
+        "past due balance",
+        "past-due balance",
+        "balance past due",
         // Wave 108 batch A: squashed typed tokens
         // state the same account verdict.
         "insufficientquota",
@@ -3548,6 +3569,74 @@ mod tests {
         }
         assert!(matches!(
             c.classify(400, "burst_limit parameter out of range", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
+
+    #[test]
+    fn credit_limit_past_due_and_friends_wave129() {
+        // Wave 129 batch A: credit-limit-reached,
+        // empty-balance, trial-period-expired,
+        // credits-run-out, invoice-is-unpaid,
+        // states stopped terminal on a 400 envelope
+        // in the classifier too, where the
+        // in-stream twin books 402; they book the
+        // provider-scoped account verdict as their
+        // credit-limit-exceeded / unpaid-invoice
+        // twins do. The quota-for-today, pacing,
+        // heavy-load, auth, permission, dead-model,
+        // and overflow sentences book their
+        // candidate verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "credit limit reached",
+            "balance is empty",
+            "trial period expired",
+            "credits have run out",
+            "invoice is unpaid",
+            "account past due",
+            "request failed (code: credit_limit_reached)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota for today exhausted",
+            "limit for today reached",
+            "request failed (code: daily-free-exhausted)",
+            "request frequency too high",
+            "under heavy load",
+            "try again shortly",
+            "failed to authenticate",
+            "api key not provided",
+            "unknown credentials",
+            "not available on your plan",
+            "model not available for your account",
+            "invalid model",
+            "model no longer available",
+            "input exceeds context",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
             Outcome::ClientError { .. }
         ));
     }
