@@ -82,6 +82,9 @@ impl UpstreamErrorFields {
                 "errors",
                 "error",
                 "error_details",
+                "error_chain",
+                "errorChain",
+                "errordetails",
                 "innererror",
                 "inner_error",
                 "data",
@@ -98,6 +101,7 @@ impl UpstreamErrorFields {
                 "innerError",
                 "errorDetails",
                 "errorDetail",
+                "error_detail",
                 "sub_error",
                 "subError",
                 "root_cause",
@@ -274,9 +278,12 @@ impl UpstreamErrorFields {
             // subcode/reason typed field spellings.
             "errorcode",
             "error_subcode",
+            "errorSubcode",
             "subcode",
             "failure_reason",
+            "failureReason",
             "error_reason",
+            "errorReason",
             // Wave 118 batch A: SOAP faultcode and
             // camelCase status-text typed fields.
             "faultcode",
@@ -485,7 +492,9 @@ impl UpstreamErrorFields {
             // Wave 117 batch A: see the code fields.
             "errorcode",
             "failure_reason",
+            "failureReason",
             "error_reason",
+            "errorReason",
             // Wave 118 batch A: see the code fields.
             "faultcode",
             "faultCode",
@@ -1445,5 +1454,40 @@ mod tests {
             "downstream_code": "invalid_api_key", "message": "bad key"
         }));
         assert_eq!(fields.stated_code().as_deref(), Some("invalid_api_key"));
+    }
+    #[test]
+    fn error_fields_camel_and_chain_wave125() {
+        // Wave 125 batch A: the error_chain /
+        // errordetails containers, an object-shaped
+        // error_detail container, and the camel twins
+        // of the error/failure-reason typed fields
+        // stated the code where the upstream-fields
+        // reader judged nothing, as every other error
+        // reader judged their twins.
+        for (body, want) in [
+            (
+                serde_json::json!({"error_chain": [{"code": "insufficient_quota"}]}),
+                "insufficient_quota",
+            ),
+            (
+                serde_json::json!({"errordetails": [{"code": "invalid_api_key"}]}),
+                "invalid_api_key",
+            ),
+            (
+                serde_json::json!({"error_detail": {"code": "insufficient_quota"}}),
+                "insufficient_quota",
+            ),
+            (
+                serde_json::json!({"errorReason": "insufficient_quota", "message": "x"}),
+                "insufficient_quota",
+            ),
+            (
+                serde_json::json!({"failureReason": "invalid_api_key", "message": "x"}),
+                "invalid_api_key",
+            ),
+        ] {
+            let fields = UpstreamErrorFields::from_body(&body);
+            assert_eq!(fields.stated_code().as_deref(), Some(want), "{body}");
+        }
     }
 }

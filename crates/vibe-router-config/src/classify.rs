@@ -892,6 +892,43 @@ fn is_model_scope_wording(lower: &str) -> bool {
         "allowance_exceeded_for_this_model",
         "free tier exhausted for this model",
         "free_tier_exhausted_for_this_model",
+        // Wave 125 batch A: the underscore spelling
+        // of a stated per-model scope wins over the
+        // provider reading as its spaced/hyphenated/
+        // dotted/squashed twins do (one model's
+        // pacing window cooled the whole provider).
+        "per_model",
+        "per.model",
+        "permodel",
+        "model_quota",
+        "model_allowance",
+        "quota_for_this_model",
+        "quota_for_the_model",
+        "allowance_for_this_model",
+        "model_token_allowance",
+        "token_allowance_for_this_model",
+        "allowance_reached_for_this_model",
+        "allowance_exhausted_for_this_model",
+        "tokens_per_minute",
+        "token_per_minute",
+        "token-per-minute",
+        "token.per.minute",
+        "tokenperminute",
+        "requests_per_minute",
+        "request_per_minute",
+        "request-per-minute",
+        "request.per.minute",
+        "requestperminute",
+        "tpm_limit",
+        "rpm_limit",
+        "model_tpm",
+        "model-tpm",
+        "model.tpm",
+        "modeltpm",
+        "model_rpm",
+        "model-rpm",
+        "model.rpm",
+        "modelrpm",
     ];
     NEEDLES.iter().any(|needle| lower.contains(needle))
 }
@@ -3277,6 +3314,29 @@ mod tests {
                     Outcome::FailoverNoCooldown { .. }
                 ),
                 "{detail} fails over without cooling"
+            );
+        }
+    }
+    #[test]
+    fn model_scope_underscore_wave125() {
+        // Wave 125 batch A: a stated per-model scope
+        // in underscore spelling (model_allowance,
+        // tokens_per_minute, tpm_limit) did not win
+        // over the provider reading its spaced twin
+        // wins over, so one model's pacing window
+        // cooled the whole provider.
+        let c = classifier(default_error_rules());
+        for body in [
+            "insufficient_quota: model_allowance_exhausted",
+            "insufficient_quota: tokens_per_minute limit",
+            "insufficient_quota: tpm_limit exceeded",
+            "insufficient_quota: model_tpm exceeded",
+            "insufficient_quota: per_model limit",
+        ] {
+            assert_eq!(
+                fb(&c.classify(429, body, 0)).scope,
+                CooldownScope::Model,
+                "{body}"
             );
         }
     }

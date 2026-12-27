@@ -1229,6 +1229,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "error_message",
             "errorMessage",
             "error_description",
+            "errorDescription",
             // Wave 116 batch A: message/typed field
             // spellings, as every other reader judges.
             "msg",
@@ -1238,6 +1239,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "errmsg",
             "errMsg",
             "statusMessage",
+            "status_message",
             "error_text",
             // Wave 118 batch A: camelCase message
             // field spellings.
@@ -1245,6 +1247,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "err_msg",
             "error_msg",
             "errMessage",
+            "err_message",
             "errorMsg",
             "faultString",
             "fault_string",
@@ -1280,6 +1283,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "errmsg",
             "errMsg",
             "statusMessage",
+            "status_message",
             "error_text",
             // Wave 118 batch A: camelCase message
             // field spellings.
@@ -1287,13 +1291,17 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "err_msg",
             "error_msg",
             "errMessage",
+            "err_message",
             "errorMsg",
             "faultString",
             "fault_string",
             "errorcode",
             "failure_reason",
+            "failureReason",
             "error_reason",
+            "errorReason",
             "error_subcode",
+            "errorSubcode",
             "subcode",
             // Wave 118 batch A: SOAP faultcode and
             // camelCase status-text typed fields.
@@ -1315,13 +1323,19 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "Code",
             "Message",
             "detail_message",
+            "detailMessage",
             "display_message",
+            "displayMessage",
             "user_message",
+            "userMessage",
             "developer_message",
+            "developerMessage",
             "message_text",
             "messageText",
             "upstream_message",
+            "upstreamMessage",
             "provider_message",
+            "providerMessage",
             "error_detail",
             // Wave 123 batch A: reason/failure/summary/public/client message fields.
             "reason_message",
@@ -1564,7 +1578,9 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                         "@type",
                         "errorcode",
                         "failure_reason",
+                        "failureReason",
                         "error_reason",
+                        "errorReason",
                         // Wave 118 batch A: SOAP faultcode.
                         "faultcode",
                         "faultCode",
@@ -1572,13 +1588,19 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                         "Code",
                         "Message",
                         "detail_message",
+                        "detailMessage",
                         "display_message",
+                        "displayMessage",
                         "user_message",
+                        "userMessage",
                         "developer_message",
+                        "developerMessage",
                         "message_text",
                         "messageText",
                         "upstream_message",
+                        "upstreamMessage",
                         "provider_message",
+                        "providerMessage",
                         "error_detail",
                         // Wave 123 batch A: reason/failure/summary/public/client message fields.
                         "reason_message",
@@ -1672,7 +1694,9 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                     "@type",
                     "errorcode",
                     "failure_reason",
+                    "failureReason",
                     "error_reason",
+                    "errorReason",
                     // Wave 118 batch A: SOAP faultcode.
                     "faultcode",
                     "faultCode",
@@ -1680,13 +1704,19 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                     "Code",
                     "Message",
                     "detail_message",
+                    "detailMessage",
                     "display_message",
+                    "displayMessage",
                     "user_message",
+                    "userMessage",
                     "developer_message",
+                    "developerMessage",
                     "message_text",
                     "messageText",
                     "upstream_message",
+                    "upstreamMessage",
                     "provider_message",
+                    "providerMessage",
                     "error_detail",
                     // Wave 123 batch A: reason/failure/summary/public/client message fields.
                     "reason_message",
@@ -1782,6 +1812,9 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "errors",
             "error",
             "error_details",
+            "error_chain",
+            "errorChain",
+            "errordetails",
             "innererror",
             "inner_error",
             "data",
@@ -1798,6 +1831,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
             "innerError",
             "errorDetails",
             "errorDetail",
+            "error_detail",
             "sub_error",
             "subError",
             "root_cause",
@@ -1924,6 +1958,9 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                             | "errors"
                             | "error"
                             | "error_details"
+                            | "error_chain"
+                            | "errorChain"
+                            | "errordetails"
                             | "innererror"
                             | "inner_error"
                             | "data"
@@ -1938,6 +1975,7 @@ pub fn is_content_filter_error(body: &serde_json::Value) -> bool {
                             | "innerError"
                             | "errorDetails"
                             | "errorDetail"
+                            | "error_detail"
                             | "sub_error"
                             | "subError"
                             | "root_cause"
@@ -2740,6 +2778,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "innerError",
             "errorDetails",
             "errorDetail",
+            "error_detail",
             "sub_error",
             "subError",
             "root_cause",
@@ -2842,6 +2881,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "response_body",
             "responseBody",
             "error_details",
+            "error_chain",
+            "errorChain",
+            "errordetails",
             "innererror",
             "inner_error",
             "data",
@@ -2886,7 +2928,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             // Wave 118 batch A: reset-in / try-again-in
             // spellings of the same wait.
             "reset_in",
+            "resetIn",
             "resets_in",
+            "resetsIn",
             "try_again_in",
             "tryAgainIn",
             "cooldown_seconds",
@@ -2907,6 +2951,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retryAfterSecs",
             "reset_after_seconds",
             "reset_after",
+            "resetAfter",
             "backoff_seconds",
             // Wave 104 batch A: the header spelling
             // stated as a body field.
@@ -2952,12 +2997,19 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "wait_time_seconds",
             "waitTimeSeconds",
             "retry_wait_seconds",
+            "retryWaitSeconds",
             "seconds_until_retry",
+            "secondsUntilRetry",
             "seconds_to_wait",
+            "secondsToWait",
             "limit_reset_in_seconds",
+            "limitResetInSeconds",
             "quota_reset_in_seconds",
+            "quotaResetInSeconds",
             "window_reset_seconds",
+            "windowResetSeconds",
             "window_reset_in_seconds",
+            "windowResetInSeconds",
             "cooldownRemaining",
             // Wave 123 batch A: next-attempt / reset-seconds / pause / blocked-for remaining fields.
             "next_attempt_in",
@@ -3186,7 +3238,9 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "delay_millis",
             "delayMillis",
             "wait_millis",
+            "waitMillis",
             "cooldown_millis",
+            "cooldownMillis",
             // Wave 123 batch A: cooldown-remaining / wait-time / pause millisecond fields.
             "cooldown_remaining_ms",
             "cooldownRemainingMs",
@@ -3242,8 +3296,11 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "next_retry_at",
             "nextRetryAt",
             "retry_time",
+            "retryTime",
             "reset_time",
+            "resetTime",
             "quota_reset_at",
+            "quotaResetAt",
             "retry_at_ms",
             "reset_at_ms",
             "resets_at_ms",
@@ -3266,15 +3323,25 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "blocked_until",
             // Wave 122 batch A: limit/window-reset, unblocked, cooldown-end, throttled/limited-until instant fields.
             "limit_reset_at",
+            "limitResetAt",
             "window_reset_at",
+            "windowResetAt",
             "unblocked_at",
+            "unblockedAt",
             "cooldown_ends_at",
+            "cooldownEndsAt",
             "cooldown_end_at",
+            "cooldownEndAt",
             "next_attempt_at",
+            "nextAttemptAt",
             "throttled_until",
+            "throttledUntil",
             "limited_until",
+            "limitedUntil",
             "resume_at",
+            "resumeAt",
             "resumes_at",
+            "resumesAt",
             "blockedUntil",
             // Wave 123 batch A: banned/suspended/locked-until, retry-not-before, allowance/usage/credit reset instant fields.
             "unblock_at",
@@ -3399,6 +3466,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     "errmsg",
                     "errMsg",
                     "statusMessage",
+                    "status_message",
                     "error_text",
                     // Wave 118 batch A: camelCase message
                     // field spellings.
@@ -3406,6 +3474,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     "err_msg",
                     "error_msg",
                     "errMessage",
+                    "err_message",
                     "errorMsg",
                     "faultString",
                     "fault_string",
@@ -3414,13 +3483,19 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
                     // Tencent/Alibaba message spelling.
                     "Message",
                     "detail_message",
+                    "detailMessage",
                     "display_message",
+                    "displayMessage",
                     "user_message",
+                    "userMessage",
                     "developer_message",
+                    "developerMessage",
                     "message_text",
                     "messageText",
                     "upstream_message",
+                    "upstreamMessage",
                     "provider_message",
+                    "providerMessage",
                     "error_detail",
                     // Wave 123 batch A: reason/failure/summary/public/client message fields.
                     "reason_message",
@@ -3517,6 +3592,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "error_message",
             "errorMessage",
             "error_description",
+            "errorDescription",
             // Wave 116 batch A: the remaining
             // message-field spellings, and a prose
             // `reason` stating the wait.
@@ -3527,6 +3603,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "errmsg",
             "errMsg",
             "statusMessage",
+            "status_message",
             "error_text",
             // Wave 118 batch A: camelCase message
             // field spellings.
@@ -3534,6 +3611,7 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "err_msg",
             "error_msg",
             "errMessage",
+            "err_message",
             "errorMsg",
             "faultString",
             "fault_string",
@@ -3542,13 +3620,19 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             // Tencent/Alibaba message spelling.
             "Message",
             "detail_message",
+            "detailMessage",
             "display_message",
+            "displayMessage",
             "user_message",
+            "userMessage",
             "developer_message",
+            "developerMessage",
             "message_text",
             "messageText",
             "upstream_message",
+            "upstreamMessage",
             "provider_message",
+            "providerMessage",
             "error_detail",
             // Wave 123 batch A: reason/failure/summary/public/client message fields.
             "reason_message",
@@ -3903,8 +3987,11 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "status_text",
             "errorcode",
             "failure_reason",
+            "failureReason",
             "error_reason",
+            "errorReason",
             "error_subcode",
+            "errorSubcode",
             "subcode",
             // Wave 118 batch A: SOAP faultcode and
             // camelCase status-text typed fields.
@@ -4100,6 +4187,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             // Wave 117 batch A: numeric subcode fields.
             "errorcode",
             "error_subcode",
+            "errorSubcode",
             "subcode",
             // Wave 118 batch A: SOAP faultcode and
             // camelCase status-text typed fields.
@@ -4246,6 +4334,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "error_message",
             "errorMessage",
             "error_description",
+            "errorDescription",
             // Wave 116 batch A: message-field spellings.
             "msg",
             "description",
@@ -4254,6 +4343,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "errmsg",
             "errMsg",
             "statusMessage",
+            "status_message",
             "error_text",
             // Wave 118 batch A: camelCase message
             // field spellings.
@@ -4261,6 +4351,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "err_msg",
             "error_msg",
             "errMessage",
+            "err_message",
             "errorMsg",
             "faultString",
             "fault_string",
@@ -4268,13 +4359,19 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             // Tencent/Alibaba message spelling.
             "Message",
             "detail_message",
+            "detailMessage",
             "display_message",
+            "displayMessage",
             "user_message",
+            "userMessage",
             "developer_message",
+            "developerMessage",
             "message_text",
             "messageText",
             "upstream_message",
+            "upstreamMessage",
             "provider_message",
+            "providerMessage",
             "error_detail",
             // Wave 123 batch A: reason/failure/summary/public/client message fields.
             "reason_message",
@@ -4372,6 +4469,9 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "errors",
             "error",
             "error_details",
+            "error_chain",
+            "errorChain",
+            "errordetails",
             "innererror",
             "inner_error",
             "data",
@@ -4388,6 +4488,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
             "innerError",
             "errorDetails",
             "errorDetail",
+            "error_detail",
             "sub_error",
             "subError",
             "root_cause",
@@ -4512,6 +4613,9 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                             | "errors"
                             | "error"
                             | "error_details"
+                            | "error_chain"
+                            | "errorChain"
+                            | "errordetails"
                             | "innererror"
                             | "inner_error"
                             | "data"
@@ -4526,6 +4630,7 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
                             | "innerError"
                             | "errorDetails"
                             | "errorDetail"
+                            | "error_detail"
                             | "sub_error"
                             | "subError"
                             | "root_cause"
@@ -4791,7 +4896,19 @@ pub fn in_stream_error_status(error: &serde_json::Value) -> (u16, Option<Duratio
     // A numeric 404/410 already states the dead-candidate
     // verdict and a numeric 413 the overflow; those keep
     // their status below.
-    let stated_dead = numeric_codes.iter().any(|code| matches!(code, 404 | 410));
+    // Wave 125 batch A: a bare typed not-found
+    // verdict with no numeric envelope is the
+    // 404 the vocabulary arm below books, not
+    // the dead-model-only 400 (the phrase list
+    // now judges bare `not_found` pre-stream).
+    let stated_dead = numeric_codes.iter().any(|code| matches!(code, 404 | 410))
+        || (numeric_codes.is_empty()
+            && vocabulary.split_whitespace().any(|token| {
+                matches!(
+                    token,
+                    "not_found" | "resource_not_found" | "resourcenotfoundexception"
+                )
+            }));
     let stated_overflow = stated_dead || numeric_codes.contains(&413);
     if (!stated_dead && is_dead_model_only_wording(&combined))
         || (!stated_overflow && is_context_overflow_only_wording(&combined))
@@ -5274,6 +5391,19 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         ("AKID", 20),
         ("AKLT", 20),
         ("ALTAK-", 16),
+        // Wave 125 batch A: Render, WooCommerce,
+        // Vercel AI Gateway, Langfuse, legacy
+        // Hugging Face, Square, Bitbucket, and
+        // GitLab agent key prefixes leaked bare.
+        ("rnd_", 20),
+        ("ck_", 20),
+        ("cs_", 20),
+        ("vck_", 20),
+        ("pk-lf-", 20),
+        ("api_org_", 20),
+        ("EAAA", 20),
+        ("ATBB", 20),
+        ("glagent-", 20),
     ];
     fn placeholder_word(tail: &str) -> bool {
         let lower = tail.to_ascii_lowercase();
@@ -5856,78 +5986,78 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "encryption-key",
         "signing_key",
         "signing-key",
-        // Wave 123 batch A: session/master/service/account-key, session-cookie, and otp/recovery/backup-code labels.
+        // Wave 123 batch A: session/master/service/account-key, session-cookie, and otp/recovery/backup-code labels (camelCase spellings lowercased here: the scan runs on lowercased text, wave 125 batch A).
         "session_key",
         "session-key",
-        "sessionKey",
+        "sessionkey",
         "master_key",
         "master-key",
-        "masterKey",
+        "masterkey",
         "service_key",
         "service-key",
-        "serviceKey",
+        "servicekey",
         "account_key",
         "account-key",
-        "accountKey",
+        "accountkey",
         "decryption_key",
         "decryption-key",
-        "decryptionKey",
+        "decryptionkey",
         "root_key",
         "root-key",
-        "rootKey",
+        "rootkey",
         "admin_key",
         "admin-key",
-        "adminKey",
+        "adminkey",
         "webhook_key",
         "webhook-key",
-        "webhookKey",
+        "webhookkey",
         "ssh_key",
         "ssh-key",
-        "sshKey",
+        "sshkey",
         "session_cookie",
         "session-cookie",
-        "sessionCookie",
+        "sessioncookie",
         "otp",
         "totp",
         "pin_code",
         "pin-code",
-        "pinCode",
+        "pincode",
         "recovery_code",
         "recovery-code",
-        "recoveryCode",
+        "recoverycode",
         "backup_code",
         "backup-code",
-        "backupCode",
+        "backupcode",
         "security_code",
         "security-code",
-        "securityCode",
+        "securitycode",
         "confirmation_code",
         "confirmation-code",
-        "confirmationCode",
+        "confirmationcode",
         "activation_code",
         "activation-code",
-        "activationCode",
+        "activationcode",
         "pairing_code",
         "pairing-code",
-        "pairingCode",
+        "pairingcode",
         "device_code",
         "device-code",
-        "deviceCode",
+        "devicecode",
         "user_code",
         "user-code",
-        "userCode",
+        "usercode",
         "grant_code",
         "grant-code",
-        "grantCode",
+        "grantcode",
         "exchange_code",
         "exchange-code",
-        "exchangeCode",
+        "exchangecode",
         "one_time_code",
         "one-time-code",
-        "oneTimeCode",
+        "onetimecode",
         "two_factor_code",
         "two-factor-code",
-        "twoFactorCode",
+        "twofactorcode",
         // Wave 108 batch A: credential-id fields,
         // signed-URL signature/credential parameters
         // (`X-Amz-Signature`, `X-Amz-Credential`), and
@@ -6313,75 +6443,75 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         // Wave 123 batch A: see the field list.
         ("session_key", false),
         ("session-key", false),
-        ("sessionKey", false),
+        ("sessionkey", false),
         ("master_key", false),
         ("master-key", false),
-        ("masterKey", false),
+        ("masterkey", false),
         ("service_key", false),
         ("service-key", false),
-        ("serviceKey", false),
+        ("servicekey", false),
         ("account_key", false),
         ("account-key", false),
-        ("accountKey", false),
+        ("accountkey", false),
         ("decryption_key", false),
         ("decryption-key", false),
-        ("decryptionKey", false),
+        ("decryptionkey", false),
         ("root_key", false),
         ("root-key", false),
-        ("rootKey", false),
+        ("rootkey", false),
         ("admin_key", false),
         ("admin-key", false),
-        ("adminKey", false),
+        ("adminkey", false),
         ("webhook_key", false),
         ("webhook-key", false),
-        ("webhookKey", false),
+        ("webhookkey", false),
         ("ssh_key", false),
         ("ssh-key", false),
-        ("sshKey", false),
+        ("sshkey", false),
         ("session_cookie", false),
         ("session-cookie", false),
-        ("sessionCookie", false),
+        ("sessioncookie", false),
         ("otp", false),
         ("totp", false),
         ("pin_code", false),
         ("pin-code", false),
-        ("pinCode", false),
+        ("pincode", false),
         ("recovery_code", false),
         ("recovery-code", false),
-        ("recoveryCode", false),
+        ("recoverycode", false),
         ("backup_code", false),
         ("backup-code", false),
-        ("backupCode", false),
+        ("backupcode", false),
         ("security_code", false),
         ("security-code", false),
-        ("securityCode", false),
+        ("securitycode", false),
         ("confirmation_code", false),
         ("confirmation-code", false),
-        ("confirmationCode", false),
+        ("confirmationcode", false),
         ("activation_code", false),
         ("activation-code", false),
-        ("activationCode", false),
+        ("activationcode", false),
         ("pairing_code", false),
         ("pairing-code", false),
-        ("pairingCode", false),
+        ("pairingcode", false),
         ("device_code", false),
         ("device-code", false),
-        ("deviceCode", false),
+        ("devicecode", false),
         ("user_code", false),
         ("user-code", false),
-        ("userCode", false),
+        ("usercode", false),
         ("grant_code", false),
         ("grant-code", false),
-        ("grantCode", false),
+        ("grantcode", false),
         ("exchange_code", false),
         ("exchange-code", false),
-        ("exchangeCode", false),
+        ("exchangecode", false),
         ("one_time_code", false),
         ("one-time-code", false),
-        ("oneTimeCode", false),
+        ("onetimecode", false),
         ("two_factor_code", false),
         ("two-factor-code", false),
-        ("twoFactorCode", false),
+        ("twofactorcode", false),
         ("shared_access_signature", false),
         ("secret_key_id", false),
         // Wave 124 batch A: secret-access in query form.
@@ -8358,6 +8488,58 @@ fn is_model_scoped_wording(lower: &str) -> bool {
         "allowance_exceeded_for_this_model",
         "free tier exhausted for this model",
         "free_tier_exhausted_for_this_model",
+        // Wave 125 batch A: the underscore spelling
+        // of a stated per-model scope wins over the
+        // account reading as its spaced/hyphenated/
+        // dotted/squashed twins do (`model_allowance_
+        // exhausted` skipped siblings and floored the
+        // key at the quota scale), and the rpm/tpm
+        // forms the config classifier already judges
+        // model-scope state the same pacing scope.
+        "per_model",
+        "per.model",
+        "permodel",
+        "model_quota",
+        "model_allowance",
+        "quota_for_this_model",
+        "quota_for_the_model",
+        "allowance_for_this_model",
+        "model_token_allowance",
+        "token_allowance_for_this_model",
+        "allowance_reached_for_this_model",
+        "allowance_exhausted_for_this_model",
+        "tokens_per_minute",
+        "token per minute",
+        "token_per_minute",
+        "token-per-minute",
+        "token.per.minute",
+        "tokenperminute",
+        "requests_per_minute",
+        "request per minute",
+        "request_per_minute",
+        "request-per-minute",
+        "request.per.minute",
+        "requestperminute",
+        "tpm limit",
+        "tpm_limit",
+        "tpm-limit",
+        "tpm.limit",
+        "tpmlimit",
+        "rpm limit",
+        "rpm_limit",
+        "rpm-limit",
+        "rpm.limit",
+        "rpmlimit",
+        "model tpm",
+        "model_tpm",
+        "model-tpm",
+        "model.tpm",
+        "modeltpm",
+        "model rpm",
+        "model_rpm",
+        "model-rpm",
+        "model.rpm",
+        "modelrpm",
     ];
     MODEL_SCOPED.iter().any(|needle| lower.contains(needle))
 }
@@ -10292,6 +10474,25 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "tryagainlater",
         "code: unavailable",
         "code: aborted",
+        // Wave 125 batch A: the remaining gRPC
+        // transient typed names and Bedrock's
+        // conflict verdict stopped terminal
+        // pre-stream where in-stream books the
+        // generic 502 candidate fault.
+        // Bounded by the detail format's closing
+        // paren: `code: unknown_model` and
+        // `code: unknown_model_parameter` are the
+        // dead-model / client-parameter verdicts,
+        // not the bare gRPC UNKNOWN transient.
+        "code: cancelled)",
+        "code: canceled)",
+        "code: internal)",
+        "code: unknown)",
+        "conflict exception",
+        "conflict_exception",
+        "conflict-exception",
+        "conflict.exception",
+        "conflictexception",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -11784,6 +11985,23 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "repo-not-found",
         "repo.not.found",
         "reponotfound",
+        // Wave 125 batch A: the bare typed not-found
+        // verdict and Bedrock's resource-not-found
+        // state the dead-candidate fault in-stream
+        // books as 404; pre-stream they stopped
+        // terminal on a 400 envelope. Bounded, so an
+        // auth/billing not-found (`api_key_not_found`,
+        // `subscription_not_found`) keeps its verdict.
+        "not_found",
+        "not-found",
+        "not.found",
+        "notfound",
+        "resource not found",
+        "resource_not_found",
+        "resource-not-found",
+        "resource.not.found",
+        "resourcenotfound",
+        "resourcenotfoundexception",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -12063,12 +12281,14 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             // Wave 117 batch A: numeric subcode fields.
             "errorcode",
             "error_subcode",
+            "errorSubcode",
             "subcode",
             // Wave 118 batch A: SOAP faultcode and
             // camelCase status-text typed fields.
             "faultcode",
             "faultCode",
             "statusText",
+            "status_text",
             // Wave 119 batch A: capitalised
             // Tencent/Alibaba field spellings.
             "Code",
@@ -12233,6 +12453,9 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "errors",
             "error",
             "error_details",
+            "error_chain",
+            "errorChain",
+            "errordetails",
             "innererror",
             "inner_error",
             "data",
@@ -12249,6 +12472,7 @@ pub fn typed_numeric_status(body: &serde_json::Value) -> Option<u16> {
             "innerError",
             "errorDetails",
             "errorDetail",
+            "error_detail",
             "sub_error",
             "subError",
             "root_cause",
@@ -13997,8 +14221,11 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "status_text",
             "errorcode",
             "failure_reason",
+            "failureReason",
             "error_reason",
+            "errorReason",
             "error_subcode",
+            "errorSubcode",
             "subcode",
             // Wave 118 batch A: SOAP faultcode and
             // camelCase status-text typed fields.
@@ -14217,8 +14444,11 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 // and reason-shaped typed fields.
                 "errorcode",
                 "failure_reason",
+                "failureReason",
                 "error_reason",
+                "errorReason",
                 "error_subcode",
+                "errorSubcode",
                 "subcode",
                 // Wave 118 batch A: SOAP faultcode and
                 // camelCase status-text typed fields.
@@ -14228,13 +14458,19 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                 "Code",
                 "Message",
                 "detail_message",
+                "detailMessage",
                 "display_message",
+                "displayMessage",
                 "user_message",
+                "userMessage",
                 "developer_message",
+                "developerMessage",
                 "message_text",
                 "messageText",
                 "upstream_message",
+                "upstreamMessage",
                 "provider_message",
+                "providerMessage",
                 "error_detail",
                 // Wave 123 batch A: reason/failure/summary/public/client message fields.
                 "reason_message",
@@ -14334,6 +14570,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errors",
             "error",
             "error_details",
+            "error_chain",
+            "errorChain",
+            "errordetails",
             "innererror",
             "inner_error",
             "data",
@@ -14350,6 +14589,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "innerError",
             "errorDetails",
             "errorDetail",
+            "error_detail",
             "sub_error",
             "subError",
             "root_cause",
@@ -14484,6 +14724,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "error_message",
             "errorMessage",
             "error_description",
+            "errorDescription",
             // Wave 116 batch A: message-field spellings.
             "msg",
             "description",
@@ -14492,6 +14733,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errmsg",
             "errMsg",
             "statusMessage",
+            "status_message",
             "error_text",
             // Wave 118 batch A: camelCase message
             // field spellings.
@@ -14499,6 +14741,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "err_msg",
             "error_msg",
             "errMessage",
+            "err_message",
             "errorMsg",
             "faultString",
             "fault_string",
@@ -14506,13 +14749,19 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // Tencent/Alibaba message spelling.
             "Message",
             "detail_message",
+            "detailMessage",
             "display_message",
+            "displayMessage",
             "user_message",
+            "userMessage",
             "developer_message",
+            "developerMessage",
             "message_text",
             "messageText",
             "upstream_message",
+            "upstreamMessage",
             "provider_message",
+            "providerMessage",
             "error_detail",
             // Wave 123 batch A: reason/failure/summary/public/client message fields.
             "reason_message",
@@ -14610,6 +14859,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
         // `error` code) is secondary verdict text.
         for field in [
             "error_description",
+            "errorDescription",
             "error_message",
             "errorMessage",
             // Wave 116 batch A: message-field
@@ -14621,6 +14871,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errmsg",
             "errMsg",
             "statusMessage",
+            "status_message",
             "error_text",
             // Wave 118 batch A: camelCase message
             // field spellings.
@@ -14628,6 +14879,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "err_msg",
             "error_msg",
             "errMessage",
+            "err_message",
             "errorMsg",
             "faultString",
             "fault_string",
@@ -14635,13 +14887,19 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             // Tencent/Alibaba message spelling.
             "Message",
             "detail_message",
+            "detailMessage",
             "display_message",
+            "displayMessage",
             "user_message",
+            "userMessage",
             "developer_message",
+            "developerMessage",
             "message_text",
             "messageText",
             "upstream_message",
+            "upstreamMessage",
             "provider_message",
+            "providerMessage",
             "error_detail",
             // Wave 123 batch A: reason/failure/summary/public/client message fields.
             "reason_message",
@@ -14738,6 +14996,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "errors",
             "error",
             "error_details",
+            "error_chain",
+            "errorChain",
+            "errordetails",
             "innererror",
             "inner_error",
             "data",
@@ -14754,6 +15015,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
             "innerError",
             "errorDetails",
             "errorDetail",
+            "error_detail",
             "sub_error",
             "subError",
             "root_cause",
@@ -14870,6 +15132,9 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                             | "errors"
                             | "error"
                             | "error_details"
+                            | "error_chain"
+                            | "errorChain"
+                            | "errordetails"
                             | "innererror"
                             | "inner_error"
                             | "data"
@@ -14884,6 +15149,7 @@ pub fn error_detail(body: &serde_json::Value, status: u16) -> String {
                             | "innerError"
                             | "errorDetails"
                             | "errorDetail"
+                            | "error_detail"
                             | "sub_error"
                             | "subError"
                             | "root_cause"
@@ -20475,6 +20741,293 @@ mod in_stream_error_status_tests {
             );
             assert!(
                 !scrubbed.contains("L9sD3fG6hJ1kM5nB"),
+                "{input} -> {scrubbed}"
+            );
+        }
+    }
+    #[test]
+    fn camel_fields_model_scope_and_scrub_wave125() {
+        // Wave 125 batch A: camelCase twins of the
+        // wave-122 message fields (detail/display/user/
+        // developer/upstream/provider message,
+        // errorDescription), the snake twins of
+        // statusMessage/errMessage, and the camel twins
+        // of the error/failure-reason and error-subcode
+        // typed fields stated the verdict where no
+        // reader judged it (detail dumped the raw JSON
+        // body, in-stream booked a generic 502), beside
+        // their covered twins. The Cloudflare
+        // error_chain and SAP errordetails containers
+        // and an object-shaped error_detail container
+        // stated it the same way. Camel twins of the
+        // stated-wait remaining/instant fields paced
+        // nothing. A stated per-model scope in
+        // underscore spelling (model_allowance,
+        // tokens_per_minute, tpm_limit) did not win
+        // over the account reading its spaced twin
+        // wins over, so siblings were skipped and the
+        // key floored at the quota scale for a pacing
+        // fault. Typed not_found / resource_not_found /
+        // ResourceNotFoundException stopped terminal
+        // pre-stream where in-stream books the
+        // dead-candidate 404, and the gRPC CANCELLED /
+        // INTERNAL / UNKNOWN typed names and Bedrock
+        // ConflictException stopped terminal where
+        // in-stream books the generic 502. The wave-123
+        // camelCase scrub labels (sessionKey, pinCode,
+        // ...) never matched the lowercased text they
+        // scan, so those labels leaked whole, as did
+        // the Render/WooCommerce/Vercel/Langfuse/
+        // Hugging Face/Square/Bitbucket/GitLab-agent
+        // key prefixes bare.
+        for (body, want) in [
+            (
+                json!({"error": {"detailMessage": "insufficient quota for this account"}}),
+                429u16,
+            ),
+            (
+                json!({"error": {"displayMessage": "insufficient quota for this account"}}),
+                429,
+            ),
+            (json!({"error": {"userMessage": "invalid api key"}}), 401),
+            (
+                json!({"error": {"developerMessage": "insufficient quota for this account"}}),
+                429,
+            ),
+            (
+                json!({"error": {"upstreamMessage": "insufficient quota for this account"}}),
+                429,
+            ),
+            (
+                json!({"error": {"providerMessage": "invalid api key"}}),
+                401,
+            ),
+            (
+                json!({"error": {"errorDescription": "insufficient quota for this account"}}),
+                429,
+            ),
+            (
+                json!({"error": {"status_message": "insufficient quota for this account"}}),
+                429,
+            ),
+            (json!({"error": {"err_message": "invalid api key"}}), 401),
+            (
+                json!({"errorReason": "insufficient_quota", "message": "quota exceeded"}),
+                429,
+            ),
+            (
+                json!({"failureReason": "invalid_api_key", "message": "bad key"}),
+                401,
+            ),
+            (
+                json!({"errorSubcode": "insufficient_quota", "message": "quota exceeded"}),
+                429,
+            ),
+            (
+                json!({"error_chain": [{"code": "insufficient_quota", "message": "quota exceeded"}]}),
+                429,
+            ),
+            (
+                json!({"errorChain": {"code": "invalid_api_key", "message": "bad key"}}),
+                401,
+            ),
+            (
+                json!({"errordetails": [{"code": "insufficient_quota", "message": "quota exceeded"}]}),
+                429,
+            ),
+            (
+                json!({"error_detail": {"code": "insufficient_quota", "message": "quota exceeded"}}),
+                429,
+            ),
+        ] {
+            assert_eq!(in_stream_error_status(&body).0, want, "in-stream {body}");
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {body} detail {detail}"
+            );
+            assert!(!detail.starts_with('{'), "{body} detail {detail}");
+        }
+        assert_eq!(
+            super::typed_numeric_status(&json!({
+                "error_detail": {"code": 429, "message": "slow"}
+            })),
+            Some(429)
+        );
+        assert_eq!(
+            super::typed_numeric_status(&json!({
+                "error_chain": [{"code": 401, "message": "bad key"}]
+            })),
+            Some(401)
+        );
+        assert!(super::is_content_filter_error(&json!({
+            "error_chain": [{"code": "content_filtered", "message": "blocked"}]
+        })));
+    }
+
+    #[test]
+    fn camel_stated_wait_twins_wave125() {
+        // Camel stated-wait twins pace as their snake
+        // twins do.
+        let now = 1_767_225_600u64;
+        for body in [
+            json!({"error": {"message": "x", "retryWaitSeconds": 60}}),
+            json!({"error": {"message": "x", "secondsUntilRetry": 60}}),
+            json!({"error": {"message": "x", "secondsToWait": 60}}),
+            json!({"error": {"message": "x", "limitResetInSeconds": 60}}),
+            json!({"error": {"message": "x", "quotaResetInSeconds": 60}}),
+            json!({"error": {"message": "x", "windowResetSeconds": 60}}),
+            json!({"error": {"message": "x", "windowResetInSeconds": 60}}),
+            json!({"error": {"message": "x", "resetIn": 60}}),
+            json!({"error": {"message": "x", "resetsIn": 60}}),
+            json!({"error": {"message": "x", "resetAfter": 60}}),
+            json!({"error": {"message": "x", "waitMillis": 60_000}}),
+            json!({"error": {"message": "x", "cooldownMillis": 60_000}}),
+            json!({"error": {"message": "x", "cooldownEndsAt": now + 60}}),
+            json!({"error": {"message": "x", "cooldownEndAt": now + 60}}),
+            json!({"error": {"message": "x", "limitResetAt": now + 60}}),
+            json!({"error": {"message": "x", "quotaResetAt": now + 60}}),
+            json!({"error": {"message": "x", "windowResetAt": now + 60}}),
+            json!({"error": {"message": "x", "unblockedAt": now + 60}}),
+            json!({"error": {"message": "x", "throttledUntil": now + 60}}),
+            json!({"error": {"message": "x", "limitedUntil": now + 60}}),
+            json!({"error": {"message": "x", "nextAttemptAt": now + 60}}),
+            json!({"error": {"message": "x", "resumeAt": now + 60}}),
+            json!({"error": {"message": "x", "resumesAt": now + 60}}),
+            json!({"error": {"message": "x", "resetTime": now + 60}}),
+            json!({"error": {"message": "x", "retryTime": now + 60}}),
+            json!({"error_chain": [{"message": "x", "retry_after": 60}]}),
+        ] {
+            assert_eq!(
+                super::body_stated_wait_at(&body, now),
+                Some(Duration::from_secs(60)),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_scope_underscore_wave125() {
+        // A stated per-model scope wins over the
+        // account reading in underscore spelling and
+        // in the rpm/tpm forms, as the spaced twin
+        // already does.
+        for detail in [
+            "model_allowance_exhausted",
+            "model allowance exhausted",
+            "insufficient_quota: tokens_per_minute limit",
+            "insufficient_quota: tpm_limit exceeded",
+            "insufficient_quota: model_tpm exceeded",
+            "insufficient_quota: per_model limit",
+            "allowance_exhausted_for_this_model",
+        ] {
+            assert!(
+                !super::is_clear_account_wording(detail),
+                "clear-account {detail}"
+            );
+            assert!(!super::is_quota_wording(detail), "quota {detail}");
+        }
+    }
+
+    #[test]
+    fn typed_not_found_and_grpc_wave125() {
+        // Dead-candidate and transient typed names
+        // fail over pre-stream as in-stream books
+        // them; an auth/billing not-found keeps its
+        // own verdict.
+        for (detail, want) in [
+            ("request failed (code: not_found)", 400u16),
+            ("request failed (code: resource_not_found)", 400),
+            ("request failed (code: ResourceNotFoundException)", 400),
+            ("request failed (code: CANCELLED)", 502),
+            ("request failed (code: CANCELED)", 502),
+            ("request failed (code: INTERNAL)", 502),
+            ("request failed (code: UNKNOWN)", 502),
+            ("request failed (code: ConflictException)", 502),
+            ("request failed (code: conflict_exception)", 502),
+        ] {
+            assert_eq!(
+                super::pre_stream_effective_status(400, detail),
+                want,
+                "pre-stream {detail}"
+            );
+            assert!(
+                super::is_dead_model_only_wording(detail)
+                    || super::transient_upstream_status(detail).is_some(),
+                "candidate verdict {detail}"
+            );
+        }
+        assert!(!super::is_dead_model_only_wording(
+            "request failed (code: api_key_not_found)"
+        ));
+        assert!(!super::is_dead_model_only_wording(
+            "request failed (code: subscription_not_found)"
+        ));
+        // The bare gRPC names are bounded: a
+        // suffixed code keeps its own verdict.
+        assert_eq!(
+            super::transient_upstream_status("request failed (code: unknown_model_parameter)"),
+            None
+        );
+        assert_eq!(
+            super::transient_upstream_status("request failed (code: unknown_model)"),
+            None
+        );
+        // In-stream, the bare typed not-found
+        // keeps its 404.
+        assert_eq!(
+            super::in_stream_error_status(
+                &serde_json::json!({"code": "NotFound", "message": "gone"})
+            )
+            .0,
+            404
+        );
+    }
+
+    #[test]
+    fn camel_scrub_labels_and_prefixes_wave125() {
+        // CamelCase scrub labels and the remaining
+        // standard key prefixes do not leak. Fixtures
+        // are assembled at runtime so no
+        // credential-shaped literal sits in source.
+        let tail = "q8mNvK2xR7tYwZ4pL9sD3fG6hJ1kM5nB";
+        for label in [
+            "sessionKey",
+            "decryptionKey",
+            "rootKey",
+            "adminKey",
+            "webhookKey",
+            "sshKey",
+            "sessionCookie",
+            "pinCode",
+            "recoveryCode",
+            "backupCode",
+            "securityCode",
+            "confirmationCode",
+            "activationCode",
+            "pairingCode",
+            "deviceCode",
+            "userCode",
+            "grantCode",
+            "exchangeCode",
+            "oneTimeCode",
+            "twoFactorCode",
+        ] {
+            let input = format!("error {label}={tail} end");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(
+                !scrubbed.contains("q8mNvK2xR7tYwZ4p"),
+                "{input} -> {scrubbed}"
+            );
+        }
+        for prefix in [
+            "rnd_", "ck_", "cs_", "vck_", "pk-lf-", "api_org_", "EAAA", "ATBB", "glagent-",
+        ] {
+            let input = format!("key {prefix}{tail} end");
+            let scrubbed = scrub_upstream_error_message(&input);
+            assert!(
+                !scrubbed.contains("q8mNvK2xR7tYwZ4p"),
                 "{input} -> {scrubbed}"
             );
         }
