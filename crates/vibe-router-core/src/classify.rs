@@ -17028,8 +17028,7 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         // Wave 135 batch A: the account
         // states above skip siblings as
         // their twins do; the account-
-        // expired, payment-has-failed,
-        // insufficient-credit/credits, and
+        // expired, payment-has-failed, and
         // payment-was-declined states
         // already booked 402 but stated no
         // clear-account verdict, so the
@@ -17081,8 +17080,9 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "funds are zero",
         "account expired",
         "payment has failed",
-        "insufficient credit",
-        "insufficient credits",
+        // insufficient credit(s) stays ambiguous: pooled
+        // 402 sibling contact is the deferred owner
+        // decision (wave 91/133), never clear-account.
         "payment was declined",
         "allowance is used up",
         "allowance_is_used_up",
@@ -27427,8 +27427,7 @@ mod in_stream_error_status_tests {
         // envelope stopped terminal, no key
         // rotated or cooled, and siblings
         // re-burned the account. The account-
-        // expired, payment-has-failed,
-        // insufficient-credit/credits, and
+        // expired, payment-has-failed, and
         // payment-was-declined states already
         // booked 402 but stated no clear-
         // account verdict, so the sibling
@@ -27612,8 +27611,6 @@ mod in_stream_error_status_tests {
             "funds are zero",
             "account expired",
             "payment has failed",
-            "insufficient credit",
-            "insufficient credits",
             "payment was declined",
             "allowance is used up",
         ] {
