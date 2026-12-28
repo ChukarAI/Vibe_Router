@@ -4409,4 +4409,92 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn workspace_was_disabled_and_friends_wave138() {
+        // Wave 138 batch A: the workspace-was-disabled,
+        // tenant-is-suspended, membership-required,
+        // outstanding-charges, recharge-account,
+        // purchase-credits, budget-is-exhausted,
+        // auto-pay-failed, organisation-closed, only-
+        // on-premium, feature-requires-paid, payment-
+        // method-is-invalid, and subscription-lapsed
+        // account states stopped terminal on a 400
+        // envelope in the classifier too, where the
+        // in-stream twin books 402; they book the
+        // provider-scoped account verdict as their
+        // workspace-disabled / subscription-required /
+        // outstanding-payment / top-up / budget-reached
+        // / autopay-failed / organization-closed / only
+        // on pro / feature requires pro / payment
+        // method invalid / subscription-expired twins
+        // do. The quota, pacing, overload, transient,
+        // auth, permission, dead-model, and overflow
+        // sentences book their candidate verdicts
+        // likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "workspace was disabled",
+            "tenant is suspended",
+            "membership required",
+            "outstanding charges",
+            "recharge account",
+            "purchase credits",
+            "budget is exhausted",
+            "auto-pay failed",
+            "organisation closed",
+            "only on premium",
+            "feature requires paid",
+            "payment method is invalid",
+            "subscription lapsed",
+            "request failed (code: workspace_closed)",
+            "request failed (code: team_disabled)",
+            "request failed (code: balance_too_low)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota is used up",
+            "allowance ran out",
+            "exceeded request rate",
+            "no available servers",
+            "queue overloaded",
+            "invalid response",
+            "failed to connect",
+            "api key wrong",
+            "session is invalid",
+            "workspace not verified",
+            "domain blocked",
+            "model could not be found",
+            "beyond context window",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "request overloaded with parameters", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }

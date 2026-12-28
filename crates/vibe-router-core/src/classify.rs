@@ -236,6 +236,22 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         // stated lockout.
         "locked out for ",
         "unlocked in ",
+        // Wave 138 batch A: the cooled-down-for,
+        // restricted-for, lockout/ban-ends-in,
+        // unlocked-after, hold-on, credits-refill-in,
+        // and throttle-for stated waits beside
+        // cooling down for / suspended for /
+        // cooldown ends in / unlocked in / hold on
+        // for / refills in / throttled for stated no
+        // window, so the key reopened inside it.
+        "cooled down for ",
+        "restricted for ",
+        "lockout ends in ",
+        "ban ends in ",
+        "unlocked after ",
+        "hold on ",
+        "credits refill in ",
+        "throttle for ",
         "lockout for ",
         "paused for ",
         "unlock in ",
@@ -2812,6 +2828,10 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "context too large",
         "context is too large",
         "context too big",
+        // Wave 138 batch A: the beyond-context-window
+        // overflow form beside larger than context
+        // window stated no candidate verdict.
+        "beyond context window",
         "context is too long",
     ];
     let lower = text.to_ascii_lowercase();
@@ -4133,6 +4153,28 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "cooldownEnd",
             "blocked_until_at",
             "blockedUntilAt",
+            // Wave 138 batch A: the resets-on,
+            // available-on, unlocked-at, paused-until,
+            // next-reset-at, and period/cycle/plan-
+            // resets-at instants beside resets_at /
+            // available_at / blocked_until /
+            // quota_resets_at paced nothing.
+            "resets_on",
+            "resetsOn",
+            "available_on",
+            "availableOn",
+            "unlocked_at",
+            "unlockedAt",
+            "paused_until",
+            "pausedUntil",
+            "next_reset_at",
+            "nextResetAt",
+            "period_resets_at",
+            "periodResetsAt",
+            "cycle_resets_at",
+            "cycleResetsAt",
+            "plan_resets_at",
+            "planResetsAt",
             "ratelimit-reset",
         ] {
             if let Some(value) = container.get(field) {
@@ -7354,6 +7396,22 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "network key",
         "pre-shared key",
         "preshared key",
+        // Wave 138 batch A: the license/licence-code,
+        // entry-code, rsa-key, wallet-key, cvv/cvc-
+        // code, authorization/cookie-header, and
+        // passkey labels beside license key / access
+        // code / pgp private key / security code /
+        // authorization code leaked whole.
+        "license code",
+        "licence code",
+        "entry code",
+        "rsa key",
+        "wallet key",
+        "cvv code",
+        "cvc code",
+        "authorization header",
+        "cookie header",
+        "passkey",
         "recovery phrase",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -10154,6 +10212,59 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "organization_terminated",
     "overdue_balance",
     "out_of_credit",
+    // Wave 138 batch A: the workspace/organization/
+    // organisation-was-disabled, tenant-is-suspended,
+    // membership-required, outstanding-charges,
+    // recharge-account, add-balance, purchase/buy-
+    // credits, budget-is-exhausted, auto-pay-failed,
+    // organisation/team-closed, only-for-pro-users,
+    // only-available-on-pro, only-on-premium/paid/
+    // enterprise, feature-requires-paid/enterprise/
+    // subscription, payment-method-is-invalid,
+    // billing-method-invalid, payment-details-invalid,
+    // subscription/membership/plan-lapsed account
+    // states and the underscored workspace-closed,
+    // team-disabled, and balance-too-low codes beside
+    // workspace disabled / tenant suspended /
+    // subscription required / outstanding payment /
+    // recharge your account / add credits / budget
+    // exhausted / autopay failed / organization closed
+    //  / only on pro / feature requires pro / payment
+    // method invalid / subscription expired stated no
+    // verdict, so a 400 envelope stopped terminal, no
+    // key rotated or cooled, and siblings re-burned
+    // the account.
+    "workspace was disabled",
+    "organization was disabled",
+    "organisation was disabled",
+    "tenant is suspended",
+    "membership required",
+    "outstanding charges",
+    "recharge account",
+    "add balance",
+    "purchase credits",
+    "buy credits",
+    "budget is exhausted",
+    "auto-pay failed",
+    "organisation closed",
+    "team closed",
+    "only for pro users",
+    "only available on pro",
+    "only on premium",
+    "only on paid",
+    "only on enterprise",
+    "feature requires paid",
+    "feature requires enterprise",
+    "feature requires subscription",
+    "payment method is invalid",
+    "billing method invalid",
+    "payment details invalid",
+    "subscription lapsed",
+    "membership lapsed",
+    "plan lapsed",
+    "workspace_closed",
+    "team_disabled",
+    "balance_too_low",
     "account_is_suspended",
 ];
 
@@ -10776,6 +10887,19 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "quota has run out",
     "quota_ran_out",
     "exhausted your allowance",
+    // Wave 138 batch A: the quota-is-used-up,
+    // allowance-ran-out / has-run-out, exceeded-
+    // your-allowance, and quota-(is-)finished quota
+    // forms beside quota used up / quota ran out /
+    // exhausted your allowance stated no verdict
+    // (in-stream booked quota is used up and quota
+    // finished 429, pre-stream terminal).
+    "quota is used up",
+    "allowance ran out",
+    "allowance has run out",
+    "exceeded your allowance",
+    "quota finished",
+    "quota is finished",
     "quota remaining is 0",
 ];
 
@@ -11538,6 +11662,14 @@ pub fn is_rate_limit_wording(text: &str) -> bool {
         "reaching the rate limit",
         "rate limiting",
         "too frequent requests",
+        // Wave 138 batch A: the exceeded-request-rate,
+        // rate-is-limited, and underscored too-frequent-
+        // requests pacing forms beside request rate
+        // exceeded / rate limited / too frequent
+        // requests stated no verdict.
+        "exceeded request rate",
+        "rate is limited",
+        "too_frequent_requests",
         "reached your limit",
     ];
     let lower = text.to_ascii_lowercase();
@@ -12252,6 +12384,38 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "all instances busy",
         "instances are busy",
         "too many queued requests",
+        // Wave 138 batch A: the no-available-servers /
+        // no-servers-available, queue-overloaded,
+        // inference-is-busy, all-gpus-busy, no-gpu-
+        // available, no-slots-available / all-slots-busy
+        // / no-available-slots, overloaded-system/
+        // service/platform, replicas-are-busy / all-
+        // replicas-busy, instances-busy, no-instance/
+        // replica-available overload forms and the
+        // underscored servers-overloaded code beside no
+        // available instances / queue full / inference
+        // busy / gpu_busy / overloaded servers stated no
+        // verdict (in-stream booked queue overloaded and
+        // overloaded system/service/platform and
+        // servers_overloaded 529, pre-stream terminal).
+        "no available servers",
+        "no servers available",
+        "queue overloaded",
+        "inference is busy",
+        "all gpus busy",
+        "no gpu available",
+        "no slots available",
+        "all slots busy",
+        "no available slots",
+        "overloaded system",
+        "overloaded service",
+        "overloaded platform",
+        "replicas are busy",
+        "all replicas busy",
+        "instances busy",
+        "no instance available",
+        "no replica available",
+        "servers_overloaded",
         "gpu_busy",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13527,6 +13691,19 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "model did not respond",
         "model not responding",
         "failed to generate",
+        // Wave 138 batch A: the invalid/bad/corrupted-
+        // response, no-completion, completion-error,
+        // failed-to-connect, and connection-ended
+        // transient sentences beside malformed response
+        // / empty completion / unable to connect /
+        // server closed connection stated no verdict.
+        "invalid response",
+        "bad response",
+        "corrupted response",
+        "no completion",
+        "completion error",
+        "failed to connect",
+        "connection ended",
         "internal error occurred",
     ];
     let lower = text.to_ascii_lowercase();
@@ -14484,6 +14661,27 @@ pub fn is_auth_wording(text: &str) -> bool {
         "credentials were revoked",
         "session_terminated",
         "malformed_credentials",
+        // Wave 138 batch A: the api-key-is-incorrect/
+        // wrong, credentials-not-valid, missing-auth-
+        // token, no-authorization-header, session-is-
+        // invalid, key-not-active, incorrect-password,
+        // and client-secret-invalid / invalid-client-
+        // secret auth forms beside incorrect api key /
+        // invalid credentials / missing authorization /
+        // session invalid / key inactive / wrong password
+        // stated no verdict (in-stream booked api key is
+        // incorrect generic 502, pre-stream 401), so no
+        // key rotated or retired.
+        "api key is incorrect",
+        "api key wrong",
+        "credentials not valid",
+        "missing auth token",
+        "no authorization header",
+        "session is invalid",
+        "key not active",
+        "incorrect password",
+        "client secret invalid",
+        "invalid client secret",
         "invalid auth",
     ];
     let lower = text.to_ascii_lowercase();
@@ -15283,6 +15481,28 @@ pub fn is_permission_wording(text: &str) -> bool {
         "accept terms of service",
         "accept the terms of service",
         "tos not accepted",
+        // Wave 138 batch A: the not-available-to-your-
+        // account, workspace-not-verified, domain-(is-)
+        // blocked, terms-of-service-not-accepted, agree-
+        // to-terms, accept-our-terms, privacy-policy-not-
+        // accepted, feature-is-not-enabled, and model-
+        // restricted permission forms and the underscored
+        // terms-not-accepted code beside not available
+        // for your account / organization not verified /
+        // email domain blocked / terms not accepted /
+        // accept the terms / feature not enabled / model
+        // access restricted stated no verdict.
+        "not available to your account",
+        "workspace not verified",
+        "domain blocked",
+        "domain is blocked",
+        "terms of service not accepted",
+        "agree to terms",
+        "accept our terms",
+        "privacy policy not accepted",
+        "feature is not enabled",
+        "model restricted",
+        "terms_not_accepted",
         "not enabled on your account",
     ];
     let lower = text.to_ascii_lowercase();
@@ -15673,6 +15893,15 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "no such endpoint",
         "no such resource",
         "no such engine",
+        // Wave 138 batch A: the model-could-not/cannot-
+        // be-found, unrecognized-model, and wrong-model-
+        // name dead-candidate forms beside model not
+        // found / unknown model / invalid model name
+        // stated no candidate verdict.
+        "model could not be found",
+        "model cannot be found",
+        "unrecognized model",
+        "wrong model name",
         "model is not enabled",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -18097,6 +18326,59 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "workspace_suspended",
         "project_suspended",
         "billing_disabled",
+        // Wave 138 batch A: the account states above
+        // skip siblings as their twins do; the workspace-
+        // has-been-disabled, organization/organisation-
+        // disabled, organization-has-been-disabled, and
+        // user-disabled states and the underscored user-
+        // suspended, organization/organisation-disabled,
+        // and project-disabled codes already booked 402
+        // but stated no clear-account verdict beside
+        // workspace disabled / organization is disabled /
+        // user suspended / project disabled, so the
+        // sibling skip never engaged. Insufficient
+        // credit(s) stays ambiguous (deferred pooled-402
+        // decision) and is not listed.
+        "workspace was disabled",
+        "organization was disabled",
+        "organisation was disabled",
+        "tenant is suspended",
+        "membership required",
+        "outstanding charges",
+        "recharge account",
+        "add balance",
+        "purchase credits",
+        "buy credits",
+        "budget is exhausted",
+        "auto-pay failed",
+        "organisation closed",
+        "team closed",
+        "only for pro users",
+        "only available on pro",
+        "only on premium",
+        "only on paid",
+        "only on enterprise",
+        "feature requires paid",
+        "feature requires enterprise",
+        "feature requires subscription",
+        "payment method is invalid",
+        "billing method invalid",
+        "payment details invalid",
+        "subscription lapsed",
+        "membership lapsed",
+        "plan lapsed",
+        "workspace_closed",
+        "team_disabled",
+        "balance_too_low",
+        "workspace has been disabled",
+        "organization disabled",
+        "organisation disabled",
+        "organization has been disabled",
+        "user disabled",
+        "user_suspended",
+        "organization_disabled",
+        "organisation_disabled",
+        "project_disabled",
         "allowance has been depleted",
     ];
     let lower = text.to_ascii_lowercase();
@@ -29628,6 +29910,340 @@ mod in_stream_error_status_tests {
             }
         }
         for prose in ["licence key is invalid", "serial number is invalid"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn workspace_was_disabled_and_friends_wave138() {
+        // Wave 138 batch A: the workspace/organization/
+        // organisation-was-disabled, tenant-is-suspended,
+        // membership-required, outstanding-charges,
+        // recharge-account, add-balance, purchase/buy-
+        // credits, budget-is-exhausted, auto-pay-failed,
+        // organisation/team-closed, only-for-pro-users,
+        // only-available-on-pro, only-on-premium/paid/
+        // enterprise, feature-requires-paid/enterprise/
+        // subscription, payment-method-is-invalid,
+        // billing-method-invalid, payment-details-invalid,
+        // and subscription/membership/plan-lapsed account
+        // states; the quota-is-used-up, allowance-ran-
+        // out, exceeded-your-allowance, and quota-(is-)
+        // finished quota forms; the exceeded-request-
+        // rate and rate-is-limited pacing forms; the
+        // no-available-servers, queue-overloaded,
+        // inference-is-busy, all-gpus-busy, slots,
+        // overloaded-system/service/platform, replicas/
+        // instances-busy, and no-instance/replica-
+        // available overload forms; the invalid/bad/
+        // corrupted-response, no-completion, completion-
+        // error, failed-to-connect, and connection-ended
+        // transient sentences; the api-key-is-incorrect/
+        // wrong, credentials-not-valid, missing-auth-
+        // token, no-authorization-header, session-is-
+        // invalid, key-not-active, incorrect-password,
+        // and client-secret-invalid auth forms; the not-
+        // available-to-your-account, workspace-not-
+        // verified, domain-(is-)blocked, terms-of-
+        // service-not-accepted, agree-to-terms, accept-
+        // our-terms, privacy-policy-not-accepted,
+        // feature-is-not-enabled, and model-restricted
+        // permission forms; and the model-could-not/
+        // cannot-be-found, unrecognized-model, wrong-
+        // model-name, and beyond-context-window forms
+        // stated no verdict beside their twins, so a 400
+        // envelope stopped terminal, no key rotated or
+        // cooled, and siblings re-burned the account
+        // (in-stream booked quota is used up / quota
+        // finished 429 and queue overloaded / overloaded
+        // system/service/platform / servers_overloaded
+        // 529, and api key is incorrect generic 502
+        // beside pre-stream 401). The workspace-has-
+        // been-disabled, organization/organisation-
+        // disabled, organization-has-been-disabled, and
+        // user-disabled states and the underscored
+        // user-suspended, organization/organisation-
+        // disabled, and project-disabled codes already
+        // booked 402 but stated no clear-account
+        // verdict, so the sibling skip never engaged.
+        // The cooled-down-for, restricted-for, lockout/
+        // ban-ends-in, unlocked-after, hold-on, credits-
+        // refill-in, and throttle-for waits and the
+        // resets-on / available-on / unlocked-at /
+        // paused-until / next-reset-at / period/cycle/
+        // plan-resets-at instants stated no window.
+        // Each shape proven failing pre-fix by
+        // differential probe (400 terminal / generic 502
+        // / clear=false / no wait / leaked value).
+        for (message, want) in [
+            ("workspace was disabled", 402),
+            ("organization was disabled", 402),
+            ("organisation was disabled", 402),
+            ("tenant is suspended", 402),
+            ("membership required", 402),
+            ("outstanding charges", 402),
+            ("recharge account", 402),
+            ("add balance", 402),
+            ("purchase credits", 402),
+            ("buy credits", 402),
+            ("budget is exhausted", 402),
+            ("auto-pay failed", 402),
+            ("organisation closed", 402),
+            ("team closed", 402),
+            ("only for pro users", 402),
+            ("only available on pro", 402),
+            ("only on premium", 402),
+            ("only on paid", 402),
+            ("only on enterprise", 402),
+            ("feature requires paid", 402),
+            ("feature requires enterprise", 402),
+            ("feature requires subscription", 402),
+            ("payment method is invalid", 402),
+            ("billing method invalid", 402),
+            ("payment details invalid", 402),
+            ("subscription lapsed", 402),
+            ("membership lapsed", 402),
+            ("plan lapsed", 402),
+            ("quota is used up", 429),
+            ("allowance ran out", 429),
+            ("allowance has run out", 429),
+            ("exceeded your allowance", 429),
+            ("quota finished", 429),
+            ("quota is finished", 429),
+            ("exceeded request rate", 429),
+            ("rate is limited", 429),
+            ("no available servers", 529),
+            ("no servers available", 529),
+            ("queue overloaded", 529),
+            ("inference is busy", 529),
+            ("all gpus busy", 529),
+            ("no gpu available", 529),
+            ("no slots available", 529),
+            ("all slots busy", 529),
+            ("no available slots", 529),
+            ("overloaded system", 529),
+            ("overloaded service", 529),
+            ("overloaded platform", 529),
+            ("replicas are busy", 529),
+            ("all replicas busy", 529),
+            ("instances busy", 529),
+            ("no instance available", 529),
+            ("no replica available", 529),
+            ("invalid response", 502),
+            ("bad response", 502),
+            ("corrupted response", 502),
+            ("no completion", 502),
+            ("completion error", 502),
+            ("failed to connect", 502),
+            ("connection ended", 502),
+            ("api key is incorrect", 401),
+            ("api key wrong", 401),
+            ("credentials not valid", 401),
+            ("missing auth token", 401),
+            ("no authorization header", 401),
+            ("session is invalid", 401),
+            ("key not active", 401),
+            ("incorrect password", 401),
+            ("client secret invalid", 401),
+            ("invalid client secret", 401),
+            ("not available to your account", 403),
+            ("workspace not verified", 403),
+            ("domain blocked", 403),
+            ("domain is blocked", 403),
+            ("terms of service not accepted", 403),
+            ("agree to terms", 403),
+            ("accept our terms", 403),
+            ("privacy policy not accepted", 403),
+            ("feature is not enabled", 403),
+            ("model restricted", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("workspace_closed", 402u16),
+            ("team_disabled", 402),
+            ("balance_too_low", 402),
+            ("too_frequent_requests", 429),
+            ("servers_overloaded", 529),
+            ("terms_not_accepted", 403),
+        ] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        for message in [
+            "model could not be found",
+            "model cannot be found",
+            "unrecognized model",
+            "wrong model name",
+            "beyond context window",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        for message in [
+            "workspace was disabled",
+            "organization was disabled",
+            "organisation was disabled",
+            "tenant is suspended",
+            "membership required",
+            "outstanding charges",
+            "recharge account",
+            "add balance",
+            "purchase credits",
+            "buy credits",
+            "budget is exhausted",
+            "auto-pay failed",
+            "organisation closed",
+            "team closed",
+            "only for pro users",
+            "only available on pro",
+            "only on premium",
+            "only on paid",
+            "only on enterprise",
+            "feature requires paid",
+            "feature requires enterprise",
+            "feature requires subscription",
+            "payment method is invalid",
+            "billing method invalid",
+            "payment details invalid",
+            "subscription lapsed",
+            "membership lapsed",
+            "plan lapsed",
+            "workspace has been disabled",
+            "organization disabled",
+            "organisation disabled",
+            "organization has been disabled",
+            "user disabled",
+            "error (code: workspace_closed)",
+            "error (code: team_disabled)",
+            "error (code: balance_too_low)",
+            "error (code: user_suspended)",
+            "error (code: organization_disabled)",
+            "error (code: organisation_disabled)",
+            "error (code: project_disabled)",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Insufficient credit(s) stays ambiguous:
+        // pooled 402 sibling contact is the
+        // deferred owner decision (wave 91/136).
+        assert!(!super::is_clear_account_wording("insufficient credits"));
+        assert!(!super::is_clear_account_wording("insufficient credit"));
+        for wait in [
+            "cooled down for 30 seconds",
+            "restricted for 30 seconds",
+            "lockout ends in 30 seconds",
+            "ban ends in 30 seconds",
+            "unlocked after 30 seconds",
+            "hold on 30 seconds",
+            "credits refill in 30 seconds",
+            "throttle for 30 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        const NOW: u64 = 1_800_000_000;
+        for field in [
+            "resets_on",
+            "available_on",
+            "unlocked_at",
+            "paused_until",
+            "next_reset_at",
+            "period_resets_at",
+            "cycle_resets_at",
+            "plan_resets_at",
+        ] {
+            let body = json!({"error": {"message": "rate limit exceeded", field: NOW + 3600}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{field}"
+            );
+        }
+        let body = json!({"error": {"message": "rate limit exceeded",
+            "next_reset_at": "2027-01-15T09:00:00Z"}});
+        assert_eq!(
+            super::body_stated_wait_at(&body, NOW).map(|d| d.as_secs()),
+            Some(3600)
+        );
+        // Parameter complaints stay the client's.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "request overloaded with parameters"),
+            400
+        );
+    }
+
+    #[test]
+    fn scrub_license_code_entry_code_labels_wave138() {
+        // Wave 138 batch A: the license/licence-code,
+        // entry-code, rsa-key, wallet-key, cvv/cvc-code,
+        // authorization/cookie-header, and passkey
+        // labels beside license key / access code / pgp
+        // private key / security code / authorization
+        // code leaked whole, in colon, is, equals, and
+        // quoted forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "license code",
+            "licence code",
+            "entry code",
+            "rsa key",
+            "wallet key",
+            "cvv code",
+            "cvc code",
+            "authorization header",
+            "cookie header",
+            "passkey",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        for prose in ["rsa key is invalid", "wallet key is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }
