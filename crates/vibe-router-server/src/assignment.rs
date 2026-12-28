@@ -1184,11 +1184,40 @@ fn combo_context_min(values: impl Iterator<Item = Option<u32>>) -> Option<u32> {
     values.flatten().min()
 }
 
+/// This concrete model plus its exact twins (same
+/// endpoint, presentation, and keys, or the same
+/// keyless endpoint - wave 97 identity), itself first
+/// and the twins sorted so a metadata fill below is
+/// deterministic however the registry map iterates.
+/// A combo/alias name has no twins and stands alone.
+fn exact_twin_ids(state: &AppState, model_str: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    state.registry.any_exact_twin_model(model_str, |candidate| {
+        ids.push(candidate.to_string());
+        false
+    });
+    if ids.len() > 1 {
+        ids[1..].sort();
+    }
+    ids
+}
+
 fn resolve_model_context(model_str: &str, state: &AppState) -> Option<u32> {
-    let (provider_id, model_id) = model_str.split_once('/')?;
-    let provider = state.registry.provider(provider_id)?;
-    let spec = provider.models.iter().find(|m| m.id == model_id)?;
-    spec.context
+    // Twin fill (wave 144 batch B): the context window
+    // is the model's, and exact twins are the same
+    // account serving it, so a window stated under one
+    // twin fills the other's unknown - the bare twin
+    // read the boss/code default beside its twin's
+    // stated window. Its own stated window still wins.
+    exact_twin_ids(state, model_str).iter().find_map(|id| {
+        let (provider_id, model_id) = id.split_once('/')?;
+        let provider = state.registry.provider(provider_id)?;
+        provider
+            .models
+            .iter()
+            .find(|m| m.id == model_id)
+            .and_then(|spec| spec.context)
+    })
 }
 
 /// Hard cap on handler-augmented model entries (wave 82
@@ -2208,16 +2237,39 @@ fn assignment_payload_sync(
     // the same route stating different metadata by
     // spelling. The models listing copies the target
     // name onto the alias entry; state the same here.
-    let display_name = |model: &Option<String>| -> Option<String> {
-        let model = model.as_ref()?;
+    // Entries a role's stated metadata may fill from,
+    // in judging order: the alias target, the role
+    // spelling itself, then each one's exact twins
+    // (wave 144 batch B: the bare twin read name /
+    // tier / offer null beside the same account's
+    // other twin stating all of it, while health and
+    // persisted success already judge the twin
+    // identity). A field fills only where the earlier
+    // entries state nothing, so the role's own stated
+    // metadata still wins; a different endpoint is a
+    // different account and never fills.
+    let metadata_entries = |model: &str| -> Vec<&ModelInfo> {
         let target = state
             .registry
             .resolve_alias(&assignment_base_name(model, state));
-        models_list
-            .iter()
-            .find(|m| m.id == target)
-            .or_else(|| models_list.iter().find(|m| &m.id == model))
-            .and_then(|m| m.name.clone())
+        let mut ids: Vec<String> = Vec::new();
+        for id in exact_twin_ids(state, &target)
+            .into_iter()
+            .chain(exact_twin_ids(state, model))
+        {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids.iter()
+            .filter_map(|id| models_list.iter().find(|m| &m.id == id))
+            .collect()
+    };
+    let display_name = |model: &Option<String>| -> Option<String> {
+        let model = model.as_ref()?;
+        metadata_entries(model)
+            .into_iter()
+            .find_map(|m| m.name.clone())
     };
 
     // Stated tier / quality score for a role's model, when a
@@ -2231,13 +2283,12 @@ fn assignment_payload_sync(
         let Some(model) = model.as_ref() else {
             return (None, None);
         };
-        let target = state
-            .registry
-            .resolve_alias(&assignment_base_name(model, state));
-        let entry = models_list
-            .iter()
-            .find(|m| m.id == target)
-            .or_else(|| models_list.iter().find(|m| &m.id == model));
+        // Tier and score fill as one stated pair from
+        // the first entry stating either (wave 144
+        // batch B twin fill, see `metadata_entries`).
+        let entry = metadata_entries(model)
+            .into_iter()
+            .find(|m| m.tier.is_some() || m.quality_score_milli.is_some());
         match entry {
             Some(m) => (
                 m.tier.map(|t| t.as_str()),
@@ -2258,14 +2309,10 @@ fn assignment_payload_sync(
         let Some(model) = model.as_ref() else {
             return serde_json::Value::Null;
         };
-        let target = state
-            .registry
-            .resolve_alias(&assignment_base_name(model, state));
-        let entry = models_list
-            .iter()
-            .find(|m| m.id == target)
-            .or_else(|| models_list.iter().find(|m| &m.id == model));
-        offer_json(entry.and_then(|m| m.stated_offer.as_ref()))
+        let offer = metadata_entries(model)
+            .into_iter()
+            .find_map(|m| m.stated_offer.as_ref());
+        offer_json(offer)
     };
 
     let refreshed_at = format_iso8601(SystemTime::now());
@@ -3729,6 +3776,94 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         let v = assignment_json(&state).await;
         assert_eq!(v["roles"]["boss"]["status"], "unavailable", "{v}");
+    }
+
+    /// Wave 144 batch B: exact twins (same endpoint,
+    /// presentation, and keys, or the same keyless
+    /// endpoint) share health (wave 97), credential
+    /// verdicts, quota-dead sibling skipping, and
+    /// persisted success (wave 132), but assignment
+    /// metadata judged the raw spelling: a role on the
+    /// bare twin read name/tier/quality/offer null and
+    /// the boss context defaulted, beside the same
+    /// account's other twin stating all of it - the
+    /// alias (wave 139) and sort-suffix (wave 140)
+    /// spelling class, twin form. Stated metadata fills
+    /// unknown fields from the twin; the role's own
+    /// stated fields still win, and a different
+    /// endpoint is a different account and states
+    /// nothing for it.
+    #[tokio::test]
+    async fn twin_role_metadata_fills_unknown_wave144() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [[providers]]\nid = \"a\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Twin Model\"\ncontext = 424242\n\
+             tier = \"strong\"\nquality_score = 0.9\n\
+             [[providers]]\nid = \"b\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"B Own Name\"\n\
+             [[providers]]\nid = \"c\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [roles.boss]\nmodel = \"b/m\"\n\
+             [roles.code]\nmodel = \"a/m\"\n\
+             [roles.debug]\nmodel = \"c/m\"\n\
+             [roles.chat]\nmodel = \"b/m\"\n",
+        )
+        .expect("fixture");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // One-time-credit offer stated under twin a only.
+        state.registry.set_catalog_models(
+            "a",
+            vec![vibe_router_core::ModelSpec {
+                id: "m".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                capabilities: Vec::new(),
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: Some(true),
+                price_micros: None,
+                quality: None,
+                stated_latency: None,
+                stated_limits: None,
+                stated_offer: vibe_router_core::StatedOffer::derive(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    Some(true),
+                    Some(5_000_000),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            }],
+        );
+        let v = assignment_json(&state).await;
+        // Bare twin: own stated name wins, the rest
+        // fills from the twin's stated metadata.
+        assert_eq!(v["roles"]["boss"]["model"], "b/m");
+        assert_eq!(v["roles"]["boss"]["name"], "B Own Name", "{v}");
+        assert_eq!(v["roles"]["boss"]["tier"], "strong", "{v}");
+        assert_eq!(v["roles"]["boss"]["quality_score"], 0.9, "{v}");
+        assert_eq!(v["roles"]["boss"]["context_window"], 424242, "{v}");
+        assert_eq!(v["roles"]["boss"]["context_window_defaulted"], false);
+        assert_eq!(
+            v["roles"]["boss"]["offer"]["type"], "one_time_credit",
+            "{v}"
+        );
+        assert_eq!(v["roles"]["chat"]["tier"], "strong", "{v}");
+        assert_eq!(v["roles"]["chat"]["context_window"], 424242, "{v}");
+        // Stated twin control unchanged.
+        assert_eq!(v["roles"]["code"]["name"], "Twin Model", "{v}");
+        assert_eq!(v["roles"]["code"]["tier"], "strong", "{v}");
+        // Different endpoint: a different account, its
+        // metadata stays honestly unknown.
+        assert!(v["roles"]["debug"]["name"].is_null(), "{v}");
+        assert!(v["roles"]["debug"]["tier"].is_null(), "{v}");
+        assert!(v["roles"]["debug"]["context_window"].is_null(), "{v}");
+        assert!(v["roles"]["debug"]["offer"].is_null(), "{v}");
     }
 
     #[tokio::test]
