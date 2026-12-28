@@ -252,6 +252,23 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         "hold on ",
         "credits refill in ",
         "throttle for ",
+        // Wave 139 batch A: the cooling/cooldown/
+        // cool-down/throttle/lockout/ban-period-of,
+        // disabled-for, and refill-in/after stated
+        // waits beside cooldown of / cooling down
+        // for / throttled for / locked for / credits
+        // refill in / refills in stated no window,
+        // so the key reopened inside it.
+        "cooling period of ",
+        "cooling period ",
+        "cooldown period of ",
+        "cool down period of ",
+        "throttle period of ",
+        "lockout period of ",
+        "ban period of ",
+        "disabled for ",
+        "refill in ",
+        "refill after ",
         "lockout for ",
         "paused for ",
         "unlock in ",
@@ -2832,6 +2849,14 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         // overflow form beside larger than context
         // window stated no candidate verdict.
         "beyond context window",
+        // Wave 139 batch A: the context-window-is/
+        // was-full and context-window-full overflow
+        // forms beside context window exceeded
+        // stated no candidate verdict.
+        "context window is full",
+        "context window was full",
+        "context window full",
+        "context_window_full",
         "context is too long",
     ];
     let lower = text.to_ascii_lowercase();
@@ -4175,6 +4200,16 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "cycleResetsAt",
             "plan_resets_at",
             "planResetsAt",
+            // Wave 139 batch A: the throttle-until,
+            // available-again-at, and retry-after-time
+            // instants beside throttled_until /
+            // available_at / retry_time paced nothing.
+            "throttle_until",
+            "throttleUntil",
+            "available_again_at",
+            "availableAgainAt",
+            "retry_after_time",
+            "retryAfterTime",
             "ratelimit-reset",
         ] {
             if let Some(value) = container.get(field) {
@@ -7412,6 +7447,11 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "authorization header",
         "cookie header",
         "passkey",
+        // Wave 139 batch A: the deploy-key and
+        // keystore labels beside ssh key / keystore
+        // password leaked whole.
+        "deploy key",
+        "keystore",
         "recovery phrase",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -10266,6 +10306,79 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "team_disabled",
     "balance_too_low",
     "account_is_suspended",
+    // Wave 139 batch A: the team/project/user-was-
+    // disabled, team-has-been-disabled, team/project/tenant-is-disabled,
+    // tenant-was-suspended/disabled, workspace/
+    // organization/organisation-has-been-closed,
+    // team/workspace/organization-was-closed,
+    // membership/plan-ended, membership-has-ended,
+    // top-up/deposit-required, subscription/
+    // membership-is-required, autopay/auto-pay-
+    // declined, charges-failed, only-for-premium/
+    // enterprise-users, available-only-to-pro/
+    // premium/paid-users, and requires-(a-)
+    // subscription/pro/premium/paid-plan account
+    // states and the underscored team/project/user-
+    // was-disabled, membership/plan-ended, deposit-
+    // required, subscription/membership-is-required,
+    // autopay-declined, charges-failed, only-for-
+    // premium-users, and requires-subscription codes
+    // beside workspace was disabled / team closed /
+    // subscription ended / top up your account /
+    // subscription required / autopay failed /
+    // charge failed / only for pro users / available
+    // only on pro / feature requires subscription
+    // stated no verdict, so a 400 envelope stopped
+    // terminal, no key rotated or cooled, and
+    // siblings re-burned the account.
+    "team was disabled",
+    "team has been disabled",
+    "project was disabled",
+    "user was disabled",
+    "team is disabled",
+    "project is disabled",
+    "tenant is disabled",
+    "tenant was suspended",
+    "tenant was disabled",
+    "workspace has been closed",
+    "organization has been closed",
+    "organisation has been closed",
+    "team was closed",
+    "workspace was closed",
+    "organization was closed",
+    "membership ended",
+    "plan ended",
+    "membership has ended",
+    "top-up required",
+    "deposit required",
+    "subscription is required",
+    "membership is required",
+    "autopay declined",
+    "auto-pay declined",
+    "charges failed",
+    "only for premium users",
+    "only for enterprise users",
+    "available only to pro users",
+    "available only to premium users",
+    "available only to paid users",
+    "requires a subscription",
+    "requires subscription",
+    "requires pro plan",
+    "requires a pro plan",
+    "requires premium plan",
+    "requires paid plan",
+    "team_was_disabled",
+    "project_was_disabled",
+    "user_was_disabled",
+    "membership_ended",
+    "plan_ended",
+    "deposit_required",
+    "subscription_is_required",
+    "membership_is_required",
+    "autopay_declined",
+    "charges_failed",
+    "only_for_premium_users",
+    "requires_subscription",
 ];
 
 /// Cooldown for an account-blocked candidate / key: long
@@ -10901,6 +11014,14 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "quota finished",
     "quota is finished",
     "quota remaining is 0",
+    // Wave 139 batch A: the quota-(is-)empty quota
+    // forms and the underscored quota-empty code
+    // beside quota exhausted stated no pre-stream
+    // verdict (in-stream booked 429 on the bare
+    // quota token, pre-stream terminal).
+    "quota empty",
+    "quota is empty",
+    "quota_empty",
 ];
 
 /// Cooldown floor for a quota/free-allowance verdict or
@@ -12417,6 +12538,38 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "no replica available",
         "servers_overloaded",
         "gpu_busy",
+        // Wave 139 batch A: the capacity-is/was-full,
+        // nodes-busy / all-nodes-(are-)busy / nodes-
+        // are-busy, gpu/gpus-(is/are-)unavailable, no-
+        // gpus-available, and replicas/instances/
+        // replica/instance-unavailable overload forms
+        // and the underscored nodes-busy and gpu/gpus/
+        // replicas/instances-unavailable codes beside
+        // at capacity / workers busy / no gpu
+        // available / no replicas available stated no
+        // verdict (in-stream booked gpu_unavailable
+        // generic 503 and replica unavailable 502,
+        // pre-stream terminal).
+        "capacity is full",
+        "capacity was full",
+        "nodes busy",
+        "all nodes busy",
+        "nodes are busy",
+        "all nodes are busy",
+        "gpu unavailable",
+        "gpus unavailable",
+        "gpu is unavailable",
+        "gpus are unavailable",
+        "no gpus available",
+        "replicas unavailable",
+        "instances unavailable",
+        "replica unavailable",
+        "instance unavailable",
+        "nodes_busy",
+        "gpu_unavailable",
+        "gpus_unavailable",
+        "replicas_unavailable",
+        "instances_unavailable",
     ];
     let lower = text.to_ascii_lowercase();
     // Wave 129 batch A: "model not available for
@@ -12454,6 +12607,15 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         || lower.contains("not available on the free tier")
         || lower.contains("not available for your tier")
         || lower.contains("not included in your plan")
+        // Wave 139 batch A: the not-available-to-you
+        // and unavailable-to-you forms state the
+        // same permission verdict beside not
+        // available to your account; judged
+        // overloaded on the model-not-available
+        // needle they cooled the model on the pacing
+        // scale and siblings re-burned.
+        || lower.contains("not available to you")
+        || lower.contains("unavailable to you")
     {
         let rest = lower
             .replace("model is not available", "")
@@ -13705,6 +13867,33 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "failed to connect",
         "connection ended",
         "internal error occurred",
+        // Wave 139 batch A: the no-response,
+        // response-(is/was-)empty, malformed-
+        // completion, no-output(-generated), invalid/
+        // corrupted-output, output-(was-)empty, and
+        // completion-was-empty transient sentences
+        // and the underscored no-response, response-
+        // empty, malformed-completion, no-output, and
+        // invalid-output codes beside no reply /
+        // empty response / malformed response / empty
+        // output stated no verdict.
+        "no response",
+        "response empty",
+        "response was empty",
+        "response is empty",
+        "malformed completion",
+        "no output generated",
+        "no output",
+        "invalid output",
+        "corrupted output",
+        "output empty",
+        "output was empty",
+        "completion was empty",
+        "no_response",
+        "response_empty",
+        "malformed_completion",
+        "no_output",
+        "invalid_output",
     ];
     let lower = text.to_ascii_lowercase();
     if TIMEOUT.iter().any(|needle| lower.contains(needle)) {
@@ -14683,6 +14872,29 @@ pub fn is_auth_wording(text: &str) -> bool {
         "client secret invalid",
         "invalid client secret",
         "invalid auth",
+        // Wave 139 batch A: the api-key/auth/key/
+        // token/credentials-rejected, sign-in/log-in/
+        // log-in-failed, and no-bearer/auth/access-
+        // token auth forms and the underscored api-
+        // key-rejected, auth-rejected, and no-bearer-
+        // token codes beside invalid api key /
+        // login failed /
+        // missing bearer token stated no verdict, so
+        // no key rotated or retired.
+        "api key rejected",
+        "auth rejected",
+        "key rejected",
+        "token rejected",
+        "credentials rejected",
+        "sign-in failed",
+        "log-in failed",
+        "log in failed",
+        "no bearer token",
+        "no auth token",
+        "no access token",
+        "api_key_rejected",
+        "auth_rejected",
+        "no_bearer_token",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -15504,6 +15716,38 @@ pub fn is_permission_wording(text: &str) -> bool {
         "model restricted",
         "terms_not_accepted",
         "not enabled on your account",
+        // Wave 139 batch A: the not-available-for/
+        // to-you, unavailable-to-you, feature-(is-)
+        // disabled, capability-(is-)not-enabled,
+        // capability-disabled, permission(s)-missing,
+        // terms-(were-)not-agreed, and agree-to-our/
+        // the-terms permission forms and the
+        // underscored feature-disabled, capability-
+        // not-enabled, permission-missing, and terms-
+        // not-agreed codes beside not available to
+        // your account / feature is not enabled /
+        // missing permission / terms not accepted /
+        // agree to terms stated no verdict (in-stream
+        // booked permission_missing 403 and model not
+        // available to you 529, pre-stream terminal).
+        "not available for you",
+        "not available to you",
+        "unavailable to you",
+        "feature disabled",
+        "feature is disabled",
+        "capability not enabled",
+        "capability is not enabled",
+        "capability disabled",
+        "permission missing",
+        "permissions missing",
+        "terms not agreed",
+        "terms were not agreed",
+        "agree to our terms",
+        "agree to the terms",
+        "feature_disabled",
+        "capability_not_enabled",
+        "permission_missing",
+        "terms_not_agreed",
     ];
     let lower = text.to_ascii_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))
@@ -15903,6 +16147,13 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "unrecognized model",
         "wrong model name",
         "model is not enabled",
+        // Wave 139 batch A: the no-deployment(-found) dead-candidate
+        // forms and the underscored no-deployment
+        // code beside deployment not found / no such
+        // deployment stated no candidate verdict.
+        "no deployment",
+        "no deployment found",
+        "no_deployment",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
         return true;
@@ -18379,6 +18630,58 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "organization_disabled",
         "organisation_disabled",
         "project_disabled",
+        // Wave 139 batch A: the account states above
+        // skip siblings as their twins do; none is
+        // the ambiguous insufficient-credit(s)
+        // wording (deferred pooled-402 decision).
+        "team was disabled",
+        "team has been disabled",
+        "project was disabled",
+        "user was disabled",
+        "team is disabled",
+        "project is disabled",
+        "tenant is disabled",
+        "tenant was suspended",
+        "tenant was disabled",
+        "workspace has been closed",
+        "organization has been closed",
+        "organisation has been closed",
+        "team was closed",
+        "workspace was closed",
+        "organization was closed",
+        "membership ended",
+        "plan ended",
+        "membership has ended",
+        "top-up required",
+        "deposit required",
+        "subscription is required",
+        "membership is required",
+        "autopay declined",
+        "auto-pay declined",
+        "charges failed",
+        "only for premium users",
+        "only for enterprise users",
+        "available only to pro users",
+        "available only to premium users",
+        "available only to paid users",
+        "requires a subscription",
+        "requires subscription",
+        "requires pro plan",
+        "requires a pro plan",
+        "requires premium plan",
+        "requires paid plan",
+        "team_was_disabled",
+        "project_was_disabled",
+        "user_was_disabled",
+        "membership_ended",
+        "plan_ended",
+        "deposit_required",
+        "subscription_is_required",
+        "membership_is_required",
+        "autopay_declined",
+        "charges_failed",
+        "only_for_premium_users",
+        "requires_subscription",
         "allowance has been depleted",
     ];
     let lower = text.to_ascii_lowercase();
@@ -30244,6 +30547,359 @@ mod in_stream_error_status_tests {
             }
         }
         for prose in ["rsa key is invalid", "wallet key is invalid"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn team_was_disabled_and_friends_wave139() {
+        // Wave 139 batch A: the team/project/user-was-
+        // disabled, team-has-been-disabled, team/
+        // project/tenant-is-disabled, tenant-was-
+        // suspended/disabled, workspace/organization/
+        // organisation-has-been-closed, team/workspace/
+        // organization-was-closed, membership/plan-
+        // ended, membership-has-ended, top-up/deposit-
+        // required, subscription/membership-is-
+        // required, autopay/auto-pay-declined, charges-
+        // failed, only-for-premium/enterprise-users,
+        // available-only-to-pro/premium/paid-users, and
+        // requires-(a-)subscription/pro/premium/paid-
+        // plan account states; the quota-(is-)empty
+        // quota forms; the capacity-is/was-full, nodes-
+        // busy, gpu/gpus-unavailable, no-gpus-
+        // available, and replicas/instances/replica/
+        // instance-unavailable overload forms; the no-
+        // response, response-empty, malformed-
+        // completion, no-output, invalid/corrupted-
+        // output, output-empty, and completion-was-
+        // empty transient sentences; the api-key/auth/
+        // key/token/credentials-rejected, sign-in/log-
+        // in-failed, and no-bearer/auth/access-token
+        // auth forms; the not-available-for/to-you,
+        // unavailable-to-you, feature-disabled,
+        // capability-not-enabled/disabled, permission(s)-
+        // missing, terms-not-agreed, and agree-to-our/
+        // the-terms permission forms; and the no-
+        // deployment(-found) and context-window-(is/
+        // was-)full forms stated no verdict beside
+        // their twins, so a 400 envelope stopped
+        // terminal, no key rotated or cooled, and
+        // siblings re-burned the account (in-stream
+        // booked quota empty 429, gpu_unavailable
+        // generic 503, replica unavailable 502,
+        // permission_missing 403, and model not
+        // available to you 529 beside pre-stream
+        // terminal). The cooling/cooldown/cool-down/
+        // throttle/lockout/ban-period-of, disabled-for,
+        // and refill-in/after waits and the throttle-
+        // until / available-again-at / retry-after-
+        // time instants stated no window. Each shape
+        // proven failing pre-fix by differential probe
+        // (400 terminal / generic 502/503/529 /
+        // clear=false / no wait / leaked value).
+        for (message, want) in [
+            ("team was disabled", 402),
+            ("team has been disabled", 402),
+            ("project was disabled", 402),
+            ("user was disabled", 402),
+            ("team is disabled", 402),
+            ("project is disabled", 402),
+            ("tenant is disabled", 402),
+            ("tenant was suspended", 402),
+            ("tenant was disabled", 402),
+            ("workspace has been closed", 402),
+            ("organization has been closed", 402),
+            ("organisation has been closed", 402),
+            ("team was closed", 402),
+            ("workspace was closed", 402),
+            ("organization was closed", 402),
+            ("membership ended", 402),
+            ("plan ended", 402),
+            ("membership has ended", 402),
+            ("top-up required", 402),
+            ("deposit required", 402),
+            ("subscription is required", 402),
+            ("membership is required", 402),
+            ("autopay declined", 402),
+            ("auto-pay declined", 402),
+            ("charges failed", 402),
+            ("only for premium users", 402),
+            ("only for enterprise users", 402),
+            ("available only to pro users", 402),
+            ("available only to premium users", 402),
+            ("available only to paid users", 402),
+            ("requires a subscription", 402),
+            ("requires subscription", 402),
+            ("requires pro plan", 402),
+            ("requires a pro plan", 402),
+            ("requires premium plan", 402),
+            ("requires paid plan", 402),
+            ("quota empty", 429),
+            ("quota is empty", 429),
+            ("capacity is full", 529),
+            ("capacity was full", 529),
+            ("nodes busy", 529),
+            ("all nodes busy", 529),
+            ("nodes are busy", 529),
+            ("all nodes are busy", 529),
+            ("gpu unavailable", 529),
+            ("gpus unavailable", 529),
+            ("gpu is unavailable", 529),
+            ("gpus are unavailable", 529),
+            ("no gpus available", 529),
+            ("replicas unavailable", 529),
+            ("instances unavailable", 529),
+            ("replica unavailable", 529),
+            ("instance unavailable", 529),
+            ("no response", 502),
+            ("response empty", 502),
+            ("response was empty", 502),
+            ("response is empty", 502),
+            ("malformed completion", 502),
+            ("no output generated", 502),
+            ("no output", 502),
+            ("invalid output", 502),
+            ("corrupted output", 502),
+            ("output empty", 502),
+            ("output was empty", 502),
+            ("completion was empty", 502),
+            ("api key rejected", 401),
+            ("auth rejected", 401),
+            ("key rejected", 401),
+            ("token rejected", 401),
+            ("credentials rejected", 401),
+            ("sign-in failed", 401),
+            ("log-in failed", 401),
+            ("log in failed", 401),
+            ("no bearer token", 401),
+            ("no auth token", 401),
+            ("no access token", 401),
+            ("not available for you", 403),
+            ("not available to you", 403),
+            ("unavailable to you", 403),
+            ("feature disabled", 403),
+            ("feature is disabled", 403),
+            ("capability not enabled", 403),
+            ("capability is not enabled", 403),
+            ("capability disabled", 403),
+            ("permission missing", 403),
+            ("permissions missing", 403),
+            ("terms not agreed", 403),
+            ("terms were not agreed", 403),
+            ("agree to our terms", 403),
+            ("agree to the terms", 403),
+            ("model not available to you", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("team_was_disabled", 402u16),
+            ("project_was_disabled", 402u16),
+            ("user_was_disabled", 402u16),
+            ("membership_ended", 402u16),
+            ("plan_ended", 402u16),
+            ("deposit_required", 402u16),
+            ("subscription_is_required", 402u16),
+            ("membership_is_required", 402u16),
+            ("autopay_declined", 402u16),
+            ("charges_failed", 402u16),
+            ("only_for_premium_users", 402u16),
+            ("requires_subscription", 402u16),
+            ("quota_empty", 429u16),
+            ("nodes_busy", 529u16),
+            ("gpu_unavailable", 529u16),
+            ("gpus_unavailable", 529u16),
+            ("replicas_unavailable", 529u16),
+            ("instances_unavailable", 529u16),
+            ("no_response", 502u16),
+            ("response_empty", 502u16),
+            ("malformed_completion", 502u16),
+            ("no_output", 502u16),
+            ("invalid_output", 502u16),
+            ("api_key_rejected", 401u16),
+            ("auth_rejected", 401u16),
+            ("no_bearer_token", 401u16),
+            ("feature_disabled", 403u16),
+            ("capability_not_enabled", 403u16),
+            ("permission_missing", 403u16),
+            ("terms_not_agreed", 403u16),
+        ] {
+            for body in [
+                json!({"error": {"message": "error", "code": code}}),
+                json!({"error": {"message": "error", "type": code}}),
+            ] {
+                assert_eq!(
+                    in_stream_error_status(&body["error"]).0,
+                    want,
+                    "in-stream {body}"
+                );
+                let detail = super::error_detail(&body, 400);
+                assert_eq!(
+                    super::pre_stream_effective_status(400, &detail),
+                    want,
+                    "pre-stream {body} detail {detail}"
+                );
+            }
+        }
+        for message in [
+            "no deployment",
+            "no deployment found",
+            "context window is full",
+            "context window was full",
+            "context window full",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        for code in ["no_deployment", "context_window_full"] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {code} detail {detail}"
+            );
+        }
+        for message in [
+            "team was disabled",
+            "team has been disabled",
+            "project was disabled",
+            "user was disabled",
+            "team is disabled",
+            "project is disabled",
+            "tenant is disabled",
+            "tenant was suspended",
+            "tenant was disabled",
+            "workspace has been closed",
+            "organization has been closed",
+            "organisation has been closed",
+            "team was closed",
+            "workspace was closed",
+            "organization was closed",
+            "membership ended",
+            "plan ended",
+            "membership has ended",
+            "top-up required",
+            "deposit required",
+            "subscription is required",
+            "membership is required",
+            "autopay declined",
+            "auto-pay declined",
+            "charges failed",
+            "only for premium users",
+            "only for enterprise users",
+            "available only to pro users",
+            "available only to premium users",
+            "available only to paid users",
+            "requires a subscription",
+            "requires subscription",
+            "requires pro plan",
+            "requires a pro plan",
+            "requires premium plan",
+            "requires paid plan",
+            "error (code: team_was_disabled)",
+            "error (code: project_was_disabled)",
+            "error (code: user_was_disabled)",
+            "error (code: membership_ended)",
+            "error (code: plan_ended)",
+            "error (code: deposit_required)",
+            "error (code: subscription_is_required)",
+            "error (code: membership_is_required)",
+            "error (code: autopay_declined)",
+            "error (code: charges_failed)",
+            "error (code: only_for_premium_users)",
+            "error (code: requires_subscription)",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Insufficient credit(s) stays ambiguous:
+        // pooled 402 sibling contact is the
+        // deferred owner decision (wave 91/136).
+        assert!(!super::is_clear_account_wording("insufficient credits"));
+        assert!(!super::is_clear_account_wording("insufficient credit"));
+        for wait in [
+            "cooling period of 30 seconds",
+            "cooling period 30 seconds",
+            "cooldown period of 30 seconds",
+            "cool down period of 30 seconds",
+            "throttle period of 30 seconds",
+            "lockout period of 30 seconds",
+            "ban period of 30 seconds",
+            "disabled for 30 seconds",
+            "account disabled for 30 seconds",
+            "refill in 30 seconds",
+            "refill after 30 seconds",
+            "credits refill after 30 seconds",
+        ] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        const NOW: u64 = 1_800_000_000;
+        for field in ["throttle_until", "available_again_at", "retry_after_time"] {
+            for value in [json!(NOW + 3600), json!("2027-01-15T09:00:00Z")] {
+                let body = json!({"error": {"message": "rate limit exceeded", field: value}});
+                assert_eq!(
+                    super::body_stated_wait_at(&body, NOW),
+                    Some(std::time::Duration::from_secs(3600)),
+                    "{field} {value}"
+                );
+            }
+        }
+        // Parameter complaints stay the client's.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "request overloaded with parameters"),
+            400
+        );
+    }
+
+    #[test]
+    fn scrub_deploy_key_keystore_labels_wave139() {
+        // Wave 139 batch A: the deploy-key and
+        // keystore labels beside ssh key / keystore
+        // password leaked whole, in colon, is, equals,
+        // and quoted forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in ["deploy key", "keystore"] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        for prose in ["deploy key is invalid", "keystore is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }
