@@ -6,6 +6,21 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 144 numbers/deploy**: binary
+  18,377,080 bytes (18.38 MB / 17.53 MiB, sha256
+  `102a5f6e...7223c2`), 3037 tests listed
+  (coordinator full run on the final tree
+  3036 pass, only failure the sandbox UDP-loopback
+  environmental test),
+  local models 62 entries
+  (22 stated tier: strong 7; 50 latency p50,
+  51 offer), Rust
+  316,559 lines (crates .rs). Local deploy runs
+  the wave-144 binary (sha256 verified):
+  assignment 200, models 200, all roles ready
+  `observed_success`; one bounded `daily-free`
+  completion answered exact OK in 2.60s.
+  External VM sync in the wave-144 delta.
 - **Wave 143 numbers/deploy**: binary
   18,094,872 bytes (18.09 MB / 17.26 MiB, sha256
   `ce03e42d...04a18`), 3032 tests listed (batch C
