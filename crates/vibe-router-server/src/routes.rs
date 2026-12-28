@@ -16036,6 +16036,14 @@ fn models_listing_sync(
         &proven_history,
         &configured_role_model_names(&state.roles.read().clone()),
     );
+    // Exact-twin metadata fill (wave 145 batch B):
+    // the registry list already filled its declared
+    // entries; augmented observed/role passthrough
+    // names join after it, so fill again here, before
+    // the persisted-rate fold judges a filled offer's
+    // free verdict and before combo/alias aggregation
+    // copies member/target metadata. Idempotent.
+    registry.fill_exact_twin_metadata(&mut list);
     for info in list
         .iter_mut()
         .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
@@ -16226,10 +16234,42 @@ fn models_listing_sync(
     let data: Vec<Value> = list
         .into_iter()
         .map(|m| {
+            // Measured aggregate (wave 145 batch B):
+            // usage books the raw served spelling, so a
+            // bare exact twin with no samples of its own
+            // states its twin's measured block whole
+            // (sorted twin order, first with samples),
+            // exactly as persisted success already
+            // grounds the twin's readiness (wave 132).
+            // Own samples always win; medians never
+            // merge across spellings.
             let aggregate = aggregates
                 .get(&m.id)
-                .or_else(|| alias_targets.get(&m.id).and_then(|t| aggregates.get(t)))
-                .filter(|a| a.samples >= 1);
+                .filter(|a| a.samples >= 1)
+                .or_else(|| {
+                    alias_targets
+                        .get(&m.id)
+                        .and_then(|t| aggregates.get(t))
+                        .filter(|a| a.samples >= 1)
+                })
+                .or_else(|| {
+                    // An alias judges its target's twins;
+                    // a combo's own-name aggregate is its
+                    // own and never twin-expanded.
+                    let base = if m.owned_by == "alias" {
+                        alias_targets.get(&m.id).map(String::as_str)
+                    } else if m.owned_by == "combo" {
+                        None
+                    } else {
+                        Some(m.id.as_str())
+                    };
+                    base.and_then(|base| {
+                        registry
+                            .exact_twin_model_ids(base)
+                            .iter()
+                            .find_map(|twin| aggregates.get(twin).filter(|a| a.samples >= 1))
+                    })
+                });
             // Measured figures win whole-block; with no measured
             // samples the catalog-stated figures are advertised.
             // The two bases are never merged field-by-field — a
@@ -26726,6 +26766,179 @@ mod wave86_models_price_tests {
         let measured = measured_model_json(Some(&aggregate));
         assert_eq!(measured["ttft_samples"], 2);
         assert!(measured["throughput_samples"].is_null(), "{measured}");
+    }
+}
+
+#[cfg(test)]
+mod wave145_twin_listing_tests {
+    use super::*;
+
+    /// Wave 145 batch B (wave 144 batch B follow-up):
+    /// assignment fills a bare exact twin's unknown
+    /// metadata from the stated twin, but the
+    /// `/v1/models` listing entry (and retrieve, combo
+    /// aggregates, and the CLI config listing, which
+    /// share the registry list) still stated the raw
+    /// spelling: name/tier/quality/context/offer null
+    /// and no measured aggregate beside the same
+    /// account's other twin stating all of it. Unknown
+    /// fields fill from the exact twin in deterministic
+    /// order, own stated fields win, a different
+    /// endpoint fills nothing, and price/free never
+    /// fill upward: the driver partitions the bare
+    /// twin on its own candidate metadata, so the
+    /// listing must not claim a free state or price
+    /// the driver would not honor. A filled one-time
+    /// offer still reads known-paid, exactly as the
+    /// stated twin's effective free state does.
+    #[tokio::test]
+    async fn twin_listing_metadata_fills_unknown_wave145() {
+        let cfg = vibe_router_config::AppConfig::parse_str(
+            "[storage]\nsqlite_path = \"\"\n\
+             [server]\nauto_discover_proxies = false\n\
+             [[providers]]\nid = \"a\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"Twin Model\"\ncontext = 424242\n\
+             max_output = 8192\neffort_levels = [\"low\", \"high\"]\n\
+             supports_tools = true\nsupports_vision = false\n\
+             tier = \"strong\"\nquality_score = 0.9\nquality_source = \"catalog-x\"\n\
+             capabilities = [\"embeddings\"]\n\
+             [[providers]]\nid = \"b\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             [[providers.models]]\nid = \"m\"\nname = \"B Own Name\"\n\
+             [[providers]]\nid = \"c\"\nbase_url = \"https://93.184.216.35/v1\"\n\
+             [[providers.models]]\nid = \"m\"\n\
+             [[providers]]\nid = \"d\"\nbase_url = \"https://93.184.216.37/v1\"\n\
+             [[providers.models]]\nid = \"m2\"\nfree = false\n\
+             price_micros = { prompt = 1000000, completion = 2000000 }\n\
+             [[providers]]\nid = \"e\"\nbase_url = \"https://93.184.216.37/v1\"\n\
+             [[providers.models]]\nid = \"m2\"\n\
+             [[providers]]\nid = \"f\"\nbase_url = \"https://93.184.216.34/v1\"\n\
+             passthrough = true\n\
+             [[combos]]\nname = \"twin-combo\"\nmodels = [\"b/m\"]\n\
+             [roles.chat]\nmodel = \"f/m\"\n",
+        )
+        .expect("fixture config");
+        let state = Arc::new(AppState::build(&cfg, None).await.expect("state builds"));
+        // One-time-credit offer stated under twin a only.
+        state.registry.set_catalog_models(
+            "a",
+            vec![vibe_router_core::ModelSpec {
+                id: "m".into(),
+                name: None,
+                context: None,
+                max_output: None,
+                capabilities: Vec::new(),
+                effort_levels: None,
+                supports_tools: None,
+                supports_vision: None,
+                free: Some(true),
+                price_micros: None,
+                quality: None,
+                stated_latency: None,
+                stated_limits: None,
+                stated_offer: vibe_router_core::StatedOffer::derive(
+                    Some("credits_only"),
+                    Some("free_credits"),
+                    Some(true),
+                    Some(5_000_000),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            }],
+        );
+        state.registry.set_alias("twin-alias", "b/m");
+        // Measured success booked under the stated twin.
+        assert!(state
+            .record_usage(vibe_router_storage::UsageRecord {
+                requested_model: "a/m".into(),
+                served_model: "a/m".into(),
+                provider: "a".into(),
+                status: 200,
+                latency: std::time::Duration::from_millis(123),
+                ..Default::default()
+            })
+            .await
+            .is_some());
+        state.invalidate_aggregates_cache().await;
+        let data = models_data(&state, &ModelFilters::default())
+            .await
+            .expect("listing builds");
+        let entry = |id: &str| {
+            data.iter()
+                .find(|m| m["id"] == id)
+                .unwrap_or_else(|| panic!("{id} listed in {data:?}"))
+                .clone()
+        };
+        // Bare twin: own stated name wins, the rest
+        // fills from the twin's stated metadata.
+        let b = entry("b/m");
+        assert_eq!(b["name"], "B Own Name", "{b}");
+        assert_eq!(b["context_length"], 424242, "{b}");
+        assert_eq!(b["max_output"], 8192, "{b}");
+        assert_eq!(b["effort_levels"], json!(["low", "high"]), "{b}");
+        assert_eq!(b["supports_tools"], true, "{b}");
+        assert_eq!(b["supports_vision"], false, "{b}");
+        assert_eq!(b["tier"], "strong", "{b}");
+        assert_eq!(b["quality_score"], 0.9, "{b}");
+        assert_eq!(b["quality_source"], "catalog-x", "{b}");
+        // Side-endpoint capabilities never fill (the
+        // gate judges the bare twin's own declaration);
+        // modality capabilities fill like supports_*.
+        assert_eq!(b["capabilities"], json!(["tools"]), "{b}");
+        assert_eq!(b["offer"]["type"], "one_time_credit", "{b}");
+        // No free/price claim the driver would not
+        // honor; the filled grant reads known-paid.
+        assert_eq!(b["free"], false, "{b}");
+        assert!(b["price_micros"].is_null(), "{b}");
+        // Measured aggregate booked under the twin.
+        assert_eq!(b["samples"], 1, "{b}");
+        assert_eq!(b["success_samples"], 1, "{b}");
+        assert_eq!(b["success_rate"], 1.0, "{b}");
+        assert_eq!(b["latency_p50_ms"], 123, "{b}");
+        // Stated twin control unchanged.
+        let a = entry("a/m");
+        assert_eq!(a["name"], "Twin Model", "{a}");
+        assert_eq!(a["tier"], "strong", "{a}");
+        assert_eq!(a["free"], false, "{a}");
+        assert_eq!(a["samples"], 1, "{a}");
+        // Augmented passthrough twin (role name) fills
+        // the same way.
+        let f = entry("f/m");
+        assert_eq!(f["name"], "Twin Model", "{f}");
+        assert_eq!(f["context_length"], 424242, "{f}");
+        assert_eq!(f["tier"], "strong", "{f}");
+        assert_eq!(f["offer"]["type"], "one_time_credit", "{f}");
+        assert_eq!(f["free"], false, "{f}");
+        // Alias onto the bare twin copies the filled
+        // entry; combo aggregates judge it too.
+        let alias = entry("twin-alias");
+        assert_eq!(alias["context_length"], 424242, "{alias}");
+        assert_eq!(alias["tier"], "strong", "{alias}");
+        assert_eq!(alias["samples"], 1, "{alias}");
+        let combo = entry("twin-combo");
+        assert_eq!(combo["context_length"], 424242, "{combo}");
+        assert_eq!(combo["tier"], "strong", "{combo}");
+        assert_eq!(combo["quality_score"], 0.9, "{combo}");
+        assert_eq!(combo["offer"]["type"], "one_time_credit", "{combo}");
+        // Priced twin: price and known-paid state do
+        // not fill onto the bare spelling.
+        let e = entry("e/m2");
+        assert!(e["price_micros"].is_null(), "{e}");
+        assert!(e["free"].is_null(), "{e}");
+        let d = entry("d/m2");
+        assert_eq!(d["price_micros"]["prompt"], 1000000, "{d}");
+        assert_eq!(d["free"], false, "{d}");
+        // Different endpoint: a different account, its
+        // metadata and aggregates stay honestly unknown.
+        let c = entry("c/m");
+        assert!(c["name"].is_null(), "{c}");
+        assert!(c["context_length"].is_null(), "{c}");
+        assert!(c["tier"].is_null(), "{c}");
+        assert!(c["offer"].is_null(), "{c}");
+        assert!(c["free"].is_null(), "{c}");
+        assert!(c["samples"].is_null(), "{c}");
+        assert_eq!(c["capabilities"], json!([]), "{c}");
     }
 }
 

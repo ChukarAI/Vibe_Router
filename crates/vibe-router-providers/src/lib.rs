@@ -1531,6 +1531,17 @@ impl Registry {
         stats: HashMap<String, MeasuredStats>,
         claim: Instant,
     ) {
+        // Exact-twin expansion (wave 145 batch B):
+        // aggregates book the raw served spelling, so
+        // a bare twin ordered unmeasured beside its
+        // twin's samples in auto-combo generation and
+        // driver latency ordering. A twin with no
+        // stats of its own copies the first stated
+        // twin's (sorted order); own stats win.
+        let stats = {
+            let canonical = self.inner.read().health_canonical.clone();
+            expand_twin_measured(stats, &canonical)
+        };
         {
             let refreshed = self.measured_refreshed.write();
             if *refreshed != Some(claim) {
@@ -1727,6 +1738,37 @@ impl Registry {
             twins
         };
         twins.iter().any(|twin| judge(twin))
+    }
+
+    /// The same model suffix under every exact twin of
+    /// its provider, sorted, excluding the model itself
+    /// (wave 145 batch B): the deterministic twin order
+    /// a metadata/aggregate fill judges in, however the
+    /// canonical map iterates. A combo/alias name (no
+    /// provider slash, or a provider with no twins)
+    /// stands alone.
+    pub fn exact_twin_model_ids(&self, model: &str) -> Vec<String> {
+        let Some((provider_id, suffix)) = model.split_once('/') else {
+            return Vec::new();
+        };
+        let data = self.inner.read();
+        twin_provider_ids(&data.health_canonical, provider_id)
+            .into_iter()
+            .map(|twin| format!("{twin}/{suffix}"))
+            .collect()
+    }
+
+    /// Fill each concrete entry's unknown stated
+    /// metadata from its exact twins (wave 145 batch
+    /// B; see `fill_twin_metadata`). The registry list
+    /// fills its own concrete entries before combo
+    /// aggregation; the server calls this again after
+    /// augmenting observed/role passthrough names the
+    /// registry never declared. Idempotent: a filled
+    /// field reads stated on the second pass.
+    pub fn fill_exact_twin_metadata(&self, list: &mut [ModelInfo]) {
+        let data = self.inner.read();
+        fill_twin_metadata(list, &data.health_canonical);
     }
 
     /// One-generation snapshot for a request: the serving provider
@@ -2346,6 +2388,221 @@ fn adopt_same_id_pool(provider: &mut ConfigProvider, existing: &ConfigProvider) 
     provider.key_pool = existing.key_pool.clone();
     provider.key_pool.set_auth_cooldown(auth_cooldown);
     true
+}
+
+/// Every exact-twin provider id of `provider_id`
+/// (wave 145 batch B), sorted, excluding itself: the
+/// canonical id plus every registration mapping to
+/// it. A provider with no twins yields none.
+fn twin_provider_ids(health_canonical: &HashMap<String, String>, provider_id: &str) -> Vec<String> {
+    if health_canonical.is_empty() {
+        return Vec::new();
+    }
+    let canonical = health_canonical
+        .get(provider_id)
+        .map(String::as_str)
+        .unwrap_or(provider_id);
+    let mut twins: Vec<String> = health_canonical
+        .iter()
+        .filter(|(twin, target)| target.as_str() == canonical && twin.as_str() != provider_id)
+        .map(|(twin, _)| twin.clone())
+        .collect();
+    if canonical != provider_id {
+        twins.push(canonical.to_string());
+    }
+    twins.sort();
+    twins
+}
+
+/// Copy measured stats onto exact twins stating
+/// none of their own (wave 145 batch B; see
+/// `refresh_measured_stats_claimed`). Deterministic:
+/// stated ids judge in sorted order, own stats win,
+/// a different endpoint copies nothing.
+fn expand_twin_measured(
+    mut stats: HashMap<String, MeasuredStats>,
+    health_canonical: &HashMap<String, String>,
+) -> HashMap<String, MeasuredStats> {
+    if health_canonical.is_empty() {
+        return stats;
+    }
+    let mut stated: Vec<String> = stats.keys().cloned().collect();
+    stated.sort();
+    let mut additions: Vec<(String, MeasuredStats)> = Vec::new();
+    for id in &stated {
+        let Some((provider_id, suffix)) = id.split_once('/') else {
+            continue;
+        };
+        for twin in twin_provider_ids(health_canonical, provider_id) {
+            let twin_id = format!("{twin}/{suffix}");
+            if !stats.contains_key(&twin_id)
+                && !additions.iter().any(|(added, _)| added == &twin_id)
+            {
+                additions.push((twin_id, stats[id]));
+            }
+        }
+    }
+    stats.extend(additions);
+    stats
+}
+
+/// Fill unknown stated metadata from exact twins
+/// (wave 145 batch B, the wave-144 assignment fill on
+/// the listing surface): exact twins are the same
+/// endpoint, presentation, and keys serving the same
+/// model, and already share health, credential
+/// verdicts, quota-dead sibling skipping, and
+/// persisted success, but a bare twin's listing entry
+/// stated the raw spelling - name/tier/quality/
+/// context/offer unknown beside the same account's
+/// other twin stating all of it. A field fills only
+/// where the entry itself states nothing, from the
+/// first twin (sorted provider order) stating it, so
+/// own stated fields win and the fill is
+/// deterministic; a different endpoint is a different
+/// account and fills nothing. Tier/score/source and
+/// the stated-latency figures fill as one stated
+/// block, never merged across twins. Price and free
+/// never fill upward: the driver partitions the bare
+/// twin on its own candidate metadata, so the
+/// listing must not claim a free state or price the
+/// driver would not honor. The one downward
+/// Side-endpoint capabilities likewise never fill:
+/// that gate keeps only candidates whose own
+/// declaration states the capability, so a filled
+/// claim would advertise routing eligibility the
+/// driver refuses. Modality capabilities (tools /
+/// vision / audio / video / pdf) fill like
+/// supports_tools: unknown still serves, proven
+/// only orders first. The one downward
+/// exception is a filled offer's own verdict: a
+/// one-time credit grant reads known-paid and an
+/// unrecognized offer reads unknown beside a
+/// known-free/zero-price claim, exactly the
+/// effective-free/price reading the stated twin
+/// already gets. Data policy and subscription are
+/// per-registration declarations and never fill.
+fn fill_twin_metadata(list: &mut [ModelInfo], health_canonical: &HashMap<String, String>) {
+    if health_canonical.is_empty() {
+        return;
+    }
+    // Snapshot only twin-relevant entries: a catalog
+    // list clones nothing for providers with no twin.
+    let twin_providers: std::collections::HashSet<&str> = health_canonical
+        .iter()
+        .flat_map(|(twin, canonical)| [twin.as_str(), canonical.as_str()])
+        .collect();
+    let snapshot: HashMap<String, ModelInfo> = list
+        .iter()
+        .filter(|m| {
+            m.owned_by != "combo"
+                && m.owned_by != "alias"
+                && twin_providers.contains(m.owned_by.as_str())
+        })
+        .map(|m| (m.id.clone(), m.clone()))
+        .collect();
+    for info in list
+        .iter_mut()
+        .filter(|m| m.owned_by != "combo" && m.owned_by != "alias")
+    {
+        let Some((provider_id, suffix)) = info.id.split_once('/') else {
+            continue;
+        };
+        let twins: Vec<&ModelInfo> = twin_provider_ids(health_canonical, provider_id)
+            .iter()
+            .filter_map(|twin| snapshot.get(&format!("{twin}/{suffix}")))
+            .collect();
+        if twins.is_empty() {
+            continue;
+        }
+        if info.name.is_none() {
+            info.name = twins.iter().find_map(|t| t.name.clone());
+        }
+        if info.effort_levels.is_none() {
+            info.effort_levels = twins.iter().find_map(|t| t.effort_levels.clone());
+        }
+        if info.context_length.is_none() {
+            info.context_length = twins.iter().find_map(|t| t.context_length);
+        }
+        if info.max_output.is_none() {
+            info.max_output = twins.iter().find_map(|t| t.max_output);
+        }
+        if info.supports_tools.is_none() {
+            info.supports_tools = twins.iter().find_map(|t| t.supports_tools);
+        }
+        if info.supports_vision.is_none() {
+            info.supports_vision = twins.iter().find_map(|t| t.supports_vision);
+        }
+        if info.tier.is_none() && info.quality_score_milli.is_none() {
+            if let Some(twin) = twins
+                .iter()
+                .find(|t| t.tier.is_some() || t.quality_score_milli.is_some())
+            {
+                info.tier = twin.tier;
+                info.quality_score_milli = twin.quality_score_milli;
+                if info.quality_source.is_none() {
+                    info.quality_source = twin.quality_source.clone();
+                }
+            }
+        }
+        if info.stated_latency_p50_ms.is_none()
+            && info.stated_success_rate_milli.is_none()
+            && info.stated_samples.is_none()
+        {
+            if let Some(twin) = twins.iter().find(|t| {
+                t.stated_latency_p50_ms.is_some()
+                    || t.stated_success_rate_milli.is_some()
+                    || t.stated_samples.is_some()
+            }) {
+                info.stated_latency_p50_ms = twin.stated_latency_p50_ms;
+                info.stated_success_rate_milli = twin.stated_success_rate_milli;
+                info.stated_samples = twin.stated_samples;
+            }
+        }
+        if info.capabilities.is_empty() {
+            // Modality capabilities only (see the fn
+            // doc): side-endpoint capabilities are a
+            // hard gate on the own declaration.
+            use vibe_router_core::Capability as Cap;
+            if let Some(twin) = twins.iter().find(|t| {
+                t.capabilities.iter().any(|c| {
+                    matches!(
+                        c,
+                        Cap::Tools | Cap::Vision | Cap::AudioInput | Cap::VideoInput | Cap::Pdf
+                    )
+                })
+            }) {
+                info.capabilities = twin
+                    .capabilities
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        matches!(
+                            c,
+                            Cap::Tools | Cap::Vision | Cap::AudioInput | Cap::VideoInput | Cap::Pdf
+                        )
+                    })
+                    .collect();
+            }
+        }
+        if info.stated_offer.is_none() {
+            if let Some(offer) = twins.iter().find_map(|t| t.stated_offer.clone()) {
+                // The filled offer's own verdict (see
+                // the fn doc): never known-free beside
+                // a grant, never a zero price beside a
+                // blocking offer.
+                if offer.is_one_time_credit() {
+                    info.free = Some(false);
+                } else if offer.blocks_known_free() && info.free == Some(true) {
+                    info.free = None;
+                }
+                if offer.blocks_known_free() && info.price_micros.is_some_and(|p| p.is_zero()) {
+                    info.price_micros = None;
+                }
+                info.stated_offer = Some(offer);
+            }
+        }
+    }
 }
 
 /// Exact-twin health identity map (wave 97 batch A):
@@ -3146,6 +3403,16 @@ impl ModelRegistry for Registry {
                 out.push(info);
             }
         }
+        // Exact-twin metadata fill (wave 145 batch B):
+        // a bare twin's unknown fields state the same
+        // account's stated twin values, before combo
+        // aggregation judges member metadata, so the
+        // listing, retrieve, combo aggregates, CLI
+        // config listing, and assignment all read one
+        // filled entry. Price/free never fill upward
+        // (see `fill_twin_metadata`).
+        fill_twin_metadata(&mut out, &data.health_canonical);
+        concrete = out.iter().map(|m| (m.id.clone(), m.clone())).collect();
         // Combos appear as virtual models — that is how clients address
         // them. Aggregated fields use guarantee semantics (see
         // `ModelInfo`): a combo advertises only what every member it
@@ -3289,7 +3556,18 @@ impl ModelRegistry for Registry {
         if !self.measured_stats_fresh() {
             return None;
         }
-        self.measured.read().get(model).copied()
+        // Twin fallback (wave 145 batch B): the feed
+        // expands twins standing at feed time, but a
+        // twin registration landing after the feed
+        // still orders on the same account's evidence.
+        // Twin ids collect before the measured lock:
+        // no inner-under-measured lock order.
+        let twins = self.exact_twin_model_ids(model);
+        let measured = self.measured.read();
+        measured
+            .get(model)
+            .copied()
+            .or_else(|| twins.iter().find_map(|twin| measured.get(twin).copied()))
     }
 
     fn candidate_format(&self, candidate: &Candidate) -> Option<vibe_router_core::WireFormat> {
@@ -5887,6 +6165,44 @@ mod tests {
         deduped.dedup();
         assert_eq!(ids, deduped, "list() never emits duplicate ids: {ids:?}");
         assert_eq!(ids.iter().filter(|id| *id == "good").count(), 1);
+    }
+
+    #[test]
+    fn twin_measured_stats_fallback_wave145() {
+        // Wave 145 batch B: usage aggregates book the
+        // raw served spelling, so measured ordering
+        // judged a bare exact twin unmeasured beside
+        // its twin's samples - the listing aggregate
+        // class in ordering form. Own stats win; a
+        // different endpoint states nothing.
+        let mut a = provider("a", vec!["m"], false);
+        let mut b = provider("b", vec!["m"], false);
+        let c = provider("c", vec!["m"], false);
+        for p in [&mut a, &mut b] {
+            p.base_url = "https://93.184.216.34/v1".into();
+            p.auth.secret = String::new();
+        }
+        let r = Registry::from_config(&cfg(vec![a, b, c], vec![]));
+        let stats = |samples: u64| MeasuredStats {
+            success_rate: 0.99,
+            latency_p50_ms: Some(50),
+            samples,
+            success_samples: samples,
+            ttft_p50_ms: None,
+            ttft_samples: 0,
+            throughput_p50_tps_milli: None,
+            throughput_samples: 0,
+        };
+        r.refresh_measured_stats(HashMap::from([("a/m".to_string(), stats(10))]));
+        assert_eq!(
+            r.measured_stats("b/m").map(|s| s.samples),
+            Some(10),
+            "bare twin orders on the twin's measured evidence"
+        );
+        assert!(
+            r.measured_stats("c/m").is_none(),
+            "different endpoint: no measured evidence"
+        );
     }
 
     #[test]

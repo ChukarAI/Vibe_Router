@@ -1862,6 +1862,12 @@ fn assignment_payload_sync(
             &proven_history,
             &configured_role_model_names(&roles_cfg),
         );
+        // Exact-twin metadata fill (wave 145 batch B):
+        // augmented passthrough twins rank on the same
+        // filled metadata the listing states; declared
+        // entries arrived filled from the registry
+        // list. Idempotent.
+        state.registry.fill_exact_twin_metadata(&mut models_list);
     }
     // Ranked picks rank only floor-eligible entries (a combo
     // entry's advertised policy is its guarantee aggregation,
