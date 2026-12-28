@@ -229,6 +229,13 @@ pub fn parse_stated_wait(text: &str) -> Option<Duration> {
         // locked for / blocked for stated no
         // window, so the key reopened inside
         // the stated lockout/pause.
+        // Wave 137 batch A: the locked-out-for and
+        // unlocked-in stated waits beside locked
+        // for / lockout for / unlocks in stated no
+        // window, so the key reopened inside the
+        // stated lockout.
+        "locked out for ",
+        "unlocked in ",
         "lockout for ",
         "paused for ",
         "unlock in ",
@@ -2795,6 +2802,16 @@ pub fn is_context_overflow_wording(text: &str) -> bool {
         "context overflow",
         "context window overflow",
         "overflowed context",
+        // Wave 137 batch A: the too-much-context and
+        // context-(is-)too-large/too-big overflow
+        // forms beside context too long stated no
+        // candidate verdict, so a 400 envelope
+        // stopped terminal instead of failing over
+        // to a larger window.
+        "too much context",
+        "context too large",
+        "context is too large",
+        "context too big",
         "context is too long",
     ];
     let lower = text.to_ascii_lowercase();
@@ -4076,6 +4093,46 @@ pub fn body_stated_wait_at(body: &serde_json::Value, now_unix_secs: u64) -> Opti
             "retry_after",
             "retryAfter",
             "retry-after",
+            // Wave 137 batch A: the quota/limit/
+            // window/rate-limit/throttle/daily/
+            // monthly/hourly/allowance/usage/credit/
+            // billing-resets-at epoch/RFC 3339
+            // instants beside resets_at and the
+            // *_reset_at twins, and the available-
+            // from, cooldown-end, and blocked-until-
+            // at instants beside available_at /
+            // cooldown_ends_at / blocked_until,
+            // paced nothing.
+            "quota_resets_at",
+            "quotaResetsAt",
+            "limit_resets_at",
+            "limitResetsAt",
+            "window_resets_at",
+            "windowResetsAt",
+            "rate_limit_resets_at",
+            "rateLimitResetsAt",
+            "throttle_resets_at",
+            "throttleResetsAt",
+            "daily_resets_at",
+            "dailyResetsAt",
+            "monthly_resets_at",
+            "monthlyResetsAt",
+            "hourly_resets_at",
+            "hourlyResetsAt",
+            "allowance_resets_at",
+            "allowanceResetsAt",
+            "usage_resets_at",
+            "usageResetsAt",
+            "credit_resets_at",
+            "creditResetsAt",
+            "billing_resets_at",
+            "billingResetsAt",
+            "available_from",
+            "availableFrom",
+            "cooldown_end",
+            "cooldownEnd",
+            "blocked_until_at",
+            "blockedUntilAt",
             "ratelimit-reset",
         ] {
             if let Some(value) = container.get(field) {
@@ -7274,6 +7331,29 @@ pub fn scrub_upstream_error_message(text: &str) -> String {
         "sms code",
         "email code",
         "cookie value",
+        // Wave 137 batch A: the secret-code,
+        // authorization-code, sign-in/sign-in/
+        // log-in-code, licence-key, product-code,
+        // serial-number, registration-key/code,
+        // gpg-key, network-key, and pre-shared/
+        // preshared-key labels beside security code
+        // / auth code / login code / license key /
+        // product key / serial key / pgp private
+        // key leaked whole.
+        "secret code",
+        "authorization code",
+        "sign-in code",
+        "sign in code",
+        "log-in code",
+        "licence key",
+        "product code",
+        "serial number",
+        "registration key",
+        "registration code",
+        "gpg key",
+        "network key",
+        "pre-shared key",
+        "preshared key",
         "recovery phrase",
     ] {
         for (start, _) in lower.match_indices(name) {
@@ -9977,6 +10057,103 @@ pub const ACCOUNT_BLOCKED_NEEDLES: &[&str] = &[
     "usage is suspended",
     "payment on hold",
     "payment is on hold",
+    // Wave 137 batch A: the team-suspended/disabled,
+    // organisation-was-suspended, outstanding-payment,
+    // not-enough-credit, exhausted-your-credits/
+    // balance/funds, top-up-your-balance/credits,
+    // payment-method-invalid, billing-declined,
+    // payment/charge-unsuccessful, failed-payment,
+    // delinquent, overdrawn, budget-reached,
+    // paid-account-required, not-a-subscriber,
+    // members/pro/premium/paid/enterprise-only,
+    // only-on-pro, feature-requires-pro/premium
+    // account states and the underscored
+    // subscription-terminated/disabled/deactivated,
+    // membership-suspended/cancelled/inactive,
+    // license-expired/suspended/revoked,
+    // payment-method/autopay-failed, spending/
+    // service-suspended, organisation/organization-
+    // terminated, overdue-balance, and out-of-credit
+    // codes beside workspace suspended / outstanding
+    // balance / not enough credits / credits
+    // exhausted / top up your account / payment
+    // method declined / payment declined / payment
+    // failed / account in arrears / negative balance
+    // / budget exceeded / paid users only /
+    // subscription_was_terminated stated no verdict,
+    // so a 400 envelope stopped terminal, no key
+    // rotated or cooled, and siblings re-burned the
+    // account.
+    "team suspended",
+    "team is suspended",
+    "team was suspended",
+    "team has been suspended",
+    "team disabled",
+    "team_suspended",
+    "organisation was suspended",
+    "outstanding payment",
+    "not enough credit",
+    "exhausted your credits",
+    "exhausted your balance",
+    "exhausted your funds",
+    "top up your balance",
+    "top up your credits",
+    "top up credits",
+    "payment method invalid",
+    "billing declined",
+    "payment unsuccessful",
+    "charge unsuccessful",
+    "payment_unsuccessful",
+    "failed payment",
+    "account delinquent",
+    "billing delinquent",
+    "delinquent account",
+    "delinquent balance",
+    "account is delinquent",
+    "billing is delinquent",
+    "account_delinquent",
+    "account overdrawn",
+    "overdrawn account",
+    "balance overdrawn",
+    "budget reached",
+    "monthly budget reached",
+    "budget_reached",
+    "paid account required",
+    "paid_account_required",
+    "not a subscriber",
+    "not_a_subscriber",
+    "members only",
+    "member only",
+    "pro only",
+    "premium only",
+    "paid only",
+    "enterprise only",
+    "members_only",
+    "pro_only",
+    "premium_only",
+    "paid_only",
+    "enterprise_only",
+    "only on pro",
+    "feature requires pro",
+    "feature requires premium",
+    "subscription_terminated",
+    "subscription_disabled",
+    "subscription_deactivated",
+    "membership_suspended",
+    "membership_cancelled",
+    "membership_inactive",
+    "license_expired",
+    "license_suspended",
+    "license_revoked",
+    "licence_expired",
+    "payment_method_failed",
+    "autopay_failed",
+    "spending_suspended",
+    "service_suspended",
+    "organisation_terminated",
+    "organization_terminated",
+    "overdue_balance",
+    "out_of_credit",
     "account_is_suspended",
 ];
 
@@ -10589,6 +10766,16 @@ pub const QUOTA_NEEDLES: &[&str] = &[
     "allowance has been used up",
     "monthly token limit exceeded",
     "daily token limit exceeded",
+    // Wave 137 batch A: the quota-ran-out /
+    // quota-has-run-out and exhausted-your-quota/
+    // allowance quota forms beside quota exhausted
+    // / allowance exhausted stated no verdict
+    // (in-stream booked quota ran out 429 on the
+    // bare quota token, pre-stream terminal).
+    "quota ran out",
+    "quota has run out",
+    "quota_ran_out",
+    "exhausted your allowance",
     "quota remaining is 0",
 ];
 
@@ -12047,6 +12234,24 @@ pub fn is_overloaded_wording(text: &str) -> bool {
         "backend is unavailable",
         "gateway is unavailable",
         "engine is unavailable",
+        // Wave 137 batch A: the overloaded-servers,
+        // inference-overloaded, no-available-
+        // instances/replicas, all-instances-busy,
+        // and too-many-queued-requests overload
+        // forms beside server overloaded /
+        // inference busy / no instances available /
+        // all workers busy / queue full stated no
+        // verdict (in-stream booked overloaded
+        // servers and inference overloaded 529,
+        // pre-stream terminal).
+        "overloaded servers",
+        "inference overloaded",
+        "no available instances",
+        "no available replicas",
+        "no replicas available",
+        "all instances busy",
+        "instances are busy",
+        "too many queued requests",
         "gpu_busy",
     ];
     let lower = text.to_ascii_lowercase();
@@ -13290,6 +13495,38 @@ pub fn transient_upstream_status(text: &str) -> Option<u16> {
         "stream_terminated",
         "stream_aborted",
         "engine unavailable",
+        // Wave 137 batch A: the failed/unable-to-
+        // resolve, host-resolution-failed, server-
+        // closed-connection, empty/no-reply,
+        // malformed-response, engine-error/failure,
+        // generation/inference/completion-failed,
+        // generation/inference-error, model-failed-
+        // to-respond/did-not-respond/not-responding,
+        // and failed-to-generate transient
+        // sentences beside dns failure / upstream
+        // closed connection / empty response / no
+        // response from upstream / backend error /
+        // generation interrupted stated no verdict.
+        "failed to resolve",
+        "unable to resolve host",
+        "host resolution failed",
+        "server closed connection",
+        "empty reply",
+        "no reply",
+        "malformed response",
+        "engine error",
+        "engine failure",
+        "generation failed",
+        "generation has failed",
+        "inference failed",
+        "inference has failed",
+        "inference error",
+        "generation error",
+        "completion failed",
+        "model failed to respond",
+        "model did not respond",
+        "model not responding",
+        "failed to generate",
         "internal error occurred",
     ];
     let lower = text.to_ascii_lowercase();
@@ -14226,6 +14463,27 @@ pub fn is_auth_wording(text: &str) -> bool {
         "expired bearer token",
         "revoked bearer token",
         "disabled bearer token",
+        // Wave 137 batch A: the credentials-
+        // incorrect, incorrect-credentials,
+        // malformed-authorization/credentials/auth-
+        // token/bearer-token, session-(has-been-)
+        // terminated, and credentials-have-been/
+        // were-revoked auth forms beside invalid
+        // credentials / malformed api key / session
+        // expired / credentials are revoked stated
+        // no verdict, so no key rotated or retired.
+        "credentials incorrect",
+        "incorrect credentials",
+        "malformed authorization",
+        "malformed credentials",
+        "malformed auth token",
+        "malformed bearer token",
+        "session terminated",
+        "session has been terminated",
+        "credentials have been revoked",
+        "credentials were revoked",
+        "session_terminated",
+        "malformed_credentials",
         "invalid auth",
     ];
     let lower = text.to_ascii_lowercase();
@@ -14984,6 +15242,47 @@ pub fn is_permission_wording(text: &str) -> bool {
         "phone number not verified",
         "not available in this area",
         "account_not_verified",
+        // Wave 137 batch A: the access-to-this/the-
+        // model-restricted, model-access-restricted,
+        // sanctioned-country/region, verify-your-
+        // identity/phone, complete-(identity/email-)
+        // verification, domain-not/is-not-verified,
+        // unverified-domain, email-domain-(is-)
+        // blocked, not-enabled-for-your-
+        // organization/organisation/team/workspace,
+        // opt-in-required, and terms-not-accepted /
+        // accept-the-terms permission forms beside
+        // access to this model denied / verify your
+        // email / email not verified / not enabled
+        // on your account stated no verdict.
+        "access to this model restricted",
+        "access to the model restricted",
+        "model access restricted",
+        "sanctioned country",
+        "sanctioned region",
+        "verify your identity",
+        "verify your phone",
+        "complete verification",
+        "complete identity verification",
+        "complete email verification",
+        "domain not verified",
+        "domain is not verified",
+        "unverified domain",
+        "email domain blocked",
+        "email domain is blocked",
+        "not enabled for your organization",
+        "not enabled for your organisation",
+        "not enabled for your team",
+        "not enabled for your workspace",
+        "opt in required",
+        "opt-in required",
+        "opt in is required",
+        "terms not accepted",
+        "terms have not been accepted",
+        "accept the terms",
+        "accept terms of service",
+        "accept the terms of service",
+        "tos not accepted",
         "not enabled on your account",
     ];
     let lower = text.to_ascii_lowercase();
@@ -15367,6 +15666,13 @@ pub fn is_invalid_model_wording(text: &str) -> bool {
         "engine does not exist",
         "unknown engine",
         "invalid engine",
+        // Wave 137 batch A: the no-such-endpoint/
+        // resource/engine dead-candidate forms
+        // beside no such model / no such deployment
+        // stated no candidate verdict.
+        "no such endpoint",
+        "no such resource",
+        "no such engine",
         "model is not enabled",
     ];
     if PHRASES.iter().any(|phrase| bounded_phrase(lower, phrase)) || named_model_gone(lower) {
@@ -17695,6 +18001,102 @@ pub fn is_clear_account_wording(text: &str) -> bool {
         "credits_exhausted",
         "allowance used up",
         "allowance has been used up",
+        // Wave 137 batch A: the account states
+        // above skip siblings as their twins do;
+        // the organisation-has-been-suspended,
+        // workspace-disabled, project-suspended/
+        // disabled, billing-disabled, and charge-
+        // declined states and the underscored
+        // credits-depleted, workspace/project-
+        // suspended, and billing-disabled codes
+        // already booked 402 but stated no clear-
+        // account verdict beside organisation
+        // suspended / workspace suspended / billing
+        // suspended / payment declined / credits
+        // depleted, so the sibling skip never
+        // engaged. Insufficient credit(s) stays
+        // ambiguous (deferred pooled-402 decision)
+        // and is not listed.
+        "team suspended",
+        "team is suspended",
+        "team was suspended",
+        "team has been suspended",
+        "team disabled",
+        "team_suspended",
+        "organisation was suspended",
+        "outstanding payment",
+        "not enough credit",
+        "exhausted your credits",
+        "exhausted your balance",
+        "exhausted your funds",
+        "top up your balance",
+        "top up your credits",
+        "top up credits",
+        "payment method invalid",
+        "billing declined",
+        "payment unsuccessful",
+        "charge unsuccessful",
+        "payment_unsuccessful",
+        "failed payment",
+        "account delinquent",
+        "billing delinquent",
+        "delinquent account",
+        "delinquent balance",
+        "account is delinquent",
+        "billing is delinquent",
+        "account_delinquent",
+        "account overdrawn",
+        "overdrawn account",
+        "balance overdrawn",
+        "budget reached",
+        "monthly budget reached",
+        "budget_reached",
+        "paid account required",
+        "paid_account_required",
+        "not a subscriber",
+        "not_a_subscriber",
+        "members only",
+        "member only",
+        "pro only",
+        "premium only",
+        "paid only",
+        "enterprise only",
+        "members_only",
+        "pro_only",
+        "premium_only",
+        "paid_only",
+        "enterprise_only",
+        "only on pro",
+        "feature requires pro",
+        "feature requires premium",
+        "subscription_terminated",
+        "subscription_disabled",
+        "subscription_deactivated",
+        "membership_suspended",
+        "membership_cancelled",
+        "membership_inactive",
+        "license_expired",
+        "license_suspended",
+        "license_revoked",
+        "licence_expired",
+        "payment_method_failed",
+        "autopay_failed",
+        "spending_suspended",
+        "service_suspended",
+        "organisation_terminated",
+        "organization_terminated",
+        "overdue_balance",
+        "out_of_credit",
+        "organisation has been suspended",
+        "workspace disabled",
+        "project suspended",
+        "project disabled",
+        "billing disabled",
+        "charge declined",
+        "credits_depleted",
+        "workspace_suspended",
+        "project_suspended",
+        "billing_disabled",
         "allowance has been depleted",
     ];
     let lower = text.to_ascii_lowercase();
@@ -28813,6 +29215,419 @@ mod in_stream_error_status_tests {
             }
         }
         for prose in ["gift card is invalid", "security key is invalid"] {
+            assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
+        }
+    }
+
+    #[test]
+    fn team_suspended_and_friends_wave137() {
+        // Wave 137 batch A: the team-suspended/
+        // disabled, organisation-was/has-been-
+        // suspended, outstanding-payment, not-
+        // enough-credit, exhausted-your-credits/
+        // balance/funds, top-up-your-balance/
+        // credits, payment-method-invalid, billing-
+        // declined, payment/charge-unsuccessful,
+        // failed-payment, delinquent, overdrawn,
+        // budget-reached, paid-account-required,
+        // not-a-subscriber, members/pro/premium/
+        // paid/enterprise-only, only-on-pro, and
+        // feature-requires-pro/premium account
+        // states; the quota-ran-out and exhausted-
+        // your-allowance quota forms; the
+        // overloaded-servers, inference-overloaded,
+        // no-available-instances/replicas, all-
+        // instances-busy, and too-many-queued-
+        // requests overload forms; the failed/
+        // unable-to-resolve, server-closed-
+        // connection, empty/no-reply, malformed-
+        // response, engine-error/failure,
+        // generation/inference/completion-failed,
+        // model-failed-to-respond, and failed-to-
+        // generate transient sentences; the
+        // credentials-incorrect, malformed-
+        // authorization/credentials/token, session-
+        // terminated, and credentials-revoked auth
+        // forms; the access-to-model-restricted,
+        // sanctioned-country/region, verify-your-
+        // identity/phone, complete-verification,
+        // domain-not-verified, email-domain-blocked,
+        // not-enabled-for-your-organization/team/
+        // workspace, opt-in-required, and terms-
+        // not-accepted permission forms; and the
+        // no-such-endpoint/resource/engine and too-
+        // much-context / context-too-large forms
+        // stated no verdict beside their twins, so
+        // a 400 envelope stopped terminal, no key
+        // rotated or cooled, and siblings re-burned
+        // the account (in-stream booked quota ran
+        // out 429 and overloaded servers / inference
+        // overloaded 529 on the bare tokens). The
+        // organisation-has-been-suspended, workspace-
+        // disabled, project-suspended/disabled,
+        // billing-disabled, and charge-declined
+        // states and the underscored credits-
+        // depleted / workspace/project-suspended /
+        // billing-disabled codes already booked 402
+        // but stated no clear-account verdict, so
+        // the sibling skip never engaged. The
+        // locked-out-for and unlocked-in waits and
+        // the *_resets_at / available-from /
+        // cooldown-end / blocked-until-at instants
+        // stated no window. Each shape proven
+        // failing pre-fix by differential probe
+        // (400 terminal / generic 502 / clear=false
+        // / no wait / leaked value).
+        for (message, want) in [
+            ("team suspended", 402),
+            ("team is suspended", 402),
+            ("team was suspended", 402),
+            ("team has been suspended", 402),
+            ("team disabled", 402),
+            ("organisation was suspended", 402),
+            ("organisation has been suspended", 402),
+            ("outstanding payment", 402),
+            ("not enough credit", 402),
+            ("exhausted your credits", 402),
+            ("exhausted your balance", 402),
+            ("exhausted your funds", 402),
+            ("top up your balance", 402),
+            ("top up your credits", 402),
+            ("top up credits", 402),
+            ("payment method invalid", 402),
+            ("billing declined", 402),
+            ("payment unsuccessful", 402),
+            ("charge unsuccessful", 402),
+            ("failed payment", 402),
+            ("account delinquent", 402),
+            ("billing delinquent", 402),
+            ("delinquent account", 402),
+            ("delinquent balance", 402),
+            ("account is delinquent", 402),
+            ("billing is delinquent", 402),
+            ("account overdrawn", 402),
+            ("overdrawn account", 402),
+            ("balance overdrawn", 402),
+            ("budget reached", 402),
+            ("monthly budget reached", 402),
+            ("paid account required", 402),
+            ("not a subscriber", 402),
+            ("members only", 402),
+            ("member only", 402),
+            ("pro only", 402),
+            ("premium only", 402),
+            ("paid only", 402),
+            ("enterprise only", 402),
+            ("only on pro", 402),
+            ("feature requires pro", 402),
+            ("feature requires premium", 402),
+            ("quota ran out", 429),
+            ("quota has run out", 429),
+            ("exhausted your allowance", 429),
+            ("overloaded servers", 529),
+            ("inference overloaded", 529),
+            ("no available instances", 529),
+            ("no available replicas", 529),
+            ("no replicas available", 529),
+            ("all instances busy", 529),
+            ("instances are busy", 529),
+            ("too many queued requests", 529),
+            ("failed to resolve", 502),
+            ("unable to resolve host", 502),
+            ("host resolution failed", 502),
+            ("server closed connection", 502),
+            ("empty reply", 502),
+            ("no reply", 502),
+            ("malformed response", 502),
+            ("engine error", 502),
+            ("engine failure", 502),
+            ("generation failed", 502),
+            ("generation has failed", 502),
+            ("inference failed", 502),
+            ("inference has failed", 502),
+            ("inference error", 502),
+            ("generation error", 502),
+            ("completion failed", 502),
+            ("model failed to respond", 502),
+            ("model did not respond", 502),
+            ("model not responding", 502),
+            ("failed to generate", 502),
+            ("credentials incorrect", 401),
+            ("incorrect credentials", 401),
+            ("malformed authorization", 401),
+            ("malformed credentials", 401),
+            ("malformed auth token", 401),
+            ("malformed bearer token", 401),
+            ("session terminated", 401),
+            ("session has been terminated", 401),
+            ("credentials have been revoked", 401),
+            ("credentials were revoked", 401),
+            ("access to this model restricted", 403),
+            ("access to the model restricted", 403),
+            ("model access restricted", 403),
+            ("sanctioned country", 403),
+            ("sanctioned region", 403),
+            ("verify your identity", 403),
+            ("verify your phone", 403),
+            ("complete verification", 403),
+            ("complete identity verification", 403),
+            ("complete email verification", 403),
+            ("domain not verified", 403),
+            ("domain is not verified", 403),
+            ("unverified domain", 403),
+            ("email domain blocked", 403),
+            ("email domain is blocked", 403),
+            ("not enabled for your organization", 403),
+            ("not enabled for your organisation", 403),
+            ("not enabled for your team", 403),
+            ("not enabled for your workspace", 403),
+            ("opt in required", 403),
+            ("opt-in required", 403),
+            ("opt in is required", 403),
+            ("terms not accepted", 403),
+            ("terms have not been accepted", 403),
+            ("accept the terms", 403),
+            ("accept terms of service", 403),
+            ("accept the terms of service", 403),
+            ("tos not accepted", 403),
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {message} detail {detail}"
+            );
+        }
+        for (code, want) in [
+            ("team_suspended", 402u16),
+            ("payment_unsuccessful", 402),
+            ("account_delinquent", 402),
+            ("budget_reached", 402),
+            ("paid_account_required", 402),
+            ("not_a_subscriber", 402),
+            ("members_only", 402),
+            ("pro_only", 402),
+            ("premium_only", 402),
+            ("paid_only", 402),
+            ("enterprise_only", 402),
+            ("subscription_terminated", 402),
+            ("subscription_disabled", 402),
+            ("subscription_deactivated", 402),
+            ("membership_suspended", 402),
+            ("membership_cancelled", 402),
+            ("membership_inactive", 402),
+            ("license_expired", 402),
+            ("license_suspended", 402),
+            ("license_revoked", 402),
+            ("licence_expired", 402),
+            ("payment_method_failed", 402),
+            ("autopay_failed", 402),
+            ("spending_suspended", 402),
+            ("service_suspended", 402),
+            ("organisation_terminated", 402),
+            ("organization_terminated", 402),
+            ("overdue_balance", 402),
+            ("out_of_credit", 402),
+            ("quota_ran_out", 429),
+            ("session_terminated", 401),
+            ("malformed_credentials", 401),
+        ] {
+            let body = json!({"error": {"message": "error", "code": code}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                want,
+                "in-stream {code}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::pre_stream_effective_status(400, &detail),
+                want,
+                "pre-stream {code} detail {detail}"
+            );
+        }
+        // Dead-model and overflow forms book the
+        // candidate-scoped 400 on both surfaces.
+        for message in [
+            "no such endpoint",
+            "no such resource",
+            "no such engine",
+            "too much context",
+            "context too large",
+            "context is too large",
+            "context too big",
+        ] {
+            let body = json!({"error": {"message": message}});
+            assert_eq!(
+                in_stream_error_status(&body["error"]).0,
+                400,
+                "in-stream {message}"
+            );
+            let detail = super::error_detail(&body, 400);
+            assert_eq!(
+                super::candidate_scoped_verdict_status(400, &detail),
+                Some(400),
+                "candidate {message} detail {detail}"
+            );
+        }
+        // The account sentences and the states
+        // that booked 402 without a clear-account
+        // verdict skip siblings as their twins do.
+        for message in [
+            "team suspended",
+            "team is suspended",
+            "team was suspended",
+            "team has been suspended",
+            "team disabled",
+            "organisation was suspended",
+            "organisation has been suspended",
+            "outstanding payment",
+            "not enough credit",
+            "exhausted your credits",
+            "exhausted your balance",
+            "exhausted your funds",
+            "top up your balance",
+            "top up your credits",
+            "top up credits",
+            "payment method invalid",
+            "billing declined",
+            "payment unsuccessful",
+            "charge unsuccessful",
+            "failed payment",
+            "account delinquent",
+            "billing delinquent",
+            "delinquent account",
+            "delinquent balance",
+            "account is delinquent",
+            "billing is delinquent",
+            "account overdrawn",
+            "overdrawn account",
+            "balance overdrawn",
+            "budget reached",
+            "monthly budget reached",
+            "paid account required",
+            "not a subscriber",
+            "members only",
+            "member only",
+            "pro only",
+            "premium only",
+            "paid only",
+            "enterprise only",
+            "only on pro",
+            "feature requires pro",
+            "feature requires premium",
+            "workspace disabled",
+            "project suspended",
+            "project disabled",
+            "billing disabled",
+            "charge declined",
+            "error (code: credits_depleted)",
+            "error (code: workspace_suspended)",
+            "error (code: project_suspended)",
+            "error (code: billing_disabled)",
+        ] {
+            assert!(super::is_clear_account_wording(message), "clear {message}");
+        }
+        // Insufficient credit(s) stays ambiguous:
+        // pooled 402 sibling contact is the
+        // deferred owner decision (wave 91/136).
+        assert!(!super::is_clear_account_wording("insufficient credits"));
+        assert!(!super::is_clear_account_wording("insufficient credit"));
+        for wait in ["locked out for 30 seconds", "unlocked in 30 seconds"] {
+            assert_eq!(
+                super::parse_stated_wait(wait),
+                Some(std::time::Duration::from_secs(30)),
+                "{wait}"
+            );
+        }
+        // The *_resets_at, available-from,
+        // cooldown-end, and blocked-until-at
+        // instants state the same window as
+        // resets_at / available_at /
+        // cooldown_ends_at / blocked_until.
+        const NOW: u64 = 1_800_000_000;
+        for field in [
+            "quota_resets_at",
+            "limit_resets_at",
+            "window_resets_at",
+            "rate_limit_resets_at",
+            "throttle_resets_at",
+            "daily_resets_at",
+            "allowance_resets_at",
+            "usage_resets_at",
+            "available_from",
+            "cooldown_end",
+            "blocked_until_at",
+        ] {
+            let body = json!({"error": {"message": "rate limit exceeded", field: NOW + 3600}});
+            assert_eq!(
+                super::body_stated_wait_at(&body, NOW),
+                Some(std::time::Duration::from_secs(3600)),
+                "{field}"
+            );
+        }
+        let body = json!({"error": {"message": "rate limit exceeded",
+            "quota_resets_at": "2027-01-15T09:00:00Z"}});
+        assert_eq!(
+            super::body_stated_wait_at(&body, NOW).map(|d| d.as_secs()),
+            Some(3600)
+        );
+        // Parameter complaints stay the client's.
+        assert_eq!(
+            super::pre_stream_effective_status(400, "invalid model parameter"),
+            400
+        );
+        assert_eq!(
+            super::pre_stream_effective_status(400, "request overloaded with parameters"),
+            400
+        );
+    }
+
+    #[test]
+    fn scrub_secret_code_authorization_code_labels_wave137() {
+        // Wave 137 batch A: the secret-code,
+        // authorization-code, sign-in/sign-in/
+        // log-in-code, licence-key, product-code,
+        // serial-number, registration-key/code,
+        // gpg-key, network-key, and pre-shared/
+        // preshared-key labels beside security code
+        // / auth code / login code / license key /
+        // product key / serial key / pgp private
+        // key leaked whole, in colon, is, equals,
+        // and quoted forms alike.
+        let tail = "q8mNvK2xR7tYwZ4p";
+        for label in [
+            "secret code",
+            "authorization code",
+            "sign-in code",
+            "sign in code",
+            "log-in code",
+            "licence key",
+            "product code",
+            "serial number",
+            "registration key",
+            "registration code",
+            "gpg key",
+            "network key",
+            "pre-shared key",
+            "preshared key",
+        ] {
+            for input in [
+                format!("error {label}: {tail} end"),
+                format!("error {label} is {tail} end"),
+                format!("error {label}={tail} end"),
+                format!("error \"{label}\": \"{tail}\" end"),
+            ] {
+                let scrubbed = scrub_upstream_error_message(&input);
+                assert!(!scrubbed.contains(tail), "{input} -> {scrubbed}");
+            }
+        }
+        for prose in ["licence key is invalid", "serial number is invalid"] {
             assert_eq!(scrub_upstream_error_message(prose), prose, "{prose}");
         }
     }

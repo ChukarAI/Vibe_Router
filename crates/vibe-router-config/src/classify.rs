@@ -4312,4 +4312,101 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn team_suspended_and_friends_wave137() {
+        // Wave 137 batch A: the team-suspended,
+        // organisation-was-suspended, outstanding-
+        // payment, not-enough-credit, exhausted-
+        // your-credits, top-up-your-balance,
+        // payment-method-invalid, billing-declined,
+        // payment-unsuccessful, failed-payment,
+        // delinquent, overdrawn, budget-reached,
+        // paid-account-required, not-a-subscriber,
+        // and members/pro/premium/paid/enterprise-
+        // only account states stopped terminal on
+        // a 400 envelope in the classifier too,
+        // where the in-stream twin books 402; they
+        // book the provider-scoped account verdict
+        // as their workspace-suspended / outstanding-
+        // balance / payment-declined / paid-users-
+        // only twins do. The quota, overload,
+        // transient, auth, permission, dead-model,
+        // and overflow sentences book their
+        // candidate verdicts likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "team suspended",
+            "organisation was suspended",
+            "outstanding payment",
+            "not enough credit",
+            "exhausted your credits",
+            "top up your balance",
+            "payment method invalid",
+            "billing declined",
+            "payment unsuccessful",
+            "failed payment",
+            "account delinquent",
+            "account overdrawn",
+            "budget reached",
+            "paid account required",
+            "not a subscriber",
+            "members only",
+            "pro only",
+            "premium only",
+            "paid only",
+            "enterprise only",
+            "request failed (code: subscription_terminated)",
+            "request failed (code: membership_suspended)",
+            "request failed (code: license_expired)",
+            "request failed (code: payment_method_failed)",
+            "request failed (code: autopay_failed)",
+            "request failed (code: spending_suspended)",
+            "request failed (code: service_suspended)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota ran out",
+            "overloaded servers",
+            "inference overloaded",
+            "failed to resolve",
+            "empty reply",
+            "generation failed",
+            "credentials incorrect",
+            "session terminated",
+            "verify your identity",
+            "complete verification",
+            "no such endpoint",
+            "context too large",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "request overloaded with parameters", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
