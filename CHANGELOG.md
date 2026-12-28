@@ -6,6 +6,20 @@ such change is called out below.
 
 ## Unreleased
 
+- **Wave 137 numbers/deploy**: binary
+  17,858,776 bytes (17.86 MB / 17.03 MiB, sha256
+  `d0fc8c3d...fc72`), 3004 tests listed (batch C
+  full run 3003 pass; only failure the sandbox
+  UDP-loopback environmental test),
+  local models 63 entries
+  (23 stated tier: strong 7, standard 12,
+  weak 4; 51 latency p50, 52 offer), Rust
+  303,381 lines (crates .rs). Local deploy runs
+  the wave-137 binary (sha256 verified):
+  assignment 200, models 200, all roles ready
+  `observed_success`; one bounded `daily-free`
+  completion answered exact OK in 2.32s.
+  External VM sync in the wave-137 delta.
 - **Wave 136 numbers/deploy**: binary
   17,836,280 bytes (17.84 MB / 17.01 MiB, sha256
   `16f9fa84...2bde`), 3000 tests listed (batch C
