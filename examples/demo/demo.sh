@@ -261,6 +261,10 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
     # every beat; the demo runs its own binary, which
     # always states one, so absent proves nothing.
     [ "$_ct" = "$1" ] || fail "expected content-type $1, got '${_ct:-<absent>}'"
+    # Wave 134 batch C: a charset of "banana" beside
+    # the right media type completed the demo.
+    _charset="$(grep -i '^content-type:' "$HDRS" | tr -d '\r' | head -n 1 | sed -n 's/.*[Cc][Hh][Aa][Rr][Ss][Ee][Tt]=\([^;]*\).*/\1/p' | sed 's/^ *//;s/ *$//;s/^"//;s/"$//' | tr 'A-Z' 'a-z')"
+    [ -z "$_charset" ] || [ "$_charset" = "utf-8" ] || fail "expected content-type charset utf-8, got '$_charset'"
 }
 
 # Preflight: every demo port must be free BEFORE anything starts.
@@ -538,6 +542,72 @@ for m in resp["data"]:
         and m.get("effort_levels") is None
         and m.get("name") is None
         and m.get("quality_source") is None), resp
+# Wave 134 batch C: the entry relations proof.sh
+# judges were unjudged here, so ids out of sorted
+# order, an owned_by that is not the id prefix, a
+# combo naming a member no entry states, a concrete
+# entry stating members, capabilities tools beside
+# supports_tools null, free beside a contradicting
+# price, a grant on a free-tier offer, ttft_samples
+# with no p50, a combo stating rpm figures, effort
+# levels out of ladder order, and a combo whose
+# figures contradict its members completed the demo.
+assert ids == sorted(ids), ids
+assert len({m.get("created") for m in resp["data"]
+            if m.get("created") is not None}) <= 1, resp
+by_id = {m["id"]: m for m in resp["data"]}
+ladder = ["minimal", "low", "medium", "high", "xhigh"]
+for m in resp["data"]:
+    owned = m.get("owned_by")
+    assert owned in (None, "combo", "alias") \
+        or m["id"].startswith(owned + "/"), resp
+    members = m.get("models")
+    if members is not None:
+        assert owned in ("combo", "alias"), resp
+        assert all(x in by_id for x in members), resp
+    caps = m.get("capabilities") or []
+    assert "tools" not in caps or m.get("supports_tools") is True, resp
+    assert "vision" not in caps or m.get("supports_vision") is True, resp
+    price = m.get("price_micros")
+    offer = m.get("offer") or {}
+    if isinstance(price, dict):
+        sides = [price.get("prompt"), price.get("completion")]
+        if any(type(x) is int and x > 0 for x in sides):
+            assert m.get("free") is False, resp
+        elif all(x == 0 for x in sides):
+            assert offer.get("type") not in (
+                "one_time_credit", "unknown"), resp
+            assert m.get("free") is True, resp
+    if offer.get("grant_tokens_total") is not None:
+        assert offer.get("type") == "one_time_credit", resp
+        assert offer["grant_tokens_total"] > 0, resp
+    for p50, count in (("ttft_p50_ms", "ttft_samples"),
+                       ("throughput_p50_tps_milli",
+                        "throughput_samples")):
+        assert (m.get(p50) is None) == (m.get(count) is None), resp
+    if owned == "combo":
+        for key in ("rpm_used", "rpm_limit",
+                    "rpm_reset_after_ms", "observed_limit"):
+            assert m.get(key) is None, resp
+    if m.get("rpm_reset_after_ms") is not None:
+        assert m.get("rpm_limit") is not None, resp
+    ranks = [ladder.index(x) for x in m.get("effort_levels") or []]
+    assert ranks == sorted(ranks), resp
+    if owned == "combo" and members:
+        mem = [by_id[x] for x in members]
+        for key in ("context_length", "max_output", "quality_score"):
+            vals = [x.get(key) for x in mem]
+            want = min(vals) if all(v is not None for v in vals) else None
+            assert m.get(key) == want, resp
+        inter = set(mem[0].get("capabilities") or [])
+        for x in mem[1:]:
+            inter &= set(x.get("capabilities") or [])
+        assert set(caps) == inter, resp
+        for key in ("supports_tools", "supports_vision", "free"):
+            vals = [x.get(key) for x in mem]
+            want = (False if any(v is False for v in vals)
+                    else True if all(v is True for v in vals) else None)
+            assert m.get(key) == want, resp
 '
 assert_ctype application/json
 
@@ -562,7 +632,7 @@ assert_cost_zero() {
 }
 content_of() {
     python3 -c '
-import json, sys
+import json, os, sys
 # Wave 123 batch C: an error envelope, a
 # finish_reason of "error"/"content_filter"/
 # "length"/"refusal", a per-choice error, or a
@@ -586,6 +656,11 @@ assert isinstance(resp, dict) and not resp.get("error"), resp
 # usage figures beside the exact expected content
 # completed the demo (the proof.sh twin).
 assert resp.get("object") in (None, "chat.completion"), resp
+# Wave 134 batch C: a body stating another model
+# than the beat requested completed the demo (the
+# router rewrites `model` to the requested name).
+_expect_model = os.environ.get("DEMO_EXPECT_MODEL") or ""
+assert not _expect_model or resp.get("model") in (None, _expect_model), resp
 # Wave 131 batch C: numeric id/model, created -1,
 # a usage total that is not prompt+completion,
 # and negative usage cost beside the exact
@@ -710,8 +785,8 @@ print(content)'
 # the demo claiming failover and cache honesty.
 # Every completion beat now judges the text the
 # mock that served it actually states.
-assert_content() { # $1 = body, $2 = expected substring
-    _content="$(printf '%s' "$1" | content_of)" || fail "completion content is not a clean string completion (error/terminal verdict or non-string content)"
+assert_content() { # $1 = body, $2 = expected substring, $3 = requested model
+    _content="$(printf '%s' "$1" | DEMO_EXPECT_MODEL="${3:-}" content_of)" || fail "completion content is not a clean string completion (error/terminal verdict or non-string content)"
     case "$_content" in
         *"$2"*) ;;
         *) fail "expected completion content containing '$2', got '$_content'" ;;
@@ -722,15 +797,16 @@ beat "5. Completion via combo \"demo\": primary 503s, backup answers (failover)"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
-assert_content "$BODY" "mock-backup"
+assert_content "$BODY" "mock-backup" demo
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
+[ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 assert_ctype application/json
 assert_cost_zero
 
 beat "6. Same combo request again: still MISS, by design"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
-assert_content "$BODY" "mock-backup"
+assert_content "$BODY" "mock-backup" demo
 # Wave 133 batch C: this beat printed the provider
 # without asserting it and never judged the cost
 # header, so a banana provider or a priced cost on
@@ -746,17 +822,19 @@ assert_ctype application/json
 beat "7. Direct provider model twice: MISS, then cache HIT"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  first:  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
-assert_content "$BODY" "mock-backup"
+assert_content "$BODY" "mock-backup" mock-backup/demo-model
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected direct serve by mock-backup"
+[ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected served-model mock-backup/demo-model"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
 assert_ctype application/json
 assert_cost_zero
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
-assert_content "$BODY" "mock-backup"
+assert_content "$BODY" "mock-backup" mock-backup/demo-model
 [ "$(header provider "$HDRS")" = "cache" ] || fail "expected cache serve to state provider cache"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
+[ "$(header served-model "$HDRS")" = "cache" ] || fail "expected cache serve to state served-model cache"
 assert_ctype application/json
 assert_cost_zero
 
@@ -775,6 +853,7 @@ def strict_object(pairs):
     return obj
 parts, done, finished = [], False, False
 frame_identity = {}
+seen_indexes = set()
 # SSE events, not lines (wave 126 batch C, proof.sh
 # parity): consecutive `data:` lines join into one
 # event, so an error object split across two data
@@ -844,6 +923,9 @@ for event_type, payload in events:
     assert isinstance(frame, dict), frame
     assert not frame.get("error") and frame.get("type") is None, frame
     assert frame.get("object") in (None, "chat.completion.chunk"), frame
+    # Wave 134 batch C: frames naming another model
+    # than requested completed the demo.
+    assert frame.get("model") in (None, "demo"), frame
     for key in ("id", "model"):
         assert frame.get(key) is None or isinstance(frame.get(key), str), frame
         # Wave 132 batch C: frames restating a
@@ -915,6 +997,8 @@ for event_type, payload in events:
         assert choice.get("index") is None or (
             type(choice.get("index")) is int
             and choice.get("index") >= 0), frame
+        if type(choice.get("index")) is int:
+            seen_indexes.add(choice["index"])
         finish = choice.get("finish_reason")
         assert finish is None or (
             isinstance(finish, str) and finish.strip().lower() in (
@@ -949,6 +1033,10 @@ for event_type, payload in events:
         if finish is not None:
             assert not finished, frame
             finished = True
+# Wave 134 batch C: a choice stating index 5 for a
+# one-choice stream completed the demo.
+assert not seen_indexes or sorted(seen_indexes) == list(
+    range(len(seen_indexes))), seen_indexes
 text = "".join(parts)
 print("  streamed: " + text)
 assert done, "stream never sent [DONE]"
@@ -961,6 +1049,7 @@ assert_ctype text/event-stream
 # HIT completed the demo claiming failover.
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected stream failover to mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback stream must not be cached"
+[ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected stream served-model mock-backup/demo-model"
 
 beat "9. Anthropic surface: POST /v1/messages with the same combo"
 curl -fsS -m 30 -D "$HDRS" "$BASE/v1/messages" \
@@ -984,6 +1073,7 @@ print("  type:", resp.get("type"), " model:", resp.get("model"))
 print("  content:  " + text)
 assert not resp.get("error"), resp
 assert resp.get("type") == "message", resp
+assert resp.get("model") in (None, "demo"), resp
 # Wave 131 batch C: numeric id/model/stop_sequence
 # and a numeric text block beside the expected
 # text completed the demo (proof.sh twin).
@@ -1057,6 +1147,7 @@ assert_ctype application/json
 # provider/cache/cost header (the stream twin).
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected messages failover to mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback messages answer must not be cached"
+[ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected messages served-model mock-backup/demo-model"
 assert_cost_zero
 
 beat "10. Round-robin combo \"demo-round-robin\": backup and peer alternate per success (sticky_limit = 1)"
@@ -1070,7 +1161,7 @@ for i in 1 2 3 4; do
     echo "  request $i: provider: $(header provider "$HDRS")   combo-strategy: $(header combo-strategy "$HDRS")   cache: $(header cache "$HDRS")"
     [ "$(header combo-strategy "$HDRS")" = "round_robin" ] || fail "round-robin combo must state x-vibe-router-combo-strategy: round_robin"
     [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
-    assert_content "$BODY" "$(header provider "$HDRS")"
+    assert_content "$BODY" "$(header provider "$HDRS")" demo-round-robin
     assert_ctype application/json
     assert_cost_zero
     SEEN="$SEEN $(header provider "$HDRS")"
@@ -1102,6 +1193,7 @@ assert not resp.get("error"), resp
 # zero, and a negative entry index completed the
 # demo (the second-entry twin).
 assert resp.get("object") in (None, "list"), resp
+assert resp.get("model") in (None, "demo"), resp
 assert resp.get("model") is None or (
     isinstance(resp.get("model"), str)
     and resp.get("model").strip(
@@ -1152,6 +1244,7 @@ print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp[
 echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback embeddings answer must not be cached"
+[ "$(header served-model "$HDRS")" = "mock-backup/demo-model" ] || fail "expected embeddings served-model mock-backup/demo-model"
 assert_ctype application/json
 assert_cost_zero
 
@@ -1174,6 +1267,11 @@ printf '%s' "$DASHBOARD" | grep -F 'data-page="status"' >/dev/null || fail "dash
 printf '%s' "$DASHBOARD" | grep -F 'src="app.js"' >/dev/null || fail "dashboard shell did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'data-page="usage"' >/dev/null || fail "dashboard shell did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'data-page="providers"' >/dev/null || fail "dashboard shell did not serve"
+# Wave 134 batch C: a page stating only the three
+# tabs above passed; the shell states every page tab.
+for _page in aliases assignment combos connect costs free-tiers proxies; do
+    printf '%s' "$DASHBOARD" | grep -F "data-page=\"$_page\"" >/dev/null || fail "dashboard shell did not serve"
+done
 echo "  Dashboard is live at $BASE/ (status, providers, combos, usage)."
 echo "  Counters now show this run: failovers served by mock-backup,"
 echo "  one cache hit, zero spend (mock models are declared free)."
