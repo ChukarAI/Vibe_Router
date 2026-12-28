@@ -253,6 +253,12 @@ export NO_PROXY="$no_proxy"
 
 beat() { printf '\n== %s ==\n' "$*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+assert_ctype() { # $1 = expected media type, headers in $HDRS
+    _ct_count="$(grep -ci '^content-type:' "$HDRS" || true)"
+    [ "$_ct_count" -le 1 ] || fail "duplicate content-type header"
+    _ct="$(grep -i '^content-type:' "$HDRS" | tr -d '\r' | head -n 1 | cut -d: -f2- | sed 's/^ *//;s/;.*//;s/ *$//' | tr 'A-Z' 'a-z')"
+    [ -z "$_ct" ] || [ "$_ct" = "$1" ] || fail "expected content-type $1, got '$_ct'"
+}
 
 # Preflight: every demo port must be free BEFORE anything starts.
 # Without this, a stranger process already listening on a demo port
@@ -371,8 +377,10 @@ for _ in $(seq 1 50); do
 done
 router_ready || fail "router did not come up as the demo instance on $BASE (demo combo missing from /v1/models)"
 
+HDRS="$(mktemp)"
+
 beat "4. Models: the demo combo is addressable next to both providers"
-curl -fsS -m 30 "$BASE/v1/models" | python3 -c '
+curl -fsS -m 30 -D "$HDRS" "$BASE/v1/models" | python3 -c '
 import json, sys
 def strict_object(pairs):
     obj = {}
@@ -411,7 +419,69 @@ for m in resp["data"]:
                   "transcription_second", "search_unit"))), resp
     assert m.get("data_policy") is None \
         or isinstance(m.get("data_policy"), dict), resp
+# Wave 132 batch C: has_more true (truncated
+# catalog), first/last ids naming other entries,
+# invented/duplicated capabilities or effort
+# levels, blank/duplicated combo members,
+# max_output above context, a success_rate
+# contradicting its samples, remaining above the
+# observed limit, and a junk data_policy beside
+# the demo ids completed the demo (proof.sh twin).
+assert resp.get("has_more") is not True, resp
+assert resp.get("first_id") is None \
+    or resp.get("first_id") == resp["data"][0].get("id"), resp
+assert resp.get("last_id") is None \
+    or resp.get("last_id") == resp["data"][-1].get("id"), resp
+for m in resp["data"]:
+    caps = m.get("capabilities")
+    assert caps is None or (isinstance(caps, list) and all(
+        x in ("tools", "vision", "audio_input", "video_input",
+              "pdf", "embeddings", "rerank", "moderations",
+              "audio_speech", "audio_transcriptions",
+              "audio_translations", "images_generations",
+              "images_edits") for x in caps)
+        and len(set(caps)) == len(caps)), resp
+    levels = m.get("effort_levels")
+    assert levels is None or (isinstance(levels, list) and all(
+        x in ("minimal", "low", "medium", "high", "xhigh")
+        for x in levels)
+        and len(set(levels)) == len(levels)), resp
+    members = m.get("models")
+    assert members is None or (isinstance(members, list) and all(
+        isinstance(x, str) and x and x == x.strip()
+        for x in members)
+        and len(set(members)) == len(members)), resp
+    assert m.get("owned_by") is None or (
+        isinstance(m.get("owned_by"), str)
+        and m.get("owned_by").strip()), resp
+    assert not (type(m.get("context_length")) is int
+                and type(m.get("max_output")) is int
+                and m["max_output"] > m["context_length"]), resp
+    assert not (type(m.get("samples")) is int and m["samples"] > 0
+                and type(m.get("success_samples")) is int
+                and type(m.get("success_rate")) in (int, float)
+                and abs(m["success_rate"]
+                        - m["success_samples"] / m["samples"]) > 0.001), resp
+    observed = m.get("observed_limit")
+    if isinstance(observed, dict):
+        for limit_key, remaining_key in (
+                ("limit_requests", "remaining_requests"),
+                ("limit_tokens", "remaining_tokens")):
+            assert not (
+                type(observed.get(limit_key)) is int
+                and type(observed.get(remaining_key)) is int
+                and observed[remaining_key] > observed[limit_key]), resp
+    policy = m.get("data_policy")
+    if isinstance(policy, dict):
+        assert type(policy.get("training")) in (bool, type(None)), resp
+        assert policy.get("retention") in (
+            None, "zero", "safety_only", "retained"), resp
+        regions = policy.get("regions")
+        assert regions is None or (
+            isinstance(regions, list) and regions
+            and all(isinstance(x, str) and x for x in regions)), resp
 '
+assert_ctype application/json
 
 completion() { # $1 = model, $2 = header dump file
     curl -fsS -m 30 -D "$2" "$BASE/v1/chat/completions" \
@@ -424,6 +494,14 @@ completion_msg() { # $1 = model, $2 = header dump file, $3 = message text
         -d "{\"model\":\"$1\",\"messages\":[{\"role\":\"user\",\"content\":\"$3\"}]}"
 }
 header() { grep -i "^x-vibe-router-$1:" "$2" | tr -d '\r' | awk '{print $2}'; }
+# Stated headers judged like stated body labels
+# (wave 132 batch C, proof.sh twin): every beat
+# completed on text/html JSON, and the printed
+# cost-micros header was never judged, so a junk or
+# missing priced-free cost completed the demo.
+assert_cost_zero() {
+    [ "$(header cost-micros "$HDRS")" = "0" ] || fail "expected x-vibe-router-cost-micros: 0 (priced-free mock), got '$(header cost-micros "$HDRS")'"
+}
 content_of() {
     python3 -c '
 import json, sys
@@ -456,6 +534,14 @@ assert resp.get("object") in (None, "chat.completion"), resp
 # expected content completed the demo.
 for key in ("id", "model", "system_fingerprint"):
     assert resp.get(key) is None or isinstance(resp.get(key), str), resp
+# Wave 132 batch C: invisible-only id/model, usage
+# details above their side, junk tool_call entries,
+# a duplicated choice index, and a second choice
+# stating a negative index / junk tool_calls beside
+# the exact expected content completed the demo.
+for key in ("id", "model"):
+    assert resp.get(key) is None or resp.get(key).strip(
+        " \t\r\n\u00ad\u200b\u200c\u200d\ufeff"), resp
 assert resp.get("created") is None or (
     type(resp.get("created")) is int and resp.get("created") >= 0), resp
 usage = resp.get("usage")
@@ -472,6 +558,21 @@ if isinstance(usage, dict):
     cost = usage.get("cost")
     assert cost is None or (type(cost) in (int, float)
                             and 0 <= cost < float("inf")), resp
+    for det_key, side, keys in (
+            ("prompt_tokens_details", usage.get("prompt_tokens"),
+             ("cached_tokens", "cache_write_tokens",
+              "audio_tokens", "text_tokens")),
+            ("completion_tokens_details",
+             usage.get("completion_tokens"),
+             ("reasoning_tokens", "audio_tokens", "text_tokens",
+              "accepted_prediction_tokens",
+              "rejected_prediction_tokens"))):
+        details = usage.get(det_key)
+        assert details is None or (isinstance(details, dict) and all(
+            details.get(k) is None
+            or (type(details.get(k)) is int and details.get(k) >= 0
+                and (type(side) is not int or details.get(k) <= side))
+            for k in keys)), resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
 assert choice.get("index") is None or (
@@ -489,6 +590,25 @@ assert message.get("role") == "assistant", resp
 assert not message.get("refusal"), resp
 assert message.get("tool_calls") is None \
     or isinstance(message.get("tool_calls"), list), resp
+def clean_tool_calls(calls):
+    return calls is None or (isinstance(calls, list) and all(
+        isinstance(e, dict)
+        and (e.get("id") is None
+             or (isinstance(e.get("id"), str) and e.get("id").strip()))
+        and e.get("type") in (None, "function")
+        and (e.get("function") is None
+             or (isinstance(e.get("function"), dict)
+                 and (e.get("function").get("name") is None
+                      or (isinstance(e.get("function").get("name"), str)
+                          and e.get("function").get("name").strip()))
+                 and (e.get("function").get("arguments") is None
+                      or isinstance(e.get("function").get("arguments"),
+                                    str))))
+        for e in calls))
+assert clean_tool_calls(message.get("tool_calls")), resp
+indexes = [c.get("index") for c in resp["choices"]
+           if isinstance(c, dict) and c.get("index") is not None]
+assert len(set(indexes)) == len(indexes), resp
 # Wave 129 batch C: only choices[0] was judged, so
 # a second choice stating error/content_filter or
 # a user-role echo beside the exact expected
@@ -501,12 +621,16 @@ for other in resp["choices"][1:]:
     assert isinstance(other_finish, str) \
         and other_finish.strip().lower() in (
             "stop", "tool_calls", "function_call"), resp
+    assert other.get("index") is None or (
+        type(other.get("index")) is int
+        and other.get("index") >= 0), resp
     other_message = other.get("message")
     assert isinstance(other_message, dict) \
         and other_message.get("role") == "assistant" \
         and (other_message.get("content") is None
              or isinstance(other_message.get("content"), str)) \
-        and not other_message.get("refusal"), resp
+        and not other_message.get("refusal") \
+        and clean_tool_calls(other_message.get("tool_calls")), resp
 content = message["content"]
 assert isinstance(content, str), content
 print(content)'
@@ -525,14 +649,14 @@ assert_content() { # $1 = body, $2 = expected substring
     esac
 }
 
-HDRS="$(mktemp)"
-
 beat "5. Completion via combo \"demo\": primary 503s, backup answers (failover)"
 BODY="$(completion demo "$HDRS")"
 echo "  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
 assert_content "$BODY" "mock-backup"
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected failover to mock-backup"
+assert_ctype application/json
+assert_cost_zero
 
 beat "6. Same combo request again: still MISS, by design"
 BODY="$(completion demo "$HDRS")"
@@ -542,20 +666,25 @@ echo "  A fallback-served answer is never cached under the combo name,"
 echo "  so the primary is never replayed past once it recovers (it is"
 echo "  retried after its failure cooldown, not masked by a stale hit)."
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "fallback answer must not be cached"
+assert_ctype application/json
 
 beat "7. Direct provider model twice: MISS, then cache HIT"
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  first:  provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")"
 assert_content "$BODY" "mock-backup"
 [ "$(header cache "$HDRS")" = "MISS" ] || fail "first direct request should MISS"
+assert_ctype application/json
+assert_cost_zero
 BODY="$(completion mock-backup/demo-model "$HDRS")"
 echo "  second: provider: $(header provider "$HDRS")   cache: $(header cache "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 echo "  content:  $(printf '%s' "$BODY" | content_of)"
 assert_content "$BODY" "mock-backup"
 [ "$(header cache "$HDRS")" = "HIT" ] || fail "repeat direct request should HIT the cache"
+assert_ctype application/json
+assert_cost_zero
 
 beat "8. Streaming via combo \"demo\": full text, first word included"
-curl -fsS -m 30 -N "$BASE/v1/chat/completions" \
+curl -fsS -m 30 -N -D "$HDRS" "$BASE/v1/chat/completions" \
     -H 'Content-Type: application/json' \
     -d '{"model":"demo","stream":true,"messages":[{"role":"user","content":"Say hello"}]}' \
     | python3 -c '
@@ -568,6 +697,7 @@ def strict_object(pairs):
         obj[key] = value
     return obj
 parts, done, finished = [], False, False
+frame_identity = {}
 # SSE events, not lines (wave 126 batch C, proof.sh
 # parity): consecutive `data:` lines join into one
 # event, so an error object split across two data
@@ -639,6 +769,18 @@ for event_type, payload in events:
     assert frame.get("object") in (None, "chat.completion.chunk"), frame
     for key in ("id", "model"):
         assert frame.get(key) is None or isinstance(frame.get(key), str), frame
+        # Wave 132 batch C: frames restating a
+        # different id/model, a numeric
+        # system_fingerprint, usage details above
+        # their side, and junk tool_call entries
+        # beside the exact text completed the demo.
+        if frame.get(key) is not None:
+            assert frame.get(key).strip(
+                " \t\r\n\u00ad\u200b\u200c\u200d\ufeff"), frame
+            assert frame_identity.setdefault(
+                key, frame.get(key)) == frame.get(key), frame
+    assert frame.get("system_fingerprint") is None or isinstance(
+        frame.get("system_fingerprint"), str), frame
     assert frame.get("created") is None or (
         type(frame.get("created")) is int and frame.get("created") >= 0), frame
     usage = frame.get("usage")
@@ -653,6 +795,23 @@ for event_type, payload in events:
                  ("prompt_tokens", "completion_tokens", "total_tokens")]
         assert not (all(type(v) is int for v in sides)
                     and sides[2] != sides[0] + sides[1]), frame
+        for det_key, side, keys in (
+                ("prompt_tokens_details", sides[0],
+                 ("cached_tokens", "cache_write_tokens",
+                  "audio_tokens", "text_tokens")),
+                ("completion_tokens_details", sides[1],
+                 ("reasoning_tokens", "audio_tokens", "text_tokens",
+                  "accepted_prediction_tokens",
+                  "rejected_prediction_tokens"))):
+            details = usage.get(det_key)
+            assert details is None or (
+                isinstance(details, dict) and all(
+                    details.get(k) is None
+                    or (type(details.get(k)) is int
+                        and details.get(k) >= 0
+                        and (type(side) is not int
+                             or details.get(k) <= side))
+                    for k in keys)), frame
     choices = frame.get("choices", [])
     assert isinstance(choices, list), frame
     for choice in choices:
@@ -671,6 +830,19 @@ for event_type, payload in events:
         assert not delta.get("error") and not delta.get("refusal"), frame
         assert delta.get("tool_calls") is None \
             or isinstance(delta.get("tool_calls"), list), frame
+        for entry in delta.get("tool_calls") or []:
+            assert isinstance(entry, dict), frame
+            assert entry.get("index") is None or (
+                type(entry.get("index")) is int
+                and entry.get("index") >= 0), frame
+            assert entry.get("type") in (None, "function"), frame
+            function = entry.get("function")
+            assert function is None or (
+                isinstance(function, dict)
+                and (function.get("name") is None
+                     or isinstance(function.get("name"), str))
+                and (function.get("arguments") is None
+                     or isinstance(function.get("arguments"), str))), frame
         # A stated content of 0 read as "" through
         # `or ""` and completed the demo.
         assert delta.get("content") is None \
@@ -687,9 +859,10 @@ print("  streamed: " + text)
 assert done, "stream never sent [DONE]"
 assert text == "Hello from the mock-backup upstream, routed by Vibe Router.", text
 '
+assert_ctype text/event-stream
 
 beat "9. Anthropic surface: POST /v1/messages with the same combo"
-curl -fsS -m 30 "$BASE/v1/messages" \
+curl -fsS -m 30 -D "$HDRS" "$BASE/v1/messages" \
     -H 'Content-Type: application/json' \
     -H 'anthropic-version: 2023-06-01' \
     -d '{"model":"demo","max_tokens":64,"messages":[{"role":"user","content":"Say hello"}]}' \
@@ -715,6 +888,9 @@ assert resp.get("type") == "message", resp
 # text completed the demo (proof.sh twin).
 for key in ("id", "model", "stop_sequence"):
     assert resp.get(key) is None or isinstance(resp.get(key), str), resp
+for key in ("id", "model"):
+    assert resp.get(key) is None or resp.get(key).strip(
+        " \t\r\n\u00ad\u200b\u200c\u200d\ufeff"), resp
 # Wave 125 batch C: only assistant text blocks
 # prove the Anthropic surface.
 assert resp.get("role") == "assistant", resp
@@ -727,10 +903,21 @@ stop = resp.get("stop_reason")
 assert stop is None or (
     isinstance(stop, str) and stop.strip().lower() in (
         "end_turn", "stop_sequence", "tool_use")), resp
-assert all(isinstance(b, dict) and b.get("type") not in ("error", "refusal")
+# Wave 132 batch C: an invented content block type
+# beside the expected text completed the demo.
+assert all(isinstance(b, dict) and b.get("type") in (
+               "text", "thinking", "redacted_thinking", "tool_use",
+               "server_tool_use", "web_search_tool_result",
+               "web_fetch_tool_result", "code_execution_tool_result",
+               "bash_code_execution_tool_result",
+               "text_editor_code_execution_tool_result",
+               "tool_search_tool_result", "mcp_tool_use",
+               "mcp_tool_result", "container_upload", "compaction")
            and not b.get("error")
            and (b.get("type") != "text"
                 or isinstance(b.get("text"), str))
+           and (b.get("thinking") is None
+                or isinstance(b.get("thinking"), str))
            for b in resp.get("content", [])), resp
 # Wave 130 batch C: negative usage figures beside
 # the expected text completed the demo.
@@ -744,6 +931,7 @@ assert usage is None or (isinstance(usage, dict) and all(
               "cost_micros"))), resp
 assert "mock-backup" in text, text
 '
+assert_ctype application/json
 
 beat "10. Round-robin combo \"demo-round-robin\": backup and peer alternate per success (sticky_limit = 1)"
 # Distinct message per request: an identical repeat could answer from
@@ -757,6 +945,8 @@ for i in 1 2 3 4; do
     [ "$(header combo-strategy "$HDRS")" = "round_robin" ] || fail "round-robin combo must state x-vibe-router-combo-strategy: round_robin"
     [ "$(header cache "$HDRS")" = "MISS" ] || fail "distinct prompts must not cache-hit during the rotation beat"
     assert_content "$BODY" "$(header provider "$HDRS")"
+    assert_ctype application/json
+    assert_cost_zero
     SEEN="$SEEN $(header provider "$HDRS")"
 done
 [ "$SEEN" = " $EXPECTED" ] || fail "expected rotation $EXPECTED, saw:$SEEN"
@@ -786,7 +976,10 @@ assert not resp.get("error"), resp
 # zero, and a negative entry index completed the
 # demo (the second-entry twin).
 assert resp.get("object") in (None, "list"), resp
-assert resp.get("model") is None or isinstance(resp.get("model"), str), resp
+assert resp.get("model") is None or (
+    isinstance(resp.get("model"), str)
+    and resp.get("model").strip(
+        " \t\r\n\u00ad\u200b\u200c\u200d\ufeff")), resp
 usage = resp.get("usage")
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
@@ -811,12 +1004,24 @@ for entry in resp["data"]:
 # The mock model states a zero price, so the recorded cost is a
 # priced true 0 injected into usage — not unknown/unpriced.
 # Type-exact: a bool is not a priced zero.
+# Wave 132 batch C: a usage total that is not the
+# prompt total and a duplicated entry index beside
+# the exact embedding completed the demo.
+assert not (type(resp["usage"].get("prompt_tokens")) is int
+            and type(resp["usage"].get("total_tokens")) is int
+            and resp["usage"]["total_tokens"]
+            != resp["usage"]["prompt_tokens"]), resp
+entry_indexes = [e.get("index") for e in resp["data"]
+                 if isinstance(e, dict) and e.get("index") is not None]
+assert len(set(entry_indexes)) == len(entry_indexes), resp
 assert type(resp["usage"]["cost_micros"]) is int, resp
 assert resp["usage"]["cost_micros"] == 0, resp
 print("  embedding:", resp["data"][0]["embedding"], " usage.cost_micros:", resp["usage"]["cost_micros"])
 '
 echo "  provider: $(header provider "$HDRS")   cost-micros: $(header cost-micros "$HDRS")"
 [ "$(header provider "$HDRS")" = "mock-backup" ] || fail "expected embeddings failover to mock-backup"
+assert_ctype application/json
+assert_cost_zero
 
 beat "12. Dashboard"
 # Wave 123 batch C: <title>Error</title> beside the
@@ -825,7 +1030,8 @@ beat "12. Dashboard"
 # Wave 131 batch C: any page stating the title
 # (and nothing of the dashboard) passed; the
 # dashboard's own shell markers must ride too.
-DASHBOARD="$(curl -fsS -m 30 "$BASE/")" || fail "dashboard did not serve"
+DASHBOARD="$(curl -fsS -m 30 -D "$HDRS" "$BASE/")" || fail "dashboard did not serve"
+assert_ctype text/html
 printf '%s' "$DASHBOARD" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'href="app.css"' >/dev/null || fail "dashboard shell did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'data-page="status"' >/dev/null || fail "dashboard shell did not serve"
