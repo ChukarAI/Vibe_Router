@@ -1767,27 +1767,88 @@ if sys.argv[1] == "responses":
     output = d.get("output")
     if isinstance(output, list):
         for item in output:
-            if not isinstance(item, dict) \
-                    or item.get("type") != "message":
-                continue
-            if not set(item) <= {
-                    "id", "type", "status", "role",
-                    "content"}:
+            if not isinstance(item, dict):
                 sys.exit(1)
-            content = item.get("content")
-            if isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict) \
-                            or block.get("type") \
-                            != "output_text":
-                        continue
-                    if not set(block) <= {
-                            "type", "text",
-                            "annotations", "logprobs"}:
+            # Wave 144 batch C: wave 143 closed the
+            # message item only, so a web_search_call
+            # item, a reasoning item stating credits /
+            # an encrypted_content no include earned /
+            # a source marker the converter never
+            # states, a function_call item stating
+            # credits beside numeric arguments, and a
+            # "text" content block (the converter
+            # states output_text) scored 9/9. The
+            # converter constructs exactly four item
+            # shapes; each states its own vocabulary.
+            itype = item.get("type")
+            if itype == "message":
+                if not set(item) <= {
+                        "id", "type", "status", "role",
+                        "content"}:
+                    sys.exit(1)
+                content = item.get("content")
+                if isinstance(content, list):
+                    for block in content:
+                        if not isinstance(block, dict):
+                            sys.exit(1)
+                        if block.get("type") == "output_text":
+                            if not set(block) <= {
+                                    "type", "text",
+                                    "annotations", "logprobs"}:
+                                sys.exit(1)
+                            if block.get("annotations") \
+                                    or block.get("logprobs"):
+                                sys.exit(1)
+                        elif block.get("type") == "refusal":
+                            if not set(block) <= {
+                                    "type", "refusal"}:
+                                sys.exit(1)
+                        else:
+                            sys.exit(1)
+            elif itype == "reasoning":
+                if not set(item) <= {
+                        "id", "type", "summary",
+                        "x-vibe-reasoning-source",
+                        "encrypted_content"}:
+                    sys.exit(1)
+                if item.get("encrypted_content") is not None:
+                    sys.exit(1)
+                if item.get("x-vibe-reasoning-source") \
+                        not in (None,
+                                "verbatim_upstream_reasoning"):
+                    sys.exit(1)
+                summary = item.get("summary")
+                if summary is not None and (
+                        not isinstance(summary, list)
+                        or any(not isinstance(b, dict)
+                               or set(b) > {"type", "text"}
+                               or b.get("type")
+                               not in (None, "summary_text")
+                               or (b.get("text") is not None
+                                   and not isinstance(
+                                       b.get("text"), str))
+                               for b in summary)):
+                    sys.exit(1)
+            elif itype in ("function_call",
+                           "custom_tool_call"):
+                if not set(item) <= {
+                        "id", "type", "call_id", "name",
+                        "arguments", "input", "namespace",
+                        "status"}:
+                    sys.exit(1)
+                for key in ("call_id", "name", "namespace"):
+                    value = item.get(key)
+                    if value is not None and not (
+                            isinstance(value, str)
+                            and value.strip()):
                         sys.exit(1)
-                    if block.get("annotations") \
-                            or block.get("logprobs"):
+                for key in ("arguments", "input"):
+                    value = item.get(key)
+                    if value is not None and not isinstance(
+                            value, str):
                         sys.exit(1)
+            else:
+                sys.exit(1)
 else:
     known_keys = {
         "id", "type", "role", "content", "model",
@@ -1810,10 +1871,20 @@ else:
     content = d.get("content")
     if isinstance(content, list):
         for block in content:
-            if isinstance(block, dict) \
-                    and block.get("type") == "text" \
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" \
                     and not set(block) <= {
                         "type", "text", "citations"}:
+                sys.exit(1)
+            # Wave 144 batch C: the tool_use block is
+            # converter-built {type,id,name,input};
+            # invented credits on it scored 9/9 beside
+            # the closed text block. Thinking/server
+            # blocks ride verbatim and stay open.
+            if block.get("type") == "tool_use" \
+                    and not set(block) <= {
+                        "type", "id", "name", "input"}:
                 sys.exit(1)
 ' "$1"
 }
@@ -2426,8 +2497,13 @@ if [ "$STATUS" = 200 ]; then
   # second clean choice for a one-choice request
   # and zero prompt/completion usage beside
   # content scored 9/9 too (the responses/messages
-  # zero-side twins beside them).
-  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c,vis,det,tc: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'chat.completion') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('system_fingerprint')) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and d.get('_vibe_stated_prompt') is None and (d.get('created') is None or (type(d.get('created')) is int and 946684800 <= d.get('created') <= time.time() + 604800)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('prompt_tokens','completion_tokens','total_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('prompt_tokens','completion_tokens')) and (d['usage'].get('prompt_tokens') is None or d['usage'].get('prompt_tokens') <= 1000000) and (d['usage'].get('completion_tokens') is None or d['usage'].get('completion_tokens') <= 512) and (d['usage'].get('total_tokens') is None or d['usage'].get('total_tokens') <= 1000512) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('prompt_tokens_details'), d['usage'].get('prompt_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('completion_tokens_details'), d['usage'].get('completion_tokens'), ('reasoning_tokens','audio_tokens','text_tokens','accepted_prediction_tokens','rejected_prediction_tokens')) and not (type(d['usage'].get('prompt_tokens')) is int and type(d['usage'].get('completion_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('prompt_tokens') + d['usage'].get('completion_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and isinstance(c,list) and len(c)==1 and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and len({x.get('index') for x in c if isinstance(x,dict) and x.get('index') is not None}) == sum(1 for x in c if isinstance(x,dict) and x.get('index') is not None) and (any(not (type(x.get('index')) is int) for x in c if isinstance(x,dict)) or sorted(x.get('index') for x in c if isinstance(x,dict)) == list(range(len(c)))) and all(isinstance(x,dict) and (x.get('index') is None or (type(x.get('index')) is int and x.get('index') >= 0)) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and (x['message'].get('content') is None or isinstance(x['message'].get('content'),str)) and tc(x['message'].get('tool_calls'),vis) and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None, lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)), lambda t,vis: t is None or (isinstance(t,list) and all(isinstance(e,dict) and (e.get('id') is None or (vis(e.get('id')) and e.get('id') != '')) and e.get('type') in (None,'function') and (e.get('function') is None or (isinstance(e.get('function'),dict) and (e.get('function').get('name') is None or (vis(e.get('function').get('name')) and e.get('function').get('name') != '')) and (e.get('function').get('arguments') is None or isinstance(e.get('function').get('arguments'),str)))) for e in t)))")"
+  # zero-side twins beside them). Wave 144 batch
+  # C: a choice stating the internal
+  # _vibe_finish_locked marker (stripped on every
+  # client-bound body/frame), logprobs the proof
+  # never requested, or a tool_calls/function_call
+  # finish beside no call at all scored 9/9.
+  CONTENT="$(printf '%s' "$BODY" | json_get "(lambda c,vis,det,tc: c[0]['message']['content'] if isinstance(d,dict) and not d.get('error') and d.get('object') in (None,'chat.completion') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('system_fingerprint')) and d.get('service_tier') in (None,'auto','default','flex','priority','scale') and d.get('_vibe_stated_prompt') is None and (d.get('created') is None or (type(d.get('created')) is int and 946684800 <= d.get('created') <= time.time() + 604800)) and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('prompt_tokens','completion_tokens','total_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('prompt_tokens','completion_tokens')) and (d['usage'].get('prompt_tokens') is None or d['usage'].get('prompt_tokens') <= 1000000) and (d['usage'].get('completion_tokens') is None or d['usage'].get('completion_tokens') <= 512) and (d['usage'].get('total_tokens') is None or d['usage'].get('total_tokens') <= 1000512) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and det(d['usage'].get('prompt_tokens_details'), d['usage'].get('prompt_tokens'), ('cached_tokens','cache_write_tokens','audio_tokens','text_tokens')) and det(d['usage'].get('completion_tokens_details'), d['usage'].get('completion_tokens'), ('reasoning_tokens','audio_tokens','text_tokens','accepted_prediction_tokens','rejected_prediction_tokens')) and not (type(d['usage'].get('prompt_tokens')) is int and type(d['usage'].get('completion_tokens')) is int and type(d['usage'].get('total_tokens')) is int and d['usage'].get('total_tokens') != d['usage'].get('prompt_tokens') + d['usage'].get('completion_tokens')) and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1))) and isinstance(c,list) and len(c)==1 and isinstance(c[0],dict) and isinstance(c[0].get('message'),dict) and c[0]['message'].get('role')=='assistant' and isinstance(c[0]['message'].get('content'),str) and not c[0].get('error') and not c[0]['message'].get('refusal') and isinstance(c[0].get('finish_reason'),str) and c[0].get('finish_reason').strip() and c[0].get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') and len({x.get('index') for x in c if isinstance(x,dict) and x.get('index') is not None}) == sum(1 for x in c if isinstance(x,dict) and x.get('index') is not None) and (any(not (type(x.get('index')) is int) for x in c if isinstance(x,dict)) or sorted(x.get('index') for x in c if isinstance(x,dict)) == list(range(len(c)))) and all(isinstance(x,dict) and (x.get('index') is None or (type(x.get('index')) is int and x.get('index') >= 0)) and isinstance(x.get('message'),dict) and x['message'].get('role')=='assistant' and (x['message'].get('content') is None or isinstance(x['message'].get('content'),str)) and tc(x['message'].get('tool_calls'),vis) and x.get('_vibe_finish_locked') is None and x.get('logprobs') is None and (x['message'].get('function_call') is None or isinstance(x['message'].get('function_call'),dict)) and (not isinstance(x.get('finish_reason'),str) or x.get('finish_reason').strip().lower() == 'stop' or bool(x['message'].get('tool_calls')) or bool(x['message'].get('function_call'))) and not x.get('error') and not x['message'].get('refusal') and isinstance(x.get('finish_reason'),str) and x.get('finish_reason').strip() and x.get('finish_reason').strip().lower() in ('stop','tool_calls','function_call') for x in c) else '')(d.get('choices') if isinstance(d,dict) else None, lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))), lambda det,side,keys: det is None or (isinstance(det,dict) and all(det.get(k) is None or (type(det.get(k)) is int and det.get(k) >= 0 and (type(side) is not int or det.get(k) <= side)) for k in keys)), lambda t,vis: t is None or (isinstance(t,list) and all(isinstance(e,dict) and (e.get('id') is None or (vis(e.get('id')) and e.get('id') != '')) and e.get('type') in (None,'function') and (e.get('function') is None or (isinstance(e.get('function'),dict) and (e.get('function').get('name') is None or (vis(e.get('function').get('name')) and e.get('function').get('name') != '')) and (e.get('function').get('arguments') is None or isinstance(e.get('function').get('arguments'),str)))) for e in t)))")"
   SERVED="$(grep -i '^x-vibe-router-provider:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COMP_CACHE="$(grep -i '^x-vibe-router-cache:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   COMP_FAILOVERS="$(grep -i '^x-vibe-router-failovers:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
@@ -2544,7 +2620,12 @@ if [ "$STATUS" = 200 ]; then
   # requested scored 9/9 beside them. Wave 135 batch
   # C: a usage service_tier of "banana" (the surface
   # states standard/priority) scored 9/9 too.
-  TEXT="$(printf '%s' "$BODY" | json_get "(lambda vis: ''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('stop_sequence')) and d.get('_vibe_stated_prompt') is None and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('input_tokens','output_tokens')) and (d['usage'].get('input_tokens') is None or d['usage'].get('input_tokens') <= 1000000) and (d['usage'].get('output_tokens') is None or d['usage'].get('output_tokens') <= 512) and all(d['usage'].get(k) is None or d['usage'].get(k) <= 1000000 for k in ('cache_read_input_tokens','cache_creation_input_tokens')) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and (d['usage'].get('cache_creation') is None or (isinstance(d['usage'].get('cache_creation'),dict) and all(d['usage']['cache_creation'].get(k) is None or (type(d['usage']['cache_creation'].get(k)) is int and d['usage']['cache_creation'].get(k) >= 0) for k in ('ephemeral_5m_input_tokens','ephemeral_1h_input_tokens')))) and d['usage'].get('service_tier') in (None,'standard','priority') and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1) and not (isinstance(d['usage'].get('cache_creation'),dict) and type(d['usage'].get('cache_creation_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_5m_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_1h_input_tokens')) is int and d['usage']['cache_creation'].get('ephemeral_5m_input_tokens') + d['usage']['cache_creation'].get('ephemeral_1h_input_tokens') != d['usage'].get('cache_creation_input_tokens')))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and b.get('type') in ('text','thinking','redacted_thinking','tool_use','server_tool_use','web_search_tool_result','web_fetch_tool_result','code_execution_tool_result','bash_code_execution_tool_result','text_editor_code_execution_tool_result','tool_search_tool_result','mcp_tool_use','mcp_tool_result','container_upload','compaction') and not b.get('error') and (b.get('type') != 'text' or isinstance(b.get('text'),str)) and (b.get('thinking') is None or isinstance(b.get('thinking'),str)) and (b.get('type') != 'tool_use' or ((b.get('id') is None or (vis(b.get('id')) and b.get('id') != '')) and (b.get('name') is None or (vis(b.get('name')) and b.get('name') != '')) and (b.get('input') is None or isinstance(b.get('input'),dict)))) for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) and (not d.get('stop_sequence') or d.get('stop_reason') == 'stop_sequence') else '')(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
+  # Wave 144 batch C: stop_reason tool_use beside
+  # no tool_use block (the converter states the
+  # label only when a callable block rides) and
+  # stop_sequence beside no stated sequence
+  # scored 9/9 beside them.
+  TEXT="$(printf '%s' "$BODY" | json_get "(lambda vis: ''.join(b['text'] for b in d.get('content',[]) if isinstance(b,dict) and b.get('type')=='text' and isinstance(b.get('text'),str)) if isinstance(d,dict) and not d.get('error') and (d.get('id') is None or (vis(d.get('id')) and d.get('id') != '')) and (d.get('model') is None or d.get('model') == os.environ['PROOF_MODEL_VALUE']) and vis(d.get('stop_sequence')) and d.get('_vibe_stated_prompt') is None and (d.get('usage') is None or (isinstance(d.get('usage'),dict) and d['usage'].get('cost_details') is None and all(d['usage'].get(k) is None or (type(d['usage'].get(k)) is int and d['usage'].get(k) >= 0) for k in ('input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens','cost_micros')) and all(d['usage'].get(k) is None or d['usage'].get(k) > 0 for k in ('input_tokens','output_tokens')) and (d['usage'].get('input_tokens') is None or d['usage'].get('input_tokens') <= 1000000) and (d['usage'].get('output_tokens') is None or d['usage'].get('output_tokens') <= 512) and all(d['usage'].get(k) is None or d['usage'].get(k) <= 1000000 for k in ('cache_read_input_tokens','cache_creation_input_tokens')) and (d['usage'].get('cost_micros') is None or d['usage'].get('cost_micros') <= 1000000000000) and (d['usage'].get('cost') is None or (type(d['usage'].get('cost')) in (int,float) and 0 <= d['usage'].get('cost') < float('inf'))) and (d['usage'].get('cache_creation') is None or (isinstance(d['usage'].get('cache_creation'),dict) and all(d['usage']['cache_creation'].get(k) is None or (type(d['usage']['cache_creation'].get(k)) is int and d['usage']['cache_creation'].get(k) >= 0) for k in ('ephemeral_5m_input_tokens','ephemeral_1h_input_tokens')))) and d['usage'].get('service_tier') in (None,'standard','priority') and not (type(d['usage'].get('cost_micros')) is int and type(d['usage'].get('cost')) in (int,float) and abs(d['usage'].get('cost') * 1000000 - d['usage'].get('cost_micros')) > 1) and not (isinstance(d['usage'].get('cache_creation'),dict) and type(d['usage'].get('cache_creation_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_5m_input_tokens')) is int and type(d['usage']['cache_creation'].get('ephemeral_1h_input_tokens')) is int and d['usage']['cache_creation'].get('ephemeral_5m_input_tokens') + d['usage']['cache_creation'].get('ephemeral_1h_input_tokens') != d['usage'].get('cache_creation_input_tokens')))) and d.get('type')=='message' and d.get('role')=='assistant' and isinstance(d.get('content'),list) and all(isinstance(b,dict) and b.get('type') in ('text','thinking','redacted_thinking','tool_use','server_tool_use','web_search_tool_result','web_fetch_tool_result','code_execution_tool_result','bash_code_execution_tool_result','text_editor_code_execution_tool_result','tool_search_tool_result','mcp_tool_use','mcp_tool_result','container_upload','compaction') and not b.get('error') and (b.get('type') != 'text' or isinstance(b.get('text'),str)) and (b.get('thinking') is None or isinstance(b.get('thinking'),str)) and (b.get('type') != 'tool_use' or ((b.get('id') is None or (vis(b.get('id')) and b.get('id') != '')) and (b.get('name') is None or (vis(b.get('name')) and b.get('name') != '')) and (b.get('input') is None or isinstance(b.get('input'),dict)))) for b in d.get('content',[])) and (d.get('stop_reason') is None or (isinstance(d.get('stop_reason'),str) and d.get('stop_reason').strip().lower() in ('end_turn','stop_sequence','tool_use'))) and (not d.get('stop_sequence') or d.get('stop_reason') == 'stop_sequence') and (d.get('stop_reason') is None or d.get('stop_reason').strip().lower() != 'tool_use' or any(isinstance(b,dict) and b.get('type')=='tool_use' for b in d.get('content',[]))) and (d.get('stop_reason') is None or d.get('stop_reason').strip().lower() != 'stop_sequence' or bool(d.get('stop_sequence'))) else '')(lambda s: s is None or (isinstance(s,str) and (not s or bool(set(s) - set(' \t\r\n\u00ad\u034f\u115f\u1160\u180e\u200b\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2060\u2061\u2062\u2063\u2064\u206a\u206b\u206c\u206d\u206e\u206f\u2800\u3164\ufe00\ufe01\ufe02\ufe03\ufe04\ufe05\ufe06\ufe07\ufe08\ufe09\ufe0a\ufe0b\ufe0c\ufe0d\ufe0e\ufe0f\ufeff\uffa0')))))")"
   MSG_COST_HDR="$(grep -i '^x-vibe-router-cost-micros:' "$HDRS" | tr -d '\r' | awk '{print $2}')"
   MSG_COST="$(printf '%s' "$BODY" | json_get "d.get('usage',{}).get('cost_micros') if isinstance(d,dict) and isinstance(d.get('usage'),dict) else ''")"
   COST_OK=1
@@ -2576,6 +2657,7 @@ content_text = ""
 finish = done = error = False
 frame_identity = {}
 seen_indexes = set()
+tool_indexes = set()
 stream_cost = None
 # One leading BOM is not part of the first field
 # name (wave 127 batch C, the SSE spec's own rule):
@@ -2810,10 +2892,19 @@ def dispatch():
                      and c.get("index") is not None]
     if len(set(map(repr, frame_indexes))) != len(frame_indexes):
         error = True
-    for choice in choices or []:
+    for position, choice in enumerate(choices or []):
         if not isinstance(choice, dict):
             error = True
             continue
+        # Wave 144 batch C: the internal
+        # _vibe_finish_locked marker (stripped on
+        # every client-bound frame) and logprobs
+        # the proof never requested scored 9/9
+        # beside clean content (the chat twins).
+        if choice.get("_vibe_finish_locked") is not None:
+            error = True
+        if choice.get("logprobs") is not None:
+            error = True
         # A per-choice error, or finish_reason "error", is
         # a stream failure even beside content and [DONE]
         # (wave 92 batch C: finish_reason "error" counted
@@ -2886,6 +2977,9 @@ def dispatch():
                              or isinstance(function.get("arguments"), str))
                     ):
                         error = True
+            if delta.get("tool_calls") or delta.get("function_call"):
+                tool_indexes.add(
+                    index if type(index) is int else position)
             if isinstance(delta.get("content"), str):
                 content_text += delta["content"]
             if delta.get("error") or delta.get("refusal"):
@@ -2901,6 +2995,14 @@ def dispatch():
         if isinstance(reason, str) and reason.strip().lower() in (
             "stop", "tool_calls", "function_call",
         ):
+            # Wave 144 batch C: a tool_calls /
+            # function_call finish beside no tool
+            # delta at all scored 9/9 (the chat
+            # twin); the label states a call.
+            if reason.strip().lower() != "stop" and (
+                index if type(index) is int else position
+            ) not in tool_indexes:
+                error = True
             if finish:
                 error = True
             finish = True

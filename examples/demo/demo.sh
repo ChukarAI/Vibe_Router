@@ -1382,7 +1382,17 @@ finish = choice.get("finish_reason")
 # the demo; only clean terminal labels count.
 assert isinstance(finish, str) and finish.strip().lower() in (
     "stop", "tool_calls", "function_call"), resp
+# Wave 144 batch C (proof.sh twin): the internal
+# _vibe_finish_locked marker (stripped on every
+# client-bound body/frame), logprobs no beat
+# requested, and a tool_calls/function_call finish
+# beside no call at all completed the demo.
+assert choice.get("_vibe_finish_locked") is None, resp
+assert choice.get("logprobs") is None, resp
 message = choice["message"]
+assert finish.strip().lower() == "stop" \
+    or message.get("tool_calls") \
+    or message.get("function_call"), resp
 # Wave 125 batch C: a user-role echo beside the
 # exact expected content completed the demo.
 assert message.get("role") == "assistant", resp
@@ -1434,7 +1444,13 @@ for other in resp["choices"][1:]:
     assert other.get("index") is None or (
         type(other.get("index")) is int
         and other.get("index") >= 0), resp
+    assert other.get("_vibe_finish_locked") is None, resp
+    assert other.get("logprobs") is None, resp
     other_message = other.get("message")
+    assert other_finish.strip().lower() == "stop" \
+        or (isinstance(other_message, dict)
+            and (other_message.get("tool_calls")
+                 or other_message.get("function_call"))), resp
     assert isinstance(other_message, dict) \
         and other_message.get("role") == "assistant" \
         and (other_message.get("content") is None
@@ -1524,6 +1540,7 @@ def strict_object(pairs):
 parts, done, finished = [], False, False
 frame_identity = {}
 seen_indexes = set()
+tool_indexes = set()
 # SSE events, not lines (wave 126 batch C, proof.sh
 # parity): consecutive `data:` lines join into one
 # event, so an error object split across two data
@@ -1693,9 +1710,15 @@ for event_type, payload in events:
                      and c.get("index") is not None]
     assert len(set(map(repr, frame_indexes))) \
         == len(frame_indexes), frame
-    for choice in choices:
+    for position, choice in enumerate(choices):
         assert isinstance(choice, dict), frame
         assert not choice.get("error"), frame
+        # Wave 144 batch C (proof.sh twin): the
+        # internal _vibe_finish_locked marker and
+        # unrequested logprobs beside the exact
+        # text completed the demo.
+        assert choice.get("_vibe_finish_locked") is None, frame
+        assert choice.get("logprobs") is None, frame
         assert choice.get("index") is None or (
             type(choice.get("index")) is int
             and choice.get("index") >= 0), frame
@@ -1728,11 +1751,23 @@ for event_type, payload in events:
         # `or ""` and completed the demo.
         assert delta.get("content") is None \
             or isinstance(delta.get("content"), str), frame
+        if delta.get("tool_calls") or delta.get("function_call"):
+            tool_indexes.add(
+                choice["index"]
+                if type(choice.get("index")) is int
+                else position)
         content = delta.get("content") or ""
         assert isinstance(content, str), frame
         assert not finished or not content, frame
         parts.append(content)
         if finish is not None:
+            # Wave 144 batch C (proof.sh twin): a
+            # tool finish beside no tool delta
+            # completed the demo.
+            assert finish.strip().lower() == "stop" or (
+                choice["index"]
+                if type(choice.get("index")) is int
+                else position) in tool_indexes, frame
             assert not finished, frame
             finished = True
 # Wave 134 batch C: a choice stating index 5 for a
@@ -1840,6 +1875,21 @@ assert all(not isinstance(b, dict)
            or b.get("type") != "text"
            or set(b) <= {"type", "text", "citations"}
            for b in resp.get("content", [])), resp
+# Wave 144 batch C (proof.sh twin): invented
+# credits on the converter-built tool_use block,
+# stop_reason tool_use beside no tool_use block,
+# and stop_sequence beside no stated sequence
+# completed the demo.
+assert all(not isinstance(b, dict)
+           or b.get("type") != "tool_use"
+           or set(b) <= {"type", "id", "name", "input"}
+           for b in resp.get("content", [])), resp
+assert stop is None or stop.strip().lower() != "tool_use" \
+    or any(isinstance(b, dict)
+           and b.get("type") == "tool_use"
+           for b in resp.get("content", [])), resp
+assert stop is None or stop.strip().lower() != "stop_sequence" \
+    or resp.get("stop_sequence"), resp
 assert not isinstance(usage, dict) \
     or usage.get("cost_details") is None, resp
 assert usage is None or (isinstance(usage, dict) and all(
@@ -1936,6 +1986,12 @@ resp = json.load(sys.stdin, object_pairs_hook=strict_object)
 # embedding, with usage.cost_micros false, passed
 # the priced-zero assert (Python False == 0).
 assert not resp.get("error"), resp
+# Wave 144 batch C: invented credits/billing
+# fields on the embeddings body, its usage, or
+# its entry completed the demo beside the exact
+# embedding; the beat states one closed shape.
+known_embedding_keys = {"object", "data", "model", "usage"}
+assert set(resp) <= known_embedding_keys, resp
 # Wave 131 batch C: object "banana", a numeric
 # model, negative usage figures beside the priced
 # zero, and a negative entry index completed the
@@ -1949,6 +2005,9 @@ assert resp.get("model") is None or (
 usage = resp.get("usage")
 assert not isinstance(usage, dict) \
     or usage.get("cost_details") is None, resp
+assert not isinstance(usage, dict) or set(usage) <= {
+    "prompt_tokens", "total_tokens", "cost",
+    "cost_micros"}, resp
 assert usage is None or (isinstance(usage, dict) and all(
     usage.get(k) is None
     or (type(usage.get(k)) is int and usage.get(k) >= 0)
@@ -1967,6 +2026,7 @@ assert len(resp["data"]) == 1, resp
 assert resp["data"][0].get("index") in (None, 0), resp
 for entry in resp["data"]:
     assert isinstance(entry, dict) and not entry.get("error"), resp
+    assert set(entry) <= {"object", "embedding", "index"}, resp
     assert entry.get("object") in (None, "embedding"), resp
     assert entry.get("index") is None or (
         type(entry.get("index")) is int and entry.get("index") >= 0), resp
