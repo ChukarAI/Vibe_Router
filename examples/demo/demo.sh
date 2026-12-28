@@ -286,8 +286,15 @@ assert_ctype() { # $1 = expected media type, headers in $HDRS
 # its failover count, figures state canonically, the
 # dropped-fields list states sorted/deduplicated,
 # and plain beats (models/dashboard) carry no
-# inference telemetry.
-assert_headers_clean() { # $1 = plain|chat|messages|stream
+# inference telemetry. Wave 136 batch C: generic
+# headers no beat earns (public cache-control,
+# CORS grants, www-authenticate/allow/content-
+# disposition/CSP off the dashboard, request-only
+# names echoed), a cache identity with no HIT, an
+# affinity outcome beside a HIT, healing on a hit
+# or the stream, and a day-stale Anthropic reset
+# completed the demo beside them (proof.sh twin).
+assert_headers_clean() { # $1 = plain|dashboard|chat|messages|stream
     python3 - "$HDRS" "$1" <<'PYEOF' || fail "stated headers are not the router's own ($1 beat)"
 import calendar, re, sys, time
 raw = open(sys.argv[1], encoding="utf-8", errors="replace").read()
@@ -330,7 +337,39 @@ for name in ("x-vibe-deadline-ms", "x-vibe-router-tags",
     assert stated(name) is None, name
 accel = stated("x-accel-buffering")
 assert accel is None or (accel == "no" and surface == "stream")
-if surface == "plain":
+for name in seen:
+    assert not name.startswith("access-control-"), name
+for name in ("www-authenticate", "allow",
+             "content-disposition", "vary", "tracestate",
+             "baggage", "x-vibe-tags", "x-litellm-tags",
+             "x-vibe-session", "x-vibe-role",
+             "x-vibe-affinity", "x-vibe-caveman",
+             "x-vibe-rtk", "x-vibe-guardrails",
+             "x-vibe-retry", "x-vibe-data-policy",
+             "x-vibe-max-price",
+             "x-vibe-response-healing", "x-vibe-admin",
+             "x-api-key", "anthropic-version",
+             "anthropic-beta", "openai-beta",
+             "openai-organization", "openai-project"):
+    assert stated(name) is None, name
+csp = stated("content-security-policy")
+if surface == "dashboard":
+    assert csp is None or csp == (
+        "default-src 'self'; script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; "
+        "font-src 'self'; object-src 'none'; "
+        "base-uri 'self'; frame-ancestors 'none'"), csp
+else:
+    assert csp is None, csp
+nosniff = stated("x-content-type-options")
+assert nosniff is None or nosniff == "nosniff", nosniff
+cache_control = stated("cache-control")
+if surface in ("dashboard", "stream"):
+    assert cache_control in (None, "no-cache"), cache_control
+else:
+    assert cache_control is None, cache_control
+if surface in ("plain", "dashboard"):
     for prefix in ("x-vibe-router-", "x-vr-"):
         for tail in ("served-model", "failovers",
                      "latency-ms", "cache", "cost-micros",
@@ -412,7 +451,7 @@ else:
     trio, other, anthropic = openai_trio, anthropic_trio, False
 assert all(stated(n) is None for n in other), other
 limit, remaining, reset = (stated(n) for n in trio)
-if surface == "plain":
+if surface in ("plain", "dashboard"):
     assert limit is None and remaining is None and reset is None
 assert (limit is None) == (remaining is None)
 assert reset is None or limit is not None
@@ -436,9 +475,17 @@ if reset is not None:
         assert hour <= 23 and minute <= 59 and second <= 59
         epoch = calendar.timegm(
             (year, month, day, hour, minute, second))
-        assert abs(epoch - time.time()) <= 604800, reset
+        assert -300 <= epoch - time.time() <= 65, reset
     else:
         assert re.fullmatch(r"([1-9]|[1-5][0-9])s|1m0s", reset), reset
+cache = stated("x-vibe-router-cache")
+if provider == "cache" or served == "cache":
+    assert cache == "HIT", cache
+if stated("x-vibe-router-affinity") is not None:
+    assert cache != "HIT", cache
+healed = stated("x-vibe-response-healed")
+assert healed is None or (
+    cache != "HIT" and surface != "stream"), healed
 PYEOF
 }
 
@@ -752,6 +799,37 @@ for m in resp["data"]:
             and m["samples"] >= 1, resp
     assert m.get("rpm_reset_after_ms") is None \
         or m["rpm_reset_after_ms"] <= 60000, resp
+    # Wave 136 batch C: rpm_used positive with no
+    # limit beside it, a reset with no used count,
+    # and observed-limit figures past the 600s
+    # clamp / status-only computed fields beside
+    # the demo ids completed the demo (proof twin).
+    if type(m.get("rpm_used")) is int and m["rpm_used"] > 0:
+        assert m.get("rpm_limit") is not None, resp
+    if m.get("rpm_reset_after_ms") is not None:
+        assert type(m.get("rpm_used")) is int \
+            and m["rpm_used"] >= 1, resp
+    observed = m.get("observed_limit")
+    if isinstance(observed, dict):
+        assert observed.get("age_ms") is None, resp
+        assert observed.get("reset_in_ms") is None, resp
+        at = observed.get("observed_at_ms")
+        assert at is None or (
+            type(at) is int
+            and at <= (_time.time() + 604800) * 1000), resp
+        for key in ("reset_after_ms",
+                    "reset_tokens_after_ms",
+                    "retry_after_ms"):
+            value = observed.get(key)
+            assert value is None or (
+                type(value) is int and value <= 600000), resp
+        for flag, key in (
+                ("reset_clamped", "reset_after_ms"),
+                ("reset_tokens_clamped",
+                 "reset_tokens_after_ms")):
+            assert observed.get(flag) in (None, True), resp
+            if observed.get(flag) is True:
+                assert observed.get(key) == 600000, resp
 by_id = {m["id"]: m for m in resp["data"]}
 ladder = ["minimal", "low", "medium", "high", "xhigh"]
 for m in resp["data"]:
@@ -908,6 +986,13 @@ if isinstance(usage, dict):
             or (type(details.get(k)) is int and details.get(k) >= 0
                 and (type(side) is not int or details.get(k) <= side))
             for k in keys)), resp
+# Wave 136 batch C: a second clean choice for a
+# one-choice request and zero usage sides beside
+# the exact content completed the demo (proof twin).
+assert len(resp["choices"]) == 1, resp
+if isinstance(usage, dict):
+    for key in ("prompt_tokens", "completion_tokens"):
+        assert usage.get(key) is None or usage[key] > 0, resp
 choice = resp["choices"][0]
 assert not choice.get("error"), resp
 assert choice.get("index") is None or (
@@ -1172,6 +1257,12 @@ for event_type, payload in events:
                  ("prompt_tokens", "completion_tokens", "total_tokens")]
         assert not (all(type(v) is int for v in sides)
                     and sides[2] != sides[0] + sides[1]), frame
+        # Wave 136 batch C: zero usage sides and a
+        # nonzero frame cost on the priced-free mock
+        # completed the demo (proof twin).
+        for key in ("prompt_tokens", "completion_tokens"):
+            assert usage.get(key) is None or usage[key] > 0, frame
+        assert usage.get("cost_micros") in (None, 0), frame
         assert not (type(usage.get("cost_micros")) is int
                     and type(usage.get("cost")) in (int, float)
                     and abs(usage["cost"] * 1000000
@@ -1332,6 +1423,9 @@ assert usage is None or (isinstance(usage, dict) and all(
               "cost_micros"))), resp
 assert usage is None or usage.get("service_tier") in (
     None, "standard", "priority"), resp
+if isinstance(usage, dict):
+    for key in ("input_tokens", "output_tokens"):
+        assert usage.get(key) is None or usage[key] > 0, resp
 # Wave 133 batch C: a cache_creation breakdown
 # contradicting its total, a stated stop_sequence
 # beside a non-stop_sequence ending, and usage.cost
@@ -1444,6 +1538,8 @@ for entry in resp["data"]:
 # Wave 132 batch C: a usage total that is not the
 # prompt total and a duplicated entry index beside
 # the exact embedding completed the demo.
+assert resp["usage"].get("prompt_tokens") is None \
+    or resp["usage"]["prompt_tokens"] > 0, resp
 assert not (type(resp["usage"].get("prompt_tokens")) is int
             and type(resp["usage"].get("total_tokens")) is int
             and resp["usage"]["total_tokens"]
@@ -1477,7 +1573,7 @@ beat "12. Dashboard"
 # dashboard's own shell markers must ride too.
 DASHBOARD="$(curl -fsS -m 30 -D "$HDRS" "$BASE/")" || fail "dashboard did not serve"
 assert_ctype text/html
-assert_headers_clean plain
+assert_headers_clean dashboard
 printf '%s' "$DASHBOARD" | grep -F "<title>Vibe Router</title>" >/dev/null || fail "dashboard did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'href="app.css"' >/dev/null || fail "dashboard shell did not serve"
 printf '%s' "$DASHBOARD" | grep -F 'data-page="status"' >/dev/null || fail "dashboard shell did not serve"

@@ -18033,6 +18033,205 @@ fi"##;
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn first_touch_wave136_proof_generic_cross_relations() {
+        // Wave 136 batch C: wave 135 judged the stated
+        // router headers and figure relations, but the
+        // next layer beside them scored a full 9/9
+        // against a hostile stub: generic headers no
+        // proof step earns (public cache-control on
+        // the no-store health probe / no-cache stream,
+        // CORS grants for an Origin never presented,
+        // www-authenticate/allow/content-disposition/
+        // CSP on served JSON, request-only names
+        // echoed), a cache provider/served-model with
+        // no HIT, an affinity outcome beside a HIT,
+        // healing on a cache hit or a stream, an
+        // Anthropic reset a day stale, a catalog with
+        // no entry for the proved model beside
+        // rpm_used with no limit and observed-limit
+        // figures past the clamp with status-only
+        // computed fields, ready roles naming a model
+        // no catalog entry states, a second clean
+        // choice and zero usage sides beside content,
+        // a responses cost header contradicting the
+        // body, a usage row stating trace/tags/role
+        // never presented with ttft and side-operation
+        // units on a chat row, duplicate attempt
+        // indexes and a promoted index on a hit, and
+        // a row contradicting the completion headers'
+        // cache/failovers/served/strategy/cost.
+        // demo.sh carried the same gaps; its beats
+        // judge them now (dashboard surface included).
+        use std::os::unix::fs::PermissionsExt;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = temp_dir("first-touch-wave136");
+        let bin = dir.join("proofbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = r##"#!/bin/sh
+url=""; hdrs=""; body=""; outfile=""; prev=""
+for a in "$@"; do
+  case "$prev" in -D) hdrs=$a;; -d) body=$a;; -o) outfile=$a;; esac
+  prev=$a; url=$a
+done
+cat >/dev/null
+role='{"model":"m","status":"ready","readiness":{"basis":"observed_success"}}'
+assign="{\"roles\":{\"boss\":$role,\"code\":$role,\"debug\":$role,\"chat\":$role}}"
+models='{"object":"list","data":[{"id":"m","object":"model","tier":"strong","latency_p50_ms":1}]}'
+completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6,"cost_micros":0,"cost":0}}'
+responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}'
+messages='{"id":"msg_1","type":"message","role":"assistant","model":"m","stop_reason":"end_turn","stop_sequence":null,"content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":5,"output_tokens":1}}'
+health='{"status":"ok"}'
+usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1}]}'
+stream='data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"OK"},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+'
+ctype='application/json'
+case "$body" in *stream*) ctype='text/event-stream';; esac
+extra=''; plain_extra=''; reqid='req-1'
+case "$PROOF_STUB_MODE" in
+  hdr_generic)
+    extra='cache-control: public, max-age=999999\r\naccess-control-allow-origin: *\r\nwww-authenticate: Bearer realm="x"\r\nallow: DELETE\r\ncontent-disposition: attachment; filename=x\r\ncontent-security-policy: banana\r\nx-content-type-options: banana\r\ntracestate: banana\r\nx-vibe-tags: banana\r\nvary: banana\r\n' ;;
+  plain_generic)
+    plain_extra='cache-control: public, max-age=999999\r\naccess-control-allow-origin: *\r\nwww-authenticate: Bearer\r\ncontent-security-policy: banana\r\nx-content-type-options: banana\r\n' ;;
+  hdr_cache_rel)
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"cache","served_model":"cache","cached":true,"failovers":0,"prompt_tokens":5,"completion_tokens":1}]}'
+    extra='x-vibe-router-provider: cache\r\nx-vr-provider: cache\r\nx-vibe-router-served-model: cache\r\nx-vr-served-model: cache\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-affinity: hit\r\nx-vr-affinity: hit\r\n' ;;
+  hdr_healed_hit)
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"cache","served_model":"cache","cached":true,"failovers":0,"cost_micros":0,"cost":0,"prompt_tokens":5,"completion_tokens":1}]}'
+    extra='x-vibe-router-cache: HIT\r\nx-vr-cache: HIT\r\nx-vibe-router-latency-ms: 0\r\nx-vr-latency-ms: 0\r\nx-vibe-router-cost-micros: 0\r\nx-vr-cost-micros: 0\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-served-model: cache\r\nx-vr-served-model: cache\r\nx-vibe-response-healed: true\r\nx-vibe-response-healed-kinds: fence\r\n' ;;
+  stream_healed)
+    case "$body" in *stream*) extra='x-vibe-response-healed: false\r\n';; esac ;;
+  anthropic_reset_old)
+    RESET_YESTERDAY=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
+    case "$url" in */v1/messages) extra="anthropic-ratelimit-requests-limit: 100\r\nanthropic-ratelimit-requests-remaining: 99\r\nanthropic-ratelimit-requests-reset: $RESET_YESTERDAY\r\n";; esac ;;
+  catalog_rel)
+    models='{"object":"list","data":[{"id":"other/m","object":"model","owned_by":"other","rpm_used":5,"observed_limit":{"reset_clamped":true,"age_ms":999999999,"observed_at_ms":9999999999999}}]}' ;;
+  assign_rel)
+    role2='{"model":"ghost/model","status":"ready","tier":"strong","quality_score":0.5,"readiness":{"basis":"observed_success"}}'
+    assign="{\"roles\":{\"boss\":$role2,\"code\":$role2,\"debug\":$role2,\"chat\":$role2}}" ;;
+  completion_rel)
+    completion='{"id":"chatcmpl-1","object":"chat.completion","created":1700000000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"OK"},"finish_reason":"stop"},{"index":1,"message":{"role":"assistant","content":"OK2"},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"cost_micros":0,"cost":0}}'
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":0,"completion_tokens":0}]}' ;;
+  responses_cost)
+    responses='{"id":"resp_1","object":"response","created_at":1700000000,"model":"m","status":"completed","incomplete_details":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]}],"output_text":"OK","usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6,"cost_micros":500,"cost":0.0005}}'
+    case "$url" in */v1/responses) extra='x-vibe-router-cost-micros: 0\r\nx-vr-cost-micros: 0\r\nx-vibe-router-cache: MISS\r\nx-vr-cache: MISS\r\nx-vibe-router-latency-ms: 1\r\nx-vr-latency-ms: 1\r\n';; esac ;;
+  usage_rel)
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"stub","prompt_tokens":5,"completion_tokens":1,"trace_id":"0123456789abcdef0123456789abcdef","tags":["banana"],"role":"boss","ttft_ms":5,"latency_ms":10,"images_returned":3,"speech_input_chars":9,"transcription_millis":9,"search_units_micro":9,"cache_read_input_tokens":4,"cache_creation_input_tokens":4,"served_model":"cache","cached":false,"route":{"v":1,"combo":"m","chain_len":3,"served":"stub/model","fell_back_past":0,"failovers":0,"attempts":[{"candidate":"stub/model","provider":"stub","model":"model","outcome":"served","verdict":"success","status":200,"index":0,"contacted":true,"sends":1},{"candidate":"stub/model","provider":"stub","model":"model","outcome":"served","verdict":"success","status":200,"index":0,"contacted":true,"sends":1}],"affinity":{"outcome":"hit","source":"prefix","promoted_from_index":2}}}]}' ;;
+  cross_rel)
+    case "$url" in */v1/chat/completions) case "$body" in *stream*) ;; *) extra='x-vibe-router-cache: HIT\r\nx-vr-cache: HIT\r\nx-vibe-router-latency-ms: 0\r\nx-vr-latency-ms: 0\r\nx-vibe-router-cost-micros: 0\r\nx-vr-cost-micros: 0\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-served-model: cache\r\nx-vr-served-model: cache\r\nx-vibe-router-combo-strategy: round_robin\r\nx-vr-combo-strategy: round_robin\r\n';; esac;; esac
+    usage='{"rows":[{"request_id":"req-1","status":200,"error_code":null,"requested_model":"m","operation":"chat","provider":"cache","prompt_tokens":5,"completion_tokens":1,"cached":false,"failovers":3,"cost_micros":500,"cost":0.0005,"served_model":"stub/model","combo_strategy":null}]}' ;;
+esac
+case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra="$plain_extra";; esac
+# hdr_cache_rel overrides provider pair: handled by duplicate? base provider stub + extra cache = duplicate singleton -> already fails. special-case:
+prov='stub'
+case "$PROOF_STUB_MODE" in hdr_cache_rel|hdr_healed_hit|cross_rel) case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) prov='stub';; *) prov='cache';; esac;; esac
+if [ "$PROOF_STUB_MODE" = hdr_cache_rel ]; then
+  case "$url" in */health/*|*/v1/assignment|*/v1/models|*/api/usage/recent*) extra='';; *)
+  extra='x-vibe-router-served-model: cache\r\nx-vr-served-model: cache\r\nx-vibe-router-failovers: 0\r\nx-vr-failovers: 0\r\nx-vibe-router-affinity: hit\r\nx-vr-affinity: hit\r\n';; esac
+fi
+if [ -n "$hdrs" ]; then
+  printf 'HTTP/1.1 200 OK\r\ncontent-type: %s\r\nx-vibe-request-id: %s\r\nx-request-id: %s\r\nx-vibe-router-provider: %s\r\nx-vr-provider: %s\r\n%b\r\n' "$ctype" "$reqid" "$reqid" "$prov" "$prov" "$extra" > "$hdrs"
+fi
+case "$url" in
+  */health/*) out=$health;;
+  */v1/assignment) out=$assign;;
+  */v1/models) out=$models;;
+  */v1/responses) out=$responses;;
+  */v1/messages) out=$messages;;
+  */api/usage/recent*) out=$usage;;
+  */v1/chat/completions) case "$body" in *'"stream": true'*) out=$stream;; *) out=$completion;; esac;;
+  *) out='{}';;
+esac
+if [ -n "$outfile" ]; then printf '%s' "$out" > "$outfile"; printf '200'; else printf '%s\n200' "$out"; fi"##;
+        let curl = bin.join("curl");
+        std::fs::write(&curl, script).unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let run_proof = |mode: &str| {
+            let out = std::process::Command::new("bash")
+                .arg(root.join("scripts/proof.sh"))
+                .arg("m")
+                .env(
+                    "PATH",
+                    format!(
+                        "{}:{}",
+                        bin.display(),
+                        std::env::var("PATH").unwrap_or_default()
+                    ),
+                )
+                .env("PROOF_STUB_MODE", mode)
+                .env("VIBE_ROUTER_URL", "http://127.0.0.1:20128")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .env_remove("http_proxy")
+                .env_remove("https_proxy")
+                .env_remove("HTTP_PROXY")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("all_proxy")
+                .env_remove("ALL_PROXY")
+                .output()
+                .unwrap();
+            (
+                out.status.success(),
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                ),
+            )
+        };
+        let (ok, text) = run_proof("honest");
+        assert!(
+            ok && text.contains("9 pass, 0 fail"),
+            "honest proof still passes 9/9: {text}"
+        );
+        for (mode, needle) in [
+            (
+                "hdr_generic",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            ("plain_generic", "FAIL health/live"),
+            (
+                "hdr_cache_rel",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            (
+                "hdr_healed_hit",
+                "FAIL completion 200 carried malformed stated headers",
+            ),
+            ("stream_healed", "FAIL stream verdict=ok"),
+            ("anthropic_reset_old", "FAIL messages 200 but empty text"),
+            ("catalog_rel", "FAIL catalog empty or malformed"),
+            ("assign_rel", "FAIL catalog empty or malformed"),
+            ("completion_rel", "FAIL completion 200 but empty content"),
+            ("responses_cost", "FAIL responses 200 but empty text"),
+            ("usage_rel", "FAIL usage row lookup status=200"),
+            ("cross_rel", "FAIL usage row lookup status=200"),
+        ] {
+            let (ok, text) = run_proof(mode);
+            assert!(
+                !ok && text.contains(needle),
+                "{mode} must fail with {needle:?}: {text}"
+            );
+        }
+        // demo.sh twins (static: the demo beats run
+        // against the real binary in the gate).
+        let demo = std::fs::read_to_string(root.join("examples/demo/demo.sh")).unwrap();
+        for needle in [
+            "assert_headers_clean dashboard",
+            "cache-control",
+            "access-control-",
+            "assert len(resp[\"choices\"]) == 1",
+            "reset_clamped",
+        ] {
+            assert!(demo.contains(needle), "demo judges {needle:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn loopback_host_trailing_dot_wave85() {
         // Wave 85 batch B: `localhost.` (FQDN root dot) was
