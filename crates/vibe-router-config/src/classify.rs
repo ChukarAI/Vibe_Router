@@ -4668,4 +4668,88 @@ mod tests {
             Outcome::ClientError { .. }
         ));
     }
+
+    #[test]
+    fn workspace_locked_and_friends_wave141() {
+        // Wave 141 batch A: the workspace-locked,
+        // team-blocked, tenant-banned, project-
+        // terminated, subscription-terminated, plan-
+        // canceled, upgrade-to-a-paid-plan,
+        // subscription-needed, no-paid-plan,
+        // unsubscribed, no-active-membership, and
+        // account-paused account states stopped
+        // terminal on a 400 envelope in the
+        // classifier too, where the in-stream twin
+        // books 402; they book the provider-scoped
+        // account verdict as their account-locked /
+        // workspace-blocked / subscription-cancelled
+        // twins do. The quota, overload, transient,
+        // auth, permission, dead-model, and overflow
+        // sentences book their candidate verdicts
+        // likewise.
+        let c = classifier(default_error_rules());
+        for body in [
+            "workspace locked",
+            "team blocked",
+            "tenant banned",
+            "project terminated",
+            "subscription terminated",
+            "plan canceled",
+            "upgrade to a paid plan",
+            "subscription needed",
+            "no paid plan",
+            "unsubscribed",
+            "no active membership",
+            "account paused",
+            "request failed (code: workspace_locked)",
+            "request failed (code: team_blocked)",
+            "request failed (code: unsubscribed)",
+            "request failed (code: no_paid_plan)",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert_eq!(
+                fb(&outcome).scope,
+                CooldownScope::Provider,
+                "{body} -> {outcome:?}"
+            );
+            assert!(
+                fb(&outcome).cooldown.is_some_and(|d| d.as_secs() >= 600),
+                "{body} -> {outcome:?}"
+            );
+        }
+        for body in [
+            "quota consumed",
+            "all quota used",
+            "in-flight limit reached",
+            "servers unavailable",
+            "hosts full",
+            "blank output",
+            "garbled completion",
+            "token not recognized",
+            "entitlement required",
+            "model not recognized",
+            "deployment retired",
+            "context is full",
+            "context limit reached",
+        ] {
+            let outcome = c.classify(400, body, 0);
+            assert!(
+                matches!(
+                    outcome,
+                    Outcome::Fallback(_)
+                        | Outcome::FailoverNoCooldown { .. }
+                        | Outcome::ContextOverflow { .. }
+                ),
+                "{body} -> {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            c.classify(400, "invalid model parameter", 0),
+            Outcome::ClientError { .. }
+        ));
+        assert!(matches!(
+            c.classify(400, "request overloaded with parameters", 0),
+            Outcome::ClientError { .. }
+        ));
+    }
 }
